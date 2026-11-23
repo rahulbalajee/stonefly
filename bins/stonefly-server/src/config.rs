@@ -77,11 +77,19 @@ impl LogArgs {
 }
 
 /// Accepts jiff's friendly format (`500ms`, `5s`, `2m 30s`) and ISO 8601 (`PT5S`).
+///
+/// Every duration setting is a timeout or a grace period, and zero is never a safe value for
+/// one: a zero request timeout fails every request, and PostgreSQL reads a zero
+/// `statement_timeout` as "no limit at all". So zero is rejected along with negatives.
 fn parse_duration(raw: &str) -> Result<Duration, String> {
     let signed: jiff::SignedDuration = raw
         .parse()
         .map_err(|err| format!("{err} (examples: 500ms, 5s, 2m 30s)"))?;
-    Duration::try_from(signed).map_err(|_| "must not be negative".to_owned())
+    let duration = Duration::try_from(signed).map_err(|_| "must not be negative".to_owned())?;
+    if duration.is_zero() {
+        return Err("must be greater than zero".to_owned());
+    }
+    Ok(duration)
 }
 
 fn parse_secret(raw: &str) -> Result<SecretString, String> {
@@ -339,5 +347,60 @@ mod tests {
                 "{case:?}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn every_duration_setting_rejects_zero() {
+        let api_flags = [
+            "--request-timeout",
+            "--readiness-timeout",
+            "--shutdown-grace",
+            "--db-acquire-timeout",
+            "--db-statement-timeout",
+        ];
+        for flag in api_flags {
+            for zero in ["0s", "0ms", "PT0S"] {
+                let err =
+                    api_args(&["--environment", "local", "--auth", "dev", flag, zero]).unwrap_err();
+                assert!(
+                    err.to_string().contains("must be greater than zero"),
+                    "{flag} {zero}: {err}"
+                );
+            }
+        }
+
+        let err = Cli::try_parse_from([
+            "stonefly-server",
+            "migrate",
+            "--database-url",
+            DB,
+            "--wait",
+            "0s",
+        ])
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("must be greater than zero"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn durations_accept_the_documented_formats() {
+        let args = api_args(&[
+            "--environment",
+            "local",
+            "--auth",
+            "dev",
+            "--request-timeout",
+            "2m 30s",
+            "--readiness-timeout",
+            "500ms",
+            "--db-statement-timeout",
+            "PT5S",
+        ])
+        .unwrap();
+        assert_eq!(args.request_timeout, Duration::from_secs(150));
+        assert_eq!(args.readiness_timeout, Duration::from_millis(500));
+        assert_eq!(args.db.db_statement_timeout, Duration::from_secs(5));
     }
 }

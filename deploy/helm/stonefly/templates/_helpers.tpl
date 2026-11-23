@@ -69,3 +69,15 @@ seccompProfile:
 - name: STONEFLY_LOG
   value: {{ .Values.server.log.filter | quote }}
 {{- end -}}
+
+{{/*
+NetworkPolicy peers for one ingress rule. Fails instead of rendering an empty list, because
+Kubernetes reads a missing or empty `from` as "every source". The values schema refuses an
+empty list too; this guards a schema that was bypassed or loosened.
+*/}}
+{{- define "stonefly.networkPeers" -}}
+{{- if not .peers -}}
+{{- fail (printf "networkPolicy.%s must list at least one peer; an empty list would admit every source" .name) -}}
+{{- end -}}
+{{- toYaml .peers -}}
+{{- end -}}

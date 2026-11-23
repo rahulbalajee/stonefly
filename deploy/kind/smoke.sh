@@ -77,6 +77,36 @@ else
   pass "every pod runs as non-root under the restricted Pod Security level"
 fi
 
+# NetworkPolicy: the kind values admit only the Gateway's namespace to the API port. A pod in
+# another namespace (the PostgreSQL pod, which has busybox wget) must be refused there, yet
+# still reach the operations port, so a refusal cannot be a broken client.
+probe_from_other_namespace() {
+  kubectl --context "$CONTEXT" -n stonefly-deps exec deploy/postgres -- \
+    wget -q -T 3 -O /dev/null "$1" >/dev/null 2>&1
+}
+if probe_from_other_namespace http://stonefly-server.stonefly.svc.cluster.local:8080/api/v1/me; then
+  fail "a pod outside the Gateway namespace reached the API port directly"
+else
+  pass "a pod outside the Gateway namespace is refused on the API port"
+fi
+if probe_from_other_namespace http://stonefly-server-ops.stonefly.svc.cluster.local:9090/livez; then
+  pass "cluster pods still reach the operations port"
+else
+  fail "cluster pods cannot reach the operations port"
+fi
+
+# Kubelet probes come from the node, which the policies do not list. Ready pods with no
+# restarts mean the CNI lets them through.
+unready="$(kubectl --context "$CONTEXT" -n stonefly get pods -l app.kubernetes.io/part-of=stonefly \
+  --field-selector=status.phase=Running \
+  -o jsonpath='{range .items[*]}{.metadata.name} ready={.status.containerStatuses[0].ready} restarts={.status.containerStatuses[0].restartCount}{"\n"}{end}')"
+if printf '%s\n' "$unready" | grep -q 'ready=true restarts=0' \
+  && ! printf '%s\n' "$unready" | grep -qv 'ready=true restarts=0'; then
+  pass "kubelet probes pass under the NetworkPolicies"
+else
+  fail "probe trouble under the NetworkPolicies: ${unready}"
+fi
+
 echo "Browser flow (Playwright, real API)"
 if (cd web && STONEFLY_E2E_BASE_URL="$BASE" pnpm exec playwright test); then
   pass "the console shows the signed-in user"

@@ -1,6 +1,8 @@
 import { screen, within } from "@testing-library/react";
+import { userEvent } from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { json, problem, renderApp } from "@/test/render";
+import { blockLocalStorage } from "@/test/storage";
 
 const DEV_USER = {
   id: "01a207a3-912c-7465-9a1a-5b414ab296ea",
@@ -53,6 +55,21 @@ describe("app shell", () => {
 
     await screen.findByRole("alert");
     expect(requests).toHaveLength(1);
+  });
+
+  it("mounts and applies display settings when browser storage is blocked", async () => {
+    const restore = blockLocalStorage();
+    try {
+      renderApp(() => json(DEV_USER));
+      expect(await screen.findByTestId("user-name")).toHaveTextContent("Developer");
+
+      const user = userEvent.setup();
+      await user.click(screen.getByRole("button", { name: "Display settings" }));
+      await user.click(await screen.findByRole("menuitemradio", { name: "Dark" }));
+      expect(document.documentElement).toHaveClass("dark");
+    } finally {
+      restore();
+    }
   });
 
   it("shows a not-found page for an unknown address", async () => {

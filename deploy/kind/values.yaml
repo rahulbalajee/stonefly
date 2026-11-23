@@ -23,3 +23,14 @@ gateway:
   enabled: true
   parentRefs:
     - name: stonefly
+
+networkPolicy:
+  enabled: true
+  # Only the Gateway's Envoy proxies may reach the API and console ports; kind-smoke checks
+  # that a pod in another namespace is refused.
+  ingressFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: envoy-gateway-system
+  metricsFrom:
+    - namespaceSelector: {}

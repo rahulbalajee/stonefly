@@ -2,9 +2,12 @@
 {{- $server := dict "root" . "component" "server" -}}
 {{- $web := dict "root" . "component" "web" -}}
 {{- $migrate := dict "root" . "component" "migrate" -}}
-# Ingress is closed by default and opened per port. Egress stays open in this phase: the
-# probes that arrive later fetch arbitrary stream origins, and the egress rules for them
-# (deny private ranges, allow the database and DNS) come with that work.
+# Ingress is closed by default and opened per port, always to an explicit peer list: a rule
+# without `from` would admit every source, inside or outside the cluster.
+#
+# Egress stays open in this phase: the probes that arrive later fetch arbitrary stream
+# origins, and the egress rules for them (deny private ranges, allow the database and DNS)
+# come with that work.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -20,17 +23,13 @@ spec:
     - ports:
         - port: http
           protocol: TCP
-      {{- with .Values.networkPolicy.ingressFrom }}
       from:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "stonefly.networkPeers" (dict "peers" .Values.networkPolicy.ingressFrom "name" "ingressFrom") | nindent 8 }}
     - ports:
         - port: ops
           protocol: TCP
-      {{- with .Values.networkPolicy.metricsFrom }}
       from:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "stonefly.networkPeers" (dict "peers" .Values.networkPolicy.metricsFrom "name" "metricsFrom") | nindent 8 }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -47,10 +46,8 @@ spec:
     - ports:
         - port: http
           protocol: TCP
-      {{- with .Values.networkPolicy.ingressFrom }}
       from:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "stonefly.networkPeers" (dict "peers" .Values.networkPolicy.ingressFrom "name" "ingressFrom") | nindent 8 }}
 ---
 # The migration job accepts no connections at all.
 apiVersion: networking.k8s.io/v1

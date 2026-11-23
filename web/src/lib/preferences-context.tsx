@@ -1,6 +1,7 @@
 import { createContext, type ReactNode, use, useCallback, useEffect, useState } from "react";
 import {
   applyPreferences,
+  browserStorage,
   loadPreferences,
   type Preferences,
   savePreferences,
@@ -16,7 +17,7 @@ interface PreferencesContextValue {
 const PreferencesContext = createContext<PreferencesContextValue | null>(null);
 
 export function PreferencesProvider({ children }: { children: ReactNode }) {
-  const [preferences, setPreferences] = useState(() => loadPreferences(window.localStorage));
+  const [preferences, setPreferences] = useState(() => loadPreferences(browserStorage()));
 
   useEffect(() => {
     const media = window.matchMedia(DARK_QUERY);
@@ -30,7 +31,7 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
   const update = useCallback((change: Partial<Preferences>) => {
     setPreferences((current) => {
       const next = { ...current, ...change };
-      savePreferences(window.localStorage, next);
+      savePreferences(browserStorage(), next);
       return next;
     });
   }, []);

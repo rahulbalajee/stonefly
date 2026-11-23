@@ -87,8 +87,22 @@ gateway:
 
 networkPolicy:
   enabled: true
-  # Pods allowed to reach the API and console ports, as NetworkPolicy peers. Empty allows
-  # every pod in the cluster, which is right when a Gateway in another namespace fronts them.
-  ingressFrom: []
-  # Pods allowed to scrape /metrics and probe /readyz on the operations port.
-  metricsFrom: []
+  # Who may connect, as NetworkPolicy peers. Both lists must name at least one peer: an empty
+  # list in a NetworkPolicy means every source, including addresses outside the cluster, so
+  # the schema refuses it. The default is every pod in the cluster and nothing else.
+  #
+  # Narrow these per environment. On kind the Gateway's proxies run in envoy-gateway-system
+  # (deploy/kind/values.yaml). On EKS an ALB in IP mode connects from its own addresses in the
+  # VPC, not from a pod, so that environment allows the VPC's CIDR with an ipBlock instead.
+  #
+  # Kubelet probes come from the node and are not matched by these peers. The node is let
+  # through by kindnet for ingress-only policies like these (checked by `just kind-smoke`) and
+  # by the AWS VPC CNI, which allowlists node addresses for probes. Re-check on any other CNI.
+  #
+  # API and console ports (8080).
+  ingressFrom:
+    - namespaceSelector: {}
+  # The operations port (9090): /metrics and /readyz. Unauthenticated, so keep it to the
+  # metrics scraper's namespace once one exists.
+  metricsFrom:
+    - namespaceSelector: {}

@@ -56,16 +56,37 @@ export function parsePreferences(raw: string | null): Preferences {
   };
 }
 
-export function loadPreferences(storage: Storage): Preferences {
+/**
+ * The browser's localStorage, or undefined when it is unavailable. Reading the
+ * `window.localStorage` property itself throws a SecurityError when policy blocks storage
+ * (site data disabled, some sandboxed frames), so access goes through here, never directly.
+ */
+export function browserStorage(): Storage | undefined {
+  try {
+    return window.localStorage;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Reads stored preferences. Missing or unusable storage gives the defaults. */
+export function loadPreferences(storage: Storage | undefined): Preferences {
+  if (storage === undefined) {
+    return DEFAULT_PREFERENCES;
+  }
   try {
     return parsePreferences(storage.getItem(STORAGE_KEY));
   } catch {
-    // Storage can be disabled (private mode, policy). The defaults still work.
+    // Storage can be disabled (private mode, quota, policy). The defaults still work.
     return DEFAULT_PREFERENCES;
   }
 }
 
-export function savePreferences(storage: Storage, preferences: Preferences): void {
+/** Persists preferences when storage is usable; otherwise they last for this page only. */
+export function savePreferences(storage: Storage | undefined, preferences: Preferences): void {
+  if (storage === undefined) {
+    return;
+  }
   try {
     storage.setItem(STORAGE_KEY, JSON.stringify(preferences));
   } catch {

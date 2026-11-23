@@ -7,8 +7,8 @@
   "$defs": {
     "duration": {
       "type": "string",
-      "pattern": "^[0-9]+(ms|s|m|h)$",
-      "description": "A duration such as 500ms, 30s, 2m or 1h."
+      "pattern": "^[1-9][0-9]*(ms|s|m|h)$",
+      "description": "A positive duration such as 500ms, 30s, 2m or 1h. Zero is never a safe timeout."
     },
     "quantity": {
       "type": ["string", "integer"],
@@ -63,8 +63,25 @@
     },
     "peers": {
       "type": "array",
-      "items": { "type": "object" },
-      "description": "NetworkPolicy peers (podSelector, namespaceSelector, ipBlock)."
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "minProperties": 1,
+        "additionalProperties": false,
+        "properties": {
+          "podSelector": { "type": "object" },
+          "namespaceSelector": { "type": "object" },
+          "ipBlock": {
+            "type": "object",
+            "required": ["cidr"],
+            "properties": {
+              "cidr": { "type": "string" },
+              "except": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      },
+      "description": "NetworkPolicy peers. Never empty: Kubernetes reads an empty or missing peer list as every source, inside or outside the cluster."
     }
   },
   "properties": {

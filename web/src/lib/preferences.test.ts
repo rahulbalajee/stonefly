@@ -1,8 +1,10 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { blockLocalStorage } from "@/test/storage";
 import {
   applyPreferences,
+  browserStorage,
   DEFAULT_PREFERENCES,
   loadPreferences,
   parsePreferences,
@@ -33,6 +35,19 @@ describe("storage", () => {
   it("round trips through localStorage", () => {
     savePreferences(window.localStorage, { theme: "light", textSize: "larger" });
     expect(loadPreferences(window.localStorage)).toEqual({ theme: "light", textSize: "larger" });
+  });
+
+  it("treats a localStorage getter that throws as no storage", () => {
+    const restore = blockLocalStorage();
+    try {
+      expect(() => window.localStorage).toThrow();
+      expect(browserStorage()).toBeUndefined();
+      expect(loadPreferences(browserStorage())).toEqual(DEFAULT_PREFERENCES);
+      expect(() => savePreferences(browserStorage(), DEFAULT_PREFERENCES)).not.toThrow();
+    } finally {
+      restore();
+    }
+    expect(browserStorage()).toBe(window.localStorage);
   });
 
   it("survives storage that throws", () => {
