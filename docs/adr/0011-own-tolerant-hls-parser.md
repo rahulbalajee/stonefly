@@ -29,6 +29,9 @@ DASH arrives in Phase 6. The checks and the state machine must not change when i
   and multivariant tags mixed, no target duration, an unreadable `EXTINF`, no segments or
   variants. Everything else is a warning, and the playlist is used. At most 100 findings are
   kept per playlist, plus a count of the rest.
+- Numbers follow the grammar of RFC 8216 section 4.2, not Rust's parsers, which also accept
+  `+6`, `6e0` and `inf`. A tag value outside the grammar that still reads as a number is used
+  with a warning, as players use it; an attribute value outside it is reported and dropped.
 - Unknown tags are ignored, as RFC 8216 section 6.3.1 tells clients to. Low-latency tags are
   recognised (`EXT-X-PART-INF`, `EXT-X-SKIP`) so delta playlists number their segments right;
   parts themselves are not read.

@@ -9,6 +9,7 @@ use super::model::{
     ByteRange, IFrameStream, Key, KeyMethod, MediaPlaylist, MediaSegment, MediaType,
     MultivariantPlaylist, Playlist, PlaylistType, Rendition, VariantStream,
 };
+use super::numbers::{decimal_float, decimal_integer};
 use super::{Invalid, Parsed};
 
 /// The longest segment taken seriously: a day. Anything longer is a broken `EXTINF`.
@@ -115,8 +116,20 @@ fn set_once<T>(slot: &mut Option<T>, value: T, line: u32, tag: &str, findings: &
     }
 }
 
-fn whole_number(value: Option<&str>) -> Option<u64> {
-    value.and_then(|raw| raw.trim().parse().ok())
+/// Reads a tag's `decimal-integer` value. One Rust can read but RFC 8216 does not allow
+/// (`+6`) is used, with a warning, as players use it; `None` when it cannot be read at all.
+fn whole_number(value: Option<&str>, line: u32, tag: &str, findings: &mut Findings) -> Option<u64> {
+    let raw = value?.trim();
+    if let Some(number) = decimal_integer(raw) {
+        return Some(number);
+    }
+    let number = raw.parse::<u64>().ok()?;
+    findings.warn(
+        line,
+        Code::InvalidTagValue,
+        format!("{tag} value {raw:?} is not a decimal integer; read as {number}"),
+    );
+    Some(number)
 }
 
 #[derive(Debug)]
@@ -165,7 +178,7 @@ impl MediaBuilder {
     fn tag(&mut self, name: &str, value: Option<&str>, line: u32, findings: &mut Findings) {
         let started = !self.segments.is_empty() || self.pending.is_some();
         match name {
-            "EXT-X-VERSION" => match whole_number(value) {
+            "EXT-X-VERSION" => match whole_number(value, line, name, findings) {
                 Some(version) => set_once(&mut self.version, version, line, name, findings),
                 None => findings.warn(
                     line,
@@ -173,7 +186,7 @@ impl MediaBuilder {
                     "EXT-X-VERSION is not a whole number",
                 ),
             },
-            "EXT-X-TARGETDURATION" => match whole_number(value) {
+            "EXT-X-TARGETDURATION" => match whole_number(value, line, name, findings) {
                 Some(target) => set_once(&mut self.target_duration, target, line, name, findings),
                 None => findings.fatal(
                     Some(line),
@@ -189,7 +202,7 @@ impl MediaBuilder {
                         "EXT-X-MEDIA-SEQUENCE after the first segment",
                     );
                 }
-                match whole_number(value) {
+                match whole_number(value, line, name, findings) {
                     Some(sequence) => set_once(&mut self.media_sequence, sequence, line, name, findings),
                     None => findings.fatal(
                         Some(line),
@@ -206,7 +219,7 @@ impl MediaBuilder {
                         "EXT-X-DISCONTINUITY-SEQUENCE after the first segment",
                     );
                 }
-                match whole_number(value) {
+                match whole_number(value, line, name, findings) {
                     Some(sequence) => set_once(
                         &mut self.discontinuity_sequence,
                         sequence,
@@ -323,23 +336,31 @@ impl MediaBuilder {
                 (raw, "")
             }
         };
-        match duration.trim().parse::<f64>() {
-            Ok(seconds)
+        let text = duration.trim();
+        let strict = decimal_float(text);
+        match strict.or_else(|| text.parse::<f64>().ok()) {
+            Some(seconds)
                 if seconds.is_finite() && (0.0..=MAX_SEGMENT_SECONDS).contains(&seconds) =>
             {
+                if strict.is_none() {
+                    findings.warn(
+                        line,
+                        Code::InvalidTagValue,
+                        format!(
+                            "EXTINF duration {text:?} is not in decimal notation; read as {seconds}"
+                        ),
+                    );
+                }
                 self.pending = Some(PendingSegment {
                     duration: seconds,
                     title: (!title.is_empty()).then(|| title.to_owned()),
                     line,
                 });
             }
-            Ok(_) | Err(_) => findings.fatal(
+            Some(_) | None => findings.fatal(
                 Some(line),
                 Code::InvalidTagValue,
-                format!(
-                    "EXTINF duration {:?} is not a number of seconds",
-                    duration.trim()
-                ),
+                format!("EXTINF duration {text:?} is not a number of seconds"),
             ),
         }
     }
@@ -423,11 +444,11 @@ impl MediaBuilder {
 
 fn byte_range(raw: &str) -> Option<ByteRange> {
     let (length, offset) = match raw.trim().split_once('@') {
-        Some((length, offset)) => (length, Some(offset.parse().ok()?)),
+        Some((length, offset)) => (length, Some(decimal_integer(offset)?)),
         None => (raw.trim(), None),
     };
     Some(ByteRange {
-        length: length.parse().ok()?,
+        length: decimal_integer(length)?,
         offset,
     })
 }
@@ -480,7 +501,7 @@ fn parse_multivariant(all: &[Line<'_>], findings: &mut Findings) -> Option<Multi
         let number = line.number;
         match line.kind {
             LineKind::Tag { name, value } => match name {
-                "EXT-X-VERSION" => match whole_number(value) {
+                "EXT-X-VERSION" => match whole_number(value, number, name, findings) {
                     Some(version) => {
                         set_once(&mut playlist.version, version, number, name, findings);
                     }

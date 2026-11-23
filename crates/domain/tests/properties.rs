@@ -249,6 +249,7 @@ fn arbitrary_snapshot() -> impl Strategy<Value = RenditionSnapshot> {
                 mean_segment_duration: secs(duration),
                 cadence_spread: spread.map(secs),
                 ended,
+                gaps: None,
                 spec_warnings: Vec::new(),
             },
         )

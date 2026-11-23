@@ -98,8 +98,20 @@ pub struct RenditionSnapshot {
     pub cadence_spread: Option<SignedDuration>,
     /// HLS `EXT-X-ENDLIST`: the server says no more segments will be added.
     pub ended: bool,
+    /// Segments the playlist declares as having no media (HLS `EXT-X-GAP`): the packager
+    /// published a hole in the stream, which players skip. `None` when there are none.
+    pub gaps: Option<SegmentGaps>,
     /// Breaches of the format's specification that players tolerate.
     pub spec_warnings: Vec<SpecWarning>,
+}
+
+/// The declared gaps of one playlist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentGaps {
+    /// Sequence number of the newest segment declared as a gap.
+    pub newest_sequence: u64,
+    /// How many segments the playlist declares as gaps.
+    pub count: u32,
 }
 
 impl RenditionSnapshot {
@@ -334,6 +346,7 @@ mod tests {
             mean_segment_duration: SignedDuration::from_secs(6),
             cadence_spread: None,
             ended: false,
+            gaps: None,
             spec_warnings: Vec::new(),
         };
         assert_eq!(snapshot.live_edge(), Some(at("2026-11-23T10:00:06Z")));

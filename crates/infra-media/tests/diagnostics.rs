@@ -169,6 +169,44 @@ fn tolerated_breaches_are_warnings_on_their_line() {
 }
 
 #[test]
+fn numbers_outside_rfc_notation_are_read_with_a_warning() {
+    let (playlist, diagnostics) = media(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:+6\n#EXT-X-MEDIA-SEQUENCE:+7\n#EXTINF:6e0,\na.ts\n\
+         #EXT-X-BYTERANGE:+5@0\n#EXTINF:.5,\nb.ts\n",
+    );
+    let lines: Vec<_> = diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.line.unwrap(), diagnostic.code))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (2, DiagnosticCode::InvalidTagValue),
+            (3, DiagnosticCode::InvalidTagValue),
+            (4, DiagnosticCode::InvalidTagValue),
+            (6, DiagnosticCode::InvalidTagValue),
+        ]
+    );
+    assert_eq!(
+        diagnostics[2].to_string(),
+        "line 4: EXTINF duration \"6e0\" is not in decimal notation; read as 6"
+    );
+    assert_eq!(
+        diagnostics[0].to_string(),
+        "line 2: EXT-X-TARGETDURATION value \"+6\" is not a decimal integer; read as 6"
+    );
+    assert_eq!(playlist.target_duration, 6);
+    assert_eq!(playlist.media_sequence, 7);
+    let durations: Vec<f64> = playlist
+        .segments
+        .iter()
+        .map(|segment| segment.duration)
+        .collect();
+    assert_eq!(durations, [6.0, 0.5]);
+    assert_eq!(playlist.segments[1].byte_range, None);
+}
+
+#[test]
 fn segment_tags_apply_to_the_next_segment_and_keys_until_the_next_key() {
     let (playlist, diagnostics) = media(
         "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-DISCONTINUITY-SEQUENCE:2\n\

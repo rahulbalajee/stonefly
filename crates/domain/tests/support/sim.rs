@@ -101,6 +101,7 @@ impl Origin {
             mean_segment_duration: secs(self.segment),
             cadence_spread: (eligible.len() >= 2).then_some(SignedDuration::ZERO),
             ended: false,
+            gaps: None,
             spec_warnings: Vec::new(),
         })
     }

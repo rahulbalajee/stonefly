@@ -23,8 +23,13 @@ every stream.
   live edge, segments missing, segments slow, renditions missing, cadence).
 - `unknown` is never `down`. An endpoint is unknown until its first successful read, and it
   becomes unknown again when reports stop for longer than the larger of 15 s and three target
-  durations. What was measured before the gap is forgotten, so nothing is judged across it. A
-  blind monitor must not page.
+  durations. What was measured before the gap is forgotten, successes included, so nothing is
+  judged across it and only a fresh successful read brings it back. A blind monitor must not
+  page.
+- Down needs evidence. When the ladder lists renditions nobody read (the Light profile reads
+  only the top and bottom ones), every probed rendition failing is a warning: the others may
+  still play. The agent then reads the whole ladder, and the verdict over every rendition
+  follows within about 15 s.
 - A channel takes the worst known status of its endpoints, and is unknown only when all of
   them are.
 - The endpoint is judged after every observation in a report, in time order, and each change
@@ -44,13 +49,14 @@ duration.
 | Rule | Default | Source |
 |---|---|---|
 | Playlist not advancing | warn past 2.5 TD, fail past 4 TD, between successful reads | playback monitor page |
-| Failed reads | warn after 2 in a row, fail when they span more than 15 s (first to latest failure) | playback monitor page |
-| Production rate | warn outside 0.4x to 2x of real time, judged once reads span 2 TD | egress.go |
+| Failed reads | warn after 2 in a row, fail when they span more than 15 s (first to latest failure); while the ladder lists renditions nobody read, every probed one failing is at most a warning | playback monitor page |
+| Production rate | warn outside 0.4x to 2x of real time, judged once reads span 2 TD, over the last 2 min (4 TD when longer) | egress.go |
 | Live edge behind | fail above 3 segdur when growing; warn when steady above 6 segdur | egress.go, live-stream-health.py |
 | Live edge trend | least-squares rise of more than 2 segdur over a 2 min window spanning at least the larger of 30 s and 8 segdur | ours (below) |
 | Timestamps ahead | warn more than 1 segdur ahead of the clock | egress.go |
 | Agent clock | the live edge is not judged while the agent's clock is more than 1 s off the server's | ours |
-| Segments | missing: warn on one, fail on two in a row; slow: a download taking 0.8 of the segment's duration or more warns, 1.0 or more fails, two samples in a row | the NOC's Speed % (download time over segment duration) |
+| Segments | missing: warn on one, fail on two in a row; slow: a download taking 0.8 of the segment's duration or more warns, 1.0 or more fails, two samples in a row. A sample of the other kind ends either run | the NOC's Speed % (download time over segment duration) |
+| Declared gaps | a segment the playlist declares as having no media (`EXT-X-GAP`) within 2 min of the newest warns | RFC 8216bis 4.4.4.7 |
 | Cadence | segment durations spreading by 1 s or more warn, discontinuities excluded | egress.go |
 | Ladder change | a rendition gone for 5 min is accepted as the new ladder | ours |
 

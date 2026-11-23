@@ -12,7 +12,7 @@ mod support;
 use jiff::SignedDuration;
 use stonefly_domain::probe::{
     CheckKind, CheckSet, EndpointState, FailureKind, LadderOutcome, Level, Observations,
-    PlaylistStalled, SpecWarning, Status, StreamEnded, Thresholds,
+    PlaylistStalled, SegmentGaps, SpecWarning, Status, StreamEnded, Thresholds,
 };
 use support::{
     KEY, Probe, assert_verdict, failed_read, ladder, ladder_failed, ok_read, plus, sample,
@@ -41,6 +41,24 @@ fn steady(probe: &mut Probe, rendition: &str, from: f64, count: u32, first_seque
 
 mod production_rate {
     use super::*;
+
+    #[test]
+    fn long_target_durations_are_still_judged() {
+        // A 90 s target needs 180 s of reads, longer than the two-minute live-edge window.
+        let mut probe = Probe::default();
+        for index in 0..5_u32 {
+            let mut long = snapshot(1 + u64::from(index));
+            long.target_duration = secs(90.0);
+            long.newest_segment_duration = secs(90.0);
+            long.mean_segment_duration = secs(90.0);
+            probe.read(ok_read(KEY, at(90.0 * f64::from(index)), long));
+        }
+        assert_verdict(
+            probe.verdict(CheckKind::ProductionRate),
+            Level::Ok,
+            "4 new segments in 360 s",
+        );
+    }
 
     #[test]
     fn needs_two_target_durations_of_reads() {
@@ -265,6 +283,79 @@ mod segments {
     use super::*;
 
     #[test]
+    fn a_missing_segment_interrupts_a_slow_streak() {
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        probe.samples(vec![sample(KEY, 1, at(1.0), 5.0)]);
+        probe.samples(vec![sample_failed(
+            KEY,
+            2,
+            at(7.0),
+            FailureKind::HttpStatus(404),
+        )]);
+        assert_verdict(
+            probe.verdict(CheckKind::SegmentSlow),
+            Level::Unknown,
+            "latest sampled segment could not be timed",
+        );
+        probe.samples(vec![sample(KEY, 3, at(13.0), 5.0)]);
+        assert_verdict(
+            probe.verdict(CheckKind::SegmentSlow),
+            Level::Ok,
+            "speed ratio 0.83",
+        );
+    }
+
+    #[test]
+    fn a_timed_out_segment_interrupts_a_missing_streak() {
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        probe.samples(vec![sample_failed(
+            KEY,
+            1,
+            at(1.0),
+            FailureKind::HttpStatus(404),
+        )]);
+        probe.samples(vec![sample_failed(KEY, 2, at(7.0), FailureKind::Timeout)]);
+        probe.samples(vec![sample_failed(
+            KEY,
+            3,
+            at(13.0),
+            FailureKind::HttpStatus(404),
+        )]);
+        assert_verdict(
+            probe.verdict(CheckKind::SegmentMissing),
+            Level::Warn,
+            "sampled segment 3 missing",
+        );
+    }
+
+    #[test]
+    fn a_declared_gap_near_the_live_edge_warns_until_it_ages_out() {
+        let gaps = Some(SegmentGaps {
+            newest_sequence: 9,
+            count: 1,
+        });
+        let mut probe = Probe::default();
+        let mut holed = snapshot(10);
+        holed.gaps = gaps;
+        probe.read(ok_read(KEY, at(0.0), holed));
+        assert_verdict(
+            probe.verdict(CheckKind::SegmentMissing),
+            Level::Warn,
+            "segment 9 declared as having no media, 1 segment before the newest",
+        );
+        // 21 segments on, the gap sits more than the two-minute window behind the newest.
+        let mut aged = snapshot(30);
+        aged.gaps = gaps;
+        probe.read(ok_read(KEY, at(6.0), aged));
+        assert_eq!(
+            probe.verdict(CheckKind::SegmentMissing).level,
+            Level::Unknown
+        );
+    }
+
+    #[test]
     fn nothing_sampled_is_unknown() {
         let mut probe = Probe::default();
         probe.read(ok_read(KEY, at(0.0), snapshot(1)));
@@ -298,7 +389,7 @@ mod segments {
         assert_verdict(
             probe.verdict(CheckKind::SegmentSlow),
             Level::Unknown,
-            "no timed download",
+            "could not be timed",
         );
         probe.samples(vec![sample_failed(
             KEY,
@@ -400,6 +491,43 @@ mod cadence {
 
 mod renditions {
     use super::*;
+
+    #[test]
+    fn every_probed_rendition_failing_is_not_down_while_listed_ones_are_unprobed() {
+        // The Light profile reads only the top and bottom renditions.
+        let mut probe = Probe::default();
+        probe.ladder(ladder(at(0.0), &["hi.m3u8", "mid.m3u8", "lo.m3u8"]));
+        probe.reads(vec![
+            ok_read("hi.m3u8", at(0.5), snapshot(1)),
+            ok_read("lo.m3u8", at(0.5), snapshot(1)),
+        ]);
+        for offset in [6.0, 12.0, 18.0, 24.0] {
+            probe.reads(vec![
+                failed_read("hi.m3u8", at(offset), FailureKind::HttpStatus(404)),
+                failed_read("lo.m3u8", at(offset), FailureKind::HttpStatus(404)),
+            ]);
+        }
+        assert_verdict(
+            probe.verdict(CheckKind::ManifestUnreachable),
+            Level::Warn,
+            "every probed rendition failing (2 of 3 listed; 1 not probed)",
+        );
+        assert_eq!(probe.status(), Status::Degraded);
+        // Once the agent widens to the whole ladder and the third fails too, it is down.
+        for offset in [25.0, 31.0, 37.0, 43.0] {
+            probe.reads(
+                ["hi.m3u8", "mid.m3u8", "lo.m3u8"]
+                    .into_iter()
+                    .map(|key| failed_read(key, at(offset), FailureKind::HttpStatus(404)))
+                    .collect(),
+            );
+        }
+        assert_eq!(
+            probe.verdict(CheckKind::ManifestUnreachable).level,
+            Level::Fail
+        );
+        assert_eq!(probe.status(), Status::Down);
+    }
 
     #[test]
     fn a_rendition_leaving_the_ladder_warns_until_the_change_is_accepted() {
@@ -611,6 +739,29 @@ mod validity {
 
 mod state_machine {
     use super::*;
+
+    #[test]
+    fn after_a_gap_only_a_fresh_successful_read_brings_the_endpoint_back() {
+        let mut probe = Probe::default();
+        let mut breached = ladder(at(0.0), &[KEY]);
+        if let LadderOutcome::Ok(ladder) = &mut breached.outcome {
+            ladder.spec_warnings.push(SpecWarning {
+                line: Some(2),
+                message: "EXT-X-STREAM-INF has no BANDWIDTH".to_owned(),
+            });
+        }
+        probe.ladder(breached);
+        probe.read(ok_read(KEY, at(0.5), snapshot(1)));
+        assert_eq!(probe.status(), Status::Degraded);
+        let thresholds = probe.thresholds.clone();
+        assert!(probe.state.expire(at(60.0), &thresholds).is_some());
+        assert_eq!(probe.status(), Status::Unknown);
+        // Evidence from before the gap proves nothing about now.
+        probe.read(failed_read(KEY, at(61.0), FailureKind::Network));
+        assert_eq!(probe.status(), Status::Unknown);
+        probe.read(ok_read(KEY, at(62.0), snapshot(2)));
+        assert_eq!(probe.status(), Status::Up);
+    }
 
     #[test]
     fn an_empty_report_changes_nothing() {

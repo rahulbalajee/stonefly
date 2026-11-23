@@ -1,6 +1,7 @@
 //! Attribute lists (RFC 8216 section 4.2): `NAME=value,NAME="quoted, with commas",...`.
 
 use super::model::Resolution;
+use super::numbers::{decimal_float, decimal_integer};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Attributes<'a> {
@@ -64,17 +65,16 @@ impl<'a> Attributes<'a> {
     pub(crate) fn decimal(&self, name: &str) -> Result<Option<u64>, String> {
         self.get(name)
             .map(|raw| {
-                raw.parse::<u64>()
-                    .map_err(|_| format!("{name}={raw} is not a whole number"))
+                decimal_integer(raw).ok_or_else(|| format!("{name}={raw} is not a whole number"))
             })
             .transpose()
     }
 
     pub(crate) fn float(&self, name: &str) -> Result<Option<f64>, String> {
         self.get(name)
-            .map(|raw| match raw.parse::<f64>() {
-                Ok(value) if value.is_finite() && value >= 0.0 => Ok(value),
-                Ok(_) | Err(_) => Err(format!("{name}={raw} is not a number")),
+            .map(|raw| match decimal_float(raw) {
+                Some(value) if value.is_finite() => Ok(value),
+                Some(_) | None => Err(format!("{name}={raw} is not a number")),
             })
             .transpose()
     }
@@ -84,8 +84,8 @@ impl<'a> Attributes<'a> {
             .map(|raw| {
                 let parsed = raw.split_once(['x', 'X']).and_then(|(width, height)| {
                     Some(Resolution {
-                        width: width.parse().ok()?,
-                        height: height.parse().ok()?,
+                        width: decimal_integer(width)?,
+                        height: decimal_integer(height)?,
                     })
                 });
                 parsed.ok_or_else(|| format!("{name}={raw} is not WIDTHxHEIGHT"))
@@ -139,6 +139,18 @@ mod tests {
         assert!(attributes.yes("DEFAULT"));
         assert!(!attributes.yes("AUTOSELECT"));
         assert_eq!(attributes.float("NONE").unwrap(), None);
+    }
+
+    #[test]
+    fn values_outside_rfc_notation_are_rejected() {
+        let attributes =
+            Attributes::parse("BANDWIDTH=+1,FRAME-RATE=3e1,RATE=inf,RESOLUTION=+1x2,SIZE=1x+2")
+                .unwrap();
+        assert!(attributes.decimal("BANDWIDTH").is_err());
+        assert!(attributes.float("FRAME-RATE").is_err());
+        assert!(attributes.float("RATE").is_err());
+        assert!(attributes.resolution("RESOLUTION").is_err());
+        assert!(attributes.resolution("SIZE").is_err());
     }
 
     #[test]

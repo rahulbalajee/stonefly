@@ -10,7 +10,10 @@ use crate::probe::{
 /// 15 s, measured from the first to the latest failed read, never to "now" (the playback
 /// monitor page's rule). The endpoint is unreachable only when the multivariant playlist fails
 /// or every rendition does; one rendition failing while others work is
-/// [`RenditionMissing`]'s finding.
+/// [`RenditionMissing`]'s finding. When the ladder lists renditions nobody read (the Light
+/// profile reads only the top and bottom ones), every probed rendition failing is at most a
+/// warning: the others may still play. The agent then widens its reads to the whole ladder,
+/// and the verdict over every rendition follows.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ManifestUnreachable;
 
@@ -149,13 +152,23 @@ fn judge_run(what: &str, run: &FailureRun, thresholds: &Thresholds) -> Verdict {
 
 /// The renditions whose latest reads fail, judged by [`judge_run`].
 struct FailingRenditions<'a> {
-    total: usize,
+    probed: usize,
+    /// Renditions the latest ladder lists that no read covers.
+    unprobed: usize,
     failing: Vec<(&'a RenditionKey, Verdict, bool)>,
 }
 
 impl<'a> FailingRenditions<'a> {
     fn find(history: &'a EndpointHistory, thresholds: &Thresholds) -> Self {
-        let total = history.renditions().count();
+        let probed = history.renditions().count();
+        let ladder = history.ladder();
+        let unprobed = ladder.baseline().map_or(0, |baseline| {
+            baseline
+                .iter()
+                .filter(|key| history.rendition(key).is_none())
+                .filter(|key| !ladder.gap().is_some_and(|gap| gap.missing.contains(key)))
+                .count()
+        });
         let failing = history
             .renditions()
             .filter_map(|(key, rendition)| {
@@ -164,27 +177,32 @@ impl<'a> FailingRenditions<'a> {
                 Some((key, verdict, run.last.kind == FailureKind::Invalid))
             })
             .collect();
-        Self { total, failing }
+        Self {
+            probed,
+            unprobed,
+            failing,
+        }
     }
 
     fn all_failing(&self) -> bool {
-        self.total > 0
+        self.probed > 0
             && self
                 .failing
                 .iter()
                 .filter(|(_, verdict, _)| verdict.level.severity() >= Level::Warn.severity())
                 .count()
-                == self.total
+                == self.probed
     }
 
-    /// When every rendition fails: the mildest verdict among the ones of the requested kind
-    /// (invalid content or not), since the endpoint is only as unreachable as its best
-    /// rendition.
+    /// When every probed rendition fails: the mildest verdict among the ones of the requested
+    /// kind (invalid content or not), since the endpoint is only as unreachable as its best
+    /// rendition. With renditions left unprobed it is at most a warning that says so.
     fn everywhere(&self, invalid: bool) -> Option<Verdict> {
         if !self.all_failing() {
             return None;
         }
-        self.failing
+        let mildest = self
+            .failing
             .iter()
             .filter(|(_, _, is_invalid)| *is_invalid == invalid)
             .map(|(_, verdict, _)| verdict.clone())
@@ -193,7 +211,26 @@ impl<'a> FailingRenditions<'a> {
                     Some(current)
                 }
                 Some(_) | None => Some(verdict),
-            })
+            })?;
+        if self.unprobed == 0 {
+            return Some(mildest);
+        }
+        let level = if mildest.level == Level::Fail {
+            Level::Warn
+        } else {
+            mildest.level
+        };
+        let (probed, unprobed) = (self.probed, self.unprobed);
+        let listed = probed + unprobed;
+        Some(Verdict {
+            level,
+            summary: format!(
+                "every probed rendition failing ({probed} of {listed} listed; {unprobed} not \
+                 probed): {}",
+                mildest.summary
+            ),
+            rendition: mildest.rendition,
+        })
     }
 
     /// When not every rendition fails: the ones failing outright.

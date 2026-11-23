@@ -77,12 +77,17 @@ impl EndpointHistory {
     }
 
     /// Forgets everything measured across a gap in observations. Time with no read is unknown,
-    /// so no run, trend or stall may span it. The ladder baseline survives: which renditions a
-    /// stream has does not change because the monitor looked away.
+    /// so no run, trend or stall may span it, and a success or a breach seen before the gap is
+    /// no evidence about after it. The ladder baseline survives: which renditions a stream has
+    /// does not change because the monitor looked away. So does the time of the last ladder
+    /// read, which keeps a late older read from rewinding the ladder.
     pub(crate) fn reset_after_gap(&mut self) {
         self.renditions.clear();
-        self.ladder.failures = None;
-        self.ladder.gap = None;
+        self.ladder = LadderHistory {
+            baseline: self.ladder.baseline.take(),
+            last_read_at: self.ladder.last_read_at,
+            ..LadderHistory::default()
+        };
     }
 }
 
@@ -270,10 +275,17 @@ impl RenditionHistory {
                 }
             }
             SampleOutcome::Failed(failure) if failure.kind == FailureKind::Timeout => {
-                // A segment that cannot arrive in time is the slowest download there is.
+                // A segment that cannot arrive in time is the slowest download there is. It was
+                // not refused either, so a run of missing segments ends here.
+                runs.missing = 0;
+                runs.last_missing = None;
                 runs.observe_ratio(f64::INFINITY, thresholds);
             }
             SampleOutcome::Failed(failure) => {
+                // Nothing was timed, so a run of slow downloads ends here.
+                runs.slow_warn = 0;
+                runs.slow_fail = 0;
+                runs.last_ratio = None;
                 runs.missing = runs.missing.saturating_add(1);
                 runs.last_missing = Some(MissingSegment {
                     sequence: sample.sequence,
@@ -284,14 +296,9 @@ impl RenditionHistory {
     }
 }
 
-/// How long progress points are kept: enough for the production-rate window with room for
-/// two more reloads, and at least the live-edge window.
+/// How long progress points are kept: as far back as the production-rate check looks.
 fn progress_retention(snapshot: &RenditionSnapshot, thresholds: &Thresholds) -> SignedDuration {
-    let rate_window =
-        snapshot.target_duration.as_secs_f64() * (thresholds.rate_window_factor + 2.0);
-    SignedDuration::try_from_secs_f64(rate_window)
-        .unwrap_or(thresholds.lag_window)
-        .max(thresholds.lag_window)
+    thresholds.rate_horizon_for(snapshot.target_duration)
 }
 
 fn measure_lag(
@@ -390,7 +397,8 @@ pub struct SegmentRuns {
     pub slow_warn: u32,
     /// Consecutive samples at or above the failing speed ratio.
     pub slow_fail: u32,
-    /// Speed ratio of the latest timed sample; infinite for a timeout.
+    /// Speed ratio of the latest sample when it was timed; infinite for a timeout, `None`
+    /// when the latest sample could not be downloaded.
     pub last_ratio: Option<f64>,
 }
 

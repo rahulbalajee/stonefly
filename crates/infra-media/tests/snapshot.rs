@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
 use jiff::{SignedDuration, Timestamp};
+use stonefly_domain::probe::SegmentGaps;
 use stonefly_infra_media::hls::{Playlist, ladder_keys, parse, rendition_snapshot};
 
 fn snapshot(text: &str) -> stonefly_domain::probe::RenditionSnapshot {
@@ -69,6 +70,23 @@ fn cadence_leaves_out_segments_next_to_a_discontinuity_and_gaps() {
          #EXT-X-DISCONTINUITY\n#EXTINF:3.1,\nc.ts\n#EXTINF:6,\nd.ts\n#EXT-X-GAP\n#EXTINF:1,\ne.ts\n#EXTINF:6,\nf.ts\n",
     );
     assert_eq!(snap.cadence_spread, Some(SignedDuration::ZERO));
+}
+
+#[test]
+fn declared_gaps_reach_the_snapshot() {
+    let holed = snapshot(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:100\n#EXT-X-GAP\n#EXTINF:6,\na.ts\n\
+         #EXT-X-GAP\n#EXTINF:6,\nb.ts\n#EXTINF:6,\nc.ts\n",
+    );
+    assert_eq!(
+        holed.gaps,
+        Some(SegmentGaps {
+            newest_sequence: 101,
+            count: 2,
+        })
+    );
+    let whole = snapshot("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\na.ts\n");
+    assert_eq!(whole.gaps, None);
 }
 
 #[test]

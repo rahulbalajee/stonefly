@@ -13,6 +13,7 @@ mod attributes;
 mod diagnostics;
 mod lines;
 mod model;
+mod numbers;
 mod parser;
 mod render;
 mod snapshot;

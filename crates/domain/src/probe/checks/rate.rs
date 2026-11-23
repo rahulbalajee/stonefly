@@ -3,9 +3,9 @@ use crate::probe::{Check, CheckKind, EndpointHistory, Thresholds, Verdict};
 
 /// New segments appear at the rate real time demands.
 ///
-/// The count of new segments over the reads of the live-edge window (two minutes) is compared
-/// with elapsed time over the mean segment duration, once those reads span at least two target
-/// durations: below 0.4x the expected count warns (the origin produces slower than real time),
+/// The count of new segments over the reads of the last two minutes (four target durations
+/// when that is longer) is compared with elapsed time over the mean segment duration, once
+/// those reads span at least two target durations: below 0.4x the expected count warns (the origin produces slower than real time),
 /// above 2x warns (a burst, usually a backlog flushing). A long window makes a sustained
 /// shortfall visible and dilutes a single stall, which [`super::PlaylistStalled`] reports on its
 /// own. A sequence going backwards warns for the same window (encoder restart or failover).
@@ -42,7 +42,7 @@ impl Check for ProductionRate {
                 ));
             }
             let window = target * thresholds.rate_window_factor;
-            let horizon = secs(thresholds.lag_window);
+            let horizon = secs(thresholds.rate_horizon_for(snapshot.target_duration));
             let anchor = rendition
                 .progress()
                 .iter()

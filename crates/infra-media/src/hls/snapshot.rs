@@ -1,7 +1,7 @@
 //! From a parsed playlist to what the probe checks judge.
 
 use jiff::{SignedDuration, Timestamp};
-use stonefly_domain::probe::{RenditionKey, RenditionSnapshot, SpecWarning};
+use stonefly_domain::probe::{RenditionKey, RenditionSnapshot, SegmentGaps, SpecWarning};
 
 use super::diagnostics::{Diagnostic, Severity};
 use super::model::{MediaPlaylist, MultivariantPlaylist};
@@ -54,6 +54,7 @@ pub fn rendition_snapshot(
         mean_segment_duration: seconds(mean),
         cadence_spread,
         ended: playlist.end_list,
+        gaps: declared_gaps(playlist),
         spec_warnings: spec_warnings(diagnostics),
     }
 }
@@ -68,6 +69,25 @@ pub(crate) fn spec_warnings(diagnostics: &[Diagnostic]) -> Vec<SpecWarning> {
             message: diagnostic.message.clone(),
         })
         .collect()
+}
+
+/// The segments the playlist declares as having no media (`EXT-X-GAP`).
+fn declared_gaps(playlist: &MediaPlaylist) -> Option<SegmentGaps> {
+    let (index, _) = playlist
+        .segments
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, segment)| segment.gap)?;
+    let count = playlist
+        .segments
+        .iter()
+        .filter(|segment| segment.gap)
+        .count();
+    Some(SegmentGaps {
+        newest_sequence: playlist.sequence_of(index),
+        count: u32::try_from(count).unwrap_or(u32::MAX),
+    })
 }
 
 /// The wall-clock start of the newest segment: the last `EXT-X-PROGRAM-DATE-TIME` plus the
@@ -97,7 +117,9 @@ fn newest_segment_start(playlist: &MediaPlaylist) -> Option<Timestamp> {
 }
 
 /// The renditions a ladder lists, as keys: each variant's URI, then each alternative
-/// rendition's, without query string or fragment, first occurrence kept.
+/// rendition's, without query string or fragment, first occurrence kept. An agent reading
+/// every rendition reads exactly these, keyed the same way: `ManifestUnreachable` counts a
+/// listed key without reads as unprobed.
 pub fn ladder_keys(playlist: &MultivariantPlaylist) -> Vec<RenditionKey> {
     let variants = playlist.variants.iter().map(|variant| variant.uri.as_str());
     let alternatives = playlist

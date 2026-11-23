@@ -204,6 +204,14 @@ impl Thresholds {
             .max(self.lag_trend_min_span)
     }
 
+    /// How far back the production-rate check looks for its starting point: `lag_window`,
+    /// stretched for long target durations so the rate window and two more reloads still fit.
+    pub fn rate_horizon_for(&self, target: SignedDuration) -> SignedDuration {
+        SignedDuration::try_from_secs_f64(target.as_secs_f64() * (self.rate_window_factor + 2.0))
+            .unwrap_or(self.lag_window)
+            .max(self.lag_window)
+    }
+
     /// The live-edge window for segments of `segment` seconds: `lag_window`, stretched when
     /// long segments need a longer trend span than it holds.
     pub fn lag_window_for(&self, segment: f64) -> SignedDuration {
