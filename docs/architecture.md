@@ -1,0 +1,142 @@
+# Architecture
+
+Stonefly probes live HLS and DASH streams from outside, like a viewer, and pages when one
+breaks. It replaces a paid monitoring service and is designed to become the central place for
+live-stream health: platform signals, content checks and schedules in one view.
+
+Decisions with lasting effect are recorded in [adr/](adr/).
+
+## Components
+
+```
+                 operators (browser)                     PagerDuty   Slack   webhooks
+                        |                                     ^         ^        ^
+                 Gateway API (HTTPS)                          |         |        |
+                 /                \                           +---------+--------+
+        web (static SPA)        api  <------ HTTPS, agent token ------ agents    |
+                                 |  ^                                   |        |
+                    SQL          |  | LISTEN/NOTIFY                     |        |
+                                 v  |                                   |        |
+                            PostgreSQL 18  <------ SQL ------ engine ---+--------+
+                                                              (timers, outbox,
+                                                               rollups, schedules)
+```
+
+| Component | Binary and role | Scales by | State |
+|---|---|---|---|
+| api | `stonefly-server api` | replicas behind the Gateway | none (PostgreSQL) |
+| engine | `stonefly-server engine` | 2 replicas; loops claim work with row locks | none (PostgreSQL) |
+| probe agent | `stonefly-agent probe` | replicas per region | in-memory session state |
+| analyze agent | `stonefly-agent analyze` | replicas, CPU bound | in-memory |
+| web | static files on unprivileged nginx | replicas | none |
+| PostgreSQL | RDS in AWS, a container on kind | vertical first | all durable state |
+
+Phase 0 ships `api`, `migrate`, the web console and the chart. The engine and agents arrive
+with Phases 1 and 2.
+
+## Why this shape
+
+- **Two binaries, four roles, one workspace** (ADR 0001). Roles separate where scaling and
+  failure differ; one domain model and one release avoid version skew.
+- **Long-lived probe sessions** (ADR 0004). A stream's health depends on continuity between
+  reads, so one agent owns a stream and keeps that state in memory.
+- **Agents use the API, never the database** (ADR 0003). One write path, credentials in one
+  place, and the same agent can run in another region or network.
+- **Health is judged at ingestion, in one transaction.** The API locks the endpoint's state
+  row, runs the pure state machine on new observations, and writes observations, state,
+  incidents and outbox rows atomically.
+- **The engine owns time.** Staleness, "held for N seconds", notification retries,
+  schedules, rollups and partition upkeep, each loop claiming work with `SKIP LOCKED`.
+- **PostgreSQL only** (ADR 0002), until a measurement says otherwise.
+
+## Code layers
+
+```
+api, infra-postgres, (later infra-http, infra-media, infra-aws, agent)
+        |  implement ports, call use cases
+        v
+application   use cases, port traits (repositories, clock, ids, notifier, ...)
+        |
+        v
+domain        types and rules; no I/O, no async
+```
+
+A request flows: router and extractors (`api`) authenticate the caller into an `Actor`, the
+handler calls a service in `application`, the service checks permissions on the `Actor`,
+applies domain rules and calls repository ports, and the PostgreSQL adapter writes the change
+and its audit entry in one transaction. Errors travel back as typed values and become RFC 9457
+problem documents in one place.
+
+## How a stream is probed (Phase 1)
+
+A probe session behaves like a careful player: it reloads media playlists at target-duration
+cadence, records media sequence, newest segment and timing, samples segment downloads, and
+reports observations to the API every few seconds. Thresholds come from rules already proven
+in production NOC tooling:
+
+- Playlist not advancing: amber at 2.5 x target duration, red at 4 x.
+- "Stalled" is judged only between two successful reads; time with no read is unknown.
+- A steady live-edge lag is latency, not a fault; growing lag is.
+- Speed ratio (download time over segment duration) at or above 0.8 sustained is amber, at
+  or above 1.0 is red.
+
+Every outbound request goes through one hardened fetcher that refuses private, loopback,
+link-local and metadata addresses after DNS resolution.
+
+## Alerts and incidents (Phase 2)
+
+Checks produce `ok`, `warn` or `fail` with evidence. Alert rules select streams by labels and
+name a condition, a "for" duration and a "recover for" duration. Notifications leave through
+an outbox with retries. PagerDuty receives `trigger` and later `resolve` with the same
+`dedup_key`, so recovery closes the page. Schedules say when a stream should be live: outside
+its window a stream is idle and silent, inside it "should be live and is not" pages. If
+agents stop reporting, streams become "unknown" and one "monitor blind" alert fires instead
+of a flood of false outages.
+
+## Encrypted and DRM streams
+
+Transport checks (reachability, advancing playlists, segment availability, speed, lag) need
+no keys and cover every stream. Decoding the picture of a DRM stream needs its content key,
+so DRM streams get signalling checks, a content-key port, a size-based hint, and (after a
+spike) a license-flow check in a real browser. The console states which checks are active for
+each stream.
+
+## Security
+
+- OIDC login handled by the API (Phase 3); the browser holds only an HttpOnly session cookie.
+  Phase 0 uses a development authenticator that refuses to start unless the environment is
+  `local`.
+- Permission checks, never role-name checks. Roles: viewer, operator, admin.
+- Audit entry for every mutation, written in the same transaction.
+- Containers run as non-root with a read-only root filesystem, no capabilities and the
+  default seccomp profile, under the restricted Pod Security level. Ingress NetworkPolicies
+  are closed by default.
+- The console is served with a strict Content Security Policy (no inline scripts or styles).
+- Pinned toolchain, pinned actions and base-image digests, `cargo deny`, Dependabot.
+
+## Observing the monitor
+
+Structured JSON logs with request ids, Prometheus metrics on a separate operations port, and
+(Phase 4) a dead man's switch outside the cluster that pages when the monitor itself is down.
+
+## Environments
+
+- **Inner loop:** `just deps-up`, `cargo run`, Vite.
+- **kind:** the full stack from the same chart (`just kind-up`), with Envoy Gateway.
+- **AWS:** Terraform builds EKS in Auto Mode, RDS, S3, KMS and the rest (ADR 0007), applied
+  and destroyed by the account owner. Argo CD deploys the chart (ADR 0008).
+
+## Phases
+
+| Phase | Outcome |
+|---|---|
+| 0. Foundations | Workspace, gates, CI, chart, kind, one vertical slice |
+| 1. Probe core | HLS probing, agent protocol, state machine, fake origin, stream pages |
+| 2. Alerting | Rules, incidents, PagerDuty, Slack, webhooks, schedules, blindness alert |
+| 3. Identity and hardening | OIDC, API tokens, envelope encryption, SSRF suite |
+| 4. AWS environment | Terraform, GitOps, image pipeline, watchdog, soak test |
+| 5. Content analysis | Black, frozen, silent, thumbnails, slate recognition |
+| 6. DASH and DRM | DASH probing, DRM signalling, content-key decode |
+| 7. Regions | Remote probes, quorum, per-region status |
+| 8. Brightcove platform | Platform signals, fault localisation, cutover |
+| 9. Fleet | Onboarding by job id, auto-enrolment, reports |
