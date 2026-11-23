@@ -6,5 +6,6 @@
 
 mod error;
 pub mod identity;
+pub mod probe;
 
 pub use error::ValidationError;

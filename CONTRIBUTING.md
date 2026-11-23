@@ -63,9 +63,10 @@ A change is ready to merge when:
 
 ### Coverage
 
-`stonefly-domain` has a line-coverage floor in CI. It is 70% while the crate holds only
-identity types and rises to 90% when the health and manifest rules land in Phase 1. Coverage
-is a floor, not a goal: test behaviour, not getters.
+The crates that hold the monitor's judgement, `stonefly-domain` and `stonefly-infra-media`, each
+have a 90% line-coverage floor in CI (`just coverage-floor`). Each crate is measured on its own,
+so one crate's coverage cannot make up for another's. Coverage is a floor, not a goal: test
+behaviour, not getters.
 
 ## Customer data
 

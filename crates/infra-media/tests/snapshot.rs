@@ -1,0 +1,103 @@
+//! From parsed playlists to the domain's snapshot and ladder keys.
+
+#![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
+
+use jiff::{SignedDuration, Timestamp};
+use stonefly_infra_media::hls::{Playlist, ladder_keys, parse, rendition_snapshot};
+
+fn snapshot(text: &str) -> stonefly_domain::probe::RenditionSnapshot {
+    let parsed = parse(text.as_bytes()).unwrap();
+    match &parsed.playlist {
+        Playlist::Media(playlist) => rendition_snapshot(playlist, &parsed.diagnostics),
+        Playlist::Multivariant(_) => panic!("not a media playlist"),
+    }
+}
+
+fn at(raw: &str) -> Timestamp {
+    raw.parse().unwrap()
+}
+
+#[test]
+fn a_live_playlist_gives_its_newest_segment_and_live_edge() {
+    let snap = snapshot(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:100\n\
+         #EXT-X-PROGRAM-DATE-TIME:2026-11-23T10:00:00Z\n#EXTINF:6.0,\na.ts\n#EXTINF:6.006,\nb.ts\n#EXTINF:5.994,\nc.ts\n",
+    );
+    assert_eq!(snap.target_duration, SignedDuration::from_secs(6));
+    assert_eq!(snap.newest_sequence, 102);
+    assert_eq!(snap.segment_count, 3);
+    assert_eq!(
+        snap.newest_segment_duration,
+        SignedDuration::from_millis(5994)
+    );
+    // The timestamp is on the first segment; the newest starts 12.006 s later.
+    assert_eq!(
+        snap.newest_segment_start,
+        Some(at("2026-11-23T10:00:12.006Z"))
+    );
+    assert_eq!(snap.live_edge(), Some(at("2026-11-23T10:00:18Z")));
+    assert_eq!(snap.mean_segment_duration, SignedDuration::from_secs(6));
+    assert_eq!(snap.cadence_spread, Some(SignedDuration::from_millis(12)));
+    assert!(!snap.ended);
+    assert!(snap.spec_warnings.is_empty());
+}
+
+#[test]
+fn a_discontinuity_after_the_last_timestamp_hides_the_live_edge() {
+    let snap = snapshot(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-PROGRAM-DATE-TIME:2026-11-23T10:00:00Z\n\
+         #EXTINF:6,\na.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:6,\nb.ts\n",
+    );
+    assert_eq!(snap.newest_segment_start, None);
+    let stamped_again = snapshot(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-PROGRAM-DATE-TIME:2026-11-23T10:00:00Z\n\
+         #EXTINF:6,\na.ts\n#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:2026-11-23T10:05:00Z\n#EXTINF:6,\nb.ts\n",
+    );
+    assert_eq!(
+        stamped_again.newest_segment_start,
+        Some(at("2026-11-23T10:05:00Z"))
+    );
+    let none = snapshot("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\na.ts\n");
+    assert_eq!(none.newest_segment_start, None);
+    assert_eq!(none.cadence_spread, None);
+}
+
+#[test]
+fn cadence_leaves_out_segments_next_to_a_discontinuity_and_gaps() {
+    let snap = snapshot(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\na.ts\n#EXTINF:2.5,\nb.ts\n\
+         #EXT-X-DISCONTINUITY\n#EXTINF:3.1,\nc.ts\n#EXTINF:6,\nd.ts\n#EXT-X-GAP\n#EXTINF:1,\ne.ts\n#EXTINF:6,\nf.ts\n",
+    );
+    assert_eq!(snap.cadence_spread, Some(SignedDuration::ZERO));
+}
+
+#[test]
+fn warnings_become_specification_breaches_and_endlist_ends() {
+    let snap = snapshot("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.6,\na.ts\n#EXT-X-ENDLIST\n");
+    assert!(snap.ended);
+    assert_eq!(snap.spec_warnings.len(), 1);
+    assert_eq!(
+        snap.spec_warnings[0].to_string(),
+        "line 3: EXTINF 6.6 rounds to 7, above the target duration 6"
+    );
+}
+
+#[test]
+fn ladder_keys_drop_queries_and_repeats() {
+    let parsed = parse(
+        b"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"en\",URI=\"audio.m3u8?token=1\"\n\
+          #EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS,GROUP-ID=\"cc\",NAME=\"cc\",INSTREAM-ID=\"CC1\"\n\
+          #EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"a\"\nhi.m3u8?token=abc\n\
+          #EXT-X-STREAM-INF:BANDWIDTH=2,AUDIO=\"a\"\nhi.m3u8?token=def#frag\n\
+          #EXT-X-STREAM-INF:BANDWIDTH=3\n?only-a-query\n",
+    )
+    .unwrap();
+    let Playlist::Multivariant(playlist) = parsed.playlist else {
+        panic!("not a multivariant playlist")
+    };
+    let keys: Vec<_> = ladder_keys(&playlist)
+        .iter()
+        .map(|key| key.as_str().to_owned())
+        .collect();
+    assert_eq!(keys, ["hi.m3u8", "audio.m3u8"]);
+}

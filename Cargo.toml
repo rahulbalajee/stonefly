@@ -4,6 +4,7 @@ members = [
     "crates/domain",
     "crates/application",
     "crates/infra-postgres",
+    "crates/infra-media",
     "crates/api",
     "crates/telemetry",
     "crates/testkit",
@@ -35,6 +36,7 @@ clap = { version = "4.6.9", features = ["derive", "env"] }
 http-body-util = "0.1.5"
 jiff = { version = "1.0.2", features = ["serde"] }
 jiff-sqlx = { version = "1.0.0", features = ["postgres"] }
+proptest = "1.12.0"
 metrics = "0.24.6"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 secrecy = "0.10.3"

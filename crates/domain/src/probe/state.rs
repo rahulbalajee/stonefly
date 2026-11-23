@@ -1,0 +1,245 @@
+//! The state machine: observations in, check results and one status out.
+
+use std::collections::BTreeMap;
+
+use jiff::{SignedDuration, Timestamp};
+
+use super::{
+    CheckKind, CheckResult, CheckSet, EndpointHistory, LadderRead, Level, Observations,
+    RenditionRead, SegmentSample, Status, StatusChange, Thresholds,
+};
+
+/// Everything known about one endpoint as seen from one region.
+///
+/// [`apply`](Self::apply) folds a report of observations in, re-running every check after each
+/// one;
+/// [`expire`](Self::expire) turns the endpoint unknown when reports stop. Both are pure and
+/// deterministic, which is what lets ingestion run them inside one database transaction on
+/// any API replica.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EndpointState {
+    history: EndpointHistory,
+    results: BTreeMap<CheckKind, CheckResult>,
+    status: Status,
+    status_since: Option<Timestamp>,
+    last_observation_at: Option<Timestamp>,
+}
+
+impl Default for EndpointState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EndpointState {
+    pub fn new() -> Self {
+        Self {
+            history: EndpointHistory::default(),
+            results: BTreeMap::new(),
+            status: Status::Unknown,
+            status_since: None,
+            last_observation_at: None,
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        self.status
+    }
+
+    pub fn status_since(&self) -> Option<Timestamp> {
+        self.status_since
+    }
+
+    pub fn last_observation_at(&self) -> Option<Timestamp> {
+        self.last_observation_at
+    }
+
+    pub fn history(&self) -> &EndpointHistory {
+        &self.history
+    }
+
+    /// Current results in reason order (see [`CheckKind::ALL`]).
+    pub fn results(&self) -> impl Iterator<Item = &CheckResult> {
+        self.results.values()
+    }
+
+    pub fn result(&self, kind: CheckKind) -> Option<&CheckResult> {
+        self.results.get(&kind)
+    }
+
+    /// Records a report and judges the endpoint after each observation in it, in time order.
+    /// Returns every status change the report caused, each stamped with the time of the
+    /// observation that caused it, so a stall that starts and clears inside one report is
+    /// still seen, and how an agent batches its reports never changes the transitions.
+    pub fn apply(
+        &mut self,
+        observations: &Observations,
+        checks: &CheckSet,
+        thresholds: &Thresholds,
+    ) -> Vec<StatusChange> {
+        let mut events: Vec<(Timestamp, u8, Event<'_>)> = Vec::new();
+        events.extend(
+            observations
+                .ladder_reads
+                .iter()
+                .map(|read| (read.started_at, 0, Event::Ladder(read))),
+        );
+        events.extend(
+            observations
+                .rendition_reads
+                .iter()
+                .map(|read| (read.completed_at(), 1, Event::Rendition(read))),
+        );
+        events.extend(
+            observations
+                .segment_samples
+                .iter()
+                .map(|sample| (sample.started_at, 2, Event::Sample(sample))),
+        );
+        // Stable: observations at the same time keep the report's order.
+        events.sort_by_key(|(at, order, _)| (*at, *order));
+
+        let mut changes = Vec::new();
+        for (at, _, event) in events {
+            match event {
+                Event::Ladder(read) => self.history.record_ladder(read, thresholds),
+                Event::Rendition(read) => {
+                    self.history
+                        .record_rendition(read, observations.clock_offset, thresholds);
+                }
+                Event::Sample(sample) => self.history.record_sample(sample, thresholds),
+            }
+            changes.extend(self.judge(at, checks, thresholds));
+        }
+        changes
+    }
+
+    fn judge(
+        &mut self,
+        at: Timestamp,
+        checks: &CheckSet,
+        thresholds: &Thresholds,
+    ) -> Option<StatusChange> {
+        // A late observation is recorded (the history ignores what it already superseded) but
+        // never moves the endpoint's clock backwards.
+        let at = self
+            .last_observation_at
+            .map_or(at, |previous| previous.max(at));
+        self.last_observation_at = Some(at);
+        let cutoff = at.checked_sub(thresholds.rendition_retention).unwrap_or(at);
+        self.history.forget_renditions_idle_since(cutoff);
+
+        self.results
+            .retain(|kind, _| checks.iter().any(|check| check.kind() == *kind));
+        for check in checks.iter() {
+            let kind = check.kind();
+            let verdict = check.evaluate(&self.history, thresholds);
+            let since = match self.results.get(&kind) {
+                Some(previous) if previous.verdict.level == verdict.level => previous.since,
+                Some(_) | None => at,
+            };
+            self.results.insert(
+                kind,
+                CheckResult {
+                    kind,
+                    verdict,
+                    since,
+                },
+            );
+        }
+
+        let (status, reason) = self.derive_status();
+        self.transition(status, reason, at)
+    }
+
+    /// How long reports may stop before the endpoint becomes unknown: the larger of the
+    /// minimum and a multiple of the longest target duration seen.
+    pub fn staleness_window(&self, thresholds: &Thresholds) -> SignedDuration {
+        let scaled = self
+            .history
+            .longest_target_duration()
+            .and_then(|target| {
+                SignedDuration::try_from_secs_f64(
+                    target.as_secs_f64() * thresholds.staleness_factor,
+                )
+                .ok()
+            })
+            .unwrap_or(SignedDuration::ZERO);
+        scaled.max(thresholds.staleness_min)
+    }
+
+    /// Turns the endpoint unknown when no report arrived within the staleness window before
+    /// `now`, and forgets what was measured so nothing is judged across the gap. The change is
+    /// stamped at the end of the window, not at `now`, so it does not depend on when the
+    /// engine happened to look.
+    pub fn expire(&mut self, now: Timestamp, thresholds: &Thresholds) -> Option<StatusChange> {
+        let last = self.last_observation_at?;
+        let window = self.staleness_window(thresholds);
+        if now.duration_since(last) <= window {
+            return None;
+        }
+        self.history.reset_after_gap();
+        self.results.clear();
+        let at = last.checked_add(window).unwrap_or(now);
+        let seconds = window.as_secs_f64();
+        self.transition(
+            Status::Unknown,
+            format!(
+                "no observations for more than {seconds:.0} s: the agent probing this stream \
+                 stopped reporting"
+            ),
+            at,
+        )
+    }
+
+    fn derive_status(&self) -> (Status, String) {
+        for (level, status) in [(Level::Fail, Status::Down), (Level::Warn, Status::Degraded)] {
+            if let Some(result) = self
+                .results
+                .values()
+                .find(|result| result.verdict.level == level)
+            {
+                return (status, describe(result));
+            }
+        }
+        if self.history.has_successful_read() {
+            (Status::Up, "all checks pass".to_owned())
+        } else {
+            (Status::Unknown, "no successful read yet".to_owned())
+        }
+    }
+
+    fn transition(
+        &mut self,
+        status: Status,
+        reason: String,
+        at: Timestamp,
+    ) -> Option<StatusChange> {
+        if status == self.status {
+            return None;
+        }
+        let change = StatusChange {
+            from: self.status,
+            to: status,
+            at,
+            reason,
+        };
+        self.status = status;
+        self.status_since = Some(at);
+        Some(change)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Event<'a> {
+    Ladder(&'a LadderRead),
+    Rendition(&'a RenditionRead),
+    Sample(&'a SegmentSample),
+}
+
+fn describe(result: &CheckResult) -> String {
+    match &result.verdict.rendition {
+        Some(rendition) => format!("{} on {rendition}: {}", result.kind, result.verdict.summary),
+        None => format!("{}: {}", result.kind, result.verdict.summary),
+    }
+}
