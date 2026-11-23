@@ -1,0 +1,25 @@
+# Overrides for the kind cluster. Everything else comes from the chart's defaults, so kind
+# exercises the same templates, probes and security settings as a deployed environment.
+image:
+  # Images are built locally and loaded into the node with `kind load`; up.sh sets the tag.
+  registry: ""
+  pullPolicy: Never
+
+server:
+  replicas: 1
+  # Local development: dev authentication signs every request in as one admin user.
+  environment: local
+  podDisruptionBudget:
+    enabled: false
+    maxUnavailable: 1
+
+web:
+  replicas: 1
+  podDisruptionBudget:
+    enabled: false
+    maxUnavailable: 1
+
+gateway:
+  enabled: true
+  parentRefs:
+    - name: stonefly

@@ -1,0 +1,94 @@
+# Defaults are for a deployed environment: two replicas, production mode, JSON logs.
+# deploy/kind/values.yaml overrides what local development needs.
+# Every key is validated by values.schema.json; an unknown or mistyped key fails the install.
+
+image:
+  registry: ghcr.io/rahulbalajee
+  pullPolicy: IfNotPresent
+  # Defaults to the chart's appVersion.
+  tag: ""
+
+imagePullSecrets: []
+
+server:
+  image:
+    repository: stonefly-server
+  replicas: 2
+  # `local` allows development shortcuts (dev authentication). Every deployed environment,
+  # test clusters included, is `production`; the server refuses dev auth there.
+  environment: production
+  auth: dev
+  log:
+    format: json
+    filter: info,sqlx=warn
+  database:
+    # Secret holding the PostgreSQL URL. Created outside the chart (External Secrets in AWS,
+    # a dev manifest on kind), so the chart never sees credentials.
+    existingSecret: stonefly-database
+    urlKey: url
+    maxConnections: 10
+  http:
+    requestTimeout: 30s
+    bodyLimitBytes: 1048576
+  # Seconds between SIGTERM and the end of in-flight requests. Must stay below
+  # terminationGracePeriodSeconds minus the preStop pause.
+  shutdownGraceSeconds: 20
+  terminationGracePeriodSeconds: 30
+  # Lets load balancers stop routing to the pod before it stops accepting connections.
+  preStopSleepSeconds: 5
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+  extraEnv: []
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+web:
+  image:
+    repository: stonefly-web
+  replicas: 2
+  resources:
+    requests:
+      cpu: 20m
+      memory: 32Mi
+    limits:
+      memory: 64Mi
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+migrations:
+  # Runs `stonefly-server migrate` before every install and upgrade.
+  enabled: true
+  backoffLimit: 3
+  activeDeadlineSeconds: 600
+  waitForDatabase: 120s
+
+# Gateway API routing: /api to the server, everything else to the console.
+gateway:
+  enabled: false
+  # Gateways this route attaches to, for example:
+  #   - name: public
+  #     namespace: gateway-system
+  parentRefs: []
+  hostnames: []
+
+networkPolicy:
+  enabled: true
+  # Pods allowed to reach the API and console ports, as NetworkPolicy peers. Empty allows
+  # every pod in the cluster, which is right when a Gateway in another namespace fronts them.
+  ingressFrom: []
+  # Pods allowed to scrape /metrics and probe /readyz on the operations port.
+  metricsFrom: []

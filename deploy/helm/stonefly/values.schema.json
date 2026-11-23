@@ -1,0 +1,219 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Stonefly chart values",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["image", "server", "web", "migrations", "gateway", "networkPolicy"],
+  "$defs": {
+    "duration": {
+      "type": "string",
+      "pattern": "^[0-9]+(ms|s|m|h)$",
+      "description": "A duration such as 500ms, 30s, 2m or 1h."
+    },
+    "quantity": {
+      "type": ["string", "integer"],
+      "pattern": "^[0-9]+(\\.[0-9]+)?(m|Ki|Mi|Gi|Ti|k|M|G|T)?$"
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requests", "limits"],
+      "properties": {
+        "requests": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cpu", "memory"],
+          "properties": {
+            "cpu": { "$ref": "#/$defs/quantity" },
+            "memory": { "$ref": "#/$defs/quantity" }
+          }
+        },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["memory"],
+          "properties": {
+            "cpu": { "$ref": "#/$defs/quantity" },
+            "memory": { "$ref": "#/$defs/quantity" }
+          }
+        }
+      }
+    },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository"],
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 }
+      }
+    },
+    "pdb": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "maxUnavailable"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "maxUnavailable": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "scheduling": {
+      "nodeSelector": { "type": "object", "additionalProperties": { "type": "string" } },
+      "tolerations": { "type": "array", "items": { "type": "object" } },
+      "affinity": { "type": "object" }
+    },
+    "peers": {
+      "type": "array",
+      "items": { "type": "object" },
+      "description": "NetworkPolicy peers (podSelector, namespaceSelector, ipBlock)."
+    }
+  },
+  "properties": {
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["registry", "pullPolicy", "tag"],
+      "properties": {
+        "registry": { "type": "string" },
+        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] },
+        "tag": { "type": "string" }
+      }
+    },
+    "imagePullSecrets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": { "name": { "type": "string", "minLength": 1 } }
+      }
+    },
+    "server": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "image",
+        "replicas",
+        "environment",
+        "auth",
+        "log",
+        "database",
+        "http",
+        "shutdownGraceSeconds",
+        "terminationGracePeriodSeconds",
+        "preStopSleepSeconds",
+        "resources",
+        "podDisruptionBudget"
+      ],
+      "properties": {
+        "image": { "$ref": "#/$defs/image" },
+        "replicas": { "type": "integer", "minimum": 1 },
+        "environment": { "enum": ["local", "production"] },
+        "auth": { "enum": ["dev"] },
+        "log": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["format", "filter"],
+          "properties": {
+            "format": { "enum": ["json", "pretty"] },
+            "filter": { "type": "string", "minLength": 1 }
+          }
+        },
+        "database": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["existingSecret", "urlKey", "maxConnections"],
+          "properties": {
+            "existingSecret": { "type": "string", "minLength": 1 },
+            "urlKey": { "type": "string", "minLength": 1 },
+            "maxConnections": { "type": "integer", "minimum": 1, "maximum": 500 }
+          }
+        },
+        "http": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["requestTimeout", "bodyLimitBytes"],
+          "properties": {
+            "requestTimeout": { "$ref": "#/$defs/duration" },
+            "bodyLimitBytes": { "type": "integer", "minimum": 1024, "maximum": 67108864 }
+          }
+        },
+        "shutdownGraceSeconds": { "type": "integer", "minimum": 1 },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 1 },
+        "preStopSleepSeconds": { "type": "integer", "minimum": 0 },
+        "resources": { "$ref": "#/$defs/resources" },
+        "podDisruptionBudget": { "$ref": "#/$defs/pdb" },
+        "extraEnv": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "properties": { "name": { "type": "string", "pattern": "^STONEFLY_[A-Z0-9_]+$" } }
+          }
+        },
+        "podAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },
+        "nodeSelector": { "$ref": "#/$defs/scheduling/nodeSelector" },
+        "tolerations": { "$ref": "#/$defs/scheduling/tolerations" },
+        "affinity": { "$ref": "#/$defs/scheduling/affinity" }
+      }
+    },
+    "web": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["image", "replicas", "resources", "podDisruptionBudget"],
+      "properties": {
+        "image": { "$ref": "#/$defs/image" },
+        "replicas": { "type": "integer", "minimum": 1 },
+        "resources": { "$ref": "#/$defs/resources" },
+        "podDisruptionBudget": { "$ref": "#/$defs/pdb" },
+        "podAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },
+        "nodeSelector": { "$ref": "#/$defs/scheduling/nodeSelector" },
+        "tolerations": { "$ref": "#/$defs/scheduling/tolerations" },
+        "affinity": { "$ref": "#/$defs/scheduling/affinity" }
+      }
+    },
+    "migrations": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "backoffLimit", "activeDeadlineSeconds", "waitForDatabase"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "backoffLimit": { "type": "integer", "minimum": 0 },
+        "activeDeadlineSeconds": { "type": "integer", "minimum": 30 },
+        "waitForDatabase": { "$ref": "#/$defs/duration" }
+      }
+    },
+    "gateway": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "parentRefs", "hostnames"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "parentRefs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "namespace": { "type": "string" },
+              "sectionName": { "type": "string" }
+            }
+          }
+        },
+        "hostnames": { "type": "array", "items": { "type": "string" } }
+      },
+      "if": { "properties": { "enabled": { "const": true } } },
+      "then": { "properties": { "parentRefs": { "minItems": 1 } } }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "ingressFrom", "metricsFrom"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "ingressFrom": { "$ref": "#/$defs/peers" },
+        "metricsFrom": { "$ref": "#/$defs/peers" }
+      }
+    }
+  }
+}

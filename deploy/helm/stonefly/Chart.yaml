@@ -1,0 +1,10 @@
+apiVersion: v2
+name: stonefly
+description: Stonefly live stream monitor. Control-plane API, console and database migrations.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.34.0-0"
+home: https://github.com/rahulbalajee/stonefly
+sources:
+  - https://github.com/rahulbalajee/stonefly

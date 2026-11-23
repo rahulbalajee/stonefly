@@ -1,0 +1,7 @@
+The Stonefly console: {{ printf "kubectl -n %s get pods -l app.kubernetes.io/instance=%s" .Release.Namespace .Release.Name }}
+{{- if .Values.gateway.enabled }}
+Routed through the Gateway {{ range .Values.gateway.parentRefs }}{{ .name }} {{ end }}{{ with .Values.gateway.hostnames }}for {{ join ", " . }}{{ end }}.
+{{- else }}
+No Gateway route (gateway.enabled=false). Reach it with a port-forward:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "stonefly.component" (dict "root" . "component" "web") }} 8080:8080
+{{- end }}

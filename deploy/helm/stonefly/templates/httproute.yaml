@@ -1,0 +1,33 @@
+{{- if .Values.gateway.enabled -}}
+{{- $ctx := dict "root" . "component" "routing" -}}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ include "stonefly.fullname" . }}
+  labels:
+    {{- include "stonefly.labels" $ctx | nindent 4 }}
+spec:
+  parentRefs:
+    {{- toYaml .Values.gateway.parentRefs | nindent 4 }}
+  {{- with .Values.gateway.hostnames }}
+  hostnames:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    # The API, its OpenAPI document and the API reference page.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api
+      backendRefs:
+        - name: {{ include "stonefly.component" (dict "root" . "component" "server") }}
+          port: 8080
+    # Everything else is the console.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: {{ include "stonefly.component" (dict "root" . "component" "web") }}
+          port: 8080
+{{- end }}
