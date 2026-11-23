@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "insert into users\n                (id, tenant_id, email, display_name, role, created_at, updated_at, version)\n             values ($1, $2, $3, $4, $5, $6, $7, $8)\n             on conflict (tenant_id, email) do nothing",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b4e2bfd0abe991035218802524f0aadb41e085cd6434dfd705adca298d121588"
+}

@@ -1,0 +1,26 @@
+[package]
+name = "stonefly-infra-postgres"
+description = "PostgreSQL adapters: connection pool, migrations and repositories."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+stonefly-domain.workspace = true
+stonefly-application.workspace = true
+async-trait.workspace = true
+jiff.workspace = true
+jiff-sqlx.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+stonefly-testkit.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "stonefly-testkit"
+description = "Fakes for every port and fixture builders, shared by the test suites."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+stonefly-domain.workspace = true
+stonefly-application.workspace = true
+async-trait.workspace = true
+jiff.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

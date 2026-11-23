@@ -1,0 +1,207 @@
+//! Test doubles for the application ports.
+//!
+//! Every fake is deterministic and in memory. Tests that need a real database use the
+//! PostgreSQL adapters against a disposable database instead.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use async_trait::async_trait;
+use jiff::{SignedDuration, Timestamp};
+use stonefly_application::audit::AuditEntry;
+use stonefly_application::ports::{
+    Clock, DependencyCheck, IdGenerator, InsertOutcome, RepoError, TenantRepository, UserRepository,
+};
+use stonefly_domain::identity::{Email, Tenant, TenantId, TenantSlug, User, UserId};
+use uuid::Uuid;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn unavailable() -> RepoError {
+    RepoError::Unavailable("fake store switched off".into())
+}
+
+/// A clock that only moves when told to.
+#[derive(Debug)]
+pub struct FixedClock(Mutex<Timestamp>);
+
+impl FixedClock {
+    pub fn at(now: Timestamp) -> Self {
+        Self(Mutex::new(now))
+    }
+
+    /// 2027-01-15T08:00:00Z, a fixed point far from any daylight saving change.
+    pub fn default_start() -> Self {
+        Self::at(Timestamp::constant(1_800_000_000, 0))
+    }
+
+    pub fn advance(&self, by: SignedDuration) {
+        let mut now = lock(&self.0);
+        *now += by;
+    }
+}
+
+impl Clock for FixedClock {
+    fn now(&self) -> Timestamp {
+        *lock(&self.0)
+    }
+}
+
+/// Ids 1, 2, 3 and so on, as UUIDs, so tests can name them.
+#[derive(Debug, Default)]
+pub struct SequentialIds(AtomicU64);
+
+impl IdGenerator for SequentialIds {
+    fn new_id(&self) -> Uuid {
+        Uuid::from_u128(u128::from(self.0.fetch_add(1, Ordering::SeqCst) + 1))
+    }
+}
+
+/// Tenants, users and audit entries in memory, behaving like the PostgreSQL adapters
+/// (uniqueness on tenant slug and on email within a tenant). `set_available(false)` makes every
+/// call fail as an outage would.
+#[derive(Debug)]
+pub struct InMemoryIdentityStore {
+    tenants: Mutex<HashMap<TenantId, Tenant>>,
+    users: Mutex<HashMap<UserId, User>>,
+    audit: Mutex<Vec<AuditEntry>>,
+    available: AtomicBool,
+}
+
+impl Default for InMemoryIdentityStore {
+    fn default() -> Self {
+        Self {
+            tenants: Mutex::default(),
+            users: Mutex::default(),
+            audit: Mutex::default(),
+            available: AtomicBool::new(true),
+        }
+    }
+}
+
+impl InMemoryIdentityStore {
+    pub fn set_available(&self, available: bool) {
+        self.available.store(available, Ordering::SeqCst);
+    }
+
+    pub fn audit_entries(&self) -> Vec<AuditEntry> {
+        lock(&self.audit).clone()
+    }
+
+    pub fn tenant_count(&self) -> usize {
+        lock(&self.tenants).len()
+    }
+
+    pub fn user_count(&self) -> usize {
+        lock(&self.users).len()
+    }
+
+    fn ensure_available(&self) -> Result<(), RepoError> {
+        if self.available.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(unavailable())
+        }
+    }
+}
+
+#[async_trait]
+impl TenantRepository for InMemoryIdentityStore {
+    async fn find_by_slug(&self, slug: &TenantSlug) -> Result<Option<Tenant>, RepoError> {
+        self.ensure_available()?;
+        Ok(lock(&self.tenants)
+            .values()
+            .find(|t| t.slug() == slug)
+            .cloned())
+    }
+
+    async fn insert(
+        &self,
+        tenant: &Tenant,
+        audit: &AuditEntry,
+    ) -> Result<InsertOutcome, RepoError> {
+        self.ensure_available()?;
+        let mut tenants = lock(&self.tenants);
+        if tenants.values().any(|t| t.slug() == tenant.slug()) {
+            return Ok(InsertOutcome::AlreadyExists);
+        }
+        tenants.insert(tenant.id(), tenant.clone());
+        lock(&self.audit).push(audit.clone());
+        Ok(InsertOutcome::Inserted)
+    }
+}
+
+#[async_trait]
+impl UserRepository for InMemoryIdentityStore {
+    async fn get(&self, tenant: TenantId, id: UserId) -> Result<Option<User>, RepoError> {
+        self.ensure_available()?;
+        Ok(lock(&self.users)
+            .get(&id)
+            .filter(|u| u.tenant_id() == tenant)
+            .cloned())
+    }
+
+    async fn find_by_email(
+        &self,
+        tenant: TenantId,
+        email: &Email,
+    ) -> Result<Option<User>, RepoError> {
+        self.ensure_available()?;
+        Ok(lock(&self.users)
+            .values()
+            .find(|u| u.tenant_id() == tenant && u.email() == email)
+            .cloned())
+    }
+
+    async fn insert(&self, user: &User, audit: &AuditEntry) -> Result<InsertOutcome, RepoError> {
+        self.ensure_available()?;
+        let mut users = lock(&self.users);
+        if users
+            .values()
+            .any(|u| u.tenant_id() == user.tenant_id() && u.email() == user.email())
+        {
+            return Ok(InsertOutcome::AlreadyExists);
+        }
+        users.insert(user.id(), user.clone());
+        lock(&self.audit).push(audit.clone());
+        Ok(InsertOutcome::Inserted)
+    }
+}
+
+/// A readiness dependency whose health the test controls.
+#[derive(Debug)]
+pub struct SwitchableCheck {
+    name: &'static str,
+    healthy: AtomicBool,
+}
+
+impl SwitchableCheck {
+    pub fn healthy(name: &'static str) -> Self {
+        Self {
+            name,
+            healthy: AtomicBool::new(true),
+        }
+    }
+
+    pub fn set_healthy(&self, healthy: bool) {
+        self.healthy.store(healthy, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl DependencyCheck for SwitchableCheck {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    async fn check(&self) -> Result<(), RepoError> {
+        if self.healthy.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(unavailable())
+        }
+    }
+}

@@ -1,0 +1,93 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * Design tokens. Components use the semantic names (bg-surface, text-muted, border-line),
+ * never raw palette colours, so a theme is a change to this file only.
+ *
+ * Status colours are fixed meanings across the product: up, degraded, down, unknown.
+ * "Unknown" (the monitor cannot see) is deliberately neutral, never red: a blind monitor is
+ * not an outage of the stream.
+ */
+:root {
+  --background: oklch(0.985 0.002 250);
+  --surface: oklch(1 0 0);
+  --surface-raised: oklch(0.97 0.004 250);
+  --foreground: oklch(0.22 0.015 260);
+  --muted: oklch(0.5 0.015 260);
+  --line: oklch(0.91 0.006 260);
+  --accent: oklch(0.52 0.1 185);
+  --accent-foreground: oklch(0.99 0.01 185);
+  --focus: oklch(0.6 0.13 185);
+  --danger: oklch(0.55 0.2 27);
+
+  --status-up: oklch(0.62 0.16 150);
+  --status-degraded: oklch(0.74 0.15 75);
+  --status-down: oklch(0.57 0.21 27);
+  --status-unknown: oklch(0.62 0.02 260);
+}
+
+.dark {
+  --background: oklch(0.16 0.01 260);
+  --surface: oklch(0.2 0.012 260);
+  --surface-raised: oklch(0.25 0.014 260);
+  --foreground: oklch(0.94 0.006 260);
+  --muted: oklch(0.7 0.012 260);
+  --line: oklch(0.31 0.014 260);
+  --accent: oklch(0.72 0.11 185);
+  --accent-foreground: oklch(0.18 0.03 185);
+  --focus: oklch(0.75 0.12 185);
+  --danger: oklch(0.68 0.18 27);
+
+  --status-up: oklch(0.72 0.16 150);
+  --status-degraded: oklch(0.8 0.14 75);
+  --status-down: oklch(0.66 0.2 27);
+  --status-unknown: oklch(0.6 0.015 260);
+}
+
+@theme inline {
+  --font-sans:
+    ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --color-background: var(--background);
+  --color-surface: var(--surface);
+  --color-surface-raised: var(--surface-raised);
+  --color-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-focus: var(--focus);
+  --color-danger: var(--danger);
+  --color-status-up: var(--status-up);
+  --color-status-degraded: var(--status-degraded);
+  --color-status-down: var(--status-down);
+  --color-status-unknown: var(--status-unknown);
+}
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+  }
+
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-focus;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      /* biome-ignore lint/complexity/noImportantStyles: the user's reduced-motion setting must win over every component */
+      animation-duration: 0.01ms !important;
+      /* biome-ignore lint/complexity/noImportantStyles: the user's reduced-motion setting must win over every component */
+      transition-duration: 0.01ms !important;
+    }
+  }
+}

@@ -1,0 +1,31 @@
+[package]
+name = "stonefly-server"
+description = "The Stonefly control plane: public API, operations endpoints and database migrations."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "stonefly-server"
+path = "src/main.rs"
+
+[dependencies]
+stonefly-api.workspace = true
+stonefly-application.workspace = true
+stonefly-domain.workspace = true
+stonefly-infra-postgres.workspace = true
+stonefly-telemetry.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+jiff.workspace = true
+secrecy.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

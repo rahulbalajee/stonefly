@@ -1,0 +1,8 @@
+# Build context for Dockerfile.web: only the web app.
+*
+!web/
+web/node_modules/
+web/codegen/node_modules/
+web/dist/
+web/test-results/
+web/playwright-report/

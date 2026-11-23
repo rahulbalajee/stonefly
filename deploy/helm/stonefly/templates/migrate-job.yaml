@@ -1,0 +1,52 @@
+{{- if .Values.migrations.enabled -}}
+{{- $ctx := dict "root" . "component" "migrate" -}}
+{{- $m := .Values.migrations -}}
+# Applies migrations before the new server version starts. A Helm hook, which Argo CD runs
+# as a PreSync hook. Migrations only move forward and stay compatible with the running
+# version (expand, migrate, contract), so a failed rollout never needs a schema rollback.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "stonefly.component" $ctx }}
+  labels:
+    {{- include "stonefly.labels" $ctx | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ $m.backoffLimit }}
+  activeDeadlineSeconds: {{ $m.activeDeadlineSeconds }}
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        {{- include "stonefly.labels" $ctx | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        {{- include "stonefly.podSecurityContext" (dict "uid" 65532) | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: migrate
+          image: {{ include "stonefly.image" (dict "root" . "image" .Values.server.image) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["migrate"]
+          env:
+            {{- include "stonefly.serverEnv" . | nindent 12 }}
+            - name: STONEFLY_MIGRATE_WAIT
+              value: {{ $m.waitForDatabase | quote }}
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            {{- include "stonefly.containerSecurityContext" . | nindent 12 }}
+{{- end }}

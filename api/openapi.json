@@ -1,0 +1,163 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Stonefly API",
+    "description": "Control-plane API for Stonefly, the live stream monitor.\n\nEvery error response, including 404 for an unknown path and 405 for a method a path does not support, is an RFC 9457 problem document (`Problem`) served as `application/problem+json`.",
+    "license": {
+      "name": "Proprietary"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/api/v1/me": {
+      "get": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "The signed-in user and what they may do.",
+        "operationId": "getMe",
+        "responses": {
+          "200": {
+            "description": "The signed-in user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Me"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Me": {
+        "type": "object",
+        "description": "The signed-in user.",
+        "required": [
+          "id",
+          "tenant_id",
+          "email",
+          "display_name",
+          "role",
+          "permissions",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Permission"
+            },
+            "description": "What this user may do. The UI uses it to show or hide controls; the API enforces it\nregardless."
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "tenant_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "Permission": {
+        "type": "string",
+        "description": "One thing a user may do. Checks are always made on permissions, never on role names.",
+        "enum": [
+          "view_monitoring",
+          "manage_monitoring",
+          "manage_alerting",
+          "administer"
+        ]
+      },
+      "Problem": {
+        "type": "object",
+        "description": "An RFC 9457 problem document, the body of every error response.",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Stable machine-readable error kind, for example `not_found` or `validation_failed`."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What went wrong in this occurrence, safe to show to the caller."
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string",
+            "description": "Short summary of the status, the same for every occurrence."
+          },
+          "type": {
+            "type": "string",
+            "description": "Always `about:blank`; `code` carries the machine-readable kind."
+          }
+        }
+      },
+      "Role": {
+        "type": "string",
+        "description": "A named set of permissions.",
+        "enum": [
+          "viewer",
+          "operator",
+          "admin"
+        ]
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "identity",
+      "description": "Who is signed in and what they may do"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+//! Domain model and rules for Stonefly.
+//!
+//! This crate is pure: it performs no I/O, has no async code and depends on no framework.
+//! Every invariant lives here, encoded in types where possible, so the outer layers cannot
+//! construct an invalid value.
+
+mod error;
+pub mod identity;
+
+pub use error::ValidationError;

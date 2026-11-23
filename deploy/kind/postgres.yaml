@@ -1,0 +1,106 @@
+# Development PostgreSQL for kind. Not part of the chart: deployed environments use a managed
+# database (RDS), and the chart only ever reads the connection URL from a Secret.
+# Data lives in an emptyDir and is lost when the pod is recreated. That is fine for kind.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: stonefly-deps
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: stonefly-deps
+  labels:
+    app.kubernetes.io/name: postgres
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        # The postgres user in the Alpine image.
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:18-alpine
+          env:
+            - name: POSTGRES_USER
+              value: stonefly
+            - name: POSTGRES_PASSWORD
+              value: stonefly
+            - name: POSTGRES_DB
+              value: stonefly
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgres
+              containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "stonefly", "-d", "stonefly"]
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: stonefly-deps
+spec:
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+# The chart reads the database URL from this Secret. In AWS, External Secrets creates it
+# from Secrets Manager instead.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: stonefly-database
+  namespace: stonefly
+type: Opaque
+stringData:
+  url: postgres://stonefly:stonefly@postgres.stonefly-deps.svc.cluster.local:5432/stonefly

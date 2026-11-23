@@ -1,0 +1,83 @@
+name: contracts
+
+# Generated artefacts must match their sources: the offline SQL metadata, the OpenAPI
+# document and the TypeScript client generated from it.
+
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "bins/**"
+      - "migrations/**"
+      - ".sqlx/**"
+      - "api/**"
+      - "web/src/api/**"
+      - "web/codegen/**"
+      - "Cargo.lock"
+      - ".github/workflows/contracts.yml"
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: stonefly
+          POSTGRES_PASSWORD: stonefly
+          POSTGRES_DB: stonefly
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U stonefly -d stonefly"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    env:
+      DATABASE_URL: postgres://stonefly:stonefly@localhost:5432/stonefly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: sqlx-cli
+      - name: Offline query metadata matches the queries
+        run: |
+          sqlx migrate run --source migrations
+          SQLX_OFFLINE=false cargo sqlx prepare --workspace --check
+      - name: OpenAPI document matches the handlers
+        run: |
+          cargo run -q --locked -p stonefly-server -- openapi > "$RUNNER_TEMP/openapi.json"
+          diff -u api/openapi.json "$RUNNER_TEMP/openapi.json" \
+            || { echo "::error::api/openapi.json is stale. Run 'just openapi' and commit it."; exit 1; }
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: web/.node-version
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: TypeScript client matches the OpenAPI document
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run generate:api
+          git diff --exit-code -- src/api/schema.gen.ts \
+            || { echo "::error::web/src/api/schema.gen.ts is stale. Run 'just web-client' and commit it."; exit 1; }
