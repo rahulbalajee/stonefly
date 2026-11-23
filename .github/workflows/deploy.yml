@@ -1,0 +1,159 @@
+name: deploy
+
+# Images for both architectures, the chart, and the whole stack on kind: the same Helm chart
+# and smoke test a developer runs with `just kind-up && just kind-smoke`.
+
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "bins/**"
+      - "migrations/**"
+      - ".sqlx/**"
+      - "web/**"
+      - "deploy/**"
+      - "Dockerfile.*"
+      - "Cargo.lock"
+      - ".github/workflows/deploy.yml"
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  KUBECONFORM_VERSION: v0.8.0
+
+jobs:
+  chart:
+    name: helm chart
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+      - name: Install kubeconform
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/kubeconform.tgz" \
+            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          tar -xzf "$RUNNER_TEMP/kubeconform.tgz" -C "$RUNNER_TEMP" kubeconform
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Lint
+        run: helm lint deploy/helm/stonefly --strict -f deploy/kind/values.yaml
+      - name: Rendered manifests are valid Kubernetes 1.37
+        run: |
+          helm template stonefly deploy/helm/stonefly -f deploy/kind/values.yaml \
+            | kubeconform -strict -summary -kubernetes-version 1.37.0 \
+                -schema-location default \
+                -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+      - name: The values schema rejects bad input
+        run: deploy/helm/stonefly/tests/schema-rejects.sh
+
+  images:
+    name: images (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build stonefly-server
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.server
+          build-args: STONEFLY_BUILD_REVISION=${{ github.sha }}
+          tags: stonefly-server:ci
+          load: true
+          push: false
+          cache-from: type=gha,scope=server-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=server-${{ matrix.arch }}
+      - name: Build stonefly-web
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.web
+          build-args: STONEFLY_BUILD_REVISION=${{ github.sha }}
+          tags: stonefly-web:ci
+          load: true
+          push: false
+          cache-from: type=gha,scope=web-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=web-${{ matrix.arch }}
+      - name: Images run as non-root and start
+        run: |
+          for image in stonefly-server:ci stonefly-web:ci; do
+            user="$(docker image inspect "$image" --format '{{.Config.User}}')"
+            echo "$image runs as $user"
+            case "$user" in ""|0|0:*|root|root:*) echo "::error::$image runs as root"; exit 1;; esac
+          done
+          docker run --rm stonefly-server:ci --version
+
+  kind:
+    name: end to end on kind
+    needs: [chart]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          install_only: true
+          version: v0.33.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build stonefly-server
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.server
+          tags: stonefly-server:dev
+          load: true
+          cache-from: type=gha,scope=server-amd64
+      - name: Build stonefly-web
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.web
+          tags: stonefly-web:dev
+          load: true
+          cache-from: type=gha,scope=web-amd64
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: web/.node-version
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Web test tooling
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --with-deps chromium
+      - name: Cluster, chart and stack
+        run: deploy/kind/up.sh
+      - name: Smoke test
+        run: deploy/kind/smoke.sh
+      - name: Cluster state on failure
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide
+          kubectl -n stonefly describe pods
+          kubectl -n stonefly logs -l app.kubernetes.io/part-of=stonefly --all-containers --tail=200
