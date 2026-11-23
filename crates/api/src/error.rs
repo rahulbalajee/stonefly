@@ -33,6 +33,8 @@ pub enum ApiError {
     Forbidden(Permission),
     #[error("{0}")]
     NotFound(String),
+    #[error("method {method} is not allowed on {path}")]
+    MethodNotAllowed { method: String, path: String },
     #[error(transparent)]
     Validation(ValidationError),
     #[error("{0}")]
@@ -53,6 +55,7 @@ impl ApiError {
             Self::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
             Self::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+            Self::MethodNotAllowed { .. } => (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
             Self::Validation(_) => (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"),
             Self::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             Self::PayloadTooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
@@ -127,4 +130,18 @@ impl From<AppError> for ApiError {
 /// Fallback for every path no route matches.
 pub(crate) async fn not_found(uri: axum::http::Uri) -> ApiError {
     ApiError::NotFound(format!("no resource at {}", uri.path()))
+}
+
+/// Fallback for a path that exists but not with this method. Axum keeps adding the `Allow`
+/// header to the response, as RFC 9110 requires for a 405.
+pub(crate) async fn method_not_allowed(
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+) -> ApiError {
+    // The method can be any token a client invents; cap what is echoed back.
+    let method: String = method.as_str().chars().take(32).collect();
+    ApiError::MethodNotAllowed {
+        method,
+        path: uri.path().to_owned(),
+    }
 }

@@ -11,7 +11,7 @@ mod pool;
 mod tenants;
 mod users;
 
-pub use pool::{DbConfig, PostgresCheck, connect_lazy};
+pub use pool::{DbConfig, PostgresCheck, connect_lazy, statement_timeout_millis};
 pub use sqlx::PgPool;
 pub use sqlx::migrate::MigrateError;
 pub use tenants::PgTenantRepository;

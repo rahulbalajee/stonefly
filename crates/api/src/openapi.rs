@@ -9,7 +9,10 @@ use crate::state::AppState;
 #[openapi(
     info(
         title = "Stonefly API",
-        description = "Control-plane API for Stonefly, the live stream monitor.",
+        description = "Control-plane API for Stonefly, the live stream monitor.\n\nEvery error \
+                       response, including 404 for an unknown path and 405 for a method a path \
+                       does not support, is an RFC 9457 problem document (`Problem`) served as \
+                       `application/problem+json`.",
         license(name = "Proprietary")
     ),
     tags((name = "identity", description = "Who is signed in and what they may do"))

@@ -21,10 +21,37 @@ pub struct DbConfig {
     pub application_name: String,
 }
 
+/// PostgreSQL's largest `statement_timeout`, in milliseconds (an `int` setting).
+const MAX_STATEMENT_TIMEOUT_MS: u128 = i32::MAX as u128;
+
+/// The `statement_timeout` value to send, in whole milliseconds.
+///
+/// PostgreSQL reads 0 as "no limit", so a positive duration must never become 0: anything
+/// with a fractional millisecond rounds up. Values above PostgreSQL's maximum are refused
+/// here, at startup, instead of failing every connection later.
+pub fn statement_timeout_millis(timeout: Duration) -> Result<u128, sqlx::Error> {
+    if timeout.is_zero() {
+        return Err(sqlx::Error::Configuration(
+            "statement timeout must be greater than zero; PostgreSQL reads 0 as no limit".into(),
+        ));
+    }
+    let millis = timeout.as_nanos().div_ceil(1_000_000);
+    if millis > MAX_STATEMENT_TIMEOUT_MS {
+        return Err(sqlx::Error::Configuration(
+            format!(
+                "statement timeout {timeout:?} exceeds PostgreSQL's maximum of \
+                 {MAX_STATEMENT_TIMEOUT_MS} ms (about 24.8 days)"
+            )
+            .into(),
+        ));
+    }
+    Ok(millis)
+}
+
 /// Builds the pool without connecting. The process starts (and reports itself not ready)
 /// even while the database is down; connections are opened on first use.
 pub fn connect_lazy(url: &str, config: &DbConfig) -> Result<PgPool, sqlx::Error> {
-    let statement_timeout_ms = config.statement_timeout.as_millis().to_string();
+    let statement_timeout_ms = statement_timeout_millis(config.statement_timeout)?.to_string();
     let options = PgConnectOptions::from_str(url)?
         .application_name(&config.application_name)
         .options([("statement_timeout", statement_timeout_ms.as_str())]);

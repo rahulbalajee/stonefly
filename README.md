@@ -37,7 +37,9 @@ open http://localhost:8088
 just kind-down       # remove the cluster
 ```
 
-Before you push: `just check` runs every gate CI runs.
+Before you push: `just check` runs every gate of the rust, contracts, web and chart CI
+jobs. The two Docker-based jobs take minutes and run separately: `just images`, then
+`just kind-up && just kind-smoke`.
 
 ## Layout
 

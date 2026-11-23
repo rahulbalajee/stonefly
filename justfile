@@ -76,8 +76,10 @@ run-api:
 
 # --- quality gates --------------------------------------------------------------------
 
-# Every gate CI runs, in the order that fails fastest. Needs `just deps-up`.
-check: fmt-check lint sqlx-check openapi-check test deny machete web-check
+# Runs in the order that fails fastest and needs `just deps-up`. The two Docker-based CI jobs
+# stay separate because they take minutes: `just images`, then `just kind-up && just kind-smoke`.
+# Every gate of the rust, contracts, web and chart CI jobs.
+check: fmt-check lint sqlx-check openapi-check web-client-check test coverage-floor deny machete web-check web-build web-e2e helm-check
 
 # Format all Rust code.
 fmt:
@@ -95,9 +97,12 @@ test:
     cargo nextest run --workspace --locked --no-tests=warn
     cargo test --workspace --locked --doc
 
-# Line coverage, with a floor on the domain crate (same floor as CI).
-coverage:
+# Line coverage for the workspace, then the domain floor.
+coverage: && coverage-floor
     cargo llvm-cov nextest --workspace --locked --summary-only
+
+# The line-coverage floor on the domain crate (the same floor as CI).
+coverage-floor:
     cargo llvm-cov nextest -p stonefly-domain --locked --fail-under-lines 70 --summary-only
 
 # Advisories, licences, banned crates and sources.
@@ -142,9 +147,42 @@ web-install:
 web-client:
     cd web && pnpm run generate:api
 
+# Fail when api/openapi.json changed without regenerating the TypeScript client.
+web-client-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    generated="$(mktemp -t schema.gen.XXXXXX).ts"
+    trap 'rm -f "$generated"' EXIT
+    cd web
+    pnpm --silent --filter @stonefly/codegen exec openapi-typescript ../../api/openapi.json --output "$generated" >/dev/null
+    if ! diff -u src/api/schema.gen.ts "$generated"; then
+        echo "web/src/api/schema.gen.ts is stale: run 'just web-client' and commit the result." >&2
+        exit 1
+    fi
+
 # Lint, format check, type check and unit tests for the frontend.
 web-check:
     cd web && pnpm run check && pnpm run test
+
+# The build regenerates src/routeTree.gen.ts; a change means a route was edited without
+# committing the regenerated file.
+# Production build; fails when the committed route tree is stale.
+web-build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd web
+    before="$(mktemp)"
+    trap 'rm -f "$before"' EXIT
+    cp src/routeTree.gen.ts "$before"
+    pnpm run build
+    if ! diff -u "$before" src/routeTree.gen.ts; then
+        echo "web/src/routeTree.gen.ts was stale and the build regenerated it: commit it." >&2
+        exit 1
+    fi
+
+# Browser tests against the production build with a mocked API (as in CI).
+web-e2e:
+    cd web && pnpm run e2e
 
 # Vite dev server, proxying /api to `just run-api`.
 web-dev:

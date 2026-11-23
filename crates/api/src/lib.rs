@@ -41,6 +41,11 @@ pub fn router(state: AppState, limits: &HttpLimits) -> Router {
             }),
         )
         .merge(Scalar::with_url("/api/docs", spec));
-    let app = api.merge(docs).fallback(error::not_found).with_state(state);
+    // The method fallback applies to the routes that exist when it is set, so it comes last.
+    let app = api
+        .merge(docs)
+        .fallback(error::not_found)
+        .method_not_allowed_fallback(error::method_not_allowed)
+        .with_state(state);
     apply_layers(app, limits)
 }

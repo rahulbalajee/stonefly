@@ -108,6 +108,58 @@ async fn me_reports_a_store_outage_as_503_problem() {
 }
 
 #[tokio::test]
+async fn an_unsupported_method_is_a_405_problem_with_an_allow_header() {
+    for (method, path) in [
+        ("POST", "/api/v1/me"),
+        ("DELETE", "/api/v1/me"),
+        ("PUT", "/api/openapi.json"),
+    ] {
+        let (app, _) = api();
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+
+        let (response, body) = send(app, request).await;
+
+        assert_eq!(
+            response.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{method} {path}"
+        );
+        assert_eq!(content_type(&response), "application/problem+json");
+        assert_eq!(body["code"], "method_not_allowed");
+        assert_eq!(
+            body["detail"],
+            format!("method {method} is not allowed on {path}")
+        );
+        let allow = response.headers()[header::ALLOW].to_str().unwrap();
+        assert!(allow.contains("GET"), "{method} {path}: Allow: {allow}");
+    }
+}
+
+#[tokio::test]
+async fn an_invented_method_is_a_405_problem_and_its_echo_is_capped() {
+    let (app, _) = api();
+    let long_method = "X".repeat(200);
+    let request = Request::builder()
+        .method(long_method.as_str())
+        .uri("/api/v1/me")
+        .body(Body::empty())
+        .unwrap();
+
+    let (response, body) = send(app, request).await;
+
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(body["code"], "method_not_allowed");
+    assert_eq!(
+        body["detail"],
+        format!("method {} is not allowed on /api/v1/me", "X".repeat(32))
+    );
+}
+
+#[tokio::test]
 async fn unknown_route_is_a_404_problem() {
     let (app, _) = api();
 
