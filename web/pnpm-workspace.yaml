@@ -1,0 +1,15 @@
+# The app type-checks with TypeScript 7. The OpenAPI client generator still needs the
+# JavaScript compiler API that TypeScript 7 no longer ships, and declares support for
+# TypeScript 5 only. It lives in its own workspace package with TypeScript 5.9, where its peer
+# dependency resolves independently of the app's. Merge `codegen` back into the app once
+# openapi-typescript supports TypeScript 7.
+packages:
+  - codegen
+
+# Fail the install instead of warning when a peer dependency does not match.
+minimumReleaseAgeExclude:
+  - "@tanstack/query-core@5.108.3"
+  - "@tanstack/react-query@5.108.3"
+  - lucide-react@1.78.0
+
+strictPeerDependencies: true

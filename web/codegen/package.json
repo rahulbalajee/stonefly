@@ -1,0 +1,14 @@
+{
+  "name": "@stonefly/codegen",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Generates the typed API client from api/openapi.json. See ../pnpm-workspace.yaml for why this is a separate package.",
+  "scripts": {
+    "generate": "openapi-typescript ../../api/openapi.json --output ../src/api/schema.gen.ts"
+  },
+  "devDependencies": {
+    "openapi-typescript": "7.13.0",
+    "typescript": "5.9.3"
+  }
+}
