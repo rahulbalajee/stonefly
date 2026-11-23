@@ -1,0 +1,24 @@
+# Local dependencies for the inner development loop: `just deps-up` / `just deps-down`.
+# Not used in any deployed environment. Ports are chosen to avoid the usual local defaults.
+name: stonefly-deps
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: stonefly
+      POSTGRES_PASSWORD: stonefly
+      POSTGRES_DB: stonefly
+    ports:
+      - "127.0.0.1:55432:5432"
+    command: ["postgres", "-c", "max_connections=200"]
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stonefly -d stonefly"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  postgres-data:

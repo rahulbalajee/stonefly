@@ -1,0 +1,4 @@
+[env]
+# Query macros read the committed `.sqlx` metadata instead of a live database, so the
+# workspace builds without PostgreSQL. `just sqlx-prepare` refreshes the metadata.
+SQLX_OFFLINE = "true"

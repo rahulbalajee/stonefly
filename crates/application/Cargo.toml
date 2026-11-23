@@ -1,0 +1,24 @@
+[package]
+name = "stonefly-application"
+description = "Use cases and the ports (traits) they need from the outside world."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+stonefly-domain.workspace = true
+async-trait.workspace = true
+jiff.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+stonefly-testkit.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
