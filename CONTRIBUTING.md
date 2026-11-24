@@ -68,6 +68,8 @@ A change is ready to merge when:
 - API types come from the generated client only; never hand-write a response type.
 - Components use the semantic colour tokens in `src/styles.css`, never raw palette colours.
 - Accessible by default: labelled controls, keyboard reachable, role-based test queries.
+- Browser tests serve the build on port 4173. To run them in several checkouts at once (git
+  worktrees), give each its own port: `STONEFLY_E2E_PORT=4183 just web-e2e`.
 
 ### Coverage
 
