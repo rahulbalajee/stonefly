@@ -379,7 +379,7 @@ impl Attempt<'_> {
         let mut outgoing = OutgoingRequest::new(url.clone(), self.started_at);
         scheme
             .apply(&mut outgoing)
-            .and_then(|()| outgoing.into_parts())
+            .and_then(|()| outgoing.into_parts(&scheme.secret_query_names()))
             .map_err(|error| {
                 FetchFailure::new(
                     FailureKind::Blocked,

@@ -270,6 +270,42 @@ async fn no_scheme_can_set_a_header_the_fetcher_owns() {
     assert!(log.lock().unwrap().is_empty(), "nothing may be sent");
 }
 
+/// Sets a query parameter it does not declare, so redaction would not know to hide it.
+#[derive(Debug)]
+struct Undeclared;
+
+impl CredentialScheme for Undeclared {
+    fn kind(&self) -> CredentialKind {
+        CredentialKind::Static
+    }
+
+    fn apply(&self, request: &mut OutgoingRequest) -> Result<(), CredentialError> {
+        request.set_query_param("sig", "undeclared-s3cret")
+    }
+
+    fn secret_query_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+#[tokio::test]
+async fn a_scheme_must_declare_the_query_parameters_it_sets() {
+    let (server, log) = logging_server().await;
+    // The endpoint keeps query values and the server echoes the query back in a redirect:
+    // only the declaration would keep the value out of the record.
+    let request = playlist(url(server, "/echo"))
+        .redaction(Redaction::new().keep_query_values())
+        .credentials(Arc::new(Undeclared));
+    let fetch = fetcher(&no_dns()).fetch(&request).await;
+    assert_eq!(kind(&fetch), FailureKind::Blocked, "{fetch:?}");
+    let shown = format!("{fetch:?} {}", failure(&fetch));
+    assert!(
+        shown.contains("query parameter sig") && !shown.contains("undeclared-s3cret"),
+        "{shown}"
+    );
+    assert!(log.lock().unwrap().is_empty(), "nothing may be sent");
+}
+
 #[tokio::test]
 async fn credentials_follow_a_same_origin_redirect() {
     let (server, log) = logging_server().await;

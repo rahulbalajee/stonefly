@@ -176,7 +176,11 @@ may set:
 - a `Cookie` header written by hand: cookies go through `set_cookie`, which holds names and
   values to RFC 6265, so a value cannot carry cookies of its own, and keeps one `Cookie`
   header;
-- a query parameter without a name.
+- a query parameter without a name;
+- a query parameter the scheme does not list in `secret_query_names`. Redaction knows only the
+  listed names, so a server that echoed an unlisted parameter in a redirect would have its
+  value recorded on an endpoint that keeps query values. The check runs where the fetcher
+  applies the credentials, against the scheme's own list.
 
 A refused setter hands the error to the scheme, which passes it on from `apply`, and the
 request remembers it too, so a scheme that ignores the error still has its request refused.
@@ -207,8 +211,9 @@ the default policy. The client settings have end-to-end tests too: proxy variabl
 child run of the test binary (setting them in-process needs the unsafe `std::env::set_var`) and
 the proxy must see no connection, and a refused HTTP/2 stream must reach the origin once. The
 downgrade guard, the proxy setting, the retry setting, the IPv6 rule, the reserved-header
-check and the request's memory of a refusal were each removed in turn and their tests seen to
-fail. The crate holds a 90% line-coverage floor in CI, as the rule crates do.
+check, the request's memory of a refusal and the declared-name check were each removed in turn
+and their tests seen to fail. The crate holds a 90% line-coverage floor in CI, as the rule
+crates do.
 
 The secret test of task 1.2.2 here fetches with credentials through success, an error status,
 a refused redirect, a timeout and a network failure, and finds no secret value in any record,

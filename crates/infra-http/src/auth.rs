@@ -59,6 +59,8 @@ pub struct OutgoingRequest {
     /// The first thing a scheme tried to set and was refused. The fetcher does not send the
     /// request then, even if the scheme ignored the setter's error.
     refused: Option<CredentialError>,
+    /// The query parameters the scheme set, held to what it declares as secret.
+    query_names: Vec<String>,
 }
 
 impl OutgoingRequest {
@@ -68,6 +70,7 @@ impl OutgoingRequest {
             headers: HeaderMap::new(),
             at,
             refused: None,
+            query_names: Vec::new(),
         }
     }
 
@@ -154,6 +157,9 @@ impl OutgoingRequest {
             .collect::<Vec<_>>()
             .join("&");
         self.url.set_query(Some(&query));
+        if !self.query_names.iter().any(|set| set == name) {
+            self.query_names.push(name.to_owned());
+        }
         Ok(())
     }
 
@@ -163,12 +169,26 @@ impl OutgoingRequest {
         error
     }
 
-    /// The URL and headers to send, or the first thing the scheme was refused.
-    pub(crate) fn into_parts(self) -> Result<(Url, HeaderMap), CredentialError> {
-        match self.refused {
-            Some(error) => Err(error),
-            None => Ok((self.url, self.headers)),
+    /// The URL and headers to send, or the first thing the scheme was refused. A query
+    /// parameter the scheme set without declaring it in `declared`, its
+    /// [`CredentialScheme::secret_query_names`], is refused here: redaction knows only the
+    /// declared names, so a server that echoed the parameter in a redirect would have its
+    /// value recorded.
+    pub(crate) fn into_parts(
+        self,
+        declared: &[String],
+    ) -> Result<(Url, HeaderMap), CredentialError> {
+        if let Some(error) = self.refused {
+            return Err(error);
         }
+        if let Some(name) = self
+            .query_names
+            .into_iter()
+            .find(|name| !declared.contains(name))
+        {
+            return Err(CredentialError::UndeclaredQueryName(name));
+        }
+        Ok((self.url, self.headers))
     }
 }
 
@@ -202,7 +222,8 @@ pub trait CredentialScheme: fmt::Debug + Send + Sync {
     fn apply(&self, request: &mut OutgoingRequest) -> Result<(), CredentialError>;
 
     /// The query parameters this scheme sets. Records redact their values even when the
-    /// endpoint keeps query values, in case a server echoes them in a redirect.
+    /// endpoint keeps query values, in case a server echoes them in a redirect. A request
+    /// that sets a parameter not listed here is refused.
     fn secret_query_names(&self) -> Vec<String>;
 }
 
@@ -241,6 +262,8 @@ pub enum CredentialError {
     CookieName(String),
     #[error("a query parameter needs a name")]
     EmptyQueryName,
+    #[error("the query parameter {0} is set but not declared secret, so a record could show it")]
+    UndeclaredQueryName(String),
     #[error("{0} is set twice")]
     Duplicate(String),
 }
@@ -522,7 +545,7 @@ mod tests {
             let expected = CredentialError::ReservedHeader(name.to_owned());
             assert_eq!(refused, Err(expected.clone()));
             assert!(outgoing.headers().is_empty(), "{name}");
-            assert_eq!(outgoing.into_parts().err(), Some(expected));
+            assert_eq!(outgoing.into_parts(&[]).err(), Some(expected));
         }
         let cases = [
             (
@@ -550,8 +573,35 @@ mod tests {
         outgoing.set_cookie("session", "ok").unwrap();
         assert_eq!(outgoing.url().query(), Some("a=1"));
         assert_eq!(
-            outgoing.into_parts().err(),
+            outgoing.into_parts(&[]).err(),
             Some(CredentialError::EmptyQueryName)
+        );
+    }
+
+    #[test]
+    fn a_request_is_refused_a_query_parameter_its_scheme_did_not_declare() {
+        let mut outgoing = request("https://cdn.example.com/a.m3u8?sig=stale");
+        outgoing.set_query_param("token", "t-secret").unwrap();
+        outgoing.set_query_param("sig", "s-secret").unwrap();
+        outgoing.set_query_param("token", "again").unwrap();
+        let declared = ["token".to_owned()];
+        let refused = outgoing.into_parts(&declared).err().unwrap();
+        assert_eq!(
+            refused,
+            CredentialError::UndeclaredQueryName("sig".to_owned())
+        );
+        assert!(
+            !refused.to_string().contains("t-secret") && !refused.to_string().contains("s-secret"),
+            "{refused}"
+        );
+        // The static kind declares exactly what it sets.
+        let mut outgoing = request("https://cdn.example.com/a.m3u8");
+        let credentials = full();
+        credentials.apply(&mut outgoing).unwrap();
+        assert!(
+            outgoing
+                .into_parts(&credentials.secret_query_names())
+                .is_ok()
         );
     }
 
@@ -561,7 +611,7 @@ mod tests {
         for (name, value) in [("a", "1"), ("b", ""), ("a", "3")] {
             outgoing.set_cookie(name, value).unwrap();
         }
-        let (_, headers) = outgoing.into_parts().unwrap();
+        let (_, headers) = outgoing.into_parts(&[]).unwrap();
         assert_eq!(headers[header::COOKIE], "b=; a=3");
         assert!(headers[header::COOKIE].is_sensitive());
     }
