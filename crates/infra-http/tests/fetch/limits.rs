@@ -22,7 +22,7 @@ use crate::support::{
 const KIB: usize = 1024;
 
 fn segment(url: url::Url) -> FetchRequest {
-    FetchRequest::new(url, RequestKind::Segment, TOTAL)
+    FetchRequest::new(url, RequestKind::Segment, TOTAL).unwrap()
 }
 
 #[tokio::test]
@@ -117,7 +117,8 @@ async fn a_trickled_body_is_cut_by_the_total_limit() {
         url(server, "/slow.ts"),
         RequestKind::Segment,
         Duration::from_millis(500),
-    );
+    )
+    .unwrap();
     let fetch = fetcher(&no_dns()).fetch(&request).await;
     let took = started.elapsed();
     assert_eq!(kind(&fetch), FailureKind::Timeout, "{fetch:?}");
@@ -155,7 +156,8 @@ async fn the_total_limit_is_capped_at_the_fetcher_maximum() {
         url(server, "/hang.m3u8"),
         RequestKind::Playlist,
         Duration::from_secs(3600),
-    );
+    )
+    .unwrap();
     let started = Instant::now();
     let fetch = fetcher_with(&no_dns(), limits).fetch(&request).await;
     assert_eq!(kind(&fetch), FailureKind::Timeout, "{fetch:?}");
@@ -320,5 +322,18 @@ fn a_fetcher_with_a_zero_limit_or_a_bad_user_agent_is_not_built() {
     assert_eq!(
         (request.kind(), request.total()),
         (RequestKind::Segment, TOTAL)
+    );
+}
+
+#[test]
+fn a_request_with_no_time_at_all_is_refused() {
+    let refused = FetchRequest::new(
+        url::Url::parse("https://cdn.example.com/a.ts").unwrap(),
+        RequestKind::Segment,
+        Duration::ZERO,
+    );
+    assert_eq!(
+        refused.err().map(|error| error.to_string()).as_deref(),
+        Some("the fetch limit total must be greater than zero")
     );
 }

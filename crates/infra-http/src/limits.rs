@@ -117,9 +117,14 @@ impl Limits {
     /// The total budget for one request of a stream whose segments last `segment`: three
     /// segment durations, at most `max_total`. A player that needs longer than three segments
     /// for one request has already stalled, and a short budget keeps a hung request from
-    /// blinding the session for long.
+    /// blinding the session for long. It is never less than `first_byte`: a zero or tiny
+    /// segment duration (a broken playlist, a unit slip) would otherwise fail every request
+    /// as a timeout before its server had the time it is allowed to answer.
     pub fn total_budget(&self, segment: Duration) -> Duration {
-        segment.saturating_mul(3).min(self.max_total)
+        segment
+            .saturating_mul(3)
+            .min(self.max_total)
+            .max(self.first_byte)
     }
 }
 
@@ -185,6 +190,28 @@ mod tests {
             Duration::from_secs(30)
         );
         assert_eq!(limits.total_budget(Duration::MAX), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn the_total_budget_is_never_shorter_than_the_first_byte_limit() {
+        // A zero or tiny segment duration (a bad playlist, a unit slip) would otherwise fail
+        // every request as a timeout before the server had its chance to answer.
+        let limits = Limits::default();
+        for segment in [
+            Duration::ZERO,
+            Duration::from_nanos(1),
+            Duration::from_secs(1),
+        ] {
+            assert_eq!(
+                limits.total_budget(segment),
+                limits.first_byte,
+                "{segment:?}"
+            );
+        }
+        assert_eq!(
+            limits.total_budget(Duration::from_secs(2)),
+            Duration::from_secs(6)
+        );
     }
 
     #[test]

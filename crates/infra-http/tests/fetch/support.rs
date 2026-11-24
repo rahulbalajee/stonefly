@@ -162,7 +162,7 @@ pub(crate) fn named(host: &str, address: SocketAddr, path: &str) -> Url {
 }
 
 pub(crate) fn playlist(url: Url) -> FetchRequest {
-    FetchRequest::new(url, RequestKind::Playlist, TOTAL)
+    FetchRequest::new(url, RequestKind::Playlist, TOTAL).unwrap()
 }
 
 pub(crate) fn failure(fetch: &Fetch) -> &FetchFailure {

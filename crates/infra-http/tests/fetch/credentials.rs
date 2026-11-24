@@ -156,7 +156,8 @@ async fn no_secret_value_appears_in_records_failures_or_errors() {
             url(server, "/hang"),
             RequestKind::Playlist,
             Duration::from_millis(200),
-        ),
+        )
+        .unwrap(),
         // A network failure.
         playlist(url(crate::support::closed_port(), "/live.m3u8")),
     ];

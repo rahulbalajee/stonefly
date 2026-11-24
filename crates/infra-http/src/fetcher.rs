@@ -41,15 +41,19 @@ pub struct FetchRequest {
 
 impl FetchRequest {
     /// `total` bounds the whole fetch, redirects and body included; the fetcher caps it at
-    /// [`Limits::max_total`]. [`Limits::total_budget`] gives the value for a stream.
-    pub fn new(url: Url, kind: RequestKind, total: Duration) -> Self {
-        Self {
+    /// [`Limits::max_total`]. [`Limits::total_budget`] gives the value for a stream. Zero is
+    /// refused: it would fail the request as a timeout before anything was sent.
+    pub fn new(url: Url, kind: RequestKind, total: Duration) -> Result<Self, InvalidLimits> {
+        if total.is_zero() {
+            return Err(InvalidLimits { field: "total" });
+        }
+        Ok(Self {
             url,
             kind,
             total,
             credentials: None,
             redaction: Redaction::new(),
-        }
+        })
     }
 
     /// Credentials for the request's origin. They are not sent past a redirect to another
