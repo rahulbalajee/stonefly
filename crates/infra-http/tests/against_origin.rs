@@ -111,8 +111,27 @@ fn bearer(token: &str) -> Arc<dyn CredentialScheme> {
     CredentialSpec::Static(credentials).into_scheme()
 }
 
+/// Which edge serves each playlist read when the stream has several.
+#[derive(Debug, Clone, Copy)]
+enum Spread {
+    /// One turn for every playlist read in order, ladder and renditions alike, as DNS round
+    /// robin hands out addresses to whatever connects next.
+    RoundRobin,
+    /// Each playlist's own reads alternate between the edges: two reads in a row of one
+    /// rendition never come from the same copy.
+    Alternate,
+    /// Each read picks an edge from a xorshift sequence with this seed, so runs of reads
+    /// from one copy, then from the other, come in every length.
+    Shuffled(u64),
+}
+
 struct Setup {
     config: OriginConfig,
+    edges: usize,
+    spread: Spread,
+    /// Whether each reload waits up to three ticks past its RFC 8216 time, as an agent's
+    /// scheduling does. Without it the reloads keep one phase against the caches' refills.
+    jitter: bool,
     credentials: Option<Arc<dyn CredentialScheme>>,
 }
 
@@ -120,6 +139,9 @@ impl Setup {
     fn new(config: OriginConfig) -> Self {
         Self {
             config,
+            edges: 1,
+            spread: Spread::RoundRobin,
+            jitter: false,
             credentials: None,
         }
     }
@@ -127,6 +149,14 @@ impl Setup {
     fn builtin() -> Self {
         Self::new(OriginConfig::builtin().unwrap())
     }
+}
+
+/// One origin on its own loopback port. The origin handle injects its faults directly: the
+/// control API's handler makes the same call, and the stream time it stamps them with is the
+/// probe's.
+struct Edge {
+    origin: Origin,
+    server: RunningOrigin,
 }
 
 struct RenditionProbe {
@@ -150,11 +180,13 @@ struct Reached {
 struct Probe {
     fetcher: Fetcher,
     clock: Arc<FixedClock>,
-    /// The origin handle injects faults directly: the control API's handler makes the same
-    /// call, and the stream time it stamps them with is the probe's.
-    origin: Origin,
-    /// The origin on its own loopback port.
-    server: RunningOrigin,
+    edges: Vec<Edge>,
+    spread: Spread,
+    /// Reads taken so far per playlist path, or all together under "" for round robin.
+    turns: BTreeMap<String, usize>,
+    jitter: bool,
+    /// The xorshift state behind a shuffled spread and the jitter.
+    random: u64,
     credentials: Option<Arc<dyn CredentialScheme>>,
     target: SignedDuration,
     renditions: Vec<RenditionProbe>,
@@ -172,19 +204,26 @@ struct Probe {
     reached: BTreeMap<(CheckKind, &'static str), Reached>,
     /// The first time the endpoint went down, with the reason, since the last `forget`.
     down: Option<(Timestamp, String)>,
+    /// Successful reads that listed an older newest segment than the read of the same
+    /// playlist before them.
+    steps_back: usize,
 }
 
 impl Probe {
     async fn start(setup: Setup) -> Self {
         let start = default_start();
         let clock = Arc::new(FixedClock::at(start));
-        let origin = Origin::new(
-            setup.config.clone(),
-            clock.clone(),
-            Arc::new(SyntheticSegments),
-        )
-        .unwrap();
-        let server = RunningOrigin::start(origin.clone()).await.unwrap();
+        let mut edges = Vec::new();
+        for _ in 0..setup.edges {
+            let origin = Origin::new(
+                setup.config.clone(),
+                clock.clone(),
+                Arc::new(SyntheticSegments),
+            )
+            .unwrap();
+            let server = RunningOrigin::start(origin.clone()).await.unwrap();
+            edges.push(Edge { origin, server });
+        }
         // The origin's loopback address stands in for the public internet, as in kind and CI;
         // every other internal address stays refused.
         let policy = AddressPolicy::new().allow(["127.0.0.1/32".parse::<IpNet>().unwrap()]);
@@ -209,8 +248,15 @@ impl Probe {
         Self {
             fetcher,
             clock,
-            origin,
-            server,
+            edges,
+            spread: setup.spread,
+            turns: BTreeMap::new(),
+            jitter: setup.jitter,
+            random: match setup.spread {
+                // Xorshift never leaves zero.
+                Spread::Shuffled(seed) => seed.max(1),
+                Spread::RoundRobin | Spread::Alternate => 0x2545_f491_4f6c_dd1d,
+            },
             credentials: setup.credentials,
             target: secs(i64::try_from(target).unwrap()),
             renditions,
@@ -223,6 +269,7 @@ impl Probe {
             worst: BTreeMap::new(),
             reached: BTreeMap::new(),
             down: None,
+            steps_back: 0,
         }
     }
 
@@ -230,12 +277,24 @@ impl Probe {
         self.clock.now()
     }
 
+    /// Applies `fault` on every edge.
     fn fault(&self, fault: &Fault) {
-        self.origin.apply_fault(STREAM, fault.clone()).unwrap();
+        for edge in 0..self.edges.len() {
+            self.fault_on(edge, fault);
+        }
+    }
+
+    fn fault_on(&self, edge: usize, fault: &Fault) {
+        self.edges[edge]
+            .origin
+            .apply_fault(STREAM, fault.clone())
+            .unwrap();
     }
 
     fn clear(&self) {
-        self.origin.clear_faults(STREAM).unwrap();
+        for edge in &self.edges {
+            edge.origin.clear_faults(STREAM).unwrap();
+        }
     }
 
     fn forget(&mut self) {
@@ -283,7 +342,8 @@ impl Probe {
     async fn tick(&mut self) {
         let now = self.now();
         if now >= self.next_ladder {
-            self.next_ladder = now.checked_add(self.target).unwrap();
+            let wait = self.target + self.jitter();
+            self.next_ladder = now.checked_add(wait).unwrap();
             self.read_ladder().await;
         }
         for index in 0..self.renditions.len() {
@@ -293,8 +353,55 @@ impl Probe {
         }
     }
 
-    fn url(&self, path: &str) -> Url {
-        Url::parse(&self.server.media_url(path)).unwrap()
+    /// The edge the next read of `path` goes to.
+    fn pick(&mut self, path: &str) -> usize {
+        let key = match self.spread {
+            Spread::RoundRobin => String::new(),
+            Spread::Alternate => path.to_owned(),
+            Spread::Shuffled(_) => {
+                let edges = u64::try_from(self.edges.len()).unwrap();
+                return usize::try_from(self.random() % edges).unwrap();
+            }
+        };
+        let turn = self.turns.entry(key).or_insert(0);
+        let edge = *turn % self.edges.len();
+        *turn += 1;
+        edge
+    }
+
+    fn random(&mut self) -> u64 {
+        let mut x = self.random;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.random = x;
+        x
+    }
+
+    /// How long past its RFC 8216 time the next reload waits.
+    fn jitter(&mut self) -> SignedDuration {
+        if !self.jitter {
+            return SignedDuration::ZERO;
+        }
+        TICK * i32::try_from(self.random() % 4).unwrap()
+    }
+
+    /// The oldest copy of a media playlist `edge` served: the largest `Age` the fetcher
+    /// recorded from it, in whole seconds.
+    fn oldest_copy(&self, edge: usize) -> u64 {
+        let base = self.edges[edge].server.media_url("/");
+        self.records
+            .iter()
+            .filter(|record| record.url.as_str().starts_with(&base))
+            .flat_map(|record| record.response.iter().flat_map(|r| r.headers.iter()))
+            .filter(|header| header.name == "age")
+            .map(|header| header.value.parse::<u64>().unwrap())
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn url(&self, edge: usize, path: &str) -> Url {
+        Url::parse(&self.edges[edge].server.media_url(path)).unwrap()
     }
 
     async fn fetch(&mut self, url: Url, kind: RequestKind, total: Duration) -> Fetch {
@@ -308,7 +415,9 @@ impl Probe {
     }
 
     async fn read_ladder(&mut self) {
-        let url = self.url(&format!("/live/{STREAM}/master.m3u8"));
+        let path = format!("/live/{STREAM}/master.m3u8");
+        let edge = self.pick(&path);
+        let url = self.url(edge, &path);
         let fetch = self.fetch(url, RequestKind::Playlist, PLAYLIST_TOTAL).await;
         let outcome = match fetch.outcome {
             Err(failure) => LadderOutcome::Failed(failure),
@@ -331,7 +440,9 @@ impl Probe {
     }
 
     async fn read_rendition(&mut self, index: usize) {
-        let url = self.url(&self.renditions[index].path);
+        let path = self.renditions[index].path.clone();
+        let edge = self.pick(&path);
+        let url = self.url(edge, &path);
         let fetch = self
             .fetch(url.clone(), RequestKind::Playlist, PLAYLIST_TOTAL)
             .await;
@@ -360,6 +471,9 @@ impl Probe {
                 let previous = self.renditions[index]
                     .newest
                     .replace(snapshot.newest_sequence);
+                if previous.is_some_and(|previous| snapshot.newest_sequence < previous) {
+                    self.steps_back += 1;
+                }
                 (
                     previous != Some(snapshot.newest_sequence),
                     snapshot.target_duration,
@@ -367,7 +481,7 @@ impl Probe {
             }
             ReadOutcome::Failed(_) => (false, self.target),
         };
-        let wait = if changed { target } else { target / 2 };
+        let wait = (if changed { target } else { target / 2 }) + self.jitter();
         self.renditions[index].next_reload = started_at.checked_add(wait).unwrap();
         let key = self.renditions[index].key.clone();
         self.observe(Observations {
@@ -380,8 +494,8 @@ impl Probe {
             ..Observations::default()
         });
 
-        // Time every new segment, as the full profile does, with the budget the fetcher gives
-        // a stream of its segment duration.
+        // Time every new segment, as the full profile does, from the edge that listed it,
+        // with the budget the fetcher gives a stream of its segment duration.
         if let Some((sequence, uri, duration)) = sample {
             let budget = self
                 .fetcher
@@ -769,7 +883,7 @@ async fn without_the_token_every_read_fails_403_and_the_record_shows_who_refused
     // A wrong token is refused the same way, and neither the record nor the failure repeats
     // it: the status and the server's address are what the NOC needs.
     let wrong = "synthetic-wrong-t0ken-9c1e";
-    let url = probe.url(&format!("/live/{STREAM}/master.m3u8"));
+    let url = probe.url(0, &format!("/live/{STREAM}/master.m3u8"));
     let request = FetchRequest::new(url, RequestKind::Playlist, PLAYLIST_TOTAL)
         .unwrap()
         .credentials(bearer(wrong));
@@ -792,5 +906,90 @@ async fn without_the_token_every_read_fails_403_and_the_record_shows_who_refused
             Some(LOOPBACK),
             "{record:?}"
         );
+    }
+}
+
+// --- two edges with inconsistent caches ----------------------------------------------------
+
+/// A stream served by two CDN edges in turn, as DNS round robin hands them out, each edge
+/// holding its own copy of the media playlists with its own refill period. Consecutive reads
+/// can then see copies up to a TTL apart, beyond the one-cache staleness bound the live edge's
+/// growth rule rests on (ADR 0012; noted in PR #8).
+#[derive(Debug, Clone, Copy)]
+struct TwoEdges {
+    segment: SignedDuration,
+    /// Each edge's cache TTL.
+    ttls: [SignedDuration; 2],
+    /// How far the program date times run behind the timeline from the first read on: the
+    /// stream's latency, constant, so the stream is healthy throughout.
+    latency: SignedDuration,
+    spread: Spread,
+    jitter: bool,
+}
+
+impl TwoEdges {
+    async fn start(self) -> Probe {
+        let config = stream(self.segment, 6, &[("720p", 200_000), ("360p", 60_000)]);
+        let mut setup = Setup::new(config);
+        setup.edges = 2;
+        setup.spread = self.spread;
+        setup.jitter = self.jitter;
+        let probe = Probe::start(setup).await;
+        for (edge, ttl) in self.ttls.into_iter().enumerate() {
+            probe.fault_on(edge, &Fault::StaleCache { ttl });
+            probe.fault_on(edge, &Fault::PdtSkew { by: -self.latency });
+        }
+        probe
+    }
+}
+
+/// The cases each two-edge test runs: strict alternation on the RFC 8216 schedule, then round
+/// robin and shuffled edges with jittered reloads, which break any phase lock between the
+/// reads and the refills.
+const SPREADS: [(Spread, bool); 3] = [
+    (Spread::Alternate, false),
+    (Spread::RoundRobin, true),
+    (Spread::Shuffled(7), true),
+];
+
+#[tokio::test]
+async fn a_healthy_stream_behind_edges_with_ttls_of_1_and_2_target_durations_never_goes_down() {
+    // 3.84 s segments under a 4 s target duration, so the refills drift against the segment
+    // boundaries as a CDN's do; refills that fall on the boundaries hide the difference. A
+    // 10 s latency puts the lag on both sides of the 3 segment durations above which growth
+    // can fail the live edge.
+    for (spread, jitter) in SPREADS {
+        let case = TwoEdges {
+            segment: millis(3_840),
+            ttls: [secs(4), secs(8)],
+            latency: secs(10),
+            spread,
+            jitter,
+        };
+        let mut probe = case.start().await;
+        probe.run(SignedDuration::from_mins(5)).await;
+        assert_eq!(probe.down, None, "{case:?}\n{}", probe.worst_levels());
+        // Edge 1 served copies older than edge 0 ever holds, as its Age headers record.
+        let oldest = [probe.oldest_copy(0), probe.oldest_copy(1)];
+        assert!(oldest[0] < 4 && oldest[1] >= 4, "{case:?}: {oldest:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_healthy_stream_behind_edges_whose_copies_step_back_never_goes_down() {
+    // A 10 s TTL (2.5 target durations) next to a 4 s one: a read from the older copy can
+    // list an older newest segment than the read before it.
+    for (spread, jitter) in SPREADS {
+        let case = TwoEdges {
+            segment: secs(4),
+            ttls: [secs(4), secs(10)],
+            latency: secs(10),
+            spread,
+            jitter,
+        };
+        let mut probe = case.start().await;
+        probe.run(SignedDuration::from_mins(5)).await;
+        assert!(probe.steps_back > 0, "{case:?}: the copies never disagreed");
+        assert_eq!(probe.down, None, "{case:?}\n{}", probe.worst_levels());
     }
 }
