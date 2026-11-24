@@ -111,15 +111,17 @@ test:
     cargo nextest run --workspace --locked --no-tests=warn
     cargo test --workspace --locked --doc
 
-# Line coverage for the workspace, then the rule crates' floors.
+# Line coverage for the workspace, then the floored crates' floors.
 coverage: && coverage-floor
     cargo llvm-cov nextest --workspace --locked --summary-only
 
-# The line-coverage floor on each rule crate and on the secrets cipher (the same floors as CI).
+# The line-coverage floor on each rule crate, the secrets cipher and the fetcher (the same
+# floors as CI).
 coverage-floor:
     cargo llvm-cov nextest -p stonefly-domain --locked --fail-under-lines 90 --summary-only
     cargo llvm-cov nextest -p stonefly-infra-media --locked --fail-under-lines 90 --summary-only
     cargo llvm-cov nextest -p stonefly-infra-crypto --locked --fail-under-lines 90 --summary-only
+    cargo llvm-cov nextest -p stonefly-infra-http --locked --fail-under-lines 90 --summary-only
 
 # Advisories, licences, banned crates and sources.
 deny:

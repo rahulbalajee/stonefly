@@ -423,6 +423,47 @@ fn static_credential_rules_reject_each_bad_part_and_never_echo_a_value() {
 }
 
 #[test]
+fn credential_names_follow_one_grammar_judged_without_quoting_them() {
+    // The fetcher's request setters apply these same functions, so what a saved auth profile
+    // may name, every credential scheme may set, and nothing more.
+    use stonefly_domain::monitoring::{
+        MAX_NAME_LEN, NameError, check_cookie_name, check_header_name, check_query_name,
+    };
+    for check in [check_header_name, check_cookie_name] {
+        for name in ["x-token", "X_Token.v2", "!#$%&'*+-.^_`|~"] {
+            assert_eq!(check(name), Ok(()), "{name}");
+        }
+        assert_eq!(check(&"n".repeat(MAX_NAME_LEN)), Ok(()));
+        assert_eq!(check(&"n".repeat(MAX_NAME_LEN + 1)), Err(NameError::Length));
+        assert_eq!(check(""), Err(NameError::Length));
+        for name in [
+            "a b", "a=b;", "a;b", "a,b", "a:b", "\u{fc}", "a\tb", "a\u{0}b",
+        ] {
+            assert_eq!(check(name), Err(NameError::Character), "{name:?}");
+        }
+    }
+    // Query names count characters, and take anything but what would end the name.
+    for name in ["token", "a b", "a;b", "a/b?c", "\u{fc}"] {
+        assert_eq!(check_query_name(name), Ok(()), "{name}");
+    }
+    assert_eq!(check_query_name(&"\u{fc}".repeat(MAX_NAME_LEN)), Ok(()));
+    assert_eq!(
+        check_query_name(&"\u{fc}".repeat(MAX_NAME_LEN + 1)),
+        Err(NameError::Length)
+    );
+    assert_eq!(check_query_name(""), Err(NameError::Length));
+    for name in [
+        "a&b", "a=b", "a#b", "a\u{0}b", "a\tb", "a\u{7f}b", "a\u{85}b",
+    ] {
+        assert_eq!(
+            check_query_name(name),
+            Err(NameError::Character),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
 fn routing_and_method_override_headers_are_refused() {
     // Headers some CDNs and origins honour to pick the site, path or method: a credential that
     // set one could send its request, and its secrets, somewhere its URL does not name.

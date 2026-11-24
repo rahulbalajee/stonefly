@@ -1,0 +1,44 @@
+[package]
+name = "stonefly-infra-http"
+description = "The hardened outbound fetcher: address policy after DNS, redirects, limits, timings, credentials and redaction."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+stonefly-domain.workspace = true
+stonefly-application.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+ipnet.workspace = true
+jiff.workspace = true
+reqwest.workspace = true
+secrecy.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[features]
+# Test only. Lets this crate's own tests make a fetcher trust exactly one root, so they can
+# serve TLS from a self-signed origin. Only the dev-dependency below turns it on; nothing
+# that ships may enable it.
+test-tls-root = []
+
+[dev-dependencies]
+# This crate again, with the test-only TLS hook, for the integration tests.
+stonefly-infra-http = { path = ".", features = ["test-tls-root"] }
+stonefly-testkit.workspace = true
+axum.workspace = true
+flate2.workspace = true
+h2.workspace = true
+rcgen.workspace = true
+tokio-rustls.workspace = true
+# Raw TCP servers in the tests write malformed and trickled responses byte by byte.
+tokio = { workspace = true, features = ["io-util"] }
+
+[lints]
+workspace = true

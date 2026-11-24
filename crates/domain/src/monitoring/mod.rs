@@ -26,7 +26,10 @@ mod source;
 pub use allowed_hosts::{AllowedHosts, HostPattern};
 pub use auth_profile::{AuthProfile, AuthProfileChanges, NewAuthProfile, StoredAuthProfile};
 pub use channel::{Channel, ChannelChanges, NewChannel};
-pub use credential::{Credential, CredentialKind, CredentialSummary, StaticCredential};
+pub use credential::{
+    Credential, CredentialKind, CredentialSummary, MAX_NAME_LEN, NameError, RESERVED_HEADERS,
+    StaticCredential, check_cookie_name, check_header_name, check_query_name,
+};
 pub use endpoint::{Endpoint, EndpointChanges, NewEndpoint, StoredEndpoint};
 pub use ids::{AuthProfileId, ChannelId, EndpointId, ProbeProfileId};
 pub use labels::{LabelKey, LabelSelector, LabelValue, Labels};
