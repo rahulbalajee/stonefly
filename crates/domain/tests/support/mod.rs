@@ -47,6 +47,7 @@ pub fn snapshot(sequence: u64) -> RenditionSnapshot {
         cadence_spread: Some(SignedDuration::ZERO),
         ended: false,
         gaps: None,
+        timeline_breaks: Vec::new(),
         spec_warnings: Vec::new(),
     }
 }

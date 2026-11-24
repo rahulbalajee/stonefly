@@ -130,6 +130,7 @@ impl Origin {
             cadence_spread: (eligible.len() >= 2).then_some(SignedDuration::ZERO),
             ended: false,
             gaps: None,
+            timeline_breaks: Vec::new(),
             spec_warnings: Vec::new(),
         })
     }

@@ -101,8 +101,28 @@ pub struct RenditionSnapshot {
     /// Segments the playlist declares as having no media (HLS `EXT-X-GAP`): the packager
     /// published a hole in the stream, which players skip. `None` when there are none.
     pub gaps: Option<SegmentGaps>,
+    /// Where the playlist says its presentation timeline breaks, oldest first. Empty when it
+    /// signals none, or when the reader's format cannot say.
+    pub timeline_breaks: Vec<TimelineBreak>,
     /// Breaches of the format's specification that players tolerate.
     pub spec_warnings: Vec<SpecWarning>,
+}
+
+/// A point where a playlist says its presentation timeline breaks (HLS `EXT-X-DISCONTINUITY`,
+/// a new DASH period): the media on either side need not be continuous, and neither need its
+/// wall-clock timestamps. Encoders signal one when they restart, fail over or step their clock,
+/// and so do ad splices and media that loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimelineBreak {
+    /// Sequence number of the first segment after the break, which names the break: it is
+    /// first listed when that segment is.
+    pub sequence: u64,
+    /// How far the wall-clock timestamps jump across the break: the start of the first
+    /// segment after it, minus the end of the segment before it (that segment's start plus
+    /// its duration). Negative when the clock steps back, positive when it steps ahead, and
+    /// about zero when it runs on across the break, as it does over a loop of the same media
+    /// or a well-made splice. `None` when the playlist does not timestamp both sides.
+    pub timestamp_jump: Option<SignedDuration>,
 }
 
 /// The declared gaps of one playlist.
@@ -347,6 +367,7 @@ mod tests {
             cadence_spread: None,
             ended: false,
             gaps: None,
+            timeline_breaks: Vec::new(),
             spec_warnings: Vec::new(),
         };
         assert_eq!(snapshot.live_edge(), Some(at("2026-11-23T10:00:06Z")));

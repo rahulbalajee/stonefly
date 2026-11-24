@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use proptest::prelude::*;
 use stonefly_infra_media::hls::{
     ByteRange, IFrameStream, Key, KeyMethod, MediaPlaylist, MediaSegment, MediaType,
@@ -57,7 +57,7 @@ proptest! {
             prop_assert!(!playlist.segments.is_empty());
             let snapshot = rendition_snapshot(playlist, &parsed.diagnostics);
             prop_assert_eq!(Some(snapshot.newest_sequence), playlist.newest_sequence());
-            prop_assert!(snapshot.mean_segment_duration >= jiff::SignedDuration::ZERO);
+            prop_assert!(snapshot.mean_segment_duration >= SignedDuration::ZERO);
         }
     }
 
@@ -66,6 +66,44 @@ proptest! {
         let rendered = playlist.render();
         let parsed = parse(rendered.as_bytes()).map_err(|invalid| TestCaseError::fail(format!("{invalid}\n{rendered}")))?;
         prop_assert_eq!(parsed.playlist, Playlist::Media(playlist), "{}", rendered);
+    }
+
+    /// Every discontinuity is a timeline break named by the sequence number of its segment.
+    /// A jump is known only when the segment after the break carries its own timestamp and
+    /// the one before it is placed; when both carry their own, it is the difference.
+    #[test]
+    fn every_discontinuity_is_a_timeline_break(playlist in media_playlist()) {
+        let snapshot = rendition_snapshot(&playlist, &[]);
+        let expected: Vec<u64> = playlist
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(_, segment)| segment.discontinuity)
+            .map(|(index, _)| playlist.sequence_of(index))
+            .collect();
+        let named: Vec<u64> = snapshot.timeline_breaks.iter().map(|at| at.sequence).collect();
+        prop_assert_eq!(named, expected);
+        let positions = playlist
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(_, segment)| segment.discontinuity)
+            .map(|(index, _)| index);
+        for (index, found) in positions.zip(&snapshot.timeline_breaks) {
+            let after = playlist.segments[index].program_date_time;
+            let before = index.checked_sub(1).map(|previous| &playlist.segments[previous]);
+            if after.is_none() || before.is_none() {
+                prop_assert_eq!(found.timestamp_jump, None);
+            }
+            if let (Some(after), Some(before)) = (after, before)
+                && let Some(stamped) = before.program_date_time
+            {
+                let end = stamped
+                    .checked_add(SignedDuration::try_from_secs_f64(before.duration).unwrap())
+                    .unwrap();
+                prop_assert_eq!(found.timestamp_jump, Some(after.duration_since(end)));
+            }
+        }
     }
 
     #[test]

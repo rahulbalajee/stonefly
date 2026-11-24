@@ -434,6 +434,7 @@ fn arbitrary_snapshot() -> impl Strategy<Value = RenditionSnapshot> {
                 cadence_spread: spread.map(secs),
                 ended,
                 gaps: None,
+                timeline_breaks: Vec::new(),
                 spec_warnings: Vec::new(),
             },
         )
