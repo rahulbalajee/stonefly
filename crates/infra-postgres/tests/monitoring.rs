@@ -1498,3 +1498,75 @@ async fn a_channel_created_through_the_service_lands_with_its_endpoints(pool: Pg
         json!({ "kind": "static", "host": "cdn.example.com" })
     );
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn inline_endpoints_whose_names_clash_in_the_database_are_reported_as_endpoints(
+    pool: PgPool,
+) {
+    // PostgreSQL's lower() is the authority on name clashes. It folds "İ" to "i", which Rust's
+    // to_lowercase does not, so only the database can tell these two names apart; its answer
+    // must name the endpoint, not the channel.
+    seed_tenants(&pool).await;
+    let channels = PgChannelRepository::new(pool.clone());
+    let sports = channel(10, HOME, "Sports 1", "premium");
+    let first = endpoint(20, &sports, "İzmir", None);
+    let second = endpoint(21, &sports, "izmir", None);
+
+    let outcome = channels
+        .insert(
+            &sports,
+            &[first, second.clone()],
+            &[audit(100, tenant(HOME), "c")],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        WriteOutcome::EndpointNameTaken {
+            endpoint: second.id()
+        }
+    );
+    assert_eq!(channels.get(tenant(HOME), sports.id()).await.unwrap(), None);
+
+    let actor = Actor::new(
+        tenant(HOME),
+        UserId::from_uuid(Uuid::from_u128(5)),
+        Role::Operator,
+    );
+    let service = ChannelService::new(
+        Arc::new(PgChannelRepository::new(pool.clone())),
+        Arc::new(FixedClock::default_start()),
+        Arc::new(SequentialIds::default()),
+    );
+    let spec = |name: &str| EndpointSpec {
+        name: EndpointName::parse(name).unwrap(),
+        labels: Labels::default(),
+        format: StreamFormat::Hls,
+        source: EndpointSource::Static {
+            url: PlaybackUrl::parse("https://cdn.example.com/live.m3u8").unwrap(),
+        },
+        auth_profile_id: None,
+        probe_profile_id: None,
+        enabled: true,
+    };
+    let err = service
+        .create(
+            &actor,
+            CreateChannel {
+                name: ChannelName::parse("Sports 2").unwrap(),
+                labels: Labels::default(),
+                endpoints: vec![spec("primary"), spec("İzmir"), spec("izmir")],
+            },
+        )
+        .await
+        .unwrap_err();
+    let AppError::Validation(errors) = &err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(errors.as_slice()[0].field, "endpoints.name", "{errors}");
+    assert!(
+        errors.as_slice()[0].reason.starts_with("endpoint 3:"),
+        "{errors}"
+    );
+}

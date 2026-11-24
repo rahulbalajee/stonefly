@@ -126,8 +126,14 @@ pub enum WriteOutcome {
         current: i64,
     },
     /// Another live row already has this name: in the tenant for channels and auth profiles,
-    /// in the channel for endpoints. Names compare without case.
+    /// in the channel for endpoints. Names compare as the store's `lower()` folds them; the
+    /// store's unique index is the only judge, never a comparison in Rust.
     NameTaken,
+    /// Creating a channel with its first endpoints: this endpoint's name clashes with an
+    /// earlier one of the same request.
+    EndpointNameTaken {
+        endpoint: EndpointId,
+    },
     /// The row refers to one that does not exist, belongs to another tenant, or was deleted.
     MissingReference(Reference),
     /// The row is still used by this many live endpoints and cannot be deleted.

@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use stonefly_domain::ValidationError;
@@ -11,7 +10,7 @@ use stonefly_domain::monitoring::{
 use super::endpoints::EndpointSpec;
 use super::{Fields, details, written};
 use crate::AppError;
-use crate::ports::{ChannelRepository, Clock, IdGenerator, Page, PageRequest};
+use crate::ports::{ChannelRepository, Clock, IdGenerator, Page, PageRequest, WriteOutcome};
 
 /// A new channel, optionally with its first endpoints, created together or not at all: the
 /// console's "add stream" form is one request.
@@ -71,20 +70,8 @@ impl ChannelService {
 
     pub async fn create(&self, actor: &Actor, cmd: CreateChannel) -> Result<Channel, AppError> {
         actor.require(Permission::ChannelsWrite)?;
-        let mut seen = HashSet::new();
-        for spec in &cmd.endpoints {
-            if !seen.insert(spec.name.as_str().to_lowercase()) {
-                return Err(ValidationError::new(
-                    "endpoints.name",
-                    format!(
-                        "two endpoints are named {:?}; names must differ within a channel, \
-                         ignoring case",
-                        spec.name.as_str()
-                    ),
-                )
-                .into());
-            }
-        }
+        // Endpoint names that clash within the request are left to the store's unique index,
+        // the one judge of what "the same name ignoring case" means.
         let now = self.clock.now();
         let channel = Channel::new(NewChannel {
             id: ChannelId::from_uuid(self.ids.new_id()),
@@ -126,6 +113,20 @@ impl ChannelService {
             ));
         }
         let outcome = self.channels.insert(&channel, &endpoints, &audit).await?;
+        if let WriteOutcome::EndpointNameTaken { endpoint } = outcome {
+            let position = endpoints
+                .iter()
+                .position(|e| e.id() == endpoint)
+                .map_or(0, |index| index + 1);
+            return Err(ValidationError::new(
+                "endpoints.name",
+                format!(
+                    "endpoint {position}: an earlier endpoint in this request has the same name, \
+                     ignoring case; names must differ within a channel"
+                ),
+            )
+            .into());
+        }
         written(
             "channel",
             channel.name().as_str(),

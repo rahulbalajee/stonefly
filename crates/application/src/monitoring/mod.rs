@@ -50,6 +50,10 @@ fn written(
             "endpoint" => format!("an endpoint named {name:?} already exists in this channel"),
             _ => format!("a {entity} named {name:?} already exists"),
         }),
+        // The channel service names the endpoint by its position before it gets here.
+        WriteOutcome::EndpointNameTaken { .. } => AppError::Conflict(
+            "two endpoints of the channel have the same name, ignoring case".to_owned(),
+        ),
         WriteOutcome::MissingReference(reference) => {
             let (field, reason) = match (reference, fields) {
                 (Reference::Channel, Fields::Endpoint | Fields::InlineEndpoint) => {

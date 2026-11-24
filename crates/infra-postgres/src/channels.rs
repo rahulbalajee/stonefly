@@ -139,8 +139,16 @@ impl ChannelRepository for PgChannelRepository {
             if let Some(reference) = missing_reference(&mut tx, endpoint, false).await? {
                 return Ok(WriteOutcome::MissingReference(reference));
             }
-            if let Some(outcome) = insert_endpoint(&mut tx, endpoint).await? {
-                return Ok(outcome);
+            // The channel is new, so a clash on the endpoint name index is between two of
+            // this request's endpoints: say which, not that the channel's name is taken.
+            match insert_endpoint(&mut tx, endpoint).await? {
+                None => {}
+                Some(WriteOutcome::NameTaken) => {
+                    return Ok(WriteOutcome::EndpointNameTaken {
+                        endpoint: endpoint.id(),
+                    });
+                }
+                Some(outcome) => return Ok(outcome),
             }
         }
         for entry in audit {

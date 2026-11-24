@@ -82,6 +82,8 @@ impl InMemoryMonitoringStore {
     }
 }
 
+/// Stands in for the unique indexes on `lower(name)`. Rust's folding differs from PostgreSQL's
+/// on a few letters ("İ"), which only the repository tests against PostgreSQL can show.
 fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
@@ -211,10 +213,19 @@ impl ChannelRepository for InMemoryMonitoringStore {
                 deleted: false,
             },
         );
-        for endpoint in endpoints {
+        for (index, endpoint) in endpoints.iter().enumerate() {
             if let Some(reference) = state.missing_reference(endpoint) {
                 state.channels.remove(&channel.id().as_uuid());
                 return Ok(WriteOutcome::MissingReference(reference));
+            }
+            if endpoints[..index]
+                .iter()
+                .any(|earlier| same_name(earlier.name().as_str(), endpoint.name().as_str()))
+            {
+                state.channels.remove(&channel.id().as_uuid());
+                return Ok(WriteOutcome::EndpointNameTaken {
+                    endpoint: endpoint.id(),
+                });
             }
         }
         for endpoint in endpoints {
