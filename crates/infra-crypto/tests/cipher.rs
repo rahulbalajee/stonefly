@@ -320,24 +320,48 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
     }
 }
 
+/// Group read is accepted: Kubernetes adds it for the pod's fsGroup on every Secret volume
+/// (defaultMode 0400 arrives as 0440), so warning about it would warn on every start there.
+/// Any access for others, and write access for the group, still warn, and the advice must be
+/// one that both a workstation and Kubernetes can follow.
 #[cfg(unix)]
 #[test]
-fn a_key_file_readable_by_group_or_others_loads_with_a_warning() {
+fn a_key_file_open_to_others_or_writable_by_its_group_loads_with_a_warning() {
     use std::os::unix::fs::PermissionsExt;
 
     let scratch = Scratch::new();
     let path = scratch.key_file(KEY_A.as_bytes());
-    for (mode, warned) in [(0o600, false), (0o400, false), (0o640, true), (0o604, true)] {
+    for (mode, warned) in [
+        (0o600, false),
+        (0o400, false),
+        // A Kubernetes Secret volume with defaultMode 0400 and an fsGroup.
+        (0o440, false),
+        (0o640, false),
+        // Group execute grants nothing on a file that is read, never run.
+        (0o650, false),
+        (0o604, true),
+        (0o644, true),
+        (0o444, true),
+        (0o602, true),
+        (0o601, true),
+        (0o620, true),
+        (0o660, true),
+    ] {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
 
         let (loaded, log) = capture_logs(|| LocalKey::from_file(&path));
 
         assert_eq!(loaded.unwrap().id(), key(KEY_A).id(), "{mode:o}");
-        assert_eq!(
-            log.contains("readable by group or others"),
-            warned,
-            "{mode:o}: {log}"
-        );
+        assert_eq!(log.contains("WARN"), warned, "{mode:o}: {log}");
+        if warned {
+            assert!(
+                log.contains(&format!("mode=\"{mode:o}\"")),
+                "{mode:o}: {log}"
+            );
+            for advice in ["chmod 600", "defaultMode 0400", "fsGroup"] {
+                assert!(log.contains(advice), "{mode:o} lacks {advice:?}: {log}");
+            }
+        }
         assert!(!log.contains(&KEY_A[..16]), "{log}");
     }
 }

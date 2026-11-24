@@ -76,8 +76,9 @@ fn hex_value(c: u8) -> Option<u8> {
 impl LocalKey {
     /// Reads a key file. Surrounding whitespace (the trailing newline `openssl rand -hex 32`
     /// writes) is ignored; anything but 64 hexadecimal characters is refused, and so is a file
-    /// over [`MAX_KEY_FILE_LEN`] bytes, read no further than that. A file that group or others
-    /// may read still loads, with a warning in the log.
+    /// over [`MAX_KEY_FILE_LEN`] bytes, read no further than that. A file that others may
+    /// access, or that its group may write, still loads, with a warning in the log. Group read
+    /// alone is accepted: Kubernetes adds it to every Secret volume with an fsGroup.
     pub fn from_file(path: &Path) -> Result<Self, KeyFileError> {
         let read_error = |source| KeyFileError::Read {
             path: path.to_owned(),
@@ -85,7 +86,7 @@ impl LocalKey {
         };
         let file = File::open(path).map_err(read_error)?;
         let metadata = file.metadata().map_err(read_error)?;
-        warn_if_shared(path, &metadata);
+        warn_if_exposed(path, &metadata);
         let mut contents = Zeroizing::new(Vec::new());
         file.take(MAX_KEY_FILE_LEN + 1)
             .read_to_end(&mut contents)
@@ -141,23 +142,40 @@ impl LocalKey {
     }
 }
 
-/// Logs a warning when group or others may read the key file: anyone who can read it can open
-/// every stored credential. Only the mode bits are logged, never the contents.
+/// Logs a warning when others have any access to the key file or its group may write it:
+/// whoever reads the key can open every stored credential, and whoever writes it can replace
+/// the key. Only the mode bits are logged, never the contents.
+///
+/// Group read alone is accepted, because on Kubernetes it cannot be removed and is how the
+/// server reads the key at all: a Secret volume's files belong to root and to the pod's
+/// fsGroup, and the kubelet adds group read for that group whatever defaultMode asks (0400
+/// arrives as 0440), so the non-root server reads the file through the pod's own group.
+/// Accepting it only when the file's group is the process's own group would need the process's
+/// group id, which std does not expose: reading it takes a syscall, so `unsafe` code (which the
+/// workspace forbids) or a new dependency, and on macOS the check would still pass the `staff`
+/// group every local user shares. The mode bits cannot say who is in a group, so on a
+/// workstation the advice stays `chmod 600`.
 #[cfg(unix)]
-fn warn_if_shared(path: &Path, metadata: &Metadata) {
+fn warn_if_exposed(path: &Path, metadata: &Metadata) {
     use std::os::unix::fs::PermissionsExt;
 
+    /// Group write, and any access for others. Group execute is left alone: it grants nothing
+    /// on a file that is read, never run.
+    const EXPOSED: u32 = 0o027;
+
     let mode = metadata.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
+    if mode & EXPOSED != 0 {
         tracing::warn!(
             path = %path.display(),
             mode = format!("{mode:o}"),
-            "the secrets key file is readable by group or others; restrict it to its owner \
-             (chmod 600, or defaultMode 0400 on a Kubernetes Secret volume)"
+            "the secrets key file is open to others or writable by its group: whoever reads it \
+             can open every stored credential, and whoever writes it can replace the key. Run \
+             chmod 600 on it; on Kubernetes, mount the Secret with defaultMode 0400 and a pod \
+             fsGroup (the group read Kubernetes adds for that fsGroup is accepted)"
         );
     }
 }
 
 /// Other platforms have no group and other bits to check.
 #[cfg(not(unix))]
-fn warn_if_shared(_path: &Path, _metadata: &Metadata) {}
+fn warn_if_exposed(_path: &Path, _metadata: &Metadata) {}

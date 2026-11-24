@@ -115,15 +115,16 @@ for pod in $server_pods; do
   key_id="$(printf '%s' "$key_line" | sed -nE 's/.*"key_id":"([^"]+)".*/\1/p')"
   pass "${pod} loaded the mounted secrets key (key id ${key_id:-unknown})"
   # The chart asks for mode 0400 and Kubernetes adds group read for the pod's fsGroup (the
-  # server's own group), so the server notes mode 440 at start. A key that others can read
-  # must never happen.
-  key_mode="$(printf '%s\n' "$start_log" | grep 'secrets key file is readable' \
-    | sed -nE 's/.*"mode":"([0-7]+)".*/\1/p' | tail -n1 || true)"
-  case "$key_mode" in
-    "") pass "${pod}: the secrets key file is readable by its owner only" ;;
-    *0) pass "${pod}: the secrets key file is closed to others (mode ${key_mode}: owner and the pod's fsGroup)" ;;
-    *) fail "${pod}: the secrets key file is readable by others (mode ${key_mode})" ;;
-  esac
+  # server's own group), so the file arrives as 0440. The server accepts that and warns only
+  # when others have access or the group may write the file, which must never happen here.
+  key_warning="$(printf '%s\n' "$start_log" | grep 'secrets key file is open to others' \
+    | tail -n1 || true)"
+  if [ -z "$key_warning" ]; then
+    pass "${pod}: the server found the secrets key file closed to others"
+  else
+    key_mode="$(printf '%s' "$key_warning" | sed -nE 's/.*"mode":"([0-7]+)".*/\1/p')"
+    fail "${pod}: the secrets key file is open to others or writable by its group (mode ${key_mode:-unknown})"
+  fi
 done
 [ -n "$server_pods" ] || fail "no running server pod"
 profile_name="kind-smoke-$(date +%s)-$$"

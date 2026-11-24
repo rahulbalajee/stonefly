@@ -161,8 +161,9 @@ missing entry stops the pod from starting instead of starting it without its key
 - name: secrets-key
   secret:
     secretName: {{ $k.existingSecret }}
-    # 0400 (decimal 256): readable by the file's owner only. Kubernetes adds group read for
-    # the pod's fsGroup, the server's own group, so the non-root server can open it.
+    # 0400 (decimal 256): readable by the file's owner (root) only. Kubernetes adds group read
+    # for the pod's fsGroup, the server's own group, so the non-root server can open it. The
+    # server accepts that group read (mode 0440) and warns only when others have access.
     defaultMode: 256
     items:
       - key: {{ $k.activeKey }}
