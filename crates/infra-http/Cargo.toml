@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 stonefly-domain.workspace = true
+stonefly-application.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 ipnet.workspace = true
@@ -22,6 +23,7 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+stonefly-testkit.workspace = true
 axum.workspace = true
 flate2.workspace = true
 # Raw TCP servers in the tests write malformed and trickled responses byte by byte.

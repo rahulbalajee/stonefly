@@ -14,6 +14,8 @@ use bytes::{Bytes, BytesMut};
 use jiff::{SignedDuration, Timestamp};
 use reqwest::Response;
 use reqwest::header::{HeaderValue, LOCATION};
+use stonefly_application::ports::Clock;
+use stonefly_application::system::SystemClock;
 use stonefly_domain::probe::{FailureKind, FetchFailure};
 use tokio::time::{Instant, timeout_at};
 use url::Url;
@@ -130,18 +132,37 @@ pub enum BuildError {
 }
 
 /// Builds a [`Fetcher`]. The policy is required; the rest has production defaults.
-#[derive(Debug)]
 pub struct FetcherBuilder {
     policy: AddressPolicy,
     resolver: Arc<dyn HostResolver>,
+    clock: Arc<dyn Clock>,
     limits: Limits,
     user_agent: String,
+}
+
+impl fmt::Debug for FetcherBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FetcherBuilder")
+            .field("policy", &self.policy)
+            .field("resolver", &self.resolver)
+            .field("limits", &self.limits)
+            .field("user_agent", &self.user_agent)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FetcherBuilder {
     #[must_use]
     pub fn resolver(mut self, resolver: Arc<dyn HostResolver>) -> Self {
         self.resolver = resolver;
+        self
+    }
+
+    /// The wall clock for records and for credential schemes that sign with an expiry. The
+    /// system clock unless set; durations are measured on a monotonic clock whatever this is.
+    #[must_use]
+    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -181,17 +202,28 @@ impl FetcherBuilder {
         Ok(Fetcher {
             client,
             policy: self.policy,
+            clock: self.clock,
             limits: self.limits,
         })
     }
 }
 
 /// The hardened fetcher. Cheap to clone: clones share the connection pool.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Fetcher {
     client: reqwest::Client,
     policy: AddressPolicy,
+    clock: Arc<dyn Clock>,
     limits: Limits,
+}
+
+impl fmt::Debug for Fetcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Fetcher")
+            .field("policy", &self.policy)
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Fetcher {
@@ -199,6 +231,7 @@ impl Fetcher {
         FetcherBuilder {
             policy,
             resolver: Arc::new(SystemResolver::default()),
+            clock: Arc::new(SystemClock),
             limits: Limits::default(),
             user_agent: DEFAULT_USER_AGENT.to_owned(),
         }
@@ -214,7 +247,7 @@ impl Fetcher {
 
     /// Fetches one URL. Never panics and always returns a record.
     pub async fn fetch(&self, request: &FetchRequest) -> Fetch {
-        let started_at = Timestamp::now();
+        let started_at = self.clock.now();
         let start = Instant::now();
         let total = request.total.min(self.limits.max_total);
         let scheme = request.credentials.as_deref();

@@ -1,7 +1,7 @@
 //! What a fetch records: timings, the server's address, cache headers, redacted URLs, and the
 //! record kept on an error status. Connections are reused like a player's.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -10,9 +10,15 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use jiff::{SignedDuration, Timestamp};
 use stonefly_domain::probe::FailureKind;
-use stonefly_infra_http::Redaction;
+use stonefly_infra_http::{
+    CredentialKind, CredentialScheme, Fetcher, HostResolver, OutgoingRequest, Redaction,
+};
+use stonefly_testkit::FixedClock;
 
-use crate::support::{FakeResolver, failure, fetcher, kind, named, no_dns, playlist, serve, url};
+use crate::support::{
+    FakeResolver, failure, fetcher, kind, loopback_policy, named, no_dns, playlist, serve,
+    short_limits, url,
+};
 
 const JWT: &str =
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGljLXNpZ25hdHVyZQ";
@@ -74,6 +80,51 @@ async fn timings_server_ip_and_cache_headers_are_recorded() {
             "x-cache",
             "x-amzn-mediapackage-endpoint-id"
         ]
+    );
+}
+
+/// Notes the time each request was signed at.
+#[derive(Debug, Default)]
+struct SigningTimes(Mutex<Vec<Timestamp>>);
+
+impl CredentialScheme for SigningTimes {
+    fn kind(&self) -> CredentialKind {
+        CredentialKind::Static
+    }
+
+    fn apply(&self, request: &mut OutgoingRequest) {
+        self.0.lock().unwrap().push(request.at());
+    }
+
+    fn secret_query_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+#[tokio::test]
+async fn wall_clock_times_come_from_the_injected_clock() {
+    let server = serve(Router::new().route("/live.m3u8", get(|| async { PLAYLIST }))).await;
+    let clock = Arc::new(FixedClock::default_start());
+    let resolver: Arc<dyn HostResolver> = no_dns();
+    let fetcher = Fetcher::builder(loopback_policy())
+        .resolver(resolver)
+        .limits(short_limits())
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let signing = Arc::new(SigningTimes::default());
+    let request = playlist(url(server, "/live.m3u8")).credentials(signing.clone());
+    let fetch = fetcher.fetch(&request).await;
+    assert!(fetch.outcome.is_ok(), "{fetch:?}");
+    let start = Timestamp::constant(1_800_000_000, 0);
+    assert_eq!(fetch.record.started_at, start);
+    // A signing scheme sees the same time, so a signature's expiry follows the clock too.
+    assert_eq!(*signing.0.lock().unwrap(), [start]);
+    clock.advance(SignedDuration::from_secs(60));
+    let later = fetcher.fetch(&request).await;
+    assert_eq!(
+        later.record.started_at,
+        start + SignedDuration::from_secs(60)
     );
 }
 
