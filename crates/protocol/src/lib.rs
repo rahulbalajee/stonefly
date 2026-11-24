@@ -45,9 +45,9 @@ pub use assignments::{
 };
 pub use observations::{
     BatchReceipt, EndpointReport, Failure, FailureKind, FencedEndpoint, Gaps, Header,
-    InvalidReport, LadderOutcome, LadderRead, ObservationBatch, Poll, ReadOutcome, Redirect,
-    RenditionRead, RequestRecord, Sample, SampleOutcome, Snapshot, SpecWarning, StaleGeneration,
-    TimelineBreak,
+    InvalidReport, LadderOutcome, LadderRead, MAX_CLOCK_OFFSET, MAX_DURATION, MAX_REQUEST_BYTES,
+    ObservationBatch, Poll, ReadOutcome, Redirect, RenditionRead, RequestRecord, Sample,
+    SampleOutcome, Snapshot, SpecWarning, StaleGeneration, TimelineBreak,
 };
 pub use probe_tests::{
     ProbeTestFindings, ProbeTestJob, ProbeTestOutcome, ProbeTestResult, RenditionSummary,

@@ -11,6 +11,7 @@ use secrecy::ExposeSecret;
 use stonefly_domain::agents::Capabilities as DomainCapabilities;
 use stonefly_domain::monitoring::{CredentialKind, SourceKind, StreamFormat};
 use stonefly_domain::probe as domain;
+use stonefly_protocol::MAX_REQUEST_BYTES;
 use stonefly_protocol::{
     Assignment, AssignmentsResponse, BatchReceipt, Capabilities, Credential, EndpointReport,
     Failure, FailureKind, FencedEndpoint, Header, LadderOutcome, LadderRead, ObservationBatch,
@@ -424,4 +425,150 @@ fn reports_that_break_the_domain_rules_are_refused_with_the_place_named() {
 #[test]
 fn a_batch_counts_every_read_and_sample() {
     assert_eq!(batch().observation_count(), 5);
+}
+
+/// The first read's snapshot of the sample batch.
+fn snapshot_of(report: &mut EndpointReport) -> &mut Snapshot {
+    match &mut report.polls[0].renditions[0].outcome {
+        ReadOutcome::Ok(snapshot) => snapshot,
+        ReadOutcome::Failed(_) => panic!("the first read succeeded"),
+    }
+}
+
+/// The first sample's download times and bytes.
+fn download_of(
+    report: &mut EndpointReport,
+) -> (&mut SignedDuration, &mut SignedDuration, &mut u64) {
+    match &mut report.samples[0].outcome {
+        SampleOutcome::Downloaded {
+            time_to_first_byte,
+            total,
+            bytes,
+        } => (time_to_first_byte, total, bytes),
+        SampleOutcome::Failed(_) => panic!("the first sample is a download"),
+    }
+}
+
+/// Every number of a report the server does arithmetic with is bounded here, before any of it:
+/// an offset or a duration no agent could have measured, and byte counts whose sums would
+/// overflow, are refused with their place named. The bounds themselves are accepted.
+#[test]
+fn numbers_out_of_their_bounds_are_refused_with_the_place_named() {
+    let day = SignedDuration::from_hours(24);
+    let over = day + SignedDuration::from_millis(1);
+    let negative = SignedDuration::from_millis(-1);
+    let too_many = MAX_REQUEST_BYTES + 1;
+    type Edit = Box<dyn Fn(&mut EndpointReport)>;
+    let cases: Vec<(Edit, &str)> = vec![
+        (
+            Box::new(|r| r.clock_offset = Some(SignedDuration::MIN)),
+            "clock_offset: ",
+        ),
+        (
+            Box::new(move |r| r.clock_offset = Some(over)),
+            "clock_offset: ",
+        ),
+        (
+            Box::new(move |r| r.clock_offset = Some(-over)),
+            "clock_offset: ",
+        ),
+        (
+            Box::new(move |r| r.polls[0].renditions[0].elapsed = negative),
+            "poll 1, rendition read 1: elapsed ",
+        ),
+        (
+            Box::new(move |r| r.polls[0].renditions[0].elapsed = over),
+            "poll 1, rendition read 1: elapsed ",
+        ),
+        (
+            Box::new(|r| snapshot_of(r).target_duration = SignedDuration::MAX),
+            "poll 1, rendition read 1: target_duration ",
+        ),
+        (
+            Box::new(move |r| snapshot_of(r).cadence_spread = Some(negative)),
+            "poll 1, rendition read 1: cadence_spread ",
+        ),
+        (
+            Box::new(move |r| {
+                r.polls[0]
+                    .ladder
+                    .as_mut()
+                    .unwrap()
+                    .request
+                    .as_mut()
+                    .unwrap()
+                    .bytes = too_many;
+            }),
+            "poll 1, ladder read: request bytes ",
+        ),
+        (
+            Box::new(move |r| {
+                r.polls[0].renditions[0].request.as_mut().unwrap().elapsed = over;
+            }),
+            "poll 1, rendition read 1: request elapsed ",
+        ),
+        (
+            Box::new(move |r| *download_of(r).2 = too_many),
+            "sample 1: bytes ",
+        ),
+        (
+            Box::new(move |r| *download_of(r).1 = over),
+            "sample 1: total ",
+        ),
+        (
+            Box::new(move |r| *download_of(r).0 = negative),
+            "sample 1: time_to_first_byte ",
+        ),
+        (
+            Box::new(move |r| r.samples[1].segment_duration = negative),
+            "sample 2: segment_duration ",
+        ),
+        (
+            Box::new(move |r| {
+                r.samples[0].request.as_mut().unwrap().time_to_first_byte = Some(over);
+            }),
+            "sample 1: request time_to_first_byte ",
+        ),
+    ];
+    for (edit, place) in cases {
+        let mut report = batch().reports[0].clone();
+        edit(&mut report);
+        let err = report.observations().unwrap_err().to_string();
+        assert!(err.starts_with(place), "{place:?}: {err}");
+    }
+
+    let mut at_the_bounds = batch().reports[0].clone();
+    at_the_bounds.clock_offset = Some(-day);
+    at_the_bounds.polls[0].renditions[0].elapsed = day;
+    at_the_bounds.polls[0].renditions[0]
+        .request
+        .as_mut()
+        .unwrap()
+        .bytes = MAX_REQUEST_BYTES;
+    *download_of(&mut at_the_bounds).2 = MAX_REQUEST_BYTES;
+    at_the_bounds.observations().unwrap();
+}
+
+/// Two reports of one endpoint in one batch share the batch id, so the second would be taken
+/// for a retry of the first and dropped without a word: the batch is refused instead, naming
+/// both places.
+#[test]
+fn a_batch_reporting_one_endpoint_twice_is_refused_naming_both_places() {
+    let mut twice = batch();
+    twice.check_endpoints().unwrap();
+    let mut other = twice.reports[0].clone();
+    other.endpoint_id = id(0xe2);
+    twice.reports.push(other);
+    twice.check_endpoints().unwrap();
+    twice.reports.push(twice.reports[0].clone());
+    let err = twice.check_endpoints().unwrap_err();
+    assert_eq!(err.place, "report 3");
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "report 3: endpoint {} is already reported in report 1; send one report per \
+             endpoint in a batch",
+            id(0xe1)
+        )
+    );
 }

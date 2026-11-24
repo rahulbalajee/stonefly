@@ -312,6 +312,9 @@ pub struct SampleInput {
     pub sample: stonefly_domain::probe::SegmentSample,
     /// The redacted request behind it, for the request log.
     pub request: Option<Value>,
+    /// Body bytes the request read, a failed download's included (a timeout or a cap can cut
+    /// a body short after much of it arrived): the probe's egress counts them all.
+    pub bytes: u64,
 }
 
 /// One reload round.

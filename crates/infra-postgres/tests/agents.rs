@@ -283,6 +283,7 @@ fn sample(at: f64, sequence: u64) -> SampleInput {
             },
         },
         request: Some(json!({ "url": "https://cdn.example.com/live/seg.ts" })),
+        bytes: 250_000,
     }
 }
 

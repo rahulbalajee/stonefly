@@ -104,6 +104,7 @@ pub(super) fn report(report: &protocol::EndpointReport) -> Result<ReportInput, S
             Ok(SampleInput {
                 sample,
                 request: sent.request.as_ref().map(stored).transpose()?,
+                bytes: sent.request.as_ref().map_or(0, |request| request.bytes),
             })
         })
         .collect::<Result<_, String>>()?;

@@ -10,6 +10,7 @@ use serde::Deserialize;
 use stonefly_application::agents::Registration;
 use stonefly_application::ingest::BatchInput;
 use stonefly_application::ports::MemoryReset;
+use stonefly_domain::ValidationError;
 use stonefly_domain::agents::{AgentId, AgentName};
 use stonefly_domain::probe::EndpointState;
 use stonefly_protocol as protocol;
@@ -92,6 +93,19 @@ pub(super) async fn assignments(
 ) -> Result<Json<protocol::AssignmentsResponse>, AgentError> {
     let agent = AgentId::from_uuid(query.agent_id);
     let offset = query.clock_offset_ms.map(SignedDuration::from_millis);
+    if offset
+        .is_some_and(|offset| offset.unsigned_abs() > protocol::MAX_CLOCK_OFFSET.unsigned_abs())
+    {
+        // Stored on the agent and shown in the console: bounded as a report's offset is.
+        return Err(ApiError::Validation(
+            ValidationError::new(
+                "clock_offset_ms",
+                "must be within 24 hours of the server's clock either way",
+            )
+            .into(),
+        )
+        .into());
+    }
     let started = Instant::now();
     let view = loop {
         let view = state
@@ -136,6 +150,9 @@ pub(super) async fn observations(
             protocol::MAX_OBSERVATIONS_PER_BATCH
         )));
     }
+    batch
+        .check_endpoints()
+        .map_err(|err| AgentError::InvalidReport(err.to_string()))?;
     let reports = batch
         .reports
         .iter()

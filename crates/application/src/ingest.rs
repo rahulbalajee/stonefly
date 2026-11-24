@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
+use stonefly_domain::ValidationError;
 use stonefly_domain::agents::AgentId;
 use stonefly_domain::monitoring::EndpointId;
 use stonefly_domain::probe::{
@@ -111,6 +112,23 @@ impl IngestService {
         who: &AgentPrincipal,
         batch: BatchInput,
     ) -> Result<BatchOutcome, AppError> {
+        // A second report of one endpoint would share the batch id and be taken for a retry
+        // of the first: refused, as the transport refuses it, never dropped without a word.
+        let mut endpoints = std::collections::HashSet::with_capacity(batch.reports.len());
+        if let Some(twice) = batch
+            .reports
+            .iter()
+            .find(|report| !endpoints.insert(report.endpoint_id))
+        {
+            return Err(ValidationError::new(
+                "reports",
+                format!(
+                    "endpoint {} is reported twice in one batch",
+                    twice.endpoint_id
+                ),
+            )
+            .into());
+        }
         self.agents.heartbeat(who, batch.agent, None).await?;
         let received_at = self.clock.now();
         let oldest = received_at
@@ -349,12 +367,13 @@ fn judge_poll(
         max_lag,
         failed_reads: u32::try_from(failed_renditions + usize::from(ladder_failed))
             .unwrap_or(u32::MAX),
+        // Saturating: the protocol bounds each count, and a sum must still never wrap.
         bytes: poll
             .ladder
             .iter()
             .map(|ladder| ladder.bytes)
             .chain(poll.renditions.iter().map(|read| read.bytes))
-            .sum(),
+            .fold(0, u64::saturating_add),
         ladder: poll.ladder.as_ref().map(|ladder| ladder.stored.clone()),
         renditions: poll
             .renditions
@@ -372,6 +391,7 @@ fn judge_sample(input: &SampleInput) -> JudgedSample {
             total,
             bytes,
         } => (None, Some(*time_to_first_byte), Some(*total), *bytes),
+        // What the request read before it failed is egress all the same.
         SampleOutcome::Failed(failure) => {
             let (kind, status) = match failure.kind {
                 FailureKind::HttpStatus(status) => ("http_status", Some(status)),
@@ -385,7 +405,7 @@ fn judge_sample(input: &SampleInput) -> JudgedSample {
                 Some(json!({ "kind": kind, "status": status, "detail": failure.detail })),
                 None,
                 None,
-                0,
+                input.bytes,
             )
         }
     };

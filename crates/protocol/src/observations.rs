@@ -36,6 +36,82 @@ impl ObservationBatch {
             .map(EndpointReport::observation_count)
             .sum()
     }
+
+    /// Refuses a batch that reports one endpoint twice, naming both places. The server
+    /// recognises a retried batch per endpoint by its batch id, so a second report of the same
+    /// endpoint in the batch would be taken for a retry of the first and dropped without a
+    /// word; a session sends one report per batch.
+    pub fn check_endpoints(&self) -> Result<(), InvalidReport> {
+        let mut seen = std::collections::HashMap::with_capacity(self.reports.len());
+        for (n, report) in self.reports.iter().enumerate() {
+            if let Some(first) = seen.insert(report.endpoint_id, n) {
+                return Err(InvalidReport {
+                    place: format!("report {}", n + 1),
+                    reason: format!(
+                        "endpoint {} is already reported in report {}; send one report per \
+                         endpoint in a batch",
+                        report.endpoint_id,
+                        first + 1
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The largest clock offset a report may carry, either way: a day. An agent measures its
+/// offset against this server's answers, so anything larger is not a measurement, and it would
+/// only feed arithmetic that can overflow.
+pub const MAX_CLOCK_OFFSET: SignedDuration = SignedDuration::from_hours(24);
+
+/// The longest duration an observation may state (a read, a download, a segment, a target
+/// duration, a cadence spread): a day, far beyond any live stream, so the checks' arithmetic on
+/// them (a target duration times 150, say) stays far inside a duration's range. Durations are
+/// never negative.
+pub const MAX_DURATION: SignedDuration = SignedDuration::from_hours(24);
+
+/// The most bytes one request may report: 1 GiB, far above any playlist or segment the
+/// agent's fetcher reads (it caps bodies), and small enough that a batch's sums and the
+/// rollups' sums of them stay far inside a signed 64-bit integer.
+pub const MAX_REQUEST_BYTES: u64 = 1 << 30;
+
+/// A duration within `[0, MAX_DURATION]`, or why not.
+fn bounded(name: &str, value: SignedDuration) -> Result<(), Unplaced> {
+    if value.is_negative() || value > MAX_DURATION {
+        Err(Unplaced(format!(
+            "{name} must be between 0 and {} hours",
+            MAX_DURATION.as_hours()
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+/// A byte count of at most `MAX_REQUEST_BYTES`, or why not.
+fn bounded_bytes(name: &str, value: u64) -> Result<(), Unplaced> {
+    if value > MAX_REQUEST_BYTES {
+        Err(Unplaced(format!(
+            "{name} must be at most {MAX_REQUEST_BYTES}"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+impl RequestRecord {
+    /// The record's numbers within their bounds: what the server sums and stores.
+    fn check(&self) -> Result<(), Unplaced> {
+        bounded("request elapsed", self.elapsed)?;
+        if let Some(first_byte) = self.time_to_first_byte {
+            bounded("request time_to_first_byte", first_byte)?;
+        }
+        bounded_bytes("request bytes", self.bytes)
+    }
+}
+
+fn check_request(request: Option<&RequestRecord>) -> Result<(), Unplaced> {
+    request.map_or(Ok(()), RequestRecord::check)
 }
 
 /// What one probe session observed since its previous report.
@@ -69,6 +145,18 @@ impl EndpointReport {
     /// The report as the domain's observations, refused with the place named when a value
     /// breaks a domain rule (a rendition key, a failure without its status).
     pub fn observations(&self) -> Result<domain::Observations, InvalidReport> {
+        if self
+            .clock_offset
+            .is_some_and(|offset| offset.unsigned_abs() > MAX_CLOCK_OFFSET.unsigned_abs())
+        {
+            return Err(InvalidReport {
+                place: "clock_offset".to_owned(),
+                reason: format!(
+                    "must be within {} hours of the server's clock either way",
+                    MAX_CLOCK_OFFSET.as_hours()
+                ),
+            });
+        }
         let mut observations = domain::Observations {
             clock_offset: self.clock_offset,
             ..domain::Observations::default()
@@ -183,6 +271,7 @@ impl LadderRead {
     }
 
     fn convert(&self) -> Result<domain::LadderRead, Unplaced> {
+        check_request(self.request.as_ref())?;
         Ok(domain::LadderRead {
             started_at: self.started_at,
             outcome: match &self.outcome {
@@ -238,6 +327,11 @@ impl RenditionRead {
     }
 
     fn to_domain(&self) -> Result<domain::RenditionRead, Unplaced> {
+        bounded("elapsed", self.elapsed)?;
+        if let ReadOutcome::Ok(snapshot) = &self.outcome {
+            snapshot.check()?;
+        }
+        check_request(self.request.as_ref())?;
         Ok(domain::RenditionRead {
             rendition: domain::RenditionKey::parse(&self.rendition)?,
             started_at: self.started_at,
@@ -345,6 +439,19 @@ impl From<&domain::RenditionSnapshot> for Snapshot {
 }
 
 impl Snapshot {
+    /// The snapshot's durations within their bounds. Timeline jumps are not bounded: two
+    /// program date-times can be any distance apart, and the checks compare their magnitude
+    /// only.
+    fn check(&self) -> Result<(), Unplaced> {
+        bounded("target_duration", self.target_duration)?;
+        bounded("newest_segment_duration", self.newest_segment_duration)?;
+        bounded("mean_segment_duration", self.mean_segment_duration)?;
+        if let Some(spread) = self.cadence_spread {
+            bounded("cadence_spread", spread)?;
+        }
+        Ok(())
+    }
+
     pub fn to_domain(&self) -> domain::RenditionSnapshot {
         domain::RenditionSnapshot {
             target_duration: self.target_duration,
@@ -451,6 +558,18 @@ impl Sample {
     }
 
     fn to_domain(&self) -> Result<domain::SegmentSample, Unplaced> {
+        bounded("segment_duration", self.segment_duration)?;
+        if let SampleOutcome::Downloaded {
+            time_to_first_byte,
+            total,
+            bytes,
+        } = &self.outcome
+        {
+            bounded("time_to_first_byte", *time_to_first_byte)?;
+            bounded("total", *total)?;
+            bounded_bytes("bytes", *bytes)?;
+        }
+        check_request(self.request.as_ref())?;
         Ok(domain::SegmentSample {
             rendition: domain::RenditionKey::parse(&self.rendition)?,
             sequence: self.sequence,

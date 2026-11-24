@@ -677,6 +677,78 @@ async fn a_report_that_breaks_a_domain_rule_is_422_naming_its_place() {
     );
 }
 
+/// Two reports of one endpoint in a batch: the second would be taken for a retry of the
+/// first and dropped without a word, so the batch is refused with both places named.
+#[tokio::test]
+async fn a_batch_reporting_one_endpoint_twice_is_422_naming_both_places() {
+    let l = registered(quick()).await;
+    l.store.assign(endpoint(20, None), Some(agent()), 1, None);
+    let (status, _, body) = send(
+        &l.app,
+        post(
+            "/agent/v1/observations",
+            Some(&l.token),
+            &batch(
+                1,
+                vec![
+                    report(20, 1, vec![read(now(&l), 1)]),
+                    report(20, 1, vec![read(now(&l), 2)]),
+                ],
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["code"], "invalid_report");
+    let detail = body["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("report 2") && detail.contains("already reported in report 1"),
+        "{detail}"
+    );
+    assert!(
+        l.store
+            .stored(EndpointId::from_uuid(Uuid::from_u128(20)))
+            .is_none()
+    );
+}
+
+/// The numbers the server does arithmetic with are bounded at the protocol boundary: an
+/// absurd clock offset, byte count or duration is a 422 naming its place, never a panic or a
+/// wrapped sum; a poll's offset is bounded the same way.
+#[tokio::test]
+async fn numbers_out_of_their_bounds_are_422() {
+    let l = registered(quick()).await;
+    l.store.assign(endpoint(20, None), Some(agent()), 1, None);
+    let mut skewed = report(20, 1, vec![read(now(&l), 1)]);
+    skewed["clock_offset"] = json!("-PT172800S");
+    let mut heavy = read(now(&l), 1);
+    heavy["request"]["bytes"] = json!(u64::MAX);
+    let mut endless = read(now(&l), 1);
+    endless["elapsed"] = json!("-PT1S");
+    for (report, place) in [
+        (skewed, "clock_offset"),
+        (report(20, 1, vec![heavy]), "request bytes"),
+        (report(20, 1, vec![endless]), "elapsed"),
+    ] {
+        let (status, _, body) = send(
+            &l.app,
+            post(
+                "/agent/v1/observations",
+                Some(&l.token),
+                &batch(1, vec![report]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["code"], "invalid_report");
+        assert!(body["detail"].as_str().unwrap().contains(place), "{body}");
+    }
+    let path = format!("{}&clock_offset_ms={}", assignments_path(None), i64::MIN);
+    let (status, _, body) = send(&l.app, get(&path, &l.token)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.to_string().contains("clock_offset_ms"), "{body}");
+}
+
 #[tokio::test]
 async fn observations_outside_the_window_are_counted_in_the_receipt() {
     let l = registered(quick()).await;

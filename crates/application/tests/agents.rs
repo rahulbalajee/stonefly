@@ -15,11 +15,11 @@ use stonefly_application::agents::{
     AgentDirectory, AgentPrincipal, AgentService, AgentSettings, AgentTokenService, NewProbeTest,
     ProbeTestService, Registration,
 };
-use stonefly_application::ingest::{BatchInput, IngestService, IngestWindow};
+use stonefly_application::ingest::{BatchInput, IngestService, IngestWindow, judge_report};
 use stonefly_application::monitoring::{AuthProfileService, CreateAuthProfile, ProbeSecrets};
 use stonefly_application::ports::{
     AssignedProfile, MemoryReset, MemoryResetCause, PollInput, ProbeTestStatus, ReadInput,
-    ReportInput,
+    ReportInput, SampleInput,
 };
 use stonefly_domain::agents::{AgentId, AgentName, Capabilities, Region};
 use stonefly_domain::identity::{Actor, Forbidden, Permission, Role, TenantId, UserId};
@@ -28,7 +28,10 @@ use stonefly_domain::monitoring::{
     EndpointSource, Labels, NewEndpoint, PlaybackUrl, ProbeProfileId, StaticCredential,
     StreamFormat,
 };
-use stonefly_domain::probe::{ReadOutcome, RenditionKey, RenditionRead, RenditionSnapshot, Status};
+use stonefly_domain::probe::{
+    EndpointState, FailureKind, FetchFailure, ProfileKind, ReadOutcome, RenditionKey,
+    RenditionRead, RenditionSnapshot, SampleOutcome, SegmentSample, Status,
+};
 use stonefly_testkit::{
     FakeCipher, FakeTokenMinter, FixedClock, InMemoryAgentStore, InMemoryMonitoringStore,
     SequentialIds,
@@ -535,6 +538,81 @@ async fn the_time_window_corrects_each_report_by_its_clock_offset() {
         ]
     );
     assert_eq!((outcome.refused_too_old, outcome.refused_too_new), (1, 0));
+}
+
+/// A failed download still read bytes (a timeout or a cap can cut a body short after much of
+/// it arrived): the probe's egress counts them. Byte sums saturate instead of wrapping.
+#[test]
+fn failed_downloads_count_their_bytes_and_byte_sums_never_wrap() {
+    let at = Timestamp::constant(1_800_000_000, 0);
+    let failed = SampleInput {
+        sample: SegmentSample {
+            rendition: RenditionKey::parse("v.m3u8").unwrap(),
+            sequence: 7,
+            started_at: at,
+            segment_duration: SignedDuration::from_secs(6),
+            outcome: SampleOutcome::Failed(FetchFailure {
+                kind: FailureKind::Timeout,
+                detail: "the body stopped after 5 s".to_owned(),
+            }),
+        },
+        request: None,
+        bytes: 1_234_567,
+    };
+    let mut huge = report(20, 1, Vec::new());
+    huge.polls.push(PollInput {
+        ladder: None,
+        renditions: vec![
+            ReadInput {
+                bytes: u64::MAX / 2 + 1,
+                ..ok_read(at, 1)
+            },
+            ReadInput {
+                bytes: u64::MAX / 2 + 1,
+                ..ok_read(at, 1)
+            },
+        ],
+    });
+    huge.samples.push(failed);
+    let judged = judge_report(&mut EndpointState::new(), &huge, ProfileKind::Standard);
+    assert_eq!(judged.samples[0].bytes, 1_234_567);
+    assert_eq!(judged.polls[0].bytes, u64::MAX);
+}
+
+/// Two reports of one endpoint in a batch share its batch id, so the store would take the
+/// second for a retry of the first: the service refuses the batch instead.
+#[tokio::test]
+async fn a_batch_reporting_one_endpoint_twice_is_refused() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service
+        .register(&who, registration(agent()))
+        .await
+        .unwrap();
+    h.agents.assign(endpoint(20, None), Some(agent()), 1, None);
+    let refused = h
+        .ingest
+        .ingest(
+            &who,
+            BatchInput {
+                agent: agent(),
+                batch_id: Uuid::from_u128(1),
+                reports: vec![
+                    report(20, 1, vec![ok_read(plus(&h, -2.0), 1)]),
+                    report(20, 1, vec![ok_read(plus(&h, -1.0), 2)]),
+                ],
+            },
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(AppError::Validation(_))),
+        "{refused:?}"
+    );
+    assert!(
+        h.agents
+            .stored(EndpointId::from_uuid(Uuid::from_u128(20)))
+            .is_none()
+    );
 }
 
 /// A memory the store could not read is set aside and reported, with the change to unknown

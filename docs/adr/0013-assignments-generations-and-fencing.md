@@ -68,7 +68,16 @@ carries its receipt.
 
 **Idempotent batches.** A batch carries an id the agent keeps when it retries. Each endpoint's
 state row remembers the last 32 batch ids stored for it; a batch seen before is acknowledged as
-a duplicate and nothing is written twice.
+a duplicate and nothing is written twice. So a batch may report each endpoint once: a second
+report of the same endpoint would share the batch id and be taken for a retry, so the batch is
+refused (422 `invalid_report`, naming both reports).
+
+**Bounds at the boundary.** Every number of a report the server does arithmetic with is
+bounded before any arithmetic, and a report outside a bound is refused with 422
+`invalid_report` naming its place: clock offsets within a day either way (the poll's
+`clock_offset_ms` too), durations from 0 to a day, byte counts up to 1 GiB per request. Sums
+of byte counts saturate. Timeline jumps are not bounded: two program date-times may be any
+distance apart, and the checks compare magnitudes only.
 
 **Clock offset.** The agent measures its offset from `server_time` in each poll answer (its clock
 at the request midpoint minus the server's) and reports it with each report and poll. The
