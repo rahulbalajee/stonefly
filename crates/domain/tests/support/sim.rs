@@ -158,6 +158,10 @@ impl Origin {
                     .map(|before| secs(segment.start - (before.start + self.segment))),
             })
             .collect();
+        // As the HLS reader reports it: from the oldest segment listed, or the one after it
+        // when a break precedes it, whose jump starts in a segment no longer listed.
+        let oldest = listed.first()?;
+        let timeline_breaks_known_from = oldest.sequence + u64::from(oldest.discontinuity);
         Some(RenditionSnapshot {
             target_duration: secs(self.target()),
             newest_sequence: newest.sequence,
@@ -169,6 +173,7 @@ impl Origin {
             ended: false,
             gaps: None,
             timeline_breaks,
+            timeline_breaks_known_from,
             spec_warnings: Vec::new(),
         })
     }

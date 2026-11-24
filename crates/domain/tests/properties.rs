@@ -591,6 +591,7 @@ fn arbitrary_snapshot() -> impl Strategy<Value = RenditionSnapshot> {
                 ended,
                 gaps: None,
                 timeline_breaks: Vec::new(),
+                timeline_breaks_known_from: sequence.saturating_sub(4),
                 spec_warnings: Vec::new(),
             },
         )

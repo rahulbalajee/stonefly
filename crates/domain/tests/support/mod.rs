@@ -35,7 +35,7 @@ pub fn secs(seconds: f64) -> SignedDuration {
 }
 
 /// A healthy 6 s rendition listing five segments, the newest being `sequence`, without
-/// timestamps.
+/// timestamps. Its timeline breaks are known from the oldest segment it lists.
 pub fn snapshot(sequence: u64) -> RenditionSnapshot {
     RenditionSnapshot {
         target_duration: secs(6.0),
@@ -48,6 +48,7 @@ pub fn snapshot(sequence: u64) -> RenditionSnapshot {
         ended: false,
         gaps: None,
         timeline_breaks: Vec::new(),
+        timeline_breaks_known_from: sequence.saturating_sub(4),
         spec_warnings: Vec::new(),
     }
 }
@@ -66,7 +67,9 @@ pub fn with_lag(
 
 /// The same snapshot listing a timeline break before segment `sequence`, across which the
 /// timestamps jump `jump` seconds (`None` when they are not known on both sides), if the
-/// snapshot's window still lists that segment.
+/// snapshot's window still lists that segment. A break before the oldest segment listed is
+/// known from the segment after it, as a reader reports it: the jump into it starts in a
+/// segment the window no longer lists.
 pub fn with_break(
     mut snapshot: RenditionSnapshot,
     sequence: u64,
@@ -80,7 +83,17 @@ pub fn with_break(
             sequence,
             timestamp_jump: jump.map(secs),
         });
+        if sequence == oldest {
+            snapshot.timeline_breaks_known_from = oldest + 1;
+        }
     }
+    snapshot
+}
+
+/// The same snapshot with its timeline breaks known only from segment `from` on: an HLS delta
+/// update skipped the segments before it, or they left the window.
+pub fn known_from(mut snapshot: RenditionSnapshot, from: u64) -> RenditionSnapshot {
+    snapshot.timeline_breaks_known_from = from;
     snapshot
 }
 

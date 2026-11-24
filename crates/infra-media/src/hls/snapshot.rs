@@ -58,6 +58,7 @@ pub fn rendition_snapshot(
         ended: playlist.end_list,
         gaps: declared_gaps(playlist),
         timeline_breaks: timeline_breaks(playlist),
+        timeline_breaks_known_from: timeline_breaks_known_from(playlist),
         spec_warnings: spec_warnings(diagnostics),
     }
 }
@@ -145,6 +146,24 @@ fn timeline_breaks(playlist: &MediaPlaylist) -> Vec<TimelineBreak> {
         previous_end = start.and_then(|start| start.checked_add(seconds(segment.duration)).ok());
     }
     breaks
+}
+
+/// The oldest segment for which [`timeline_breaks`] holds everything there is to know: the
+/// oldest one the playlist lists, which follows the skipped range in a delta update (RFC
+/// 8216bis 4.4.5.2: `EXT-X-SKIP` replaces the skipped segments together with their tags,
+/// `EXT-X-DISCONTINUITY` included), or the one after it when a discontinuity precedes it,
+/// since the jump into it starts in a segment the playlist does not list.
+fn timeline_breaks_known_from(playlist: &MediaPlaylist) -> u64 {
+    let oldest = playlist.sequence_of(0);
+    let jump_unseen = playlist
+        .segments
+        .first()
+        .is_some_and(|segment| segment.discontinuity);
+    if jump_unseen {
+        oldest.saturating_add(1)
+    } else {
+        oldest
+    }
 }
 
 /// The renditions a ladder lists, as keys: each variant's URI, then each alternative

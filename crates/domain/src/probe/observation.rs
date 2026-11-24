@@ -87,23 +87,36 @@ pub struct RenditionSnapshot {
     pub target_duration: SignedDuration,
     /// Sequence number of the newest segment listed.
     pub newest_sequence: u64,
+    /// How many segments the read listed with their own details. An HLS delta update counts
+    /// the segments it skips in the sequence numbers but lists only the rest.
     pub segment_count: u32,
     pub newest_segment_duration: SignedDuration,
     /// Wall-clock start of the newest segment, from `EXT-X-PROGRAM-DATE-TIME`. `None` when the
     /// playlist carries no usable timestamps.
     pub newest_segment_start: Option<Timestamp>,
     pub mean_segment_duration: SignedDuration,
-    /// Longest minus shortest segment duration, leaving out segments next to a discontinuity
-    /// (ad breaks and restarts legitimately shorten those). `None` with fewer than two.
+    /// Longest minus shortest duration among the segments the read lists, leaving out those
+    /// next to a discontinuity (ad breaks and restarts legitimately shorten them). `None` with
+    /// fewer than two.
     pub cadence_spread: Option<SignedDuration>,
     /// HLS `EXT-X-ENDLIST`: the server says no more segments will be added.
     pub ended: bool,
-    /// Segments the playlist declares as having no media (HLS `EXT-X-GAP`): the packager
-    /// published a hole in the stream, which players skip. `None` when there are none.
+    /// Segments the read lists that the playlist declares as having no media (HLS
+    /// `EXT-X-GAP`): the packager published a hole in the stream, which players skip. `None`
+    /// when there are none.
     pub gaps: Option<SegmentGaps>,
     /// Where the playlist says its presentation timeline breaks, oldest first. Empty when it
-    /// signals none, or when the reader's format cannot say.
+    /// signals none, or when the reader's format cannot say. Complete only from
+    /// [`Self::timeline_breaks_known_from`] on.
     pub timeline_breaks: Vec<TimelineBreak>,
+    /// The oldest segment from which `timeline_breaks` says all this read can know: for it and
+    /// every later segment, whether the timeline breaks just before it and, when the playlist
+    /// timestamps both sides, by how much. A read sees nothing of the segments before the
+    /// oldest one it lists (they left the playlist's window, or an HLS delta update skipped
+    /// them with their tags), nor how far the timestamps jump into that oldest one when a
+    /// break precedes it, so then it is the segment after. For an older segment that no
+    /// earlier read listed either, a break is unknown, not absent.
+    pub timeline_breaks_known_from: u64,
     /// Breaches of the format's specification that players tolerate.
     pub spec_warnings: Vec<SpecWarning>,
 }
@@ -368,6 +381,7 @@ mod tests {
             ended: false,
             gaps: None,
             timeline_breaks: Vec::new(),
+            timeline_breaks_known_from: 6,
             spec_warnings: Vec::new(),
         };
         assert_eq!(snapshot.live_edge(), Some(at("2026-11-23T10:00:06Z")));
