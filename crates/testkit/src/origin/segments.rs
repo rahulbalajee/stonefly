@@ -1,18 +1,24 @@
 //! Where segment bytes come from: a port with two adapters.
 //!
 //! [`SyntheticSegments`] serves null MPEG-TS packets of the size the declared bandwidth gives,
-//! for Rust tests: Phase 1 never decodes, so the size is what matters. [`MediaDirectory`]
-//! serves real segments rendered by ffmpeg at image build, looping. Content faults (black,
+//! for Rust tests and for streams of any segment duration: Phase 1 never decodes, so the size
+//! is what matters. [`MediaDirectory`] serves real segments rendered by ffmpeg at image build,
+//! looping, and only for streams that match how they were rendered. Content faults (black,
 //! frozen or silent pictures, Phase 5) arrive as a third source.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use axum::body::Bytes;
+use jiff::SignedDuration;
+use serde::Deserialize;
 
-use super::config::{OriginConfig, RenditionConfig, StreamConfig};
+use super::config::{Name, OriginConfig, RenditionConfig, Resolution, StreamConfig};
+
+/// The file the render stage writes beside the renditions, saying how they were rendered.
+pub const MEDIA_MANIFEST: &str = "manifest.json";
 
 /// MPEG-TS packets are 188 bytes.
 const PACKET: usize = 188;
@@ -58,6 +64,17 @@ pub enum SegmentError {
 
     #[error("rendition {0} has no media in the media directory")]
     MissingRendition(String),
+
+    #[error("cannot read the media manifest {path}")]
+    Manifest {
+        path: String,
+        #[source]
+        source: serde_json::Error,
+    },
+
+    /// A stream the rendered media cannot serve truthfully.
+    #[error("{0}")]
+    Mismatch(String),
 }
 
 /// Null packets (PID 0x1FFF), as many as the rendition's bandwidth fills in one segment.
@@ -121,20 +138,54 @@ fn read(at: &Path) -> impl FnOnce(io::Error) -> SegmentError + '_ {
 /// payload of null packets (ISO/IEC 13818-1 section 2.4.3.3).
 const NULL_PACKET_HEADER: [u8; 4] = [0x47, 0x1F, 0xFF, 0x10];
 
+/// How the media was rendered, from [`MEDIA_MANIFEST`]: the render stage writes it, and the
+/// origin refuses to serve a stream that does not match it, because a 2 s stream served from
+/// 4 s files would tell the probe one cadence in its playlists and play another.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaManifest {
+    segment_duration: SignedDuration,
+    /// Files per rendition: the loop's length in segments.
+    loop_segments: u64,
+    renditions: Vec<RenderedRendition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenderedRendition {
+    name: Name,
+    resolution: Option<Resolution>,
+}
+
 /// Rendered segments, one subdirectory per rendition (`720p/000.ts`, `720p/001.ts`, ...),
-/// read into memory at start and served in a loop: segment `n` is file `n mod L`. Every
-/// rendition must hold the same number of files, so the loops stay aligned.
+/// with [`MEDIA_MANIFEST`] beside them, read into memory at start and served in a loop:
+/// segment `n` is file `n mod L`. Every rendition holds the same number of files, so the loops
+/// stay aligned.
 pub struct MediaDirectory {
     path: PathBuf,
+    manifest: MediaManifest,
     renditions: BTreeMap<String, Vec<Bytes>>,
     loop_length: u64,
 }
 
 impl MediaDirectory {
-    /// Reads every rendition's segments into memory. A few tens of megabytes for the image's
-    /// 60 s loop, and no file system access once serving starts.
+    /// Reads the manifest and every rendition's segments into memory, refusing a directory
+    /// that does not match its manifest. A few tens of megabytes for the image's 64 s loop,
+    /// and no file system access once serving starts.
     pub fn load(path: &Path) -> Result<Self, SegmentError> {
         let shown = path.display().to_string();
+        let layout = |reason: String| SegmentError::Layout {
+            path: shown.clone(),
+            reason,
+        };
+        let manifest_path = path.join(MEDIA_MANIFEST);
+        let text = std::fs::read(&manifest_path).map_err(read(&manifest_path))?;
+        let manifest: MediaManifest =
+            serde_json::from_slice(&text).map_err(|source| SegmentError::Manifest {
+                path: manifest_path.display().to_string(),
+                source,
+            })?;
+
         let mut renditions = BTreeMap::new();
         for entry in std::fs::read_dir(path).map_err(read(path))? {
             let entry = entry.map_err(read(path))?;
@@ -158,32 +209,49 @@ impl MediaDirectory {
             }
             renditions.insert(name, segments);
         }
-        let mut counts = renditions.values().map(Vec::len);
-        let Some(count) = counts.next() else {
-            return Err(SegmentError::Layout {
-                path: shown,
-                reason: "no rendition subdirectories".to_owned(),
-            });
-        };
-        if count == 0 || counts.any(|other| other != count) {
-            let found: Vec<String> = renditions
-                .iter()
-                .map(|(name, segments)| format!("{name}: {}", segments.len()))
-                .collect();
-            return Err(SegmentError::Layout {
-                path: shown,
-                reason: format!(
-                    "every rendition needs the same number of .ts segments, at least one \
-                     (found {})",
-                    found.join(", ")
-                ),
-            });
+
+        let listed: BTreeSet<&str> = manifest
+            .renditions
+            .iter()
+            .map(|rendition| rendition.name.as_str())
+            .collect();
+        let found: BTreeSet<&str> = renditions.keys().map(String::as_str).collect();
+        if listed != found {
+            return Err(layout(format!(
+                "{MEDIA_MANIFEST} lists the renditions {} but the directory holds {}",
+                join(listed),
+                join(found)
+            )));
+        }
+        if manifest.loop_segments == 0 || !manifest.segment_duration.is_positive() {
+            return Err(layout(format!(
+                "{MEDIA_MANIFEST} needs a positive segment_duration and loop_segments"
+            )));
+        }
+        for (name, segments) in &renditions {
+            if u64::try_from(segments.len()).ok() != Some(manifest.loop_segments) {
+                return Err(layout(format!(
+                    "rendition {name} holds {} .ts segments; {MEDIA_MANIFEST} says {}",
+                    segments.len(),
+                    manifest.loop_segments
+                )));
+            }
         }
         Ok(Self {
             path: path.to_owned(),
+            loop_length: manifest.loop_segments,
+            manifest,
             renditions,
-            loop_length: u64::try_from(count).unwrap_or(u64::MAX),
         })
+    }
+}
+
+fn join<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let names: Vec<&str> = names.into_iter().collect();
+    if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join(", ")
     }
 }
 
@@ -191,6 +259,7 @@ impl fmt::Debug for MediaDirectory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MediaDirectory")
             .field("path", &self.path)
+            .field("segment_duration", &self.manifest.segment_duration)
             .field("renditions", &self.renditions.keys().collect::<Vec<_>>())
             .field("loop_length", &self.loop_length)
             .finish()
@@ -206,11 +275,47 @@ impl SegmentSource for MediaDirectory {
         Some(self.loop_length)
     }
 
+    /// Refuses a stream whose segment duration differs from the rendered one, or that
+    /// names a rendition the media lacks or declares another resolution for it.
     fn check(&self, config: &OriginConfig) -> Result<(), SegmentError> {
+        let rendered = &self.manifest;
+        let names = join(rendered.renditions.iter().map(|r| r.name.as_str()));
         for stream in &config.streams {
+            let mismatch = |reason: String| {
+                Err(SegmentError::Mismatch(format!(
+                    "stream {}: {reason}. The media in {} was rendered with {:#} segments for \
+                     {names}; serve other streams with --segments synthetic",
+                    stream.name,
+                    self.path.display(),
+                    rendered.segment_duration
+                )))
+            };
+            if stream.segment_duration != rendered.segment_duration {
+                return mismatch(format!(
+                    "segment_duration {:#} differs from the media's, so its playlists would \
+                     declare a cadence its segments do not play",
+                    stream.segment_duration
+                ));
+            }
             for rendition in &stream.renditions {
-                if !self.renditions.contains_key(rendition.name.as_str()) {
-                    return Err(SegmentError::MissingRendition(rendition.name.to_string()));
+                let Some(media) = rendered
+                    .renditions
+                    .iter()
+                    .find(|media| media.name == rendition.name)
+                else {
+                    return mismatch(format!("rendition {} was not rendered", rendition.name));
+                };
+                if let (Some(declared), Some(actual)) = (rendition.resolution, media.resolution)
+                    && declared != actual
+                {
+                    return mismatch(format!(
+                        "rendition {} declares {}x{} but was rendered at {}x{}",
+                        rendition.name,
+                        declared.width,
+                        declared.height,
+                        actual.width,
+                        actual.height
+                    ));
                 }
             }
         }
@@ -311,9 +416,43 @@ mod tests {
         assert!(SyntheticSegments.check(&config).is_ok());
     }
 
+    /// A manifest as the image's render stage writes it.
+    fn manifest(segment_duration: &str, loop_segments: u64, renditions: &[(&str, &str)]) -> String {
+        let renditions: Vec<String> = renditions
+            .iter()
+            .map(|(name, resolution)| {
+                format!(r#"{{"name": "{name}", "resolution": "{resolution}"}}"#)
+            })
+            .collect();
+        format!(
+            r#"{{"segment_duration": "{segment_duration}", "loop_segments": {loop_segments},
+                "renditions": [{}]}}"#,
+            renditions.join(", ")
+        )
+    }
+
+    /// `high` and `low` at 2 s, `count` files each, with a matching manifest.
+    fn rendered(count: u64) -> Scratch {
+        let scratch = Scratch::new();
+        scratch.file(
+            "manifest.json",
+            manifest("2s", count, &[("high", "1280x720"), ("low", "640x360")]).as_bytes(),
+        );
+        for rendition in ["high", "low"] {
+            for index in 0..count {
+                scratch.file(&format!("{rendition}/{index:03}.ts"), b"x");
+            }
+        }
+        scratch
+    }
+
     #[test]
     fn a_media_directory_loops_its_files_in_name_order() {
         let scratch = Scratch::new();
+        scratch.file(
+            "manifest.json",
+            manifest("2s", 3, &[("high", "1280x720"), ("low", "640x360")]).as_bytes(),
+        );
         for rendition in ["high", "low"] {
             for (index, name) in ["002.ts", "000.ts", "001.ts"].iter().enumerate() {
                 scratch.file(
@@ -341,26 +480,90 @@ mod tests {
     }
 
     #[test]
-    fn a_media_directory_must_cover_every_configured_rendition() {
-        let scratch = Scratch::new();
-        scratch.file("high/000.ts", b"x");
-        let media = MediaDirectory::load(&scratch.0).unwrap();
-        let err = media.check(&config()).unwrap_err();
-        assert!(err.to_string().contains("low"), "{err}");
+    fn a_media_directory_serves_a_subset_of_its_renditions() {
+        let media = MediaDirectory::load(&rendered(2).0).unwrap();
+        let one = OriginConfig::from_json(
+            r#"{"streams": [{"name": "demo", "segment_duration": "2s", "renditions": [
+                {"name": "low", "bandwidth": 200000, "codecs": "avc1.4d401e"}]}]}"#,
+        )
+        .unwrap();
+        assert!(media.check(&one).is_ok());
     }
 
     #[test]
-    fn a_media_directory_with_uneven_or_no_segments_is_refused() {
-        let uneven = Scratch::new();
-        uneven.file("high/000.ts", b"x");
-        uneven.file("high/001.ts", b"x");
-        uneven.file("low/000.ts", b"x");
-        let err = MediaDirectory::load(&uneven.0).unwrap_err();
-        assert!(err.to_string().contains("same number"), "{err}");
+    fn a_media_directory_refuses_a_stream_it_was_not_rendered_for() {
+        let media = MediaDirectory::load(&rendered(2).0).unwrap();
+        let cases = [
+            (
+                r#"{"streams": [{"name": "fast", "segment_duration": "1s", "renditions": [
+                    {"name": "high", "bandwidth": 1000000, "codecs": "avc1.64001f"}]}]}"#,
+                &[
+                    "stream fast",
+                    "1s",
+                    "rendered with 2s segments",
+                    "--segments synthetic",
+                ][..],
+            ),
+            (
+                r#"{"streams": [{"name": "demo", "segment_duration": "2s", "renditions": [
+                    {"name": "4k", "bandwidth": 1000000, "codecs": "avc1.64001f"}]}]}"#,
+                &["4k", "high, low"][..],
+            ),
+            (
+                r#"{"streams": [{"name": "demo", "segment_duration": "2s", "renditions": [
+                    {"name": "high", "bandwidth": 1000000, "codecs": "avc1.64001f",
+                     "resolution": "1920x1080"}]}]}"#,
+                &["high", "1920x1080", "1280x720"][..],
+            ),
+        ];
+        for (json, expected) in cases {
+            let config = OriginConfig::from_json(json).unwrap();
+            let err = media.check(&config).unwrap_err().to_string();
+            for part in expected {
+                assert!(err.contains(part), "{json}\n=> {err}");
+            }
+        }
+    }
 
-        let empty = Scratch::new();
-        let err = MediaDirectory::load(&empty.0).unwrap_err();
-        assert!(err.to_string().contains("no rendition"), "{err}");
+    #[test]
+    fn a_media_directory_must_match_its_manifest() {
+        let missing = Scratch::new();
+        missing.file("high/000.ts", b"x");
+        let err = MediaDirectory::load(&missing.0).unwrap_err().to_string();
+        assert!(err.contains("manifest.json"), "{err}");
+
+        let garbled = rendered(2);
+        garbled.file("manifest.json", b"{\"segment_duration\": \"2s\"}");
+        let err = MediaDirectory::load(&garbled.0).unwrap_err();
+        assert!(err.to_string().contains("manifest.json"), "{err}");
+
+        // The manifest says 3 segments a rendition; the directories hold 2.
+        let short = rendered(2);
+        short.file(
+            "manifest.json",
+            manifest("2s", 3, &[("high", "1280x720"), ("low", "640x360")]).as_bytes(),
+        );
+        let err = MediaDirectory::load(&short.0).unwrap_err().to_string();
+        assert!(err.contains("3"), "{err}");
+
+        // A rendition the manifest names has no directory, or one it does not name has one.
+        let absent = rendered(2);
+        absent.file(
+            "manifest.json",
+            manifest(
+                "2s",
+                2,
+                &[("high", "1280x720"), ("low", "640x360"), ("mid", "960x540")],
+            )
+            .as_bytes(),
+        );
+        let err = MediaDirectory::load(&absent.0).unwrap_err().to_string();
+        assert!(err.contains("mid"), "{err}");
+        let extra = rendered(2);
+        extra.file("other/000.ts", b"x");
+        extra.file("other/001.ts", b"x");
+        let err = MediaDirectory::load(&extra.0).unwrap_err().to_string();
+        assert!(err.contains("other"), "{err}");
 
         let missing = Path::new("/nonexistent/stonefly-media");
         let err = MediaDirectory::load(missing).unwrap_err();

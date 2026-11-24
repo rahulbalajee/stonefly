@@ -49,18 +49,52 @@ pub(crate) struct Cli {
     #[arg(long, env = "STONEFLY_TESTORIGIN_CONFIG")]
     pub(crate) config: Option<PathBuf>,
 
-    /// Directory of rendered MPEG-TS segments, one subdirectory per rendition, served in a
-    /// loop. They must have been rendered at the configured segment duration. Without it,
-    /// segments are synthetic null packets of the size each rendition's bandwidth gives.
+    /// Directory of rendered MPEG-TS segments, one subdirectory per rendition and a
+    /// manifest.json saying how they were rendered, served in a loop. Every stream must match
+    /// the manifest's segment duration and renditions, or the origin refuses to start.
     #[arg(long, env = "STONEFLY_TESTORIGIN_MEDIA_DIR")]
     pub(crate) media_dir: Option<PathBuf>,
+
+    /// Where segment bytes come from: `media` (the rendered media of --media-dir, the default
+    /// when it is set) or `synthetic` (null packets of the size each rendition's bandwidth
+    /// gives, for any segment duration: 1 s or 2 s streams, the soak test, the image run
+    /// with a configuration its media was not rendered for).
+    #[arg(long, env = "STONEFLY_TESTORIGIN_SEGMENTS", value_enum)]
+    pub(crate) segments: Option<SegmentsArg>,
 
     /// After a shutdown signal, how long open requests (a slow segment, say) may finish.
     #[arg(long, env = "STONEFLY_TESTORIGIN_SHUTDOWN_GRACE", default_value = "5s", value_parser = parse_duration)]
     pub(crate) shutdown_grace: Duration,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum SegmentsArg {
+    Synthetic,
+    Media,
+}
+
+/// The segment source the flags choose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Segments {
+    Synthetic,
+    Media(PathBuf),
+}
+
 impl Cli {
+    /// The segment source: rendered media when a media directory is set, unless synthetic
+    /// segments are asked for.
+    pub(crate) fn segment_source(&self) -> Result<Segments, String> {
+        match (self.segments, &self.media_dir) {
+            (Some(SegmentsArg::Synthetic), _) | (None, None) => Ok(Segments::Synthetic),
+            (Some(SegmentsArg::Media) | None, Some(directory)) => {
+                Ok(Segments::Media(directory.clone()))
+            }
+            (Some(SegmentsArg::Media), None) => {
+                Err("--segments media needs --media-dir (STONEFLY_TESTORIGIN_MEDIA_DIR)".to_owned())
+            }
+        }
+    }
+
     /// Cross-field rules clap cannot express. Port 0 asks the system for a free port, so two
     /// listeners on port 0 do not clash.
     pub(crate) fn validate(&self) -> Result<(), String> {
@@ -71,7 +105,7 @@ impl Cli {
                 self.listen
             ));
         }
-        Ok(())
+        self.segment_source().map(|_| ())
     }
 }
 
@@ -143,8 +177,38 @@ mod tests {
         assert_eq!(cli.control_listen, "127.0.0.1:8081".parse().unwrap());
         assert_eq!(cli.config, None);
         assert_eq!(cli.media_dir, None);
+        assert_eq!(cli.segment_source(), Ok(Segments::Synthetic));
         assert_eq!(cli.shutdown_grace, Duration::from_secs(5));
         assert_eq!(cli.validate(), Ok(()));
+    }
+
+    #[test]
+    fn segments_come_from_the_media_directory_unless_synthetic_is_asked_for() {
+        let synthetic = parse(&[]).unwrap();
+        assert_eq!(synthetic.segment_source(), Ok(Segments::Synthetic));
+        let media = parse(&["--media-dir", "/media"]).unwrap();
+        assert_eq!(
+            media.segment_source(),
+            Ok(Segments::Media(PathBuf::from("/media")))
+        );
+        // The image sets a media directory; synthetic segments serve any segment duration.
+        let chosen = parse(&["--media-dir", "/media", "--segments", "synthetic"]).unwrap();
+        assert_eq!(chosen.segment_source(), Ok(Segments::Synthetic));
+        let explicit = parse(&["--media-dir", "/media", "--segments", "media"]).unwrap();
+        assert_eq!(
+            explicit.segment_source(),
+            Ok(Segments::Media(PathBuf::from("/media")))
+        );
+        let nowhere = parse(&["--segments", "media"]).unwrap();
+        assert!(
+            nowhere
+                .segment_source()
+                .unwrap_err()
+                .contains("--media-dir"),
+            "{:?}",
+            nowhere.segment_source()
+        );
+        assert!(parse(&["--segments", "real"]).is_err());
     }
 
     #[test]

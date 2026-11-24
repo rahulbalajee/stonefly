@@ -18,7 +18,7 @@ use stonefly_testkit::origin::{
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::Cli;
+use crate::config::{Cli, Segments};
 
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -71,15 +71,28 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Some(path) => OriginConfig::from_file(path)?,
         None => OriginConfig::builtin().context("the built-in configuration is invalid")?,
     };
-    let segments: Arc<dyn SegmentSource> = match cli.media_dir.clone() {
-        Some(directory) => {
+    let choice = cli.segment_source().map_err(anyhow::Error::msg)?;
+    let media_dir = match &choice {
+        Segments::Media(directory) => directory.display().to_string(),
+        Segments::Synthetic => "none".to_owned(),
+    };
+    let segments: Arc<dyn SegmentSource> = match choice {
+        Segments::Media(directory) => {
             // Reading the media is blocking file I/O, kept off the async threads.
             let media = tokio::task::spawn_blocking(move || MediaDirectory::load(&directory))
                 .await
                 .context("the media loading task failed")??;
             Arc::new(media)
         }
-        None => Arc::new(SyntheticSegments),
+        Segments::Synthetic => {
+            if let Some(directory) = &cli.media_dir {
+                tracing::info!(
+                    media_dir = %directory.display(),
+                    "synthetic segments chosen: the media directory is not used"
+                );
+            }
+            Arc::new(SyntheticSegments)
+        }
     };
     let origin = Origin::new(config, Arc::new(SystemClock), segments)?;
 
@@ -89,10 +102,6 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let control = TcpListener::bind(cli.control_listen)
         .await
         .with_context(|| format!("cannot listen on {}", cli.control_listen))?;
-    let media_dir = cli
-        .media_dir
-        .as_ref()
-        .map_or_else(|| "none".to_owned(), |path| path.display().to_string());
     tracing::info!(
         listen = %media.local_addr()?,
         control_listen = %control.local_addr()?,

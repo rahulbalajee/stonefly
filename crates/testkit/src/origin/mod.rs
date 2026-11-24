@@ -69,7 +69,7 @@ use stonefly_application::ports::Clock;
 pub use config::{ConfigError, Name, OriginConfig, RenditionConfig, Resolution, StreamConfig};
 pub use faults::{ActiveFault, ConnectionMode, Defect, Fault, FaultError, SlowMode, Target, Token};
 pub use segments::{
-    MediaDirectory, SegmentError, SegmentRequest, SegmentSource, SyntheticSegments,
+    MEDIA_MANIFEST, MediaDirectory, SegmentError, SegmentRequest, SegmentSource, SyntheticSegments,
 };
 pub use server::{RunningOrigin, serve};
 pub use stream::StreamStatus;

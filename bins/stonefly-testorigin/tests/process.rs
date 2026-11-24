@@ -171,9 +171,20 @@ fn it_serves_the_builtin_stream_and_logs_where_it_listens() {
     assert_eq!(streams[0]["stream"], "demo");
 }
 
+/// The manifest the image's render stage writes, for the built-in ladder.
+fn manifest(segment_duration: &str, loop_segments: u32) -> String {
+    format!(
+        r#"{{"segment_duration": "{segment_duration}", "loop_segments": {loop_segments},
+            "renditions": [{{"name": "720p", "resolution": "1280x720"}},
+                           {{"name": "540p", "resolution": "960x540"}},
+                           {{"name": "360p", "resolution": "640x360"}}]}}"#
+    )
+}
+
 #[test]
 fn it_serves_rendered_media_from_a_media_directory() {
     let media_dir = Scratch::new();
+    media_dir.file("manifest.json", manifest("4s", 3).as_bytes());
     for rendition in ["720p", "540p", "360p"] {
         for index in 0..3 {
             media_dir.file(
@@ -214,7 +225,16 @@ fn a_configuration_it_cannot_serve_stops_it_before_it_listens() {
             {"name": "4k", "bandwidth": 1000, "codecs": "avc1.64001f"}]}]}"#,
     );
     let media_dir = Scratch::new();
-    media_dir.file("720p/000.ts", b"x");
+    media_dir.file("manifest.json", manifest("4s", 1).as_bytes());
+    for rendition in ["720p", "540p", "360p"] {
+        media_dir.file(&format!("{rendition}/000.ts"), b"x");
+    }
+    // Rendered for 2 s segments; the built-in stream has 4 s ones.
+    let other_duration = Scratch::new();
+    other_duration.file("manifest.json", manifest("2s", 1).as_bytes());
+    for rendition in ["720p", "540p", "360p"] {
+        other_duration.file(&format!("{rendition}/000.ts"), b"x");
+    }
 
     let cases: Vec<(Vec<String>, &str)> = vec![
         (
@@ -234,6 +254,17 @@ fn a_configuration_it_cannot_serve_stops_it_before_it_listens() {
             vec!["--media-dir".into(), "/nonexistent/media".into()],
             "/nonexistent/media",
         ),
+        (
+            vec![
+                "--media-dir".into(),
+                other_duration.path().display().to_string(),
+            ],
+            "segment_duration 4s differs from the media's",
+        ),
+        (
+            vec!["--segments".into(), "media".into()],
+            "needs --media-dir",
+        ),
     ];
     for (args, expected) in cases {
         let output = command().args(&args).output().unwrap();
@@ -242,4 +273,38 @@ fn a_configuration_it_cannot_serve_stops_it_before_it_listens() {
         assert!(stdout.contains(expected), "{args:?}: {stdout}");
         assert!(!stdout.contains("\"serving\""), "{args:?}: {stdout}");
     }
+}
+
+#[test]
+fn synthetic_segments_serve_a_stream_the_media_was_not_rendered_for() {
+    let media_dir = Scratch::new();
+    media_dir.file("manifest.json", manifest("4s", 1).as_bytes());
+    for rendition in ["720p", "540p", "360p"] {
+        media_dir.file(&format!("{rendition}/000.ts"), b"x");
+    }
+    let config = Scratch::new();
+    let path = config.file(
+        "origin.json",
+        br#"{"streams": [{"name": "fast", "segment_duration": "1s", "renditions": [
+            {"name": "720p", "bandwidth": 800000, "codecs": "avc1.64001f"}]}]}"#,
+    );
+    let mut command = command();
+    command
+        .arg("--config")
+        .arg(&path)
+        .arg("--media-dir")
+        .arg(media_dir.path())
+        .args(["--segments", "synthetic"]);
+    let process = Process::spawn(command);
+    let serving = process.wait_for("serving");
+    assert_eq!(serving["segments"], "synthetic");
+    assert_eq!(serving["media_dir"], "none");
+    let media = process.address(&serving, "listen");
+    let (status, playlist) = http(media, "GET", "/live/fast/720p/index.m3u8");
+    assert_eq!(status, 200);
+    assert!(
+        String::from_utf8(playlist)
+            .unwrap()
+            .contains("#EXT-X-TARGETDURATION:1\n")
+    );
 }
