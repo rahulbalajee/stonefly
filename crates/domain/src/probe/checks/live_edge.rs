@@ -27,7 +27,8 @@ use crate::probe::{
 ///
 /// The check says only what the lags show. A lag that rises because the playlist has stood
 /// still past the stall warning is named as such and left to `playlist_stalled`: no new
-/// segment shows whether segments flow.
+/// segment shows whether segments flow. And a stale copy from a CDN edge is no measurement
+/// at all (see [`crate::probe::StaleCopy`]): its lag is the copy's age.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LiveEdge;
 
@@ -271,12 +272,14 @@ impl Trend {
 ///
 /// - Every lag is at least the stream's latency, so the lowest lag in the growth window, the
 ///   floor, is at least the latency the stream had then.
-/// - A read that first lists a segment saw it within `first_seen_within` (from the start of
-///   the previous successful read, which did not list it, to the end of this one) of its
-///   arrival in whichever copy served the read, and that copy's newest segment is never more
-///   than one segment older than the origin's. So such a read's lag minus
-///   `first_seen_within` is at most the latency plus one segment duration, whatever the cache
-///   TTL and the reload cadence.
+/// - A read that first lists a segment saw it within `first_seen_within` of its arrival in
+///   whichever copy served the read: from the earliest that arrival can be (see
+///   [`crate::probe::Progress::arrived_after`]) to the end of this read. That copy's newest
+///   segment is never more than one segment older than the origin's. So such a read's lag
+///   minus `first_seen_within` is at most the latency plus one segment duration, whatever the
+///   cache TTL and the reload cadence. Behind several CDN edges whose copies are out of step,
+///   the earliest arrival moves a read further back, so the proof holds there too, at the cost
+///   of a growth noticed about one reload interval later.
 ///
 /// The lag has therefore grown only when, at the two latest reads that each first listed a
 /// segment, the lag minus `first_seen_within` exceeds the floor by more than a segment

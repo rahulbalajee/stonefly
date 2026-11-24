@@ -6,9 +6,11 @@
 //! falls further behind the wall clock with every segment. The encoder's clock can step, with
 //! or without a discontinuity to say so. Playlists report each discontinuity they list as a
 //! timeline break, with how far the timestamps jump across it. A CDN cache in front of it serves
-//! playlists up to `cache_ttl` seconds old. By default the agent reloads as RFC 8216 6.3.4
-//! prescribes: one target duration after a read that saw a change, half a target duration after
-//! one that did not; [`Pacing`] lists the other cadences an agent might use.
+//! playlists up to `cache_ttl` seconds old; several caches with their own TTLs, read in turn or
+//! at random ([`Spread`]), serve copies that can step back from one read to the next. By default
+//! the agent reloads as RFC 8216 6.3.4 prescribes: one target duration after a read that saw a
+//! change, half a target duration after one that did not; [`Pacing`] lists the other cadences an
+//! agent might use.
 
 use jiff::{SignedDuration, Timestamp};
 use stonefly_domain::probe::{
@@ -192,6 +194,17 @@ pub enum Pacing {
     Jittered { spread: f64, seed: u64 },
 }
 
+/// Which of several CDN caches in front of one origin serves each read, as DNS round robin
+/// hands out edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spread {
+    /// The caches in turn: two reads in a row never come from the same copy.
+    Alternate,
+    /// A cache picked for each read from a xorshift sequence with this seed, so runs of reads
+    /// from one copy come in every length.
+    Shuffled(u64),
+}
+
 /// The agent's reads of one rendition from `from` to `until` seconds after the epoch, with
 /// RFC 8216 pacing. `read_time` is how long each read takes.
 pub fn agent_reads(
@@ -213,6 +226,33 @@ pub fn agent_reads_paced(
     read_time: f64,
     pacing: Pacing,
 ) -> Vec<RenditionRead> {
+    agent_reads_through(
+        std::slice::from_ref(origin),
+        rendition,
+        from,
+        until,
+        read_time,
+        pacing,
+        Spread::Alternate,
+    )
+}
+
+/// [`agent_reads_paced`] through several caches in front of one origin: `copies` are the same
+/// origin with different caches (TTL and phase), and `spread` picks the one serving each read.
+/// The agent paces its reloads on what it saw, so a read that steps back to an older copy
+/// counts as a change, as it does for a real agent.
+pub fn agent_reads_through(
+    copies: &[Origin],
+    rendition: &str,
+    from: f64,
+    until: f64,
+    read_time: f64,
+    pacing: Pacing,
+    spread: Spread,
+) -> Vec<RenditionRead> {
+    let Some(origin) = copies.first() else {
+        return Vec::new();
+    };
     let mut reads = Vec::new();
     let mut t = from;
     let mut last: Option<u64> = None;
@@ -220,8 +260,24 @@ pub fn agent_reads_paced(
         Pacing::Jittered { seed, .. } => seed,
         Pacing::Rfc | Pacing::Every(_) => 0,
     };
+    let mut turn = 0_usize;
+    let mut pick = match spread {
+        // Xorshift never leaves zero.
+        Spread::Shuffled(seed) => seed.max(1),
+        Spread::Alternate => 0,
+    };
     while t < until {
-        let snapshot = origin.playlist_at(t + read_time);
+        let copy = match spread {
+            Spread::Alternate => turn % copies.len(),
+            Spread::Shuffled(_) => {
+                pick ^= pick << 13;
+                pick ^= pick >> 7;
+                pick ^= pick << 17;
+                usize::try_from(pick % u64::try_from(copies.len()).unwrap()).unwrap()
+            }
+        };
+        turn += 1;
+        let snapshot = copies[copy].playlist_at(t + read_time);
         let changed = match (&snapshot, last) {
             (Some(snapshot), Some(previous)) => snapshot.newest_sequence != previous,
             (Some(_), None) => true,

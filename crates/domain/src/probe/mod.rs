@@ -29,7 +29,8 @@ pub use checks::{
 };
 pub use history::{
     EndpointHistory, FailureRun, LadderGap, LadderHistory, LagReading, LagSample, MissingSegment,
-    Progress, RenditionHistory, Restart, SegmentRuns, TimelineReset, TimelineStep, UnseenSegments,
+    Progress, RenditionHistory, Restart, SegmentRuns, StaleCopy, TimelineReset, TimelineStep,
+    UnseenSegments,
 };
 pub use observation::{
     FailureKind, FetchFailure, LadderOutcome, LadderRead, LadderSnapshot, Observations,

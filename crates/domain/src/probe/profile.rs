@@ -257,6 +257,30 @@ impl Thresholds {
             .unwrap_or(SignedDuration::MAX)
     }
 
+    /// How many segments a read's newest segment may trail the newest one already seen and
+    /// still be taken for a stale copy of the playlist, from a CDN edge whose cache refilled
+    /// earlier than another's, rather than for a restart or a failover: as many as the stall
+    /// tolerance (`stall_warn_factor` target durations) holds, rounded up, and at least one.
+    /// A cache refilling every `T` seconds serves a copy at most `T` older than a fresher
+    /// one's, so at most `T / segment` segments behind, rounded up; and a cache older than the
+    /// stall tolerance is a fault `playlist_stalled` warns of even behind one edge. No copy a
+    /// healthy edge serves steps back further, while a restart usually restarts the numbering
+    /// far below. The playlist's window is no bound: it can hold hours of segments.
+    pub fn stale_copy_reach_for(&self, target: SignedDuration, segment: f64) -> u64 {
+        let segments = (target.as_secs_f64() * self.stall_warn_factor / segment).ceil();
+        if segments.is_finite() && segments >= 1.0 {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "finite, at least one, and capped at u32::MAX before the conversion"
+            )]
+            let reach = segments.min(f64::from(u32::MAX)) as u64;
+            reach
+        } else {
+            1
+        }
+    }
+
     /// Rejects values that would make a check meaningless: non-positive factors and durations,
     /// warn levels at or above fail levels, a rate band that excludes the expected rate.
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -400,6 +424,36 @@ mod tests {
         assert_eq!(
             wider.timeline_jump_tolerance_for(SignedDuration::from_secs(6)),
             SignedDuration::from_secs(3)
+        );
+    }
+
+    #[test]
+    fn a_stale_copy_reaches_as_far_back_as_the_stall_tolerance_holds() {
+        let thresholds = Thresholds::default();
+        let reach = |target: i64, segment: f64| {
+            thresholds.stale_copy_reach_for(SignedDuration::from_secs(target), segment)
+        };
+        // 2.5 target durations of segments, rounded up.
+        assert_eq!(reach(4, 4.0), 3);
+        assert_eq!(reach(4, 3.84), 3);
+        assert_eq!(reach(6, 6.0), 3);
+        assert_eq!(reach(6, 2.0), 8);
+        assert_eq!(reach(1, 1.0), 3);
+        // Unusable segment durations fall back to one segment.
+        assert_eq!(reach(4, 0.0), 1);
+        assert_eq!(reach(4, f64::NAN), 1);
+        assert_eq!(reach(0, 4.0), 1);
+        let tight = Thresholds {
+            stall_warn_factor: 0.5,
+            ..Thresholds::default()
+        };
+        assert_eq!(
+            tight.stale_copy_reach_for(SignedDuration::from_secs(4), 4.0),
+            1
+        );
+        assert_eq!(
+            thresholds.stale_copy_reach_for(SignedDuration::from_secs(i64::MAX), 1e-9),
+            u64::from(u32::MAX)
         );
     }
 
