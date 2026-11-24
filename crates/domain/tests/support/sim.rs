@@ -1,10 +1,12 @@
 //! A tiny simulated live origin and agent, for replay and property tests.
 //!
 //! The origin publishes one segment every `segment` seconds, except while stalled; a stalled
-//! encoder resumes with the next sequence number and a discontinuity, as a real one does. A CDN
-//! cache in front of it serves playlists up to `cache_ttl` seconds old. The agent reloads as RFC
-//! 8216 6.3.4 prescribes: one target duration after a read that saw a change, half a target
-//! duration after one that did not.
+//! encoder resumes with the next sequence number and a discontinuity, as a real one does. While
+//! the encoder is slow it delivers segments less often than their duration, so the live edge
+//! falls further behind the wall clock with every segment. A CDN cache in front of it serves
+//! playlists up to `cache_ttl` seconds old. By default the agent reloads as RFC 8216 6.3.4
+//! prescribes: one target duration after a read that saw a change, half a target duration after
+//! one that did not; [`Pacing`] lists the other cadences an agent might use.
 
 use jiff::{SignedDuration, Timestamp};
 use stonefly_domain::probe::{Observations, ReadOutcome, RenditionRead, RenditionSnapshot};
@@ -25,7 +27,20 @@ pub struct Origin {
     pub cache_phase: f64,
     /// Seconds since `epoch` during which the encoder publishes nothing.
     pub stalls: Vec<(f64, f64)>,
+    /// Spans during which the encoder runs slower than real time.
+    pub slow: Vec<Slow>,
     pub window: u32,
+}
+
+/// From `from` to `until` seconds after the epoch the encoder delivers a segment every
+/// `segment / rate` seconds while each segment still covers `segment` seconds of media: at a
+/// `rate` of 0.9 the live edge falls behind by 0.1 s every second. When it ends the encoder
+/// keeps its timeline, so the lag it built up stays (it does not catch up).
+#[derive(Debug, Clone, Copy)]
+pub struct Slow {
+    pub from: f64,
+    pub until: f64,
+    pub rate: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,27 +63,40 @@ impl Origin {
             .map(|(_, until)| *until)
     }
 
+    /// Wall-clock seconds between the segment published at `t` and the next one.
+    fn interval_after(&self, t: f64) -> f64 {
+        self.slow
+            .iter()
+            .find(|slow| t >= slow.from && t < slow.until)
+            .map_or(self.segment, |slow| self.segment / slow.rate)
+    }
+
     /// Every segment published up to `t` seconds after the epoch.
     fn published_until(&self, t: f64) -> Vec<Published> {
         let mut out = Vec::new();
         let mut next = self.segment;
+        // The end of the next segment on the media timeline. It tracks the wall clock until the
+        // encoder runs slow, and is set back to it when a stalled encoder restarts.
+        let mut media_end = next - self.latency;
         let mut sequence = 0;
         let mut discontinuity = false;
         while next <= t {
             if let Some(until) = self.stalled_at(next) {
                 next = until + self.segment;
+                media_end = next - self.latency;
                 discontinuity = true;
                 continue;
             }
             out.push(Published {
                 sequence,
                 at: next,
-                start: next - self.segment - self.latency,
+                start: media_end - self.segment,
                 discontinuity,
             });
             discontinuity = false;
             sequence += 1;
-            next += self.segment;
+            next += self.interval_after(next);
+            media_end += self.segment;
         }
         out
     }
@@ -107,8 +135,21 @@ impl Origin {
     }
 }
 
-/// The agent's reads of one rendition from `from` to `until` seconds after the epoch.
-/// `read_time` is how long each read takes.
+/// When the agent reloads a playlist, measured from the start of the previous load.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Pacing {
+    /// RFC 8216 6.3.4: one target duration after a load that saw a change, half a target
+    /// duration after one that did not.
+    Rfc,
+    /// A fixed interval in seconds, whatever the load saw.
+    Every(f64),
+    /// RFC pacing with each interval scaled by a pseudo-random factor in `1 +- spread`, from a
+    /// fixed seed so a run is reproducible.
+    Jittered { spread: f64, seed: u64 },
+}
+
+/// The agent's reads of one rendition from `from` to `until` seconds after the epoch, with
+/// RFC 8216 pacing. `read_time` is how long each read takes.
 pub fn agent_reads(
     origin: &Origin,
     rendition: &str,
@@ -116,9 +157,25 @@ pub fn agent_reads(
     until: f64,
     read_time: f64,
 ) -> Vec<RenditionRead> {
+    agent_reads_paced(origin, rendition, from, until, read_time, Pacing::Rfc)
+}
+
+/// [`agent_reads`] with the reload cadence chosen by `pacing`.
+pub fn agent_reads_paced(
+    origin: &Origin,
+    rendition: &str,
+    from: f64,
+    until: f64,
+    read_time: f64,
+    pacing: Pacing,
+) -> Vec<RenditionRead> {
     let mut reads = Vec::new();
     let mut t = from;
     let mut last: Option<u64> = None;
+    let mut random = match pacing {
+        Pacing::Jittered { seed, .. } => seed,
+        Pacing::Rfc | Pacing::Every(_) => 0,
+    };
     while t < until {
         let snapshot = origin.playlist_at(t + read_time);
         let changed = match (&snapshot, last) {
@@ -135,10 +192,27 @@ pub fn agent_reads(
                 outcome: ReadOutcome::Ok(snapshot),
             });
         }
-        t += if changed {
+        let rfc = if changed {
             origin.target()
         } else {
             origin.target() / 2.0
+        };
+        t += match pacing {
+            Pacing::Rfc => rfc,
+            Pacing::Every(interval) => interval,
+            Pacing::Jittered { spread, .. } => {
+                // A 64-bit linear congruential step (Knuth's MMIX constants); the top 53 bits
+                // make a uniform number in [0, 1).
+                random = random
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "53 bits fit an f64 mantissa exactly"
+                )]
+                let unit = (random >> 11) as f64 / (1_u64 << 53) as f64;
+                rfc * (1.0 + spread * (2.0 * unit - 1.0))
+            }
         };
     }
     reads
