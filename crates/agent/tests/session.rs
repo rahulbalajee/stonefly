@@ -8,21 +8,59 @@ mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use stonefly_agent_core::registry::Registries;
+use async_trait::async_trait;
+use stonefly_agent_core::registry::{Registries, Resolved, SourceResolver, Unusable};
 use stonefly_agent_core::session::{ProbeSessions, SessionSettings};
 use stonefly_agent_core::sink::{ObservationSink, Observed};
 use stonefly_agent_core::supervisor::SessionFactory;
-use stonefly_protocol::{Assignment, LadderOutcome, ReadOutcome, SampleOutcome};
+use stonefly_protocol::{Assignment, LadderOutcome, ReadOutcome, SampleOutcome, Source};
 use stonefly_testkit::origin::{Fault, Name, Origin, Target};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use support::{OriginHttp, PausedClock, START, assignment, origin, profile, split};
 
 const MASTER: &str = "http://origin.example/live/demo/master.m3u8";
+
+/// A `static` resolver standing in for a kind whose URL expires: the first answer asks to be
+/// resolved again after 10 s, the second fails, the third gives a new token for good.
+#[derive(Default)]
+struct Expiring {
+    calls: AtomicU32,
+}
+
+#[async_trait]
+impl SourceResolver for Expiring {
+    fn kind(&self) -> &'static str {
+        "static"
+    }
+
+    async fn resolve(&self, _source: &Source) -> Result<Resolved, Unusable> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let url = |token: u32| {
+            Url::parse(&format!(
+                "http://origin.example/live/demo/master.m3u8?token={token}"
+            ))
+            .unwrap()
+        };
+        match call {
+            0 => Ok(Resolved {
+                url: url(1),
+                refresh_after: Some(Duration::from_secs(10)),
+            }),
+            1 => Err(Unusable("the playback API is unavailable".to_owned())),
+            _ => Ok(Resolved {
+                url: url(2),
+                refresh_after: None,
+            }),
+        }
+    }
+}
 
 struct Probe {
     http: Arc<OriginHttp>,
@@ -33,10 +71,19 @@ struct Probe {
 
 impl Probe {
     fn start(origin: &Origin, clock: &PausedClock, assignment: Assignment) -> Self {
+        Self::with(origin, clock, assignment, Registries::builtin())
+    }
+
+    fn with(
+        origin: &Origin,
+        clock: &PausedClock,
+        assignment: Assignment,
+        registries: Registries,
+    ) -> Self {
         let http = Arc::new(OriginHttp::new(origin, clock.clone()));
         let (sink, receiver) = ObservationSink::channel(100_000);
         let sessions = ProbeSessions::new(
-            Arc::new(Registries::builtin()),
+            Arc::new(registries),
             http.clone(),
             Arc::new(clock.clone()),
             sink,
@@ -444,4 +491,33 @@ async fn reports_carry_the_request_behind_each_read_redacted() {
     assert!(samples.iter().all(|sample| sample.request.is_some()));
     let everything = format!("{observed:?}");
     assert!(!everything.contains("s3cr3t"), "the token leaked");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_source_that_expires_is_resolved_again_and_kept_when_that_fails() {
+    let clock = PausedClock::new();
+    let origin = origin(4, &clock);
+    let resolver = Arc::new(Expiring::default());
+    let probe = Probe::with(
+        &origin,
+        &clock,
+        assignment(MASTER, profile("standard"), None, &[]),
+        Registries::builtin().with_source(resolver.clone()),
+    );
+    sleep(45.0).await;
+    let (_, served) = probe.finish().await;
+    let ladders: Vec<(u64, &str)> = served
+        .iter()
+        .filter(|served| served.path.starts_with("/live/demo/master.m3u8"))
+        .map(|served| (served.at.as_secs(), served.path.as_str()))
+        .collect();
+    // The first URL until the ladder is next read, after a failed and a good re-resolution.
+    assert_eq!(
+        ladders,
+        [
+            (0, "/live/demo/master.m3u8?token=1"),
+            (32, "/live/demo/master.m3u8?token=2"),
+        ]
+    );
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
 }

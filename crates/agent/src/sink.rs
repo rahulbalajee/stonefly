@@ -57,3 +57,47 @@ impl ObservationSink {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests")]
+
+    use jiff::{SignedDuration, Timestamp};
+    use stonefly_protocol::SampleOutcome;
+
+    use super::*;
+
+    fn sample(sequence: u64) -> Observed {
+        Observed {
+            endpoint_id: Uuid::from_u128(1),
+            generation: 1,
+            item: Item::Sample(Sample {
+                rendition: "a.m3u8".to_owned(),
+                sequence,
+                started_at: Timestamp::UNIX_EPOCH,
+                segment_duration: SignedDuration::from_secs(4),
+                outcome: SampleOutcome::Downloaded {
+                    time_to_first_byte: SignedDuration::ZERO,
+                    total: SignedDuration::ZERO,
+                    bytes: 1,
+                },
+                request: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_full_queue_drops_and_a_closed_one_refuses() {
+        let (sink, mut receiver) = ObservationSink::channel(1);
+        assert!(sink.emit(sample(1)));
+        assert!(!sink.emit(sample(2)), "the queue holds one");
+        assert_eq!(receiver.try_recv().unwrap().item.observation_count(), 1);
+        drop(receiver);
+        assert!(!sink.emit(sample(3)));
+        let poll = Item::Poll(Poll {
+            ladder: None,
+            renditions: Vec::new(),
+        });
+        assert_eq!(poll.observation_count(), 0);
+    }
+}

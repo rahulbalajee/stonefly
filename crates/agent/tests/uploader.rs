@@ -58,6 +58,8 @@ struct FakePlane {
     down: AtomicBool,
     lose_answers: AtomicBool,
     fence: Mutex<Option<FencedEndpoint>>,
+    /// Answers for the next calls, before anything is stored.
+    refusals: Mutex<Vec<ControlError>>,
     received: Mutex<Vec<Received>>,
     stored: Mutex<Vec<(Uuid, Uuid)>>,
     /// The sample sequence numbers stored, in the order stored.
@@ -73,6 +75,7 @@ impl FakePlane {
             down: AtomicBool::new(false),
             lose_answers: AtomicBool::new(false),
             fence: Mutex::new(None),
+            refusals: Mutex::new(Vec::new()),
             received: Mutex::new(Vec::new()),
             stored: Mutex::new(Vec::new()),
             stored_samples: Mutex::new(Vec::new()),
@@ -107,6 +110,18 @@ impl ControlPlane for FakePlane {
     async fn observations(&self, batch: &ObservationBatch) -> Result<BatchReceipt, ControlError> {
         // The answer takes 50 ms, as a round trip would.
         tokio::time::sleep(Duration::from_millis(50)).await;
+        let refusal = {
+            let mut refusals = self.refusals.lock().unwrap();
+            (!refusals.is_empty()).then(|| refusals.remove(0))
+        };
+        if let Some(refusal) = refusal {
+            self.received.lock().unwrap().push(Received {
+                at: self.start.elapsed(),
+                batch: batch.clone(),
+                answered: false,
+            });
+            return Err(refusal);
+        }
         let down = self.down.load(Ordering::SeqCst);
         let mut stored_now = !down;
         let mut receipt = BatchReceipt::default();
@@ -440,4 +455,77 @@ async fn stopping_sends_what_is_buffered_first() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let (plane, _) = running.finish().await;
     assert_eq!(plane.stored_sequences(), [0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_too_large_is_split_and_a_refused_one_dropped() {
+    let running = start(UploaderSettings::default());
+    running.plane.refusals.lock().unwrap().extend([
+        ControlError::TooLarge("the most is 500".to_owned()),
+        ControlError::TooLarge("the most is 500".to_owned()),
+    ]);
+    for sequence in 0..4 {
+        running
+            .sink
+            .emit(observed(1, 1, sequence, running.clock.now()));
+    }
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    // Halved twice: one observation, then the rest as they fit.
+    let sizes: Vec<usize> = running
+        .plane
+        .received()
+        .iter()
+        .map(|received| received.batch.observation_count())
+        .collect();
+    assert_eq!(sizes[..3], [4, 2, 1]);
+    assert_eq!(running.plane.stored_sequences(), [0, 1, 2, 3]);
+    let ids: BTreeSet<Uuid> = running
+        .plane
+        .received()
+        .iter()
+        .map(|received| received.batch.batch_id)
+        .collect();
+    assert_eq!(
+        ids.len(),
+        running.plane.received().len(),
+        "each split under a new id"
+    );
+
+    // A batch refused for good is dropped and counted, not sent again.
+    running
+        .plane
+        .refusals
+        .lock()
+        .unwrap()
+        .push(ControlError::Refused {
+            status: 422,
+            code: "invalid_report".to_owned(),
+            detail: "poll 1, rendition read 1: rendition is empty".to_owned(),
+        });
+    running.sink.emit(observed(1, 1, 10, running.clock.now()));
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    running.sink.emit(observed(1, 1, 11, running.clock.now()));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (plane, uploader) = running.finish().await;
+    assert_eq!(plane.stored_sequences(), [0, 1, 2, 3, 11]);
+    let stats = uploader.stats();
+    assert_eq!((stats.delivered, stats.dropped), (5, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_single_observation_too_large_is_dropped() {
+    let running = start(UploaderSettings::default());
+    running
+        .plane
+        .refusals
+        .lock()
+        .unwrap()
+        .push(ControlError::TooLarge("the most is 500".to_owned()));
+    running.sink.emit(observed(1, 1, 0, running.clock.now()));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    running.sink.emit(observed(1, 1, 1, running.clock.now()));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (plane, uploader) = running.finish().await;
+    assert_eq!(plane.stored_sequences(), [1]);
+    assert_eq!(uploader.stats().dropped, 1);
 }

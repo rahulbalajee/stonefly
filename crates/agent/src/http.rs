@@ -119,3 +119,43 @@ pub(crate) fn record_fetch(kind: RequestKind, fetch: &Fetch) {
     metrics::histogram!("stonefly_agent_fetch_duration_seconds", "kind" => kind.as_str())
         .record(fetch.record.elapsed.as_secs_f64());
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
+
+    use stonefly_application::system::SystemClock;
+
+    use super::*;
+
+    /// Limits a fetcher would refuse to build with: every budget comes out zero.
+    struct Broken;
+
+    #[async_trait]
+    impl Http for Broken {
+        async fn fetch(&self, _request: &FetchRequest) -> Fetch {
+            panic!("a request with a zero budget was sent");
+        }
+
+        fn limits(&self) -> Limits {
+            Limits {
+                first_byte: Duration::ZERO,
+                max_total: Duration::ZERO,
+                ..Limits::default()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_the_fetcher_refuses_is_a_blocked_fetch_not_a_panic() {
+        let requester = Requester::new(Arc::new(Broken), Arc::new(SystemClock), None);
+        let url = Url::parse("https://cdn.example.com/live/a.m3u8?token=s3cr3t").unwrap();
+        let fetch = requester
+            .fetch(&url, RequestKind::Playlist, Duration::from_secs(6))
+            .await;
+        let failure = fetch.outcome.unwrap_err();
+        assert_eq!(failure.kind, FailureKind::Blocked);
+        assert!(fetch.record.response.is_none());
+        assert!(!fetch.record.url.as_str().contains("s3cr3t"));
+    }
+}
