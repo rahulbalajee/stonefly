@@ -6,7 +6,9 @@
 //! `[epoch + n * d, epoch + (n + 1) * d)` and is listed once complete, with
 //! `EXT-X-PROGRAM-DATE-TIME` on every segment. With no fault in force, a restarted origin
 //! serves the same playlist at the same moment, and so does one with faults once they are
-//! cleared: a cleared fault leaves nothing behind in the playlists.
+//! cleared: a cleared fault leaves nothing behind in the playlists. The one exception is a
+//! `pdt_skew` with `discontinuity`, whose signalled clock steps stay in the stream's history
+//! (`EXT-X-DISCONTINUITY-SEQUENCE` counts them), as a real encoder's do.
 //!
 //! **Faults live in process memory.** Applying one changes only the process that took the
 //! request, so the origin runs as one replica and its deployment pins `replicas: 1`. Two
@@ -22,7 +24,7 @@
 //! | `stream_ended` | `end_list` |
 //! | `playlist_stalled` | `stall` (all or one rendition), `stale_cache` with a `ttl` over 2.5 target durations (warn) |
 //! | `production_rate` | `drift` below 0.4, a `sequence_jump` either way, clearing a long `drift` |
-//! | `live_edge` | `drift` (growing lag), `stall`, `pdt_skew` (a step: steady lag, or ahead) |
+//! | `live_edge` | `drift` (growing lag), `stall`, `pdt_skew` (a step: falling behind, then a steady lag, or ahead; with `discontinuity`, measured afresh, then a steady lag) |
 //! | `segment_missing` | `http_status` or `connection` (`reset`, `close_mid_body`) on segments, `gap` |
 //! | `segment_slow` | `slow_segments` (`first_byte` or `throttle`), `connection` `hang` on segments |
 //! | `rendition_missing` | `drop_rendition`, `http_status` or `connection` on one rendition |

@@ -9,14 +9,17 @@
 //!   lasts that long too (RFC 8216 section 6.2.2);
 //! - every segment a served media playlist lists can be fetched, unless the playlist declares
 //!   it a gap or a segment status fault in force injects the error it answers;
+//! - a rendition's `EXT-X-DISCONTINUITY-SEQUENCE` never decreases (RFC 8216 section 6.2.2),
+//!   with looping media and signalled clock steps alike;
 //! - with no fault in force, a media playlist is the wall-clock window;
 //! - a playlist a freeze or a cache holds never moves, and a fault applied while one holds it
-//!   shapes only the segments the stream produces after it.
+//!   shapes only the segments the stream produces after it; so does a signalled clock step,
+//!   which tags the first segment it stamps.
 //!
 //! The faults that break playlists or connections on purpose (`malformed_playlist`,
 //! `connection`) and the slow ones are left out; their own tests cover them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
@@ -84,12 +87,21 @@ fn fault() -> impl Strategy<Value = Value> {
         (-5_000i64..5_000)
             .prop_filter("non-zero", |by| *by != 0)
             .prop_map(|by| json!({"kind": "sequence_jump", "by": by})),
-        (-86_400i64..86_400)
-            .prop_filter("non-zero", |by| *by != 0)
-            .prop_map(|by| json!({"kind": "pdt_skew", "by": format!("{by}s")})),
+        pdt_skew(),
         Just(json!({"kind": "require_token", "token": "tok"})),
         (1i64..40_000).prop_map(|millis| json!({"kind": "stale_cache", "ttl": format!("{millis}ms")})),
     ]
+}
+
+/// A clock step of up to a day either way, signalled or not.
+fn pdt_skew() -> impl Strategy<Value = Value> {
+    (
+        (-86_400i64..86_400).prop_filter("non-zero", |by| *by != 0),
+        any::<bool>(),
+    )
+        .prop_map(|(by, discontinuity)| {
+            json!({"kind": "pdt_skew", "by": format!("{by}s"), "discontinuity": discontinuity})
+        })
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -203,6 +215,7 @@ proptest! {
             // Renditions the client has seen a playlist of, and of three target durations.
             let mut started: HashSet<&str> = HashSet::new();
             let mut full: HashSet<&str> = HashSet::new();
+            let mut discontinuity_sequences: HashMap<&str, u64> = HashMap::new();
 
             for step in steps {
                 match step {
@@ -247,6 +260,11 @@ proptest! {
                         panic!("not a media playlist");
                     };
                     started.insert(rendition);
+                    let before = discontinuity_sequences.insert(rendition, media.discontinuity_sequence);
+                    prop_assert!(
+                        before.is_none_or(|before| before <= media.discontinuity_sequence),
+                        "{} discontinuity sequence went from {:?} to {}", rendition, before, media.discontinuity_sequence
+                    );
                     let seconds = listed_seconds(&media);
                     if seconds >= 3.0 * target_seconds {
                         full.insert(rendition);
@@ -304,9 +322,7 @@ fn mapping_fault() -> impl Strategy<Value = Value> {
         (-5_000i64..5_000)
             .prop_filter("non-zero", |by| *by != 0)
             .prop_map(|by| json!({"kind": "sequence_jump", "by": by})),
-        (-86_400i64..86_400)
-            .prop_filter("non-zero", |by| *by != 0)
-            .prop_map(|by| json!({"kind": "pdt_skew", "by": format!("{by}s")})),
+        pdt_skew(),
     ]
 }
 
@@ -365,7 +381,15 @@ fn held(faults: &[ActiveFault], rendition: &str, epoch: Timestamp, now: Timestam
                 held.fill = Some(fill.max(active.applied_at).min(now));
             }
             Fault::SequenceJump { by } => held.sequence_offset = *by,
-            Fault::PdtSkew { by } => held.pdt_skew = *by,
+            Fault::PdtSkew {
+                by,
+                discontinuity: false,
+            } => held.pdt_skew = *by,
+            // Stamps what is produced after it, not what a playlist shows: see `Steps`.
+            Fault::PdtSkew {
+                discontinuity: true,
+                ..
+            } => {}
             Fault::Drift { .. }
             | Fault::HttpStatus { .. }
             | Fault::Connection { .. }
@@ -444,8 +468,42 @@ fn declared(millis: i64, cadence: Option<(SignedDuration, u64)>, index: u64) -> 
     duration.as_secs_f64()
 }
 
+/// The signalled clock steps a client must see, built from what the test applied and when, by
+/// the rule the fault documents: from the segment being produced when a signalled skew is
+/// applied, timestamps run its `by` off the timeline and that segment carries a
+/// discontinuity; clearing it, or replacing it with an unsignalled one, steps back the same
+/// way. Changes while one segment is produced make one step, and one to the offset already in
+/// force makes none.
+#[derive(Debug, Default)]
+struct Steps(Vec<(u64, SignedDuration)>);
+
+impl Steps {
+    fn offset(&self, index: u64) -> SignedDuration {
+        self.0
+            .iter()
+            .rev()
+            .find(|(from, _)| *from <= index)
+            .map_or(SignedDuration::ZERO, |(_, offset)| *offset)
+    }
+
+    fn step(&mut self, from: u64, offset: SignedDuration) {
+        self.0.retain(|(at, _)| *at < from);
+        if self.offset(from) != offset {
+            self.0.push((from, offset));
+        }
+    }
+
+    fn tagged(&self, index: u64) -> bool {
+        self.0.iter().any(|(from, _)| *from == index)
+    }
+
+    fn before(&self, first: u64) -> u64 {
+        u64::try_from(self.0.iter().filter(|(from, _)| *from < first).count()).unwrap()
+    }
+}
+
 /// One media playlist as a client saw it: the timeline segments it listed, read back from
-/// their program date times, and what held it.
+/// their sequence numbers, and what held it.
 #[derive(Debug, Clone)]
 struct Seen {
     held: Held,
@@ -490,10 +548,13 @@ proptest! {
             let origin = Origin::new(config.clone(), clock.clone(), Arc::new(SyntheticSegments)).unwrap();
             let producing = Origin::new(config, clock.clone(), Arc::new(SyntheticSegments)).unwrap();
             let mut anchored: Vec<Anchored> = Vec::new();
-            let mut last: std::collections::HashMap<&str, Seen> = std::collections::HashMap::new();
+            let mut clock_steps = Steps::default();
+            let mut last: HashMap<&str, Seen> = HashMap::new();
 
             for (number, step) in steps.into_iter().enumerate() {
                 let action = format!("{step:?}");
+                // The segment the stream is producing before this step changes anything.
+                let producing_now = producing.status("demo").unwrap().newest_sequence.map_or(0, |newest| newest + 1);
                 // Applying a cache fills it afresh, even at the instant of the previous fill.
                 let refilled = matches!(&step, Step::Apply(fault) if fault["kind"] == "stale_cache");
                 match step {
@@ -508,6 +569,10 @@ proptest! {
                         if matches!(parsed, Fault::Drift { .. }) {
                             producing.apply_fault("demo", parsed.clone()).unwrap();
                         }
+                        if let Fault::PdtSkew { by, discontinuity } = &parsed {
+                            let offset = if *discontinuity { *by } else { SignedDuration::ZERO };
+                            clock_steps.step(producing_now, offset);
+                        }
                         if matches!(parsed, Fault::Gap { .. } | Fault::IrregularCadence { .. }) {
                             let newest = producing.status("demo").unwrap().newest_sequence;
                             anchored.push(Anchored {
@@ -520,10 +585,14 @@ proptest! {
                     Step::Clear => {
                         origin.clear_faults("demo").unwrap();
                         producing.clear_faults("demo").unwrap();
+                        clock_steps.step(producing_now, SignedDuration::ZERO);
                     }
                     Step::ClearKind(kind) => {
                         origin.clear_fault_kind("demo", kind).unwrap();
                         producing.clear_fault_kind("demo", kind).unwrap();
+                        if kind == "pdt_skew" {
+                            clock_steps.step(producing_now, SignedDuration::ZERO);
+                        }
                     }
                 }
                 let now = clock.now();
@@ -541,16 +610,35 @@ proptest! {
                     let (gaps_from, cadence) = shaping(&faults, &anchored, rendition);
                     let mut indices = Vec::new();
                     for (position, segment) in media.segments.iter().enumerate() {
-                        let start = segment.program_date_time.unwrap().checked_sub(held.pdt_skew).unwrap();
-                        let offset = start.as_millisecond() - epoch.as_millisecond();
-                        prop_assert_eq!(offset % millis, 0, "{} is not on a segment boundary", start);
-                        let index = u64::try_from(offset / millis).unwrap();
                         let sequence = i64::try_from(media.sequence_of(position)).unwrap();
+                        let index = u64::try_from(sequence - held.sequence_offset).unwrap();
+                        // Its timestamp is where the timeline puts it, moved by the signalled
+                        // steps up to it and by an unsignalled skew in force.
+                        let start = epoch
+                            .checked_add(SignedDuration::from_millis(i64::try_from(index).unwrap() * millis))
+                            .unwrap();
+                        let stamped = start
+                            .checked_add(clock_steps.offset(index))
+                            .and_then(|at| at.checked_add(held.pdt_skew))
+                            .unwrap();
                         prop_assert_eq!(
-                            sequence - held.sequence_offset,
-                            i64::try_from(index).unwrap(),
-                            "{} is numbered {} under a jump of {}", index, sequence, held.sequence_offset
+                            segment.program_date_time,
+                            Some(stamped),
+                            "step {} {}: {} segment {} numbered {} under a jump of {}, steps {:?}",
+                            number, action, rendition, index, sequence, held.sequence_offset, clock_steps
                         );
+                        prop_assert_eq!(
+                            segment.discontinuity,
+                            clock_steps.tagged(index),
+                            "step {} {}: {} segment {} under steps {:?}", number, action, rendition, index, clock_steps
+                        );
+                        if position == 0 {
+                            prop_assert_eq!(
+                                media.discontinuity_sequence,
+                                clock_steps.before(index),
+                                "step {} {}: {} from segment {} under steps {:?}", number, action, rendition, index, clock_steps
+                            );
+                        }
                         prop_assert_eq!(&segment.uri, &format!("{sequence}.ts"));
                         prop_assert_eq!(
                             segment.gap,

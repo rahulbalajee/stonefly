@@ -15,7 +15,9 @@
 //!
 //! Sequence jumps and PDT skews do not move a view: they label the segments every view lists,
 //! frozen and cached ones included, at once. That is the fault, and it keeps one numbering at
-//! a time, so a segment URI always names one segment.
+//! a time, so a segment URI always names one segment. A signalled PDT skew is the exception
+//! that labels nothing already produced: the encoder steps its clock at the segment it is
+//! producing, says so with a discontinuity, and the steps stay in the stream's history.
 //!
 //! A gap or an irregular cadence shapes the segments produced from the moment it is applied,
 //! read on the live media clock and never on a held view: a freeze or a cache holds what the
@@ -37,7 +39,7 @@ use super::media_clock::{MediaClock, Moment};
 use super::playlists::{
     MediaInputs, Window, media_playlist, multivariant_playlist, published, unpublished,
 };
-use super::timeline::{Discontinuities, Timeline};
+use super::timeline::{ClockSteps, Discontinuities, Timeline};
 
 /// What the control API reports about a stream.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -124,6 +126,8 @@ struct FaultState {
     released: Vec<Released>,
     /// The stream's media clock, with the drifts applied, replaced and cleared so far.
     clock: MediaClock,
+    /// The signalled steps of the encoder's clock made so far.
+    steps: ClockSteps,
     /// The fault changes made so far (faults applied, kinds cleared), which order the moments
     /// of one instant.
     changes: u64,
@@ -228,6 +232,7 @@ impl StreamRuntime {
             sequence_offset: effects.sequence_offset,
             pdt_skew: effects.pdt_skew,
             discontinuities: self.discontinuities,
+            steps: &state.steps,
             query: &query,
             gaps_from: effects.gaps_from,
             cadence: effects.cadence,
@@ -358,6 +363,7 @@ impl StreamRuntime {
         }
         self.check_numbering(&faults, &frozen, &clock, now)?;
 
+        state.steps.step(anchor.segment, signalled_clock(&faults));
         state.faults = faults;
         state.frozen = frozen;
         state.clock = clock;
@@ -378,6 +384,9 @@ impl StreamRuntime {
             at: now,
             changes: state.changes,
         };
+        // The segment being produced as the change is made, on the live media clock before a
+        // drift's catch-up: where a signalled clock step back lands.
+        let producing = self.timeline.completed(state.clock.at(moment));
         let window_at = |view: Timestamp| Window::at(&self.timeline, self.config.window, view, 0);
         let held: Vec<(Option<Name>, Option<Window>)> = state
             .frozen
@@ -394,6 +403,8 @@ impl StreamRuntime {
         state
             .faults
             .retain(|active| kind.is_some_and(|kind| active.fault.kind() != kind));
+        let offset = signalled_clock(&state.faults);
+        state.steps.step(producing, offset);
         let until = now
             .checked_add(
                 self.playlist_duration()
@@ -557,6 +568,15 @@ fn cache_fill(epoch: Timestamp, ttl: SignedDuration, now: Timestamp) -> Timestam
         .checked_add(filled)
         .and_then(|nanos| Timestamp::from_nanosecond(nanos).ok())
         .unwrap_or(now)
+}
+
+/// How far the faults in force put the encoder's clock off the timeline by signalled steps:
+/// zero when none does, so clearing or replacing a signalled skew steps the clock back.
+fn signalled_clock(faults: &[ActiveFault]) -> SignedDuration {
+    faults
+        .iter()
+        .find_map(|active| active.fault.signalled_clock())
+        .unwrap_or(SignedDuration::ZERO)
 }
 
 /// When the playlist of `rendition` froze: the earlier of a freeze of every rendition and one
