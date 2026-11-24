@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select coalesce(cs.status, 'unknown') as \"status!\", count(*) as \"count!\"\n               from channels c\n               left join channel_state cs on cs.channel_id = c.id\n              where c.tenant_id = $1 and c.deleted_at is null and c.labels @> $2\n              group by 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "status!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "65d286c9e78418f4ef708761ffb0aebe277462f76c157dfd1729f981ccc79957"
+}

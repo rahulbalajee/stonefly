@@ -1,0 +1,110 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "with polls as (\n                    select endpoint_id, date_trunc('minute', observed_at, 'UTC') as minute,\n                           max(case status when 'down' then 3 when 'degraded' then 2\n                                           when 'up' then 1 else 0 end) as worst,\n                           count(*) filter (where status = 'up') as up,\n                           count(*) filter (where status = 'degraded') as degraded,\n                           count(*) filter (where status = 'down') as down,\n                           count(*) filter (where status = 'unknown') as unknown,\n                           sum(failed_reads) as failed_reads,\n                           max(max_lag_ms) as max_lag_ms,\n                           sum(bytes) as bytes\n                      from probe_polls\n                     where tenant_id = $1 and endpoint_id = any($2)\n                       and observed_at >= $3 and observed_at < $4\n                     group by 1, 2\n                 ), samples as (\n                    select endpoint_id, date_trunc('minute', observed_at, 'UTC') as minute,\n                           count(*) as samples,\n                           count(*) filter (where outcome = 'failed') as failed_samples,\n                           max(speed_ratio) as max_speed_ratio,\n                           sum(bytes) as bytes\n                      from segment_samples\n                     where tenant_id = $1 and endpoint_id = any($2)\n                       and observed_at >= $3 and observed_at < $4\n                     group by 1, 2\n                 )\n                 select coalesce(p.endpoint_id, s.endpoint_id) as \"endpoint_id!\",\n                        coalesce(p.minute, s.minute) as \"start!: Timestamp\",\n                        case coalesce(p.worst, 0) when 3 then 'down' when 2 then 'degraded'\n                                                  when 1 then 'up' else 'unknown' end\n                            as \"worst_status!\",\n                        coalesce(p.up, 0)::bigint as \"polls_up!\",\n                        coalesce(p.degraded, 0)::bigint as \"polls_degraded!\",\n                        coalesce(p.down, 0)::bigint as \"polls_down!\",\n                        coalesce(p.unknown, 0)::bigint as \"polls_unknown!\",\n                        coalesce(p.failed_reads, 0)::bigint as \"failed_reads!\",\n                        coalesce(s.samples, 0)::bigint as \"samples!\",\n                        coalesce(s.failed_samples, 0)::bigint as \"failed_samples!\",\n                        p.max_lag_ms as \"max_lag_ms?\", s.max_speed_ratio as \"max_speed_ratio?\",\n                        (coalesce(p.bytes, 0) + coalesce(s.bytes, 0))::bigint as \"bytes!\"\n                   from polls p\n                   full outer join samples s\n                     on s.endpoint_id = p.endpoint_id and s.minute = p.minute",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "endpoint_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "start!: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "worst_status!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "polls_up!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "polls_degraded!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "polls_down!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "polls_unknown!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "failed_reads!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "samples!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "failed_samples!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "max_lag_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "max_speed_ratio?",
+        "type_info": "Float8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "bytes!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "24f87460bf5a599f123957f4d97fa07e1428e367c3c7bcfea7f7637538eba923"
+}

@@ -1,0 +1,140 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select endpoint_id, minute as \"start: Timestamp\", worst_status,\n                        polls_up::bigint as \"polls_up!\",\n                        polls_degraded::bigint as \"polls_degraded!\",\n                        polls_down::bigint as \"polls_down!\",\n                        polls_unknown::bigint as \"polls_unknown!\",\n                        failed_reads::bigint as \"failed_reads!\", samples::bigint as \"samples!\",\n                        failed_samples::bigint as \"failed_samples!\", max_lag_ms,\n                        max_speed_ratio, bytes\n                   from endpoint_minute\n                  where tenant_id = $1 and endpoint_id = any($2)\n                    and minute >= $3 and minute < $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "endpoint_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoint_minute",
+            "name": "endpoint_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "start: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "endpoint_minute",
+            "name": "minute"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "worst_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "endpoint_minute",
+            "name": "worst_status"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "polls_up!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "polls_degraded!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "polls_down!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "polls_unknown!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "failed_reads!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "samples!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "failed_samples!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "max_lag_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "endpoint_minute",
+            "name": "max_lag_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "max_speed_ratio",
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "endpoint_minute",
+            "name": "max_speed_ratio"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "endpoint_minute",
+            "name": "bytes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "35ed0ce5f8906620e374a0c67ef2a09c259a0b1d7cc6b6b36006c9b601497641"
+}

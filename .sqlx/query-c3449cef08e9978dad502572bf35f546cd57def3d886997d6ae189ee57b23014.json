@@ -1,0 +1,168 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select observed_at as \"observed_at: Timestamp\", agent_id, generation, rendition,\n                    sequence, segment_duration_ms, failure, time_to_first_byte_ms, total_ms,\n                    bytes, speed_ratio, request\n               from segment_samples\n              where tenant_id = $1 and endpoint_id = $2\n                and observed_at >= $3 and observed_at < $4\n                and ($5::timestamptz is null or observed_at <= $5)\n                and ($5::timestamptz is null\n                     or (observed_at, agent_id, rendition, sequence)\n                        < ($5, $6::uuid, $7::text, $8::bigint))\n              order by observed_at desc, agent_id desc, rendition desc, sequence desc\n              limit $9",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "observed_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "segment_samples",
+            "name": "observed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "agent_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "segment_samples",
+            "name": "agent_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "generation",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "segment_samples",
+            "name": "generation"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "rendition",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "segment_samples",
+            "name": "rendition"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "sequence",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "segment_samples",
+            "name": "sequence"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "segment_duration_ms",
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "segment_samples",
+            "name": "segment_duration_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "failure",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "segment_samples",
+            "name": "failure"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "time_to_first_byte_ms",
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "segment_samples",
+            "name": "time_to_first_byte_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "total_ms",
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "segment_samples",
+            "name": "total_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "segment_samples",
+            "name": "bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "speed_ratio",
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "segment_samples",
+            "name": "speed_ratio"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "request",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "segment_samples",
+            "name": "request"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz",
+        "Timestamptz",
+        "Timestamptz",
+        "Uuid",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "c3449cef08e9978dad502572bf35f546cd57def3d886997d6ae189ee57b23014"
+}

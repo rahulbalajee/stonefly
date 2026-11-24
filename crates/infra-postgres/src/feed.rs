@@ -1,0 +1,263 @@
+//! The status changes as they commit, for the live event stream (PR 1.4.7, ADR 0017).
+//!
+//! Ingestion and the engine write a `status_changes` row and `pg_notify` on
+//! [`STATUS_CHANNEL`] in the same transaction (state.rs), so an announcement arrives only for
+//! a change that is stored. A listener holds one connection with `LISTEN` on it; the events
+//! themselves are read back by id, with the endpoint's and channel's status as they are when
+//! read.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use jiff_sqlx::Timestamp;
+use serde::Deserialize;
+use sqlx::PgPool;
+use sqlx::postgres::PgListener;
+use stonefly_application::ports::{
+    Announcement, ChangeRow, RepoError, StatusEvent, StatusFeed, StatusListener, StatusNow,
+};
+use stonefly_domain::identity::TenantId;
+use stonefly_domain::monitoring::{ChannelId, EndpointId};
+use uuid::Uuid;
+
+use crate::error::map_sqlx;
+use crate::state::{STATUS_CHANNEL, status_from};
+use crate::status::source_from;
+
+#[derive(Debug, Clone)]
+pub struct PgStatusFeed {
+    pool: PgPool,
+    heartbeat: Duration,
+}
+
+impl PgStatusFeed {
+    /// `heartbeat`: after this long without an announcement the listener checks its
+    /// connection with a query, so a connection that died without a word (a database failover,
+    /// a dropped NAT entry) is found within about twice this, not when TCP gives up hours
+    /// later.
+    pub fn new(pool: PgPool, heartbeat: Duration) -> Self {
+        Self { pool, heartbeat }
+    }
+}
+
+struct EventRecord {
+    id: Uuid,
+    tenant_id: Uuid,
+    endpoint_id: Uuid,
+    channel_id: Uuid,
+    from_status: String,
+    to_status: String,
+    at: Timestamp,
+    reason: String,
+    source: String,
+    recorded_at: Timestamp,
+    endpoint_status: String,
+    endpoint_since: Option<Timestamp>,
+    endpoint_reason: String,
+    channel_status: String,
+    channel_since: Option<Timestamp>,
+}
+
+impl TryFrom<EventRecord> for StatusEvent {
+    type Error = RepoError;
+
+    fn try_from(row: EventRecord) -> Result<Self, Self::Error> {
+        Ok(Self {
+            tenant_id: TenantId::from_uuid(row.tenant_id),
+            change: ChangeRow {
+                id: row.id,
+                endpoint_id: EndpointId::from_uuid(row.endpoint_id),
+                channel_id: ChannelId::from_uuid(row.channel_id),
+                from: status_from(&row.from_status)?,
+                to: status_from(&row.to_status)?,
+                at: row.at.to_jiff(),
+                reason: row.reason,
+                source: source_from(&row.source)?,
+                recorded_at: row.recorded_at.to_jiff(),
+            },
+            endpoint: StatusNow {
+                status: status_from(&row.endpoint_status)?,
+                since: row.endpoint_since.map(|t| t.to_jiff()),
+            },
+            endpoint_reason: row.endpoint_reason,
+            channel: StatusNow {
+                status: status_from(&row.channel_status)?,
+                since: row.channel_since.map(|t| t.to_jiff()),
+            },
+        })
+    }
+}
+
+#[async_trait]
+impl StatusFeed for PgStatusFeed {
+    async fn listen(&self) -> Result<Box<dyn StatusListener>, RepoError> {
+        let mut listener = PgListener::connect_with(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        // A listener must never reconnect by itself: the caller replays what committed while
+        // nobody listened, which it can only do once it knows the new `LISTEN` is in place.
+        // Without this, sqlx reconnects inside `try_recv`, and when a heartbeat timeout cancels
+        // that, the heartbeat's own query reconnects silently and the gap goes unnoticed.
+        listener.eager_reconnect(false);
+        listener.listen(STATUS_CHANNEL).await.map_err(map_sqlx)?;
+        Ok(Box::new(PgStatusListener {
+            listener,
+            heartbeat: self.heartbeat,
+        }))
+    }
+
+    async fn events(&self, ids: &[Uuid]) -> Result<Vec<StatusEvent>, RepoError> {
+        let rows = sqlx::query_as!(
+            EventRecord,
+            "select c.id, c.tenant_id, c.endpoint_id, c.channel_id, c.from_status, c.to_status,
+                    c.at as \"at: Timestamp\", c.reason, c.source,
+                    c.recorded_at as \"recorded_at: Timestamp\",
+                    coalesce(s.status, 'unknown') as \"endpoint_status!\",
+                    s.status_since as \"endpoint_since?: Timestamp\",
+                    coalesce(s.reason, '') as \"endpoint_reason!\",
+                    coalesce(cs.status, 'unknown') as \"channel_status!\",
+                    cs.status_since as \"channel_since?: Timestamp\"
+               from status_changes c
+               left join endpoint_state s on s.endpoint_id = c.endpoint_id
+               left join channel_state cs on cs.channel_id = c.channel_id
+              where c.id = any($1)
+              order by c.id",
+            ids,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        rows.into_iter().map(StatusEvent::try_from).collect()
+    }
+
+    async fn events_since(
+        &self,
+        tenant: Option<TenantId>,
+        from: Uuid,
+        limit: u32,
+    ) -> Result<Vec<StatusEvent>, RepoError> {
+        // Two statements rather than one with an optional tenant, so each keeps its own
+        // index: (tenant_id, id) for a follower's resume, the primary key for the fan-out.
+        let rows = match tenant {
+            Some(tenant) => sqlx::query_as!(
+                EventRecord,
+                "select c.id, c.tenant_id, c.endpoint_id, c.channel_id, c.from_status,
+                        c.to_status, c.at as \"at: Timestamp\", c.reason, c.source,
+                        c.recorded_at as \"recorded_at: Timestamp\",
+                        coalesce(s.status, 'unknown') as \"endpoint_status!\",
+                        s.status_since as \"endpoint_since?: Timestamp\",
+                        coalesce(s.reason, '') as \"endpoint_reason!\",
+                        coalesce(cs.status, 'unknown') as \"channel_status!\",
+                        cs.status_since as \"channel_since?: Timestamp\"
+                   from status_changes c
+                   left join endpoint_state s on s.endpoint_id = c.endpoint_id
+                   left join channel_state cs on cs.channel_id = c.channel_id
+                  where c.tenant_id = $1 and c.id >= $2
+                  order by c.id
+                  limit $3",
+                tenant.as_uuid(),
+                from,
+                i64::from(limit),
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx)?,
+            None => sqlx::query_as!(
+                EventRecord,
+                "select c.id, c.tenant_id, c.endpoint_id, c.channel_id, c.from_status,
+                        c.to_status, c.at as \"at: Timestamp\", c.reason, c.source,
+                        c.recorded_at as \"recorded_at: Timestamp\",
+                        coalesce(s.status, 'unknown') as \"endpoint_status!\",
+                        s.status_since as \"endpoint_since?: Timestamp\",
+                        coalesce(s.reason, '') as \"endpoint_reason!\",
+                        coalesce(cs.status, 'unknown') as \"channel_status!\",
+                        cs.status_since as \"channel_since?: Timestamp\"
+                   from status_changes c
+                   left join endpoint_state s on s.endpoint_id = c.endpoint_id
+                   left join channel_state cs on cs.channel_id = c.channel_id
+                  where c.id >= $1
+                  order by c.id
+                  limit $2",
+                from,
+                i64::from(limit),
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx)?,
+        };
+        rows.into_iter().map(StatusEvent::try_from).collect()
+    }
+}
+
+/// The payload ingestion sends (state.rs): `{"id": ..., "tenant_id": ...}`.
+#[derive(Deserialize)]
+struct Payload {
+    id: Uuid,
+    tenant_id: Uuid,
+}
+
+fn announcement(payload: &str) -> Announcement {
+    match serde_json::from_str::<Payload>(payload) {
+        Ok(payload) => Announcement::Change {
+            id: payload.id,
+            tenant: TenantId::from_uuid(payload.tenant_id),
+        },
+        // Something was committed that cannot be named: catch up from what is stored.
+        Err(_) => Announcement::Missed,
+    }
+}
+
+struct PgStatusListener {
+    listener: PgListener,
+    heartbeat: Duration,
+}
+
+impl PgStatusListener {
+    /// Announcements already received and not yet handed out.
+    fn drain(&mut self, into: &mut Vec<Announcement>) {
+        while let Some(notification) = self.listener.next_buffered() {
+            into.push(announcement(notification.payload()));
+        }
+    }
+}
+
+#[async_trait]
+impl StatusListener for PgStatusListener {
+    async fn next(&mut self) -> Result<Vec<Announcement>, RepoError> {
+        // `try_recv` is cancel safe: a timeout never loses a half-read message.
+        match tokio::time::timeout(self.heartbeat, self.listener.try_recv()).await {
+            Ok(Ok(Some(notification))) => {
+                let mut heard = vec![announcement(notification.payload())];
+                self.drain(&mut heard);
+                Ok(heard)
+            }
+            // The connection was lost. Done with this listener: the caller listens anew and
+            // then reads back what was committed in between, announced to nobody.
+            Ok(Ok(None)) => Err(RepoError::Unavailable(
+                "lost the listening connection".into(),
+            )),
+            Ok(Err(err)) => Err(map_sqlx(err)),
+            Err(_quiet) => {
+                // A query on the listening connection: it answers only if the connection is
+                // alive, and the server sends any announcement pending before it does.
+                let checked = tokio::time::timeout(
+                    self.heartbeat,
+                    sqlx::query("select 1").execute(&mut self.listener),
+                )
+                .await;
+                match checked {
+                    Ok(Ok(_)) => {
+                        let mut heard = Vec::new();
+                        self.drain(&mut heard);
+                        heard.push(Announcement::Alive);
+                        Ok(heard)
+                    }
+                    Ok(Err(err)) => Err(map_sqlx(err)),
+                    Err(_) => Err(RepoError::Unavailable(
+                        "the listening connection did not answer its heartbeat".into(),
+                    )),
+                }
+            }
+        }
+    }
+}

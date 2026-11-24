@@ -510,6 +510,29 @@ pub(crate) async fn refresh_channel(
     Ok(())
 }
 
+/// Brings a channel's status in step with its live endpoints after one of them left it (an
+/// endpoint deleted), stamped `at`. Does nothing for a channel no endpoint has judged yet.
+pub(crate) async fn refresh_channel(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    channel: ChannelId,
+    at: jiff::Timestamp,
+) -> Result<(), RepoError> {
+    let judged = sqlx::query_scalar!(
+        "select exists (select 1 from channel_state where tenant_id = $1 and channel_id = $2)
+             as \"judged!\"",
+        tenant.as_uuid(),
+        channel.as_uuid(),
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    if judged {
+        update_channel(conn, tenant, channel, at, at).await?;
+    }
+    Ok(())
+}
+
 /// Recomputes a channel's status from its live endpoints' states, under the channel state
 /// row's lock, so two endpoints of one channel changing at once leave it right: the second
 /// waits for the first and reads its committed status.

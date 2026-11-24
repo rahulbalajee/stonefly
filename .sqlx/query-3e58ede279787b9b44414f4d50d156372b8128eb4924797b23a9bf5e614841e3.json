@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select done_through as \"done_through: Timestamp\"\n               from rollup_progress where rollup = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "done_through: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "rollup_progress",
+            "name": "done_through"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3e58ede279787b9b44414f4d50d156372b8128eb4924797b23a9bf5e614841e3"
+}

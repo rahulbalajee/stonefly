@@ -1,0 +1,37 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select s.status as \"status!\", c.reason as \"reason!\"\n               from unnest(array['up', 'degraded', 'down', 'unknown']) as s (status)\n               cross join lateral (\n                   select reason from status_changes\n                    where tenant_id = $1 and endpoint_id = $2 and to_status = s.status\n                      and at < $3\n                    order by at desc\n                    limit 1\n               ) c",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "status!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "reason!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "status_changes",
+            "name": "reason"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null,
+      false
+    ]
+  },
+  "hash": "445749aa05a718a99f0cf15c157277973061a408dce455ef90ed26480849328a"
+}

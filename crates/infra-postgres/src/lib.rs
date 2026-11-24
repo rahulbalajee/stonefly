@@ -12,12 +12,14 @@ mod channels;
 mod endpoints;
 mod engine;
 mod error;
+mod feed;
 mod ingest;
 mod pool;
 mod probe_profiles;
 mod probe_tests;
 mod rows;
 mod state;
+mod status;
 mod tenants;
 mod users;
 
@@ -26,6 +28,7 @@ pub use auth_profiles::PgAuthProfileRepository;
 pub use channels::PgChannelRepository;
 pub use endpoints::PgEndpointRepository;
 pub use engine::{MAX_PASS_ADVANCE, PARTITION_LOCK_TIMEOUT, PgEngineStore};
+pub use feed::PgStatusFeed;
 pub use ingest::PgIngestStore;
 pub use pool::{
     DbConfig, POOL_IDLE_CHECK_AFTER, PostgresCheck, connect_lazy, needs_check,
@@ -36,6 +39,7 @@ pub use probe_tests::PgProbeTestRepository;
 pub use sqlx::PgPool;
 pub use sqlx::migrate::MigrateError;
 pub use state::{STATUS_CHANNEL, STATUS_TRANSACTION_TIMEOUT};
+pub use status::PgStatusStore;
 pub use tenants::PgTenantRepository;
 pub use users::PgUserRepository;
 
