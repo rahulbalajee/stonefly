@@ -1009,6 +1009,182 @@ async fn a_drift_slows_the_timeline_but_not_the_declared_durations() {
 }
 
 #[tokio::test]
+async fn replacing_or_clearing_a_drift_never_moves_a_frozen_playlist() {
+    // A stall holds the playlist as the stream stood when it began. A drift replaced or
+    // cleared later changes the media clock from that moment on only: reading the frozen
+    // instant through the new rate instead would move it back (segments vanish from the
+    // frozen playlist and the newest ones it listed answer 404) or forwards.
+    let harness = Harness::new();
+    harness.fault(json!({"kind": "drift", "rate": 0.5})).await;
+    // 20 s at half speed: the stream stands at 4,011 s, 1,002 segments complete.
+    harness.advance(seconds(20));
+    harness.fault(json!({"kind": "stall"})).await;
+    let frozen = harness.get(MEDIA).await.text();
+    assert_eq!(
+        as_media(parse_clean(frozen.as_bytes())).newest_sequence(),
+        Some(1_001)
+    );
+
+    harness.advance(seconds(20));
+    harness.fault(json!({"kind": "drift", "rate": 0.25})).await;
+    harness.advance(seconds(4));
+    assert_eq!(harness.get(MEDIA).await.text(), frozen, "drift replaced");
+
+    let reply = harness
+        .control(Method::DELETE, "/control/streams/demo/faults/drift", None)
+        .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    harness.advance(seconds(4));
+    assert_eq!(harness.get(MEDIA).await.text(), frozen, "drift cleared");
+    for uri in uris(&as_media(parse_clean(frozen.as_bytes()))) {
+        let segment = harness.get(&format!("/live/demo/720p/{uri}")).await;
+        assert_eq!(segment.status, StatusCode::OK, "{uri}");
+    }
+
+    // The stall cleared, the playlist is the wall clock's: 4,049 s, 1,012 complete.
+    harness.clear().await;
+    assert_eq!(harness.media("720p").await.newest_sequence(), Some(1_011));
+}
+
+#[tokio::test]
+async fn replacing_or_clearing_a_drift_never_changes_a_cached_copy() {
+    // A cached copy is the playlist as it stood at its fill, until the next fill.
+    let harness = Harness::new();
+    harness.fault(json!({"kind": "drift", "rate": 0.5})).await;
+    // 14 s at half speed: the stream stands at 4,008 s, 1,002 segments complete.
+    harness.advance(seconds(14));
+    // Filled now, at 4,015 s; the next fill is at 4,032 s, a multiple of 24 s.
+    harness
+        .fault(json!({"kind": "stale_cache", "ttl": "24s"}))
+        .await;
+    let cached = harness.get(MEDIA).await.text();
+    assert_eq!(
+        as_media(parse_clean(cached.as_bytes())).newest_sequence(),
+        Some(1_001)
+    );
+
+    harness.advance(seconds(6));
+    harness.fault(json!({"kind": "drift", "rate": 0.25})).await;
+    harness.advance(seconds(3));
+    let replaced = harness.get(MEDIA).await;
+    assert_eq!(replaced.text(), cached, "drift replaced");
+    assert_eq!(replaced.header(header::AGE), Some("9"));
+
+    harness
+        .control(Method::DELETE, "/control/streams/demo/faults/drift", None)
+        .await;
+    harness.advance(seconds(3));
+    let cleared = harness.get(MEDIA).await;
+    assert_eq!(cleared.text(), cached, "drift cleared");
+    assert_eq!(cleared.header(header::AGE), Some("12"));
+
+    // The fill at 4,032 s shows the stream back on the wall clock: 1,008 complete.
+    harness.advance(seconds(5));
+    let refilled = harness.get(MEDIA).await;
+    assert_eq!(refilled.header(header::AGE), Some("0"));
+    assert_eq!(
+        as_media(parse_clean(&refilled.body)).newest_sequence(),
+        Some(1_007)
+    );
+}
+
+#[tokio::test]
+async fn a_change_at_the_instant_a_view_was_taken_does_not_reach_back_into_it() {
+    // A test clock stands still between control calls, so several changes can share an
+    // instant. A playlist frozen at it, or a cache filled as it began, shows the stream as
+    // the changes before it left it.
+    let frozen = Harness::new();
+    frozen.fault(json!({"kind": "drift", "rate": 0.5})).await;
+    frozen.advance(seconds(20));
+    frozen.fault(json!({"kind": "stall"})).await;
+    let held = frozen.get(MEDIA).await.text();
+    frozen
+        .control(Method::DELETE, "/control/streams/demo/faults/drift", None)
+        .await;
+    assert_eq!(frozen.get(MEDIA).await.text(), held);
+    // And later: the stall still holds it where it stopped.
+    frozen.advance(seconds(8));
+    assert_eq!(frozen.get(MEDIA).await.text(), held);
+
+    let cached = Harness::new();
+    cached.fault(json!({"kind": "drift", "rate": 0.5})).await;
+    cached
+        .fault(json!({"kind": "stale_cache", "ttl": "8s"}))
+        .await;
+    // 4,008 s, a multiple of 8 s: a fill, as the instant begins. The stream stands at
+    // 4,004.5 s, 1,001 segments complete.
+    cached.advance(seconds(7));
+    let filled = cached.get(MEDIA).await;
+    assert_eq!(filled.header(header::AGE), Some("0"));
+    assert_eq!(
+        as_media(parse_clean(&filled.body)).newest_sequence(),
+        Some(1_000)
+    );
+    cached
+        .control(Method::DELETE, "/control/streams/demo/faults/drift", None)
+        .await;
+    assert_eq!(cached.get(MEDIA).await.text(), filled.text());
+    // The next fill, at 4,016 s, has caught up: 1,004 complete.
+    cached.advance(seconds(8));
+    assert_eq!(cached.media("720p").await.newest_sequence(), Some(1_003));
+}
+
+#[tokio::test]
+async fn a_jump_or_a_skew_relabels_a_held_playlist_without_moving_it() {
+    // Sequence numbers and program date times are labels: replacing or clearing a jump or a
+    // skew relabels a frozen (or cached) playlist at once, as it does a live one, and the
+    // segments it lists stay the same ones and stay fetchable under their new numbers.
+    let harness = Harness::new();
+    harness.fault(json!({"kind": "stall"})).await;
+    harness.advance(seconds(12));
+    let starts = |media: &MediaPlaylist, skew: i64| -> Vec<Timestamp> {
+        media
+            .segments
+            .iter()
+            .map(|segment| {
+                segment
+                    .program_date_time
+                    .unwrap()
+                    .checked_sub(seconds(skew))
+                    .unwrap()
+            })
+            .collect()
+    };
+    let frozen = harness.media("720p").await;
+    let listed = starts(&frozen, 0);
+    for (fault, offset, skew) in [
+        (json!({"kind": "sequence_jump", "by": 1000}), 1_000, 0),
+        (json!({"kind": "sequence_jump", "by": -500}), -500, 0),
+        (json!({"kind": "pdt_skew", "by": "30s"}), -500, 30),
+        (json!({"kind": "pdt_skew", "by": "-2s"}), -500, -2),
+    ] {
+        harness.fault(fault.clone()).await;
+        harness.advance(seconds(4));
+        let relabelled = harness.media("720p").await;
+        assert_eq!(starts(&relabelled, skew), listed, "{fault}");
+        assert_eq!(
+            i64::try_from(relabelled.media_sequence).unwrap(),
+            994 + offset,
+            "{fault}"
+        );
+        for uri in uris(&relabelled) {
+            let segment = harness.get(&format!("/live/demo/720p/{uri}")).await;
+            assert_eq!(segment.status, StatusCode::OK, "{fault} {uri}");
+        }
+    }
+    for kind in ["sequence_jump", "pdt_skew"] {
+        harness
+            .control(
+                Method::DELETE,
+                &format!("/control/streams/demo/faults/{kind}"),
+                None,
+            )
+            .await;
+    }
+    assert_eq!(harness.media("720p").await, frozen);
+}
+
+#[tokio::test]
 async fn a_gap_marks_the_segments_produced_while_it_is_in_force() {
     let harness = Harness::new();
     harness

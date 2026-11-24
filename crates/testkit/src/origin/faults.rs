@@ -11,6 +11,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use super::config::{Name, StreamConfig};
+use super::media_clock::Moment;
 
 const MAX_DELAY: SignedDuration = SignedDuration::from_secs(60);
 const MAX_SKEW: SignedDuration = SignedDuration::from_hours(24);
@@ -83,12 +84,15 @@ pub enum Fault {
 
     /// Media sequence numbers shift by `by`, forwards or backwards, as when a packager fails
     /// over to one with another counter. Program date times do not move. Cleared, the
-    /// numbers shift back.
+    /// numbers shift back. The shift relabels every playlist served at once, frozen and cached
+    /// ones too, and moves none of them on the timeline: one numbering is in force at a time,
+    /// so a segment's number names one segment.
     SequenceJump { by: i64 },
 
     /// `EXT-X-PROGRAM-DATE-TIME` runs `by` ahead of the timeline (behind when negative): a
     /// step of the encoder's clock, as when it is set by hand or resynchronised. Every listed
-    /// segment moves at once, and the offset then stays constant. At most 24 h either way.
+    /// segment moves at once, in frozen and cached playlists too, and the offset then stays
+    /// constant. At most 24 h either way.
     PdtSkew { by: SignedDuration },
 
     /// The stream's timeline runs at `rate` (between 0 and 1, exclusive) of the wall clock
@@ -97,7 +101,10 @@ pub enum Fault {
     /// (production rate below real time once `rate` is under 0.4) and the live edge drifts
     /// behind the clock a little more with every segment. Cleared, the timeline catches up
     /// with the clock at once: a burst of segments, which the production rate reports when
-    /// the drift lasted longer than its two-minute window.
+    /// the drift lasted longer than its two-minute window. A second drift continues from where
+    /// the first left the stream. Replacing or clearing a drift changes the timeline from that
+    /// moment on only: a playlist frozen or cached before it still shows the stream as it
+    /// stood then.
     Drift { rate: f64 },
 
     /// Every request needs `Authorization: Bearer <token>` or the query parameter
@@ -106,13 +113,15 @@ pub enum Fault {
     RequireToken { token: Token },
 
     /// Media playlists come from a cache in front of the origin that refills every `ttl`, as
-    /// a CDN edge does: each one is the playlist as it stood at the latest fill, with an `Age`
-    /// header. Fills fall at the stream's epoch plus whole multiples of `ttl`, and the cache
-    /// starts with a fill when the fault is applied, so what a playlist shows is a function of
-    /// the clock alone: the same on every replica, however many clients poll, and never going
-    /// back. `ttl` is at most the playlist's duration (`window` segments), so every segment a
-    /// cached copy lists can still be fetched. A `ttl` up to about two target durations is the
-    /// apparent stall the probe's 2.5 target duration tolerance exists for.
+    /// a CDN edge does: each one lists the segments the playlist listed at the latest fill,
+    /// with an `Age` header (faults that label or break playlists, a sequence jump for one,
+    /// act on the copy at once). Fills fall at the stream's epoch plus whole multiples of
+    /// `ttl`, and the cache starts with a fill when the fault is applied, so what a playlist
+    /// shows is a function of the clock alone: the same on every replica, however many
+    /// clients poll, and never going back. `ttl` is at most the playlist's duration (`window`
+    /// segments), so every segment a cached copy lists can still be fetched. A `ttl` up to
+    /// about two target durations is the apparent stall the probe's 2.5 target duration
+    /// tolerance exists for.
     StaleCache { ttl: SignedDuration },
 
     /// Media playlists mark every segment produced from now on with `EXT-X-GAP`, as a
@@ -291,14 +300,15 @@ pub struct ActiveFault {
     pub(crate) anchor: Anchor,
 }
 
-/// Where a stream stood when a fault was applied.
+/// Where a stream stood when a fault was applied. A drift's starting point is not here: the
+/// media clock keeps it, with every earlier rate (see `MediaClock`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Anchor {
     /// The first segment not yet complete: the first one a gap or an irregular cadence shapes.
     pub(crate) segment: u64,
-    /// The stream's media clock (the wall clock, or behind it under a drift), where a new
-    /// drift continues from.
-    pub(crate) media: Timestamp,
+    /// The moment of the change that applied it, which orders it among changes made at the
+    /// same instant.
+    pub(crate) moment: Moment,
 }
 
 /// What a request asks for, as far as faults care.
@@ -326,35 +336,12 @@ impl<'r> Request<'r> {
     }
 }
 
-/// A [`Fault::StaleCache`] in force: its refill period and when it was applied.
+/// A [`Fault::StaleCache`] in force: its refill period and the moment it was applied, which
+/// is its first fill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stale {
     pub(crate) ttl: SignedDuration,
-    pub(crate) since: Timestamp,
-}
-
-/// A [`Fault::Drift`] in force: from `since` (wall clock) the media clock runs at `rate`,
-/// starting from `base`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Drift {
-    pub(crate) rate: f64,
-    pub(crate) since: Timestamp,
-    pub(crate) base: Timestamp,
-}
-
-impl Drift {
-    /// The media clock at wall-clock instant `real`. Before `since` it runs at real speed into
-    /// `base`, so the function is continuous and never decreasing: views computed from it
-    /// never go back.
-    pub(crate) fn media(self, real: Timestamp) -> Timestamp {
-        let elapsed = real.duration_since(self.since);
-        let scaled = if elapsed.is_negative() {
-            elapsed
-        } else {
-            SignedDuration::try_from_secs_f64(elapsed.as_secs_f64() * self.rate).unwrap_or(elapsed)
-        };
-        self.base.checked_add(scaled).unwrap_or(real)
-    }
+    pub(crate) since: Moment,
 }
 
 /// A [`Fault::IrregularCadence`] in force: the spread, and the first segment it shapes.
@@ -412,7 +399,6 @@ pub(crate) struct Effects<'f> {
     pub(crate) sequence_offset: i64,
     pub(crate) pdt_skew: SignedDuration,
     pub(crate) stale: Option<Stale>,
-    pub(crate) drift: Option<Drift>,
     /// Segments from this one on are declared gaps.
     pub(crate) gaps_from: Option<u64>,
     pub(crate) cadence: Option<Cadence>,
@@ -428,11 +414,6 @@ impl<'f> Effects<'f> {
             active.fault.contribute(request, active, &mut effects);
         }
         effects
-    }
-
-    /// The stream's media clock at wall-clock instant `real`.
-    pub(crate) fn media(&self, real: Timestamp) -> Timestamp {
-        self.drift.map_or(real, |drift| drift.media(real))
     }
 }
 
@@ -701,18 +682,15 @@ impl Fault {
             Self::DropRendition { rendition } => effects.dropped.push(rendition),
             Self::SequenceJump { by } => effects.sequence_offset = *by,
             Self::PdtSkew { by } => effects.pdt_skew = *by,
-            Self::Drift { rate } => {
-                effects.drift = Some(Drift {
-                    rate: *rate,
-                    since: active.applied_at,
-                    base: active.anchor.media,
-                });
-            }
+            // The media clock is state with a history, not a per-request effect: a view from
+            // before a drift was replaced or cleared needs the rate in force then. See
+            // `MediaClock` and `StreamRuntime`.
+            Self::Drift { .. } => {}
             Self::RequireToken { token } => effects.token = Some(token),
             Self::StaleCache { ttl } => {
                 effects.stale = Some(Stale {
                     ttl: *ttl,
-                    since: active.applied_at,
+                    since: active.anchor.moment,
                 });
             }
             Self::Gap { rendition } => {
@@ -780,7 +758,7 @@ mod tests {
             applied_at: Timestamp::UNIX_EPOCH,
             anchor: Anchor {
                 segment: 100,
-                media: Timestamp::UNIX_EPOCH,
+                moment: Moment::live(Timestamp::UNIX_EPOCH),
             },
         }
     }
@@ -1098,7 +1076,7 @@ mod tests {
             low.stale,
             Some(Stale {
                 ttl: SignedDuration::from_secs(8),
-                since: Timestamp::UNIX_EPOCH
+                since: Moment::live(Timestamp::UNIX_EPOCH)
             })
         );
         assert_eq!(low.defect, Some(Defect::Truncated));
@@ -1133,7 +1111,6 @@ mod tests {
             None,
             "a defect applies to media playlists of the rendition it names"
         );
-        assert!(master.drift.is_some());
     }
 
     #[test]
@@ -1181,30 +1158,6 @@ mod tests {
             slot(r#"{"kind": "connection", "target": "media", "mode": "reset"}"#).slot(),
             slot(r#"{"kind": "connection", "target": "media", "mode": "hang"}"#).slot()
         );
-    }
-
-    #[test]
-    fn a_drift_slows_the_media_clock_continuously() {
-        let at = |seconds: i64| {
-            Timestamp::UNIX_EPOCH
-                .checked_add(SignedDuration::from_secs(seconds))
-                .unwrap()
-        };
-        let drift = Drift {
-            rate: 0.5,
-            since: at(100),
-            base: at(90),
-        };
-        assert_eq!(drift.media(at(100)), at(90));
-        assert_eq!(drift.media(at(140)), at(110));
-        // Before it was applied, real speed into the base: continuous, never decreasing.
-        assert_eq!(drift.media(at(99)), at(89));
-        let mut previous = drift.media(at(0));
-        for second in 0..1_000 {
-            let media = drift.media(at(second));
-            assert!(media >= previous, "{second}");
-            previous = media;
-        }
     }
 
     #[test]

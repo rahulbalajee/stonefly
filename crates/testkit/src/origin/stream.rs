@@ -1,10 +1,20 @@
 //! One stream at run time: its configuration, its timeline and the faults in force. Requests
 //! are answered here as plain data; `server` turns the answers into HTTP.
 //!
-//! What a playlist shows is decided by one instant, its view: the wall clock, held back by a
-//! stale cache and by a freeze, then mapped onto the stream's media clock, which a drift slows.
-//! Every fault moves the view continuously when it is applied and only forwards when it is
-//! removed, so the newest segment a client sees never goes back.
+//! What a playlist shows is decided by one moment, its view: now, held back by a stale cache
+//! and by a freeze, then mapped onto the stream's media clock, which a drift slows. Every
+//! fault moves the view continuously when it is applied and only forwards when it is removed,
+//! so the newest segment a client sees never goes back. A view that is held does not move at
+//! all while it is held:
+//!
+//! - the media clock keeps the rate each moment had (`MediaClock`), so a drift replaced or
+//!   cleared after a playlist froze or a cache filled leaves that playlist as it was;
+//! - a view is a moment, an instant and the fault changes made before it, so a change made
+//!   later at the same instant does not reach back into it either.
+//!
+//! Sequence jumps and PDT skews do not move a view: they label the segments every view lists,
+//! frozen and cached ones included, at once. That is the fault, and it keeps one numbering at
+//! a time, so a segment URI always names one segment.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -17,6 +27,7 @@ use super::faults::{
     ActiveFault, Anchor, ConnectionMode, Effects, Failure, Fault, FaultError, Freeze, Request,
     Slow, Stale, Token,
 };
+use super::media_clock::{MediaClock, Moment};
 use super::playlists::{
     MediaInputs, Window, media_playlist, multivariant_playlist, published, unpublished,
 };
@@ -101,9 +112,15 @@ struct FaultState {
     frozen: Frozen,
     /// Playlists a freeze held, whose segments stay available after it ends.
     released: Vec<Released>,
+    /// The stream's media clock, with the drifts applied, replaced and cleared so far.
+    clock: MediaClock,
+    /// The fault changes made so far (faults applied, kinds cleared), which order the moments
+    /// of one instant.
+    changes: u64,
 }
 
-type Frozen = BTreeMap<Option<Name>, Timestamp>;
+/// The moment each freeze began.
+type Frozen = BTreeMap<Option<Name>, Moment>;
 
 /// The segments of a playlist a freeze held, kept available after the freeze ends for their
 /// duration plus the playlist's (RFC 8216 section 6.2.2), however far behind the wall clock
@@ -183,7 +200,9 @@ impl StreamRuntime {
             return answer;
         }
         let (as_of, age) = self.cached(effects.stale, now);
-        let view = effects.media(frozen_view(frozen_for(&state.frozen, rendition), as_of));
+        let view = state
+            .clock
+            .at(frozen_view(frozen_for(&state.frozen, rendition), as_of));
         let Some(window) = Window::at(
             &self.timeline,
             self.config.window,
@@ -236,7 +255,10 @@ impl StreamRuntime {
         };
         // Segments are what the origin holds now: a cached playlist is at most a playlist's
         // duration old, and the window keeps that much behind it.
-        let view = effects.media(frozen_view(frozen_for(&state.frozen, rendition), now));
+        let view = state.clock.at(frozen_view(
+            frozen_for(&state.frozen, rendition),
+            Moment::live(now),
+        ));
         let in_window = Window::at(
             &self.timeline,
             self.config.window,
@@ -266,13 +288,21 @@ impl StreamRuntime {
     pub(crate) fn apply(&self, fault: Fault, now: Timestamp) -> Result<StreamStatus, FaultError> {
         fault.validate(&self.config)?;
         let mut state = self.lock();
-        let current = Effects::of(&state.faults, Request::Multivariant);
-        let anchor = Anchor {
-            segment: self
-                .timeline
-                .completed(current.media(frozen_view(frozen_for(&state.frozen, ""), now))),
-            media: current.media(now),
+        let moment = Moment {
+            at: now,
+            changes: state.changes.saturating_add(1),
         };
+        let anchor = Anchor {
+            segment: self.timeline.completed(state.clock.at(frozen_view(
+                frozen_for(&state.frozen, ""),
+                Moment::live(now),
+            ))),
+            moment,
+        };
+        let mut clock = state.clock.clone();
+        if let Fault::Drift { rate } = &fault {
+            clock.drift(*rate, moment);
+        }
         let replaced = fault.slot();
         let mut faults: Vec<ActiveFault> = state
             .faults
@@ -308,13 +338,16 @@ impl StreamRuntime {
         // A freeze already in force keeps its start; a new one starts now.
         let mut frozen = state.frozen.clone();
         for key in frozen_keys(&faults) {
-            frozen.entry(key).or_insert(now);
+            frozen.entry(key).or_insert(moment);
         }
-        self.check_numbering(&faults, &frozen, now)?;
+        self.check_numbering(&faults, &frozen, &clock, now)?;
 
         state.faults = faults;
         state.frozen = frozen;
+        state.clock = clock;
+        state.changes = moment.changes;
         prune(&mut state.released, now);
+        self.forget_unseen(&mut state, now);
         tracing::info!(stream = %self.config.name, fault = kind, "fault applied");
         Ok(self.status_of(&state, now))
     }
@@ -324,41 +357,53 @@ impl StreamRuntime {
     /// available for a while.
     pub(crate) fn remove(&self, kind: Option<&str>, now: Timestamp) -> StreamStatus {
         let mut state = self.lock();
-        let before = Effects::of(&state.faults, Request::Multivariant);
+        state.changes = state.changes.saturating_add(1);
+        let moment = Moment {
+            at: now,
+            changes: state.changes,
+        };
+        let window_at = |view: Timestamp| Window::at(&self.timeline, self.config.window, view, 0);
         let held: Vec<(Option<Name>, Option<Window>)> = state
             .frozen
             .iter()
-            .map(|(key, since)| {
-                let window =
-                    Window::at(&self.timeline, self.config.window, before.media(*since), 0);
-                (key.clone(), window)
-            })
+            .map(|(key, since)| (key.clone(), window_at(state.clock.at(*since))))
             .collect();
+        let drifting = |faults: &[ActiveFault]| {
+            faults
+                .iter()
+                .any(|active| matches!(active.fault, Fault::Drift { .. }))
+        };
+        let drifted = drifting(&state.faults);
         state
             .faults
             .retain(|active| kind.is_some_and(|kind| active.fault.kind() != kind));
-        let still = frozen_keys(&state.faults);
         let until = now
             .checked_add(
                 self.playlist_duration()
                     .saturating_add(self.timeline.segment_duration()),
             )
             .unwrap_or(Timestamp::MAX);
+        let release = |rendition: Option<Name>, window: Window| Released {
+            rendition,
+            first: window.oldest_available(self.config.window),
+            newest: window.newest,
+            until,
+        };
+        if drifted && !drifting(&state.faults) {
+            state.clock.resume(moment);
+        }
+        let still = frozen_keys(&state.faults);
         for (key, window) in held {
             if still.contains(&key) {
                 continue;
             }
             state.frozen.remove(&key);
             if let Some(window) = window {
-                state.released.push(Released {
-                    rendition: key,
-                    first: window.oldest_available(self.config.window),
-                    newest: window.newest,
-                    until,
-                });
+                state.released.push(release(key, window));
             }
         }
         prune(&mut state.released, now);
+        self.forget_unseen(&mut state, now);
         tracing::info!(stream = %self.config.name, kind = kind.unwrap_or("all"), "faults cleared");
         self.status_of(&state, now)
     }
@@ -370,7 +415,10 @@ impl StreamRuntime {
 
     fn status_of(&self, state: &FaultState, now: Timestamp) -> StreamStatus {
         let effects = Effects::of(&state.faults, Request::Multivariant);
-        let view = effects.media(frozen_view(frozen_for(&state.frozen, ""), now));
+        let view = state.clock.at(frozen_view(
+            frozen_for(&state.frozen, ""),
+            Moment::live(now),
+        ));
         StreamStatus {
             stream: self.config.name.to_string(),
             now,
@@ -379,11 +427,11 @@ impl StreamRuntime {
                 .timeline
                 .newest(view)
                 .and_then(|newest| published(newest, effects.sequence_offset)),
-            frozen_since: state.frozen.get(&None).copied(),
+            frozen_since: state.frozen.get(&None).map(|since| since.at),
             frozen_renditions: state
                 .frozen
                 .iter()
-                .filter_map(|(key, since)| Some((key.as_ref()?.to_string(), *since)))
+                .filter_map(|(key, since)| Some((key.as_ref()?.to_string(), since.at)))
                 .collect(),
             faults: state.faults.clone(),
         }
@@ -398,6 +446,7 @@ impl StreamRuntime {
         &self,
         faults: &[ActiveFault],
         frozen: &Frozen,
+        clock: &MediaClock,
         now: Timestamp,
     ) -> Result<(), FaultError> {
         let effects = Effects::of(faults, Request::Multivariant);
@@ -405,17 +454,10 @@ impl StreamRuntime {
         if by >= 0 {
             return Ok(());
         }
-        let (as_of, _) = self.cached(effects.stale, now);
-        let earliest = self
-            .config
-            .renditions
-            .iter()
-            .map(|rendition| frozen_view(frozen_for(frozen, rendition.name.as_str()), as_of))
-            .min()
-            .unwrap_or(as_of);
+        let earliest = self.earliest_view(effects.stale, frozen, now);
         let first = self
             .timeline
-            .newest(effects.media(earliest))
+            .newest(clock.at(earliest))
             .map_or(0, |newest| {
                 newest.saturating_sub(u64::from(self.config.window) - 1)
             });
@@ -428,15 +470,40 @@ impl StreamRuntime {
         Ok(())
     }
 
-    /// The instant a cached copy shows at `now`, and its age; `now` itself without a cache.
-    fn cached(&self, stale: Option<Stale>, now: Timestamp) -> (Timestamp, Option<SignedDuration>) {
+    /// The earliest moment any playlist of the stream shows at `now`. Views only move
+    /// forward, so no playlist shows an earlier one from now on.
+    fn earliest_view(&self, stale: Option<Stale>, frozen: &Frozen, now: Timestamp) -> Moment {
+        let (as_of, _) = self.cached(stale, now);
+        self.config
+            .renditions
+            .iter()
+            .map(|rendition| frozen_view(frozen_for(frozen, rendition.name.as_str()), as_of))
+            .min()
+            .unwrap_or(as_of)
+    }
+
+    /// Lets the media clock forget the rates of moments no playlist shows any more.
+    fn forget_unseen(&self, state: &mut FaultState, now: Timestamp) {
+        let effects = Effects::of(&state.faults, Request::Multivariant);
+        let earliest = self.earliest_view(effects.stale, &state.frozen, now);
+        state.clock.forget_before(earliest);
+    }
+
+    /// The moment a cached copy shows at `now`, and its age; now itself without a cache. The
+    /// latest fill is the one applying the cache made, or a scheduled one after it, which
+    /// happens as its instant begins, before any change made at that instant.
+    fn cached(&self, stale: Option<Stale>, now: Timestamp) -> (Moment, Option<SignedDuration>) {
         let Some(stale) = stale else {
-            return (now, None);
+            return (Moment::live(now), None);
         };
-        let fill = cache_fill(self.timeline.epoch(), stale.ttl, now)
-            .max(stale.since)
-            .min(now);
-        (fill, Some(now.duration_since(fill)))
+        let scheduled = cache_fill(self.timeline.epoch(), stale.ttl, now);
+        let fill = if scheduled > stale.since.at {
+            Moment::opening(scheduled)
+        } else {
+            stale.since
+        }
+        .min(Moment::live(now));
+        (fill, Some(now.duration_since(fill.at)))
     }
 
     fn playlist_duration(&self) -> SignedDuration {
@@ -462,7 +529,7 @@ fn cache_fill(epoch: Timestamp, ttl: SignedDuration, now: Timestamp) -> Timestam
 
 /// When the playlist of `rendition` froze: the earlier of a freeze of every rendition and one
 /// of `rendition` alone. An empty name asks for the stream as a whole.
-fn frozen_for(frozen: &Frozen, rendition: &str) -> Option<Timestamp> {
+fn frozen_for(frozen: &Frozen, rendition: &str) -> Option<Moment> {
     frozen
         .iter()
         .filter(|(key, _)| key.as_ref().is_none_or(|name| name.as_str() == rendition))
@@ -502,8 +569,8 @@ fn prune(released: &mut Vec<Released>, now: Timestamp) {
     released.retain(|held| now < held.until);
 }
 
-/// The instant the playlists show: `at`, or the moment a freeze began if that is earlier.
-fn frozen_view(frozen_since: Option<Timestamp>, at: Timestamp) -> Timestamp {
+/// The moment the playlists show: `at`, or the moment a freeze began if that is earlier.
+fn frozen_view(frozen_since: Option<Moment>, at: Moment) -> Moment {
     frozen_since.map_or(at, |since| since.min(at))
 }
 

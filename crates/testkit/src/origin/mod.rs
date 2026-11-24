@@ -52,6 +52,7 @@
 mod config;
 mod control;
 mod faults;
+mod media_clock;
 mod playlists;
 mod segments;
 mod server;
