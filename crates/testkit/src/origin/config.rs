@@ -318,10 +318,20 @@ impl TryFrom<String> for Resolution {
     type Error = String;
 
     fn try_from(raw: String) -> Result<Self, Self::Error> {
+        // RFC 8216 section 4.2: decimal-resolution is two decimal-integers, digits only. Rust's
+        // integer parser also takes a leading '+', so check the grammar first.
+        let dimension = |digits: &str| {
+            let all_digits = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+            all_digits
+                .then(|| digits.parse::<u64>().ok())
+                .flatten()
+                .filter(|value| *value > 0)
+        };
         let parsed = raw.split_once('x').and_then(|(width, height)| {
-            let width = width.parse::<u64>().ok().filter(|w| *w > 0)?;
-            let height = height.parse::<u64>().ok().filter(|h| *h > 0)?;
-            Some(Self { width, height })
+            Some(Self {
+                width: dimension(width)?,
+                height: dimension(height)?,
+            })
         });
         parsed.ok_or_else(|| format!("{raw:?} is not a resolution such as 1280x720"))
     }
@@ -478,6 +488,33 @@ mod tests {
         for (json, expected) in cases {
             let message = rejection(&json);
             assert!(message.contains(expected), "{json}\n=> {message}");
+        }
+    }
+
+    #[test]
+    fn a_resolution_is_two_runs_of_digits() {
+        let parse = |raw: &str| Resolution::try_from(raw.to_owned());
+        assert_eq!(
+            parse("1280x720"),
+            Ok(Resolution {
+                width: 1280,
+                height: 720
+            })
+        );
+        for bad in [
+            "+1280x720",
+            "1280x+720",
+            "1280x720 ",
+            " 1280x720",
+            "1280X720",
+            "0x720",
+            "1280x0",
+            "x720",
+            "1280x",
+            "1_280x720",
+            "1280x720x1",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
         }
     }
 

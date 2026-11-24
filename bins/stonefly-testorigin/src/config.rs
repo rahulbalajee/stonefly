@@ -32,12 +32,13 @@ pub(crate) struct Cli {
     )]
     pub(crate) listen: SocketAddr,
 
-    /// Address for the fault-injection control API. Keep it away from anything a probe or a
-    /// player can reach: whoever reaches it can break the stream.
+    /// Address for the fault-injection control API. Loopback by default: whoever reaches it
+    /// can break the stream, so exposing it is a deliberate choice (in a container, set
+    /// 0.0.0.0:8081 and keep the port away from anything a probe or a player can reach).
     #[arg(
         long,
         env = "STONEFLY_TESTORIGIN_CONTROL_LISTEN",
-        default_value = "0.0.0.0:8081"
+        default_value = "127.0.0.1:8081"
     )]
     pub(crate) control_listen: SocketAddr,
 
@@ -135,7 +136,9 @@ mod tests {
     fn defaults_serve_the_builtin_stream_with_synthetic_segments() {
         let cli = parse(&[]).unwrap();
         assert_eq!(cli.listen, "0.0.0.0:8080".parse().unwrap());
-        assert_eq!(cli.control_listen, "0.0.0.0:8081".parse().unwrap());
+        // Loopback by default: whoever reaches the control API can break the stream. The
+        // chart sets 0.0.0.0 and a NetworkPolicy that admits only the test runner.
+        assert_eq!(cli.control_listen, "127.0.0.1:8081".parse().unwrap());
         assert_eq!(cli.config, None);
         assert_eq!(cli.media_dir, None);
         assert_eq!(cli.shutdown_grace, Duration::from_secs(5));
