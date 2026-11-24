@@ -17,7 +17,7 @@ pub use auth::{
 };
 pub use fetcher::{BuildError, DEFAULT_USER_AGENT, Fetch, FetchRequest, Fetcher, FetcherBuilder};
 pub use limits::{InvalidLimits, Limits, RequestKind};
-pub use policy::{AddressPolicy, Refused};
+pub use policy::{AddressPolicy, InvalidNat64Prefix, Nat64Prefix, Refused};
 pub use record::{
     FetchRecord, MAX_HEADER_VALUE, MAX_HEADERS, RECORDED_HEADER_PREFIXES, RECORDED_HEADERS,
     RecordedHeader, Redirect, ResponseRecord,

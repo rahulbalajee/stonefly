@@ -62,6 +62,25 @@ environment, never retries, never follows redirects by itself and never sends `R
   `100:0:0:1::/64`, unassigned space such as `::1:0:0:1`.
 - IPv6 forms that embed an IPv4 address (IPv4-mapped `::ffff:0:0/96`, NAT64 `64:ff9b::/96`,
   6to4 `2002::/16`) are judged by the address they embed, before the 2000::/3 rule.
+- NAT64 network-specific prefixes are configured on the policy (`AddressPolicy::nat64`, which
+  the agent binary will expose as `--fetch-nat64-prefix`). Behind DNS64 (RFC 6147), a
+  hostname whose A record is private resolves to an AAAA record the resolver synthesizes
+  under the translator's prefix, embedding the private address; under a prefix taken from
+  global unicast space it would pass the 2000::/3 rule. Under a configured prefix the IPv4
+  address is read as RFC 6052 section 2.2 lays it out for each length it allows (/32, /40,
+  /48, /56, /64, /96): after the prefix, skipping the u octet (bits 64 to 71) below /96, the
+  suffix ignored. It is then judged exactly as under the well-known prefix, which goes
+  through the same code, deny and allow lists included. The u octet is not required to be
+  zero: a translator that enforces the RFC drops such a packet, and one that does not reaches
+  the address judged here. A prefix must have one of those lengths and lie in global unicast,
+  unique local, `64:ff9b::/96` or the local-use `64:ff9b:1::/48` (RFC 8215), so a typo such
+  as `fe80::/64` cannot make link-local addresses pass on their low bits.
+  EKS needs none: an IPv6 cluster reaches IPv4-only hosts through the node's own IPv4 (the
+  A record's address is checked as it is) or through the VPC's DNS64 and the NAT gateway's
+  NAT64, which use the well-known `64:ff9b::/96`, already covered. An operator configures a
+  prefix when the agent's resolver synthesizes under any other: a self-run DNS64 with Jool or
+  Tayga, a carrier or on-premises IPv6-only network, the local-use prefix. Without it, an
+  agent there could reach every private IPv4 address the translator can.
 - An allowlist of networks admits what the rules refuse. It exists for the fake origin in kind
   and CI (`--fetch-allow-cidr`). kind allowlists the test origin's own address as a /32, never
   the Service range (10.96.0.0/12), which would open every Service in the cluster. Production
@@ -70,7 +89,7 @@ environment, never retries, never follows redirects by itself and never sends `R
   such as an EKS cluster's IPv6 pod and Service ranges, VPC CIDRs outside RFC 1918 and the
   cluster's own public addresses (NAT gateways, load balancers). The agent binary will expose
   it as `--fetch-deny-cidr`. Deny wins over allow, and both lists match an embedded IPv4
-  address in either form. The agent logs both lists at start.
+  address in either form. The agent logs both lists and the NAT64 prefixes at start.
 
 **DNS.** A `HostResolver` port turns a hostname into addresses; the system resolver
 (`getaddrinfo` on tokio's blocking pool) is the first implementation, and hickory or a fixed
@@ -220,9 +239,11 @@ the default policy. The client settings have end-to-end tests too: proxy variabl
 child run of the test binary (setting them in-process needs the unsafe `std::env::set_var`) and
 the proxy must see no connection, and a refused HTTP/2 stream must reach the origin once. The
 downgrade guard, the proxy setting, the retry setting, the IPv6 rule, the reserved-header
-check, the request's memory of a refusal and the declared-name check were each removed in turn
-and their tests seen to fail. The crate holds a 90% line-coverage floor in CI, as the rule
-crates do.
+check, the request's memory of a refusal, the declared-name check, the configured NAT64
+prefixes and the u-octet skip were each removed in turn and their tests seen to fail. The
+policy's NAT64 tests take their vectors from RFC 6052's own examples and cover every prefix
+length with private and public addresses embedded. The crate holds a 90% line-coverage floor
+in CI, as the rule crates do.
 
 The secret test of task 1.2.2 here fetches with credentials through success, an error status,
 a refused redirect, a timeout and a network failure, and finds no secret value in any record,
