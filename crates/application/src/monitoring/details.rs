@@ -2,7 +2,8 @@
 //!
 //! Names, labels, kinds, ids and the host of a playback URL. Never the path or query of a URL
 //! (tokenized URLs carry their credential there) and never a secret value: auth profiles are
-//! recorded by the names they set.
+//! recorded by the names they set. A URL change is recorded by which parts changed, as
+//! booleans, so a new token in the path still shows up as a change.
 
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};
@@ -58,6 +59,24 @@ pub(super) fn channel(channel: &Channel) -> Value {
 fn source(source: &EndpointSource) -> Value {
     match source {
         EndpointSource::Static { url } => json!({ "kind": "static", "host": url.host() }),
+    }
+}
+
+/// Which parts of the source an endpoint update changed. Every entry of `endpoint.updated`
+/// carries it, all false when the source was left alone.
+pub(super) fn source_changes(before: &EndpointSource, after: &EndpointSource) -> Value {
+    match (before, after) {
+        (EndpointSource::Static { url: a }, EndpointSource::Static { url: b }) => {
+            let d = a.differences(b);
+            json!({
+                "kind": false,
+                "scheme": d.scheme,
+                "host": d.host,
+                "port": d.port,
+                "path": d.path,
+                "query": d.query,
+            })
+        }
     }
 }
 

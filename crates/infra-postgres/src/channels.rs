@@ -2,13 +2,15 @@ use async_trait::async_trait;
 use jiff_sqlx::{Timestamp, ToSqlx};
 use sqlx::PgPool;
 use stonefly_application::audit::AuditEntry;
-use stonefly_application::ports::{ChannelRepository, Page, PageRequest, RepoError, WriteOutcome};
+use stonefly_application::ports::{
+    ChannelRepository, EndpointAudit, Page, PageRequest, RepoError, WriteOutcome,
+};
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{Channel, ChannelId, ChannelName, Endpoint, LabelSelector};
 use uuid::Uuid;
 
 use crate::audit;
-use crate::endpoints::insert_endpoint;
+use crate::endpoints::{EndpointRow, insert_endpoint};
 use crate::error::{corrupt, map_sqlx};
 use crate::rows::{
     fetch_limit, labels_from_json, labels_to_json, missing_reference, page, selector_to_json,
@@ -201,6 +203,7 @@ impl ChannelRepository for PgChannelRepository {
         expected_version: i64,
         at: jiff::Timestamp,
         audit: &AuditEntry,
+        endpoint_audit: EndpointAudit<'_>,
     ) -> Result<WriteOutcome, RepoError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         // The row lock makes an endpoint insert into this channel wait (it locks the channel
@@ -222,15 +225,21 @@ impl ChannelRepository for PgChannelRepository {
             }
             Some(_) => {}
         }
-        sqlx::query!(
+        // Every endpoint the delete takes comes back, so each gets its own audit entry.
+        let cascaded = sqlx::query_as!(
+            EndpointRow,
             "update endpoints
                 set deleted_at = $3, updated_at = $3, version = version + 1
-              where tenant_id = $1 and channel_id = $2 and deleted_at is null",
+              where tenant_id = $1 and channel_id = $2 and deleted_at is null
+              returning id, tenant_id, channel_id, name, labels, format, source_kind,
+                        source_config, auth_profile_id, probe_profile_id, enabled,
+                        created_at as \"created_at: Timestamp\",
+                        updated_at as \"updated_at: Timestamp\", version",
             tenant.as_uuid(),
             id.as_uuid(),
             at.to_sqlx() as _,
         )
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx)?;
         sqlx::query!(
@@ -244,6 +253,12 @@ impl ChannelRepository for PgChannelRepository {
         .await
         .map_err(map_sqlx)?;
         audit::append(&mut tx, audit).await.map_err(map_sqlx)?;
+        for row in cascaded {
+            let endpoint = Endpoint::try_from(row)?;
+            audit::append(&mut tx, &endpoint_audit(&endpoint))
+                .await
+                .map_err(map_sqlx)?;
+        }
         tx.commit().await.map_err(map_sqlx)?;
         Ok(WriteOutcome::Written)
     }

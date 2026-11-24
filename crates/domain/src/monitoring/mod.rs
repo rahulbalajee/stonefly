@@ -29,6 +29,6 @@ pub use endpoint::{Endpoint, EndpointChanges, NewEndpoint, StoredEndpoint};
 pub use ids::{AuthProfileId, ChannelId, EndpointId, ProbeProfileId};
 pub use labels::{LabelKey, LabelSelector, LabelValue, Labels};
 pub use names::{AuthProfileName, ChannelName, EndpointName};
-pub use playback_url::PlaybackUrl;
+pub use playback_url::{PlaybackUrl, UrlDifferences};
 pub use probe_profile::NamedProbeProfile;
 pub use source::{EndpointSource, SourceKind, StreamFormat};

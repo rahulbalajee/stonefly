@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use stonefly_application::audit::AuditEntry;
 use stonefly_application::ports::{
-    AuthProfileRepository, ChannelRepository, EndpointFilter, EndpointRepository, Page,
-    PageRequest, ProbeProfileRepository, Reference, RepoError, SealedSecret, WriteOutcome,
+    AuthProfileRepository, ChannelRepository, EndpointAudit, EndpointFilter, EndpointRepository,
+    Page, PageRequest, ProbeProfileRepository, Reference, RepoError, SealedSecret, WriteOutcome,
 };
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{
@@ -268,6 +268,7 @@ impl ChannelRepository for InMemoryMonitoringStore {
         expected_version: i64,
         _at: Timestamp,
         audit: &AuditEntry,
+        endpoint_audit: EndpointAudit<'_>,
     ) -> Result<WriteOutcome, RepoError> {
         self.ensure_available()?;
         let mut state = lock(&self.state);
@@ -282,12 +283,15 @@ impl ChannelRepository for InMemoryMonitoringStore {
         if let Some(row) = state.channels.get_mut(&id.as_uuid()) {
             row.deleted = true;
         }
+        let mut cascaded = Vec::new();
         for row in state.endpoints.values_mut() {
-            if row.value.channel_id() == id {
+            if !row.deleted && row.value.tenant_id() == tenant && row.value.channel_id() == id {
                 row.deleted = true;
+                cascaded.push(endpoint_audit(&row.value));
             }
         }
         state.audit.push(audit.clone());
+        state.audit.extend(cascaded);
         Ok(WriteOutcome::Written)
     }
 }

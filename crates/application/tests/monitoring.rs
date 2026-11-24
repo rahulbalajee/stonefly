@@ -462,9 +462,11 @@ async fn deleting_a_channel_deletes_its_endpoints_and_frees_its_name() {
         .await
         .unwrap();
     assert!(endpoints.items.is_empty());
-    assert_eq!(
-        h.store.audit_entries().last().unwrap().action,
-        "channel.deleted"
+    assert!(
+        h.store
+            .audit_entries()
+            .iter()
+            .any(|e| e.action == "channel.deleted")
     );
     h.channels
         .create(&operator(), create_channel("Sports 1", Vec::new()))
@@ -476,6 +478,59 @@ async fn deleting_a_channel_deletes_its_endpoints_and_frees_its_name() {
         .await
         .unwrap_err();
     assert!(matches!(err, AppError::NotFound { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn deleting_a_channel_audits_each_endpoint_it_takes_with_it() {
+    let h = harness();
+    let channel = h
+        .channels
+        .create(
+            &operator(),
+            create_channel(
+                "Sports 1",
+                vec![
+                    spec("primary", "https://cdn.example.com/a.m3u8"),
+                    spec("backup", "https://cdn-b.example.com/a.m3u8"),
+                    spec("retired", "https://cdn-c.example.com/a.m3u8"),
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+    let mut live = h
+        .endpoints
+        .list(&operator(), &EndpointFilter::default(), first_page())
+        .await
+        .unwrap()
+        .items;
+    let retired = live.pop().unwrap();
+    h.endpoints
+        .delete(&operator(), retired.id(), 1)
+        .await
+        .unwrap();
+    let before = h.store.audit_entries().len();
+
+    h.channels
+        .delete(&operator(), channel.id(), 1)
+        .await
+        .unwrap();
+
+    let written = h.store.audit_entries().split_off(before);
+    let actions: Vec<_> = written.iter().map(|e| e.action).collect();
+    assert_eq!(
+        actions,
+        ["channel.deleted", "endpoint.deleted", "endpoint.deleted"]
+    );
+    let mut targets: Vec<_> = written[1..].iter().map(|e| e.target_id).collect();
+    targets.sort();
+    let mut expected: Vec<_> = live.iter().map(|e| Some(e.id().as_uuid())).collect();
+    expected.sort();
+    assert_eq!(targets, expected, "one entry per endpoint the delete took");
+    assert!(written[1..].iter().all(|e| e.details["channel_id"]
+        == serde_json::json!(channel.id().as_uuid())
+        && e.actor == written[0].actor
+        && e.occurred_at == written[0].occurred_at));
 }
 
 #[tokio::test]
@@ -689,6 +744,111 @@ async fn an_endpoint_update_is_versioned_and_audited_without_the_url_path() {
         matches!(err, AppError::NotFound { entity: "endpoint" }),
         "{err:?}"
     );
+}
+
+#[tokio::test]
+async fn an_endpoint_url_change_is_audited_by_the_parts_it_changed_never_their_values() {
+    // The audit keeps only the URL's host, so a token in the path or query changing would
+    // leave before and after equal. Which parts changed is recorded as booleans instead.
+    let h = harness();
+    h.channels
+        .create(
+            &operator(),
+            create_channel(
+                "Sports 1",
+                vec![spec(
+                    "primary",
+                    "https://cdn.example.com/job/old-token/a.m3u8?sig=old-sig",
+                )],
+            ),
+        )
+        .await
+        .unwrap();
+    let endpoint = h
+        .endpoints
+        .list(&operator(), &EndpointFilter::default(), first_page())
+        .await
+        .unwrap()
+        .items
+        .remove(0);
+    let replace = |version, url: &str| UpdateEndpoint {
+        version,
+        changes: EndpointChanges {
+            source: Some(EndpointSource::Static {
+                url: PlaybackUrl::parse(url).unwrap(),
+            }),
+            ..EndpointChanges::default()
+        },
+    };
+
+    h.endpoints
+        .update(
+            &operator(),
+            endpoint.id(),
+            replace(
+                1,
+                "https://cdn.example.com/job/new-token/a.m3u8?sig=old-sig",
+            ),
+        )
+        .await
+        .unwrap();
+    let path_only = h.store.audit_entries().pop().unwrap();
+    h.endpoints
+        .update(
+            &operator(),
+            endpoint.id(),
+            replace(
+                2,
+                "http://cdn-b.example.com:8080/job/new-token/a.m3u8?sig=new-sig",
+            ),
+        )
+        .await
+        .unwrap();
+    let the_rest = h.store.audit_entries().pop().unwrap();
+    h.endpoints
+        .update(
+            &operator(),
+            endpoint.id(),
+            UpdateEndpoint {
+                version: 3,
+                changes: EndpointChanges {
+                    enabled: Some(false),
+                    ..EndpointChanges::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let untouched = h.store.audit_entries().pop().unwrap();
+
+    assert_eq!(
+        path_only.details["source_changes"],
+        serde_json::json!({
+            "kind": false, "scheme": false, "host": false, "port": false,
+            "path": true, "query": false
+        })
+    );
+    assert_eq!(
+        the_rest.details["source_changes"],
+        serde_json::json!({
+            "kind": false, "scheme": true, "host": true, "port": true,
+            "path": false, "query": true
+        })
+    );
+    assert_eq!(
+        untouched.details["source_changes"],
+        serde_json::json!({
+            "kind": false, "scheme": false, "host": false, "port": false,
+            "path": false, "query": false
+        })
+    );
+    for entry in [&path_only, &the_rest, &untouched] {
+        let text = entry.details.to_string();
+        assert!(
+            !text.contains("token") && !text.contains("sig") && !text.contains("a.m3u8"),
+            "{text}"
+        );
+    }
 }
 
 // --- auth profiles ----------------------------------------------------------------------------

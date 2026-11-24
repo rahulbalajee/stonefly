@@ -32,21 +32,22 @@ impl PgEndpointRepository {
     }
 }
 
-struct EndpointRow {
-    id: Uuid,
-    tenant_id: Uuid,
-    channel_id: Uuid,
-    name: String,
-    labels: serde_json::Value,
-    format: String,
-    source_kind: String,
-    source_config: serde_json::Value,
-    auth_profile_id: Option<Uuid>,
-    probe_profile_id: Uuid,
-    enabled: bool,
-    created_at: Timestamp,
-    updated_at: Timestamp,
-    version: i64,
+/// An endpoint as its columns hold it.
+pub(crate) struct EndpointRow {
+    pub(crate) id: Uuid,
+    pub(crate) tenant_id: Uuid,
+    pub(crate) channel_id: Uuid,
+    pub(crate) name: String,
+    pub(crate) labels: serde_json::Value,
+    pub(crate) format: String,
+    pub(crate) source_kind: String,
+    pub(crate) source_config: serde_json::Value,
+    pub(crate) auth_profile_id: Option<Uuid>,
+    pub(crate) probe_profile_id: Uuid,
+    pub(crate) enabled: bool,
+    pub(crate) created_at: Timestamp,
+    pub(crate) updated_at: Timestamp,
+    pub(crate) version: i64,
 }
 
 impl TryFrom<EndpointRow> for Endpoint {

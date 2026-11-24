@@ -79,4 +79,27 @@ impl PlaybackUrl {
     pub fn host(&self) -> &str {
         self.0.host_str().unwrap_or_default()
     }
+
+    /// Which parts of `other` differ from this URL, without either value: what an audit entry
+    /// can say about a URL whose path or query carries a token.
+    pub fn differences(&self, other: &Self) -> UrlDifferences {
+        let (a, b) = (&self.0, &other.0);
+        UrlDifferences {
+            scheme: a.scheme() != b.scheme(),
+            host: a.host_str() != b.host_str(),
+            port: a.port_or_known_default() != b.port_or_known_default(),
+            path: a.path() != b.path(),
+            query: a.query() != b.query(),
+        }
+    }
+}
+
+/// The parts in which two playback URLs differ. Booleans only, so it can be recorded anywhere.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UrlDifferences {
+    pub scheme: bool,
+    pub host: bool,
+    pub port: bool,
+    pub path: bool,
+    pub query: bool,
 }

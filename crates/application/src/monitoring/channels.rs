@@ -4,7 +4,8 @@ use std::sync::Arc;
 use stonefly_domain::ValidationError;
 use stonefly_domain::identity::{Actor, Permission};
 use stonefly_domain::monitoring::{
-    Channel, ChannelChanges, ChannelId, ChannelName, EndpointId, LabelSelector, Labels, NewChannel,
+    Channel, ChannelChanges, ChannelId, ChannelName, Endpoint, EndpointId, LabelSelector, Labels,
+    NewChannel,
 };
 
 use super::endpoints::EndpointSpec;
@@ -171,7 +172,7 @@ impl ChannelService {
         Ok(next)
     }
 
-    /// Deletes the channel and every endpoint in it.
+    /// Deletes the channel and every endpoint in it, with an audit entry for each.
     pub async fn delete(&self, actor: &Actor, id: ChannelId, version: i64) -> Result<(), AppError> {
         actor.require(Permission::ChannelsWrite)?;
         let current = self.find(actor, id).await?;
@@ -191,9 +192,20 @@ impl ChannelService {
             id.as_uuid(),
             details::channel(&current),
         );
+        let endpoint_audit = |endpoint: &Endpoint| {
+            details::entry(
+                self.ids.new_id(),
+                actor,
+                now,
+                "endpoint.deleted",
+                "endpoint",
+                endpoint.id().as_uuid(),
+                details::endpoint(endpoint),
+            )
+        };
         let outcome = self
             .channels
-            .delete(actor.tenant(), id, version, now, &audit)
+            .delete(actor.tenant(), id, version, now, &audit, &endpoint_audit)
             .await?;
         written(
             "channel",

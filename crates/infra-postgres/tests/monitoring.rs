@@ -137,6 +137,20 @@ async fn audit_actions(pool: &PgPool) -> Vec<String> {
         .unwrap()
 }
 
+/// The audit entry for an endpoint a channel delete takes with it, numbered after the endpoint.
+fn cascade_audit(endpoint: &Endpoint) -> AuditEntry {
+    AuditEntry {
+        id: Uuid::from_u128(50_000 + endpoint.id().as_uuid().as_u128()),
+        tenant_id: endpoint.tenant_id(),
+        occurred_at: now(),
+        actor: AuditActor::System("test"),
+        action: "endpoint.deleted",
+        target_kind: "endpoint",
+        target_id: Some(endpoint.id().as_uuid()),
+        details: json!({ "name": endpoint.name().as_str() }),
+    }
+}
+
 fn first_page() -> PageRequest {
     PageRequest {
         after: None,
@@ -304,6 +318,7 @@ async fn channel_names_are_unique_among_live_channels_of_a_tenant(pool: PgPool) 
             1,
             now(),
             &audit(105, tenant(HOME), "c"),
+            &cascade_audit,
         )
         .await
         .unwrap();
@@ -409,6 +424,7 @@ async fn deleting_a_channel_soft_deletes_its_endpoints(pool: PgPool) {
             5,
             now(),
             &audit(101, tenant(HOME), "channel.deleted"),
+            &cascade_audit,
         )
         .await
         .unwrap();
@@ -419,6 +435,7 @@ async fn deleting_a_channel_soft_deletes_its_endpoints(pool: PgPool) {
             1,
             now(),
             &audit(102, tenant(HOME), "channel.deleted"),
+            &cascade_audit,
         )
         .await
         .unwrap();
@@ -429,6 +446,7 @@ async fn deleting_a_channel_soft_deletes_its_endpoints(pool: PgPool) {
             2,
             now(),
             &audit(103, tenant(HOME), "channel.deleted"),
+            &cascade_audit,
         )
         .await
         .unwrap();
@@ -456,6 +474,72 @@ async fn deleting_a_channel_soft_deletes_its_endpoints(pool: PgPool) {
     assert_eq!(
         insert_into_deleted,
         WriteOutcome::MissingReference(Reference::Channel)
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn deleting_a_channel_audits_every_endpoint_it_takes_with_it(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let channels = PgChannelRepository::new(pool.clone());
+    let endpoints = PgEndpointRepository::new(pool.clone());
+    let sports = channel(10, HOME, "Sports 1", "premium");
+    let primary = endpoint(20, &sports, "primary", None);
+    let backup = endpoint(21, &sports, "backup", None);
+    let retired = endpoint(22, &sports, "retired", None);
+    channels
+        .insert(
+            &sports,
+            &[primary.clone(), backup.clone(), retired.clone()],
+            &[audit(100, tenant(HOME), "c")],
+        )
+        .await
+        .unwrap();
+    endpoints
+        .delete(
+            tenant(HOME),
+            retired.id(),
+            1,
+            now(),
+            &audit(101, tenant(HOME), "endpoint.deleted"),
+        )
+        .await
+        .unwrap();
+
+    let outcome = channels
+        .delete(
+            tenant(HOME),
+            sports.id(),
+            1,
+            now(),
+            &audit(102, tenant(HOME), "channel.deleted"),
+            &cascade_audit,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, WriteOutcome::Written);
+    let cascaded: Vec<(String, Uuid, String)> = sqlx::query_as(
+        "select action, target_id, details->>'name' from audit_log
+          where id >= '00000000-0000-0000-0000-00000000c350' order by target_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        cascaded,
+        [
+            (
+                "endpoint.deleted".to_owned(),
+                primary.id().as_uuid(),
+                "primary".to_owned()
+            ),
+            (
+                "endpoint.deleted".to_owned(),
+                backup.id().as_uuid(),
+                "backup".to_owned()
+            ),
+        ],
+        "one row per endpoint the delete took, none for the one already deleted"
     );
 }
 
@@ -842,6 +926,7 @@ async fn an_auth_profile_keeps_its_secret_apart_and_erases_it_on_delete(pool: Pg
             1,
             now(),
             &audit(107, tenant(HOME), "c"),
+            &cascade_audit,
         )
         .await
         .unwrap();

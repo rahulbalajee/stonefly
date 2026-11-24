@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use jiff::Timestamp;
+use serde_json::Value;
 use stonefly_domain::identity::{Actor, Permission, TenantId};
 use stonefly_domain::monitoring::{
     AuthProfileId, ChannelId, Endpoint, EndpointChanges, EndpointId, EndpointName, EndpointSource,
@@ -146,6 +147,13 @@ impl EndpointService {
         let Some(next) = current.apply(cmd.changes, now) else {
             return Ok(current);
         };
+        let mut change = details::change(details::endpoint(&current), details::endpoint(&next));
+        if let Value::Object(fields) = &mut change {
+            fields.insert(
+                "source_changes".to_owned(),
+                details::source_changes(current.source(), next.source()),
+            );
+        }
         let audit = details::entry(
             self.ids.new_id(),
             actor,
@@ -153,7 +161,7 @@ impl EndpointService {
             "endpoint.updated",
             "endpoint",
             id.as_uuid(),
-            details::change(details::endpoint(&current), details::endpoint(&next)),
+            change,
         );
         let outcome = self.endpoints.update(&next, cmd.version, &audit).await?;
         written("endpoint", next.name().as_str(), outcome, Fields::Endpoint)?;

@@ -175,7 +175,10 @@ pub trait ChannelRepository: Send + Sync {
         audit: &AuditEntry,
     ) -> Result<WriteOutcome, RepoError>;
 
-    /// Deletes the channel and its endpoints if the stored version is `expected_version`.
+    /// Deletes the channel and its live endpoints if the stored version is `expected_version`.
+    /// `audit` records the channel; `endpoint_audit` is called once for each endpoint the delete
+    /// takes with it, as the store found it, and every entry is written in the same
+    /// transaction: an endpoint never disappears without its own record.
     async fn delete(
         &self,
         tenant: TenantId,
@@ -183,8 +186,12 @@ pub trait ChannelRepository: Send + Sync {
         expected_version: i64,
         at: Timestamp,
         audit: &AuditEntry,
+        endpoint_audit: EndpointAudit<'_>,
     ) -> Result<WriteOutcome, RepoError>;
 }
+
+/// Builds the audit entry for one endpoint a channel delete takes with it.
+pub type EndpointAudit<'a> = &'a (dyn Fn(&Endpoint) -> AuditEntry + Send + Sync);
 
 /// Endpoints, with the same transaction, version and soft-delete rules as channels. A write
 /// that names a channel or an auth profile holds it for the length of the transaction, so a
