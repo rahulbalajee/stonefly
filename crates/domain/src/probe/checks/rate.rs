@@ -36,11 +36,6 @@ impl Check for ProductionRate {
                 return Some(Verdict::unknown("stream ended"));
             }
             let target = secs(snapshot.target_duration);
-            if target <= 0.0 {
-                return Some(Verdict::unknown(
-                    "target duration is zero, so the rate cannot be judged",
-                ));
-            }
             let window = target * thresholds.rate_window_factor;
             let horizon = secs(thresholds.rate_horizon_for(snapshot.target_duration));
             let anchor = rendition

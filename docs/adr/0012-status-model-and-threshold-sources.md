@@ -26,6 +26,9 @@ every stream.
   durations. What was measured before the gap is forgotten, successes included, so nothing is
   judged across it and only a fresh successful read brings it back. A blind monitor must not
   page.
+- A read is successful only when the playlist can be paced: one without a positive target
+  duration is recorded as an invalid read, whichever reader produced it. Observations that
+  arrive out of order (reads, ladder reads, segment samples) never rewind newer ones.
 - Down needs evidence. When the ladder lists renditions nobody read (the Light profile reads
   only the top and bottom ones), every probed rendition failing is a warning: the others may
   still play. The agent then reads the whole ladder, and the verdict over every rendition
@@ -58,7 +61,7 @@ duration.
 | Segments | missing: warn on one, fail on two in a row; slow: a download taking 0.8 of the segment's duration or more warns, 1.0 or more fails, two samples in a row. A sample of the other kind ends either run | the NOC's Speed % (download time over segment duration) |
 | Declared gaps | a segment the playlist declares as having no media (`EXT-X-GAP`) within 2 min of the newest warns | RFC 8216bis 4.4.4.7 |
 | Cadence | segment durations spreading by 1 s or more warn, discontinuities excluded | egress.go |
-| Ladder change | a rendition gone for 5 min is accepted as the new ladder | ours |
+| Ladder change | a rendition gone from the ladder for 5 min, timed per rendition, is accepted as removed | ours |
 
 ### Deliberate differences from the rules we port
 

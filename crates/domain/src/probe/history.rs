@@ -129,7 +129,8 @@ impl RenditionHistory {
         self.last_read_at
     }
 
-    /// The latest successful read.
+    /// The latest successful read. Its target duration is always positive: a read without
+    /// one is recorded as an invalid read instead, so every check may divide by it.
     pub fn latest(&self) -> Option<&RenditionSnapshot> {
         self.latest.as_ref()
     }
@@ -189,6 +190,17 @@ impl RenditionHistory {
         match &read.outcome {
             ReadOutcome::Failed(failure) => {
                 extend_run(&mut self.failures, read.started_at, failure);
+            }
+            // Every rule is timed in target durations, so a playlist without one cannot be
+            // judged, and no player can pace its reloads: it is an invalid read, whichever
+            // reader let it through.
+            ReadOutcome::Ok(snapshot) if snapshot.target_duration <= SignedDuration::ZERO => {
+                let failure = FetchFailure::new(
+                    FailureKind::Invalid,
+                    "the playlist's target duration is not positive, so its reloads cannot be \
+                     paced",
+                );
+                extend_run(&mut self.failures, read.started_at, &failure);
             }
             ReadOutcome::Ok(snapshot) => {
                 self.record_snapshot(read, snapshot, clock_offset, thresholds);
@@ -265,6 +277,14 @@ impl RenditionHistory {
 
     fn record_sample(&mut self, sample: &SegmentSample, thresholds: &Thresholds) {
         let runs = &mut self.segments;
+        // A late, older sample must not end or extend a run that newer samples established.
+        if runs
+            .last_sample_at
+            .is_some_and(|last| sample.started_at < last)
+        {
+            return;
+        }
+        runs.last_sample_at = Some(sample.started_at);
         runs.sampled = true;
         match &sample.outcome {
             SampleOutcome::Downloaded { .. } => {
@@ -400,6 +420,8 @@ pub struct SegmentRuns {
     /// Speed ratio of the latest sample when it was timed; infinite for a timeout, `None`
     /// when the latest sample could not be downloaded.
     pub last_ratio: Option<f64>,
+    /// Start of the latest sample recorded; an older one arriving later is ignored.
+    last_sample_at: Option<Timestamp>,
 }
 
 impl SegmentRuns {
@@ -472,32 +494,42 @@ impl LadderHistory {
                 self.last_ok_at = Some(at);
                 self.spec_warnings.clone_from(&snapshot.spec_warnings);
                 let current: BTreeSet<RenditionKey> = snapshot.renditions.iter().cloned().collect();
-                let (baseline, gap) = match self.baseline.take() {
-                    None => (current, None),
-                    Some(baseline) => {
-                        let missing: Vec<RenditionKey> =
-                            baseline.difference(&current).cloned().collect();
-                        let since = self.gap.as_ref().map_or(at, |gap| gap.since);
-                        if missing.is_empty() {
-                            (baseline.union(&current).cloned().collect(), None)
-                        } else if at.duration_since(since) >= thresholds.ladder_change_accept {
-                            // Missing for long enough: this is the stream's ladder now.
-                            (current, None)
-                        } else {
-                            (baseline, Some(LadderGap { missing, since }))
-                        }
+                let previously = self.gap.take().map(|gap| gap.missing).unwrap_or_default();
+                let baseline = match self.baseline.take() {
+                    None => current,
+                    Some(mut baseline) => {
+                        // Each rendition keeps the time it was first missed, so one coming back
+                        // never lends its time to another going missing.
+                        let missing: BTreeMap<RenditionKey, Timestamp> = baseline
+                            .difference(&current)
+                            .map(|key| (key.clone(), previously.get(key).copied().unwrap_or(at)))
+                            .filter(|(_, since)| {
+                                at.duration_since(*since) < thresholds.ladder_change_accept
+                            })
+                            .collect();
+                        // Missing for long enough: no longer part of the stream's ladder.
+                        baseline.retain(|key| current.contains(key) || missing.contains_key(key));
+                        baseline.extend(current);
+                        self.gap = (!missing.is_empty()).then_some(LadderGap { missing });
+                        baseline
                     }
                 };
                 self.baseline = Some(baseline);
-                self.gap = gap;
             }
         }
     }
 }
 
+/// Renditions of the baseline missing from the latest ladder read. Never empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LadderGap {
-    pub missing: Vec<RenditionKey>,
-    /// First read that missed them.
-    pub since: Timestamp,
+    /// Each missing rendition with the start of the first read that missed it.
+    pub missing: BTreeMap<RenditionKey, Timestamp>,
+}
+
+impl LadderGap {
+    /// When the longest-missing rendition was first missed.
+    pub fn since(&self) -> Option<Timestamp> {
+        self.missing.values().min().copied()
+    }
 }

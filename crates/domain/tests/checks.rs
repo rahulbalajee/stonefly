@@ -139,21 +139,24 @@ mod production_rate {
     }
 
     #[test]
-    fn a_zero_target_duration_cannot_be_judged() {
+    fn a_zero_target_duration_never_counts_as_a_successful_read() {
         let mut probe = Probe::default();
         let mut odd = snapshot(1);
         odd.target_duration = SignedDuration::ZERO;
         probe.read(ok_read(KEY, at(0.0), odd.clone()));
-        probe.read(ok_read(KEY, at(5.0), odd));
-        assert_verdict(
-            probe.verdict(CheckKind::ProductionRate),
-            Level::Unknown,
-            "target duration is zero",
-        );
+        assert_eq!(probe.status(), Status::Unknown);
         assert_verdict(
             probe.verdict(CheckKind::PlaylistStalled),
             Level::Unknown,
-            "target duration is zero",
+            "no successful read yet",
+        );
+        // Like any invalid playlist: two in a row warn, a span over 15 s fails.
+        probe.read(ok_read(KEY, at(5.0), odd));
+        assert_eq!(probe.status(), Status::Degraded);
+        assert_verdict(
+            probe.verdict(CheckKind::ManifestInvalid),
+            Level::Warn,
+            "2 reads in a row failed: invalid playlist: the playlist's target duration is not positive",
         );
     }
 
@@ -281,6 +284,25 @@ mod live_edge {
 
 mod segments {
     use super::*;
+
+    #[test]
+    fn a_late_older_sample_is_ignored() {
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        probe.samples(vec![sample_failed(
+            KEY,
+            2,
+            at(7.0),
+            FailureKind::HttpStatus(404),
+        )]);
+        // Delivered late, in a later report: it must not end the newer missing run.
+        probe.samples(vec![sample(KEY, 1, at(1.0), 1.0)]);
+        assert_verdict(
+            probe.verdict(CheckKind::SegmentMissing),
+            Level::Warn,
+            "sampled segment 2 missing",
+        );
+    }
 
     #[test]
     fn a_missing_segment_interrupts_a_slow_streak() {
@@ -493,6 +515,27 @@ mod renditions {
     use super::*;
 
     #[test]
+    fn each_missing_rendition_has_its_own_acceptance_timer() {
+        let mut probe = Probe::default();
+        probe.ladder(ladder(at(0.0), &["a.m3u8", "b.m3u8"]));
+        probe.ladder(ladder(at(60.0), &["b.m3u8"]));
+        // a returns as b disappears: b's five minutes start now, not when a went missing.
+        probe.ladder(ladder(at(240.0), &["a.m3u8"]));
+        probe.ladder(ladder(at(360.0), &["a.m3u8"]));
+        assert_verdict(
+            probe.verdict(CheckKind::RenditionMissing),
+            Level::Warn,
+            "b.m3u8 missing from the multivariant playlist for 120 s",
+        );
+        probe.ladder(ladder(at(540.0), &["a.m3u8"]));
+        assert_verdict(
+            probe.verdict(CheckKind::RenditionMissing),
+            Level::Ok,
+            "all 1 renditions present",
+        );
+    }
+
+    #[test]
     fn every_probed_rendition_failing_is_not_down_while_listed_ones_are_unprobed() {
         // The Light profile reads only the top and bottom renditions.
         let mut probe = Probe::default();
@@ -659,6 +702,22 @@ mod renditions {
 
 mod validity {
     use super::*;
+
+    #[test]
+    fn a_playlist_without_a_positive_target_duration_is_an_invalid_read() {
+        let mut probe = Probe::default();
+        for (offset, sequence) in [0.0, 6.0, 12.0, 18.0].into_iter().zip(1_u64..) {
+            let mut unpaced = snapshot(sequence);
+            unpaced.target_duration = SignedDuration::ZERO;
+            probe.read(ok_read(KEY, at(offset), unpaced));
+        }
+        assert_verdict(
+            probe.verdict(CheckKind::ManifestInvalid),
+            Level::Fail,
+            "target duration",
+        );
+        assert_eq!(probe.status(), Status::Down);
+    }
 
     #[test]
     fn unusable_playlists_are_invalid_not_unreachable() {

@@ -99,12 +99,15 @@ impl Check for RenditionMissing {
         let failing = FailingRenditions::find(history, thresholds);
         let ladder = history.ladder();
         let gap = ladder.gap().map(|gap| {
-            let missing = list(&gap.missing);
+            let keys: Vec<RenditionKey> = gap.missing.keys().cloned().collect();
+            let missing = list(&keys);
             let age = ladder
                 .last_read_at()
-                .map_or(0.0, |last| secs(last.duration_since(gap.since)));
+                .zip(gap.since())
+                .map_or(0.0, |(last, since)| secs(last.duration_since(since)));
+            let up_to = if keys.len() > 1 { "up to " } else { "" };
             Verdict::warn(format!(
-                "{missing} missing from the multivariant playlist for {age:.0} s"
+                "{missing} missing from the multivariant playlist for {up_to}{age:.0} s"
             ))
         });
         let partial = failing.partial().map(|(key, verdict)| {
@@ -166,7 +169,11 @@ impl<'a> FailingRenditions<'a> {
             baseline
                 .iter()
                 .filter(|key| history.rendition(key).is_none())
-                .filter(|key| !ladder.gap().is_some_and(|gap| gap.missing.contains(key)))
+                .filter(|key| {
+                    !ladder
+                        .gap()
+                        .is_some_and(|gap| gap.missing.contains_key(key))
+                })
                 .count()
         });
         let failing = history

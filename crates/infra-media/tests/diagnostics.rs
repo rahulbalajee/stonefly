@@ -100,6 +100,11 @@ fn unusable_bodies_are_refused_with_their_reason() {
         Some(2),
     );
     refused(
+        b"#EXTM3U\n#EXT-X-TARGETDURATION:0\n#EXTINF:0.2,\na.ts\n",
+        DiagnosticCode::InvalidTagValue,
+        Some(2),
+    );
+    refused(
         b"#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:x\n#EXTINF:6,\na.ts\n",
         DiagnosticCode::InvalidTagValue,
         Some(3),

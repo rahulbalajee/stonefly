@@ -27,11 +27,6 @@ impl Check for PlaylistStalled {
                     .duration_since(rendition.newest_first_seen_at()?),
             );
             let target = secs(snapshot.target_duration);
-            if target <= 0.0 {
-                return Some(Verdict::unknown(
-                    "target duration is zero, so stalls cannot be judged",
-                ));
-            }
             let factor = still / target;
             let sequence = snapshot.newest_sequence;
             let verdict = if factor > thresholds.stall_fail_factor {

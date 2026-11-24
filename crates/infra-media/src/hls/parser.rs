@@ -187,6 +187,13 @@ impl MediaBuilder {
                 ),
             },
             "EXT-X-TARGETDURATION" => match whole_number(value, line, name, findings) {
+                // Reloads are paced by the target duration (RFC 8216 6.3.4); zero cannot pace
+                // them. Only the first one counts, so only the first is refused.
+                Some(0) if self.target_duration.is_none() => findings.fatal(
+                    Some(line),
+                    Code::InvalidTagValue,
+                    "EXT-X-TARGETDURATION is 0, so no player can pace its reloads",
+                ),
                 Some(target) => set_once(&mut self.target_duration, target, line, name, findings),
                 None => findings.fatal(
                     Some(line),
