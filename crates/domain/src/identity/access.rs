@@ -16,22 +16,41 @@ pub enum Permission {
     ManageAlerting,
     /// Manage users, tokens, agents and service settings.
     Administer,
+    /// Read channels, endpoints and probe profiles.
+    ChannelsRead,
+    /// Create, change and delete channels and endpoints.
+    ChannelsWrite,
+    /// Read auth profiles: names and which headers, parameters or cookies they set, never the
+    /// secret values, which no API returns.
+    AuthProfilesRead,
+    /// Create, change and delete auth profiles, including their secrets.
+    AuthProfilesWrite,
 }
 
 impl Permission {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 8] = [
         Self::ViewMonitoring,
         Self::ManageMonitoring,
         Self::ManageAlerting,
         Self::Administer,
+        Self::ChannelsRead,
+        Self::ChannelsWrite,
+        Self::AuthProfilesRead,
+        Self::AuthProfilesWrite,
     ];
 
+    /// The resource permissions of the API plan (`channels:read`) are named resource then
+    /// verb, so each new resource adds a pair without renaming the earlier ones.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ViewMonitoring => "view_monitoring",
             Self::ManageMonitoring => "manage_monitoring",
             Self::ManageAlerting => "manage_alerting",
             Self::Administer => "administer",
+            Self::ChannelsRead => "channels:read",
+            Self::ChannelsWrite => "channels:write",
+            Self::AuthProfilesRead => "auth_profiles:read",
+            Self::AuthProfilesWrite => "auth_profiles:write",
         }
     }
 }
@@ -61,10 +80,17 @@ impl Role {
         }
     }
 
+    /// Viewers read everything an operator configures, secrets excepted (no role can read
+    /// those back). Operators change monitoring configuration; only admins administer.
     pub fn grants(self, permission: Permission) -> bool {
         match permission {
-            Permission::ViewMonitoring => true,
-            Permission::ManageMonitoring | Permission::ManageAlerting => match self {
+            Permission::ViewMonitoring
+            | Permission::ChannelsRead
+            | Permission::AuthProfilesRead => true,
+            Permission::ManageMonitoring
+            | Permission::ManageAlerting
+            | Permission::ChannelsWrite
+            | Permission::AuthProfilesWrite => match self {
                 Self::Viewer => false,
                 Self::Operator | Self::Admin => true,
             },
@@ -165,13 +191,24 @@ mod tests {
     #[test]
     fn role_permission_matrix() {
         let cases = [
-            (Role::Viewer, vec![Permission::ViewMonitoring]),
+            (
+                Role::Viewer,
+                vec![
+                    Permission::ViewMonitoring,
+                    Permission::ChannelsRead,
+                    Permission::AuthProfilesRead,
+                ],
+            ),
             (
                 Role::Operator,
                 vec![
                     Permission::ViewMonitoring,
                     Permission::ManageMonitoring,
                     Permission::ManageAlerting,
+                    Permission::ChannelsRead,
+                    Permission::ChannelsWrite,
+                    Permission::AuthProfilesRead,
+                    Permission::AuthProfilesWrite,
                 ],
             ),
             (Role::Admin, Permission::ALL.to_vec()),

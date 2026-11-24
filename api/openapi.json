@@ -104,7 +104,11 @@
           "view_monitoring",
           "manage_monitoring",
           "manage_alerting",
-          "administer"
+          "administer",
+          "channels:read",
+          "channels:write",
+          "auth_profiles:read",
+          "auth_profiles:write"
         ]
       },
       "Problem": {

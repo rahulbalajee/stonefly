@@ -39,6 +39,14 @@ pub(crate) enum PermissionDto {
     ManageMonitoring,
     ManageAlerting,
     Administer,
+    #[serde(rename = "channels:read")]
+    ChannelsRead,
+    #[serde(rename = "channels:write")]
+    ChannelsWrite,
+    #[serde(rename = "auth_profiles:read")]
+    AuthProfilesRead,
+    #[serde(rename = "auth_profiles:write")]
+    AuthProfilesWrite,
 }
 
 impl From<Permission> for PermissionDto {
@@ -48,6 +56,10 @@ impl From<Permission> for PermissionDto {
             Permission::ManageMonitoring => Self::ManageMonitoring,
             Permission::ManageAlerting => Self::ManageAlerting,
             Permission::Administer => Self::Administer,
+            Permission::ChannelsRead => Self::ChannelsRead,
+            Permission::ChannelsWrite => Self::ChannelsWrite,
+            Permission::AuthProfilesRead => Self::AuthProfilesRead,
+            Permission::AuthProfilesWrite => Self::AuthProfilesWrite,
         }
     }
 }

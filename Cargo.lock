@@ -1929,7 +1929,9 @@ version = "0.1.0"
 dependencies = [
  "jiff",
  "proptest",
+ "secrecy",
  "thiserror",
+ "url",
  "uuid",
 ]
 

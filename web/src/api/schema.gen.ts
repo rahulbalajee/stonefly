@@ -49,7 +49,7 @@ export interface components {
          * @description One thing a user may do. Checks are always made on permissions, never on role names.
          * @enum {string}
          */
-        Permission: "view_monitoring" | "manage_monitoring" | "manage_alerting" | "administer";
+        Permission: "view_monitoring" | "manage_monitoring" | "manage_alerting" | "administer" | "channels:read" | "channels:write" | "auth_profiles:read" | "auth_profiles:write";
         /** @description An RFC 9457 problem document, the body of every error response. */
         Problem: {
             /** @description Stable machine-readable error kind, for example `not_found` or `validation_failed`. */

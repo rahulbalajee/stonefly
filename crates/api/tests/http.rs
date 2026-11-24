@@ -88,7 +88,11 @@ async fn me_returns_the_dev_user_with_role_and_permissions() {
             "view_monitoring",
             "manage_monitoring",
             "manage_alerting",
-            "administer"
+            "administer",
+            "channels:read",
+            "channels:write",
+            "auth_profiles:read",
+            "auth_profiles:write"
         ])
     );
     assert!(response.headers().contains_key("x-request-id"));
