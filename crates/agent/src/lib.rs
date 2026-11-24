@@ -23,6 +23,7 @@ pub mod control;
 pub mod health;
 pub mod http;
 pub mod link;
+pub mod probe_test;
 pub mod registry;
 pub mod session;
 pub mod sink;

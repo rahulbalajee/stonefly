@@ -12,12 +12,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
-use jiff::SignedDuration;
 use stonefly_application::ports::Clock;
 use stonefly_domain::probe as domain;
-use stonefly_infra_http::{
-    CredentialScheme, Fetch, FetchRecord, FetchRequest, InvalidLimits, Redaction, RequestKind,
-};
+use stonefly_infra_http::{Fetch, Redaction, RequestKind};
 use stonefly_infra_media::{ManifestReader, ManifestView};
 use stonefly_protocol::{Assignment, LadderRead, Poll, RenditionRead, Sample, Source};
 use tokio::task::{JoinHandle, JoinSet};
@@ -28,7 +25,7 @@ use uuid::Uuid;
 
 use self::plan::{Plan, PlanSettings, RoundRead, SampleOrder, Target};
 use crate::backoff::Backoff;
-use crate::http::Http;
+use crate::http::{Http, Requester, record_fetch};
 use crate::records::request_record;
 use crate::registry::{Registries, Unusable};
 use crate::sink::{Item, ObservationSink, Observed};
@@ -168,7 +165,7 @@ struct Session {
     source: Source,
     url: Url,
     refresh_at: Option<Instant>,
-    scheme: Option<Arc<dyn CredentialScheme>>,
+    requester: Requester,
     reader: &'static dyn ManifestReader,
     plan: Plan,
     samples: JoinSet<()>,
@@ -203,7 +200,7 @@ impl Session {
             source: assignment.source,
             url: resolved.url,
             refresh_at: resolved.refresh_after.map(|after| Instant::now() + after),
-            scheme,
+            requester: Requester::new(parts.http.clone(), parts.clock.clone(), scheme),
             reader,
             plan,
             samples: JoinSet::new(),
@@ -265,6 +262,7 @@ impl Session {
 
     async fn read_ladder(&mut self, started: Instant, poll: &mut Poll, reads: &mut Vec<RoundRead>) {
         let fetch = self
+            .requester
             .fetch(&self.url, RequestKind::Playlist, self.plan.target())
             .await;
         let request = Some(request_record(&fetch.record));
@@ -318,14 +316,18 @@ impl Session {
         let mut set = JoinSet::new();
         let mut done: Vec<(usize, Fetch)> = Vec::with_capacity(targets.len());
         for (index, target) in targets.iter().enumerate() {
-            match self.request(&target.url, RequestKind::Playlist, self.plan.target()) {
+            match self
+                .requester
+                .request(&target.url, RequestKind::Playlist, self.plan.target())
+            {
                 Ok(request) => {
                     let http = self.parts.http.clone();
                     set.spawn(async move { (index, http.fetch(&request).await) });
                 }
                 Err(invalid) => done.push((
                     index,
-                    self.refused(&target.url, RequestKind::Playlist, &invalid),
+                    self.requester
+                        .refused(&target.url, RequestKind::Playlist, &invalid),
                 )),
             }
         }
@@ -390,7 +392,7 @@ impl Session {
             return;
         };
         let duration = Duration::try_from(order.segment.duration).unwrap_or(Duration::ZERO);
-        let Ok(request) = self.request(&url, RequestKind::Segment, duration) else {
+        let Ok(request) = self.requester.request(&url, RequestKind::Segment, duration) else {
             return;
         };
         let http = self.parts.http.clone();
@@ -437,51 +439,6 @@ impl Session {
         });
     }
 
-    async fn fetch(&self, url: &Url, kind: RequestKind, pace: Duration) -> Fetch {
-        let fetch = match self.request(url, kind, pace) {
-            Ok(request) => self.parts.http.fetch(&request).await,
-            Err(invalid) => self.refused(url, kind, &invalid),
-        };
-        record_fetch(kind, &fetch);
-        fetch
-    }
-
-    /// A request with its credential and a budget of three of `pace` (a target duration for a
-    /// playlist, the segment's own for a segment), capped as the fetcher caps it. The budget
-    /// is floored at the fetcher's first-byte limit, which is never zero, so the fetcher's
-    /// refusal of a zero budget is answered with a failed fetch rather than assumed away.
-    fn request(
-        &self,
-        url: &Url,
-        kind: RequestKind,
-        pace: Duration,
-    ) -> Result<FetchRequest, InvalidLimits> {
-        let budget = self.parts.http.limits().total_budget(pace);
-        let request = FetchRequest::new(url.clone(), kind, budget)?;
-        Ok(match &self.scheme {
-            Some(scheme) => request.credentials(scheme.clone()),
-            None => request,
-        })
-    }
-
-    /// The failed fetch of a request the fetcher refused to build.
-    fn refused(&self, url: &Url, kind: RequestKind, invalid: &InvalidLimits) -> Fetch {
-        Fetch {
-            record: FetchRecord {
-                started_at: self.parts.clock.now(),
-                kind,
-                url: Redaction::new().url(url),
-                redirects: Vec::new(),
-                elapsed: SignedDuration::ZERO,
-                response: None,
-            },
-            outcome: Err(domain::FetchFailure::new(
-                domain::FailureKind::Blocked,
-                invalid.to_string(),
-            )),
-        }
-    }
-
     /// Resolves the source again when its kind asked to (a token about to expire). On failure
     /// the session keeps the URL it has and tries again next round.
     async fn refresh_source(&mut self, now: Instant) {
@@ -518,7 +475,7 @@ impl Session {
 /// file name), which never holds the path tokens a CDN may put earlier in it, or `playlist`
 /// for an empty path. A URL's path is percent-encoded visible ASCII, so a name too long for a
 /// key is the only one refused, after cutting it.
-fn direct_key(url: &Url) -> Option<domain::RenditionKey> {
+pub(crate) fn direct_key(url: &Url) -> Option<domain::RenditionKey> {
     let name: String = url
         .path_segments()
         .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
@@ -529,28 +486,10 @@ fn direct_key(url: &Url) -> Option<domain::RenditionKey> {
     domain::RenditionKey::parse(&name).ok()
 }
 
-fn digest(body: &[u8]) -> u64 {
+pub(crate) fn digest(body: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     body.hash(&mut hasher);
     hasher.finish()
-}
-
-fn record_fetch(kind: RequestKind, fetch: &Fetch) {
-    let outcome = match &fetch.outcome {
-        Ok(_) => "ok",
-        Err(failure) => match failure.kind {
-            domain::FailureKind::HttpStatus(_) => "http_status",
-            domain::FailureKind::Timeout => "timeout",
-            domain::FailureKind::Network => "network",
-            domain::FailureKind::Blocked => "blocked",
-            domain::FailureKind::TooLarge => "too_large",
-            domain::FailureKind::Invalid => "invalid",
-        },
-    };
-    metrics::counter!("stonefly_agent_fetches_total", "kind" => kind.as_str(), "outcome" => outcome)
-        .increment(1);
-    metrics::histogram!("stonefly_agent_fetch_duration_seconds", "kind" => kind.as_str())
-        .record(fetch.record.elapsed.as_secs_f64());
 }
 
 #[cfg(test)]
