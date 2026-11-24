@@ -63,7 +63,7 @@ pub(crate) struct MediaInputs<'a> {
     pub(crate) end_list: bool,
     pub(crate) sequence_offset: i64,
     pub(crate) pdt_skew: SignedDuration,
-    pub(crate) discontinuities: &'a Discontinuities,
+    pub(crate) discontinuities: Discontinuities,
     /// Appended to every URI: empty, or `?token=...` when the token travels in the query.
     pub(crate) query: &'a str,
 }

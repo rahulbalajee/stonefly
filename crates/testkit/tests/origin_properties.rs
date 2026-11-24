@@ -1,11 +1,17 @@
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
-//! Properties of the fake origin over random stream shapes, clocks and fault sequences:
+//! Properties of the fake origin over random stream shapes, clocks and fault sequences, seen
+//! as a client sees them:
 //!
 //! - every playlist it serves parses with zero diagnostics;
-//! - every segment a served media playlist lists can be fetched (unless a segment status
-//!   fault is in force), stale copies included;
+//! - a media playlist answers an error only when a fault in force injects exactly that error,
+//!   or with "not started" before the client has ever seen the stream start;
+//! - once a rendition has served a playlist lasting three target durations, every later one
+//!   lasts that long too (RFC 8216 section 6.2.2);
+//! - every segment a served media playlist lists can be fetched, unless a segment status
+//!   fault in force injects the error it answers;
 //! - with no fault in force, a media playlist is the wall-clock window.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
@@ -15,10 +21,11 @@ use jiff::{SignedDuration, Timestamp};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use stonefly_application::ports::Clock;
-use stonefly_infra_media::hls::{self, Playlist};
+use stonefly_infra_media::hls::{self, MediaPlaylist, Playlist};
 use stonefly_testkit::FixedClock;
 use stonefly_testkit::origin::{
-    Fault, Origin, OriginConfig, SegmentError, SegmentRequest, SegmentSource, SyntheticSegments,
+    ActiveFault, Fault, Origin, OriginConfig, SegmentError, SegmentRequest, SegmentSource,
+    SyntheticSegments, Target,
 };
 use tower::ServiceExt;
 
@@ -48,7 +55,10 @@ enum Step {
     Advance(i64),
     Apply(Value),
     Clear,
+    ClearKind(&'static str),
 }
+
+const RENDITIONS: [&str; 3] = ["a", "b", "c"];
 
 fn fault() -> impl Strategy<Value = Value> {
     let rendition = prop_oneof![Just("a"), Just("b"), Just("c")];
@@ -68,16 +78,16 @@ fn fault() -> impl Strategy<Value = Value> {
             .prop_filter("non-zero", |by| *by != 0)
             .prop_map(|by| json!({"kind": "pdt_skew", "by": format!("{by}s")})),
         Just(json!({"kind": "require_token", "token": "tok"})),
-        (1u32..4, 1u32..4)
-            .prop_map(|(every, behind)| json!({"kind": "stale_cache", "every": every, "behind": behind})),
+        (1i64..40_000).prop_map(|millis| json!({"kind": "stale_cache", "ttl": format!("{millis}ms")})),
     ]
 }
 
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
-        4 => (0i64..20_000).prop_map(Step::Advance),
-        3 => fault().prop_map(Step::Apply),
+        8 => (0i64..20_000).prop_map(Step::Advance),
+        6 => fault().prop_map(Step::Apply),
         1 => Just(Step::Clear),
+        1 => proptest::sample::select(&Fault::KINDS[..]).prop_map(Step::ClearKind),
     ]
 }
 
@@ -126,15 +136,38 @@ fn parse_clean(body: &[u8]) -> Playlist {
     parsed.playlist
 }
 
+/// The status the faults in force inject on `target` requests for `rendition`: the latest
+/// applied fault that covers it wins, as the origin documents.
+fn injected(faults: &[ActiveFault], target: Target, rendition: &str) -> Option<StatusCode> {
+    let mut status = None;
+    for active in faults {
+        if let Fault::HttpStatus {
+            target: on,
+            status: code,
+            rendition: only,
+        } = &active.fault
+            && *on == target
+            && only.as_ref().is_none_or(|name| name.as_str() == rendition)
+        {
+            status = Some(StatusCode::from_u16(*code).unwrap());
+        }
+    }
+    status
+}
+
+fn listed_seconds(media: &MediaPlaylist) -> f64 {
+    media.segments.iter().map(|segment| segment.duration).sum()
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(128))]
+    #![proptest_config(ProptestConfig::with_cases(256))]
 
     #[test]
-    fn every_playlist_served_is_clean_and_every_listed_segment_is_served(
+    fn what_a_client_sees_is_clean_consistent_and_fetchable(
         (millis, window) in shape(),
         loop_length in prop_oneof![Just(None), (1u64..20).prop_map(Some)],
         start in 0i64..100_000,
-        steps in proptest::collection::vec(step(), 1..25),
+        steps in proptest::collection::vec(step(), 1..30),
     ) {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
@@ -156,60 +189,69 @@ proptest! {
                 None => Arc::new(SyntheticSegments),
             };
             let origin = Origin::new(config, clock.clone(), source).unwrap();
-            let mut segment_statuses: Vec<StatusCode> = Vec::new();
-            let mut faults_in_force = 0usize;
+            let target_seconds = f64::from(u32::try_from((millis + 999) / 1_000).unwrap());
+            // Renditions the client has seen a playlist of, and of three target durations.
+            let mut started: HashSet<&str> = HashSet::new();
+            let mut full: HashSet<&str> = HashSet::new();
 
             for step in steps {
                 match step {
                     Step::Advance(by) => clock.advance(SignedDuration::from_millis(by)),
                     Step::Apply(fault) => {
-                        let parsed: Fault = serde_json::from_value(fault.clone()).unwrap();
+                        let parsed: Fault = serde_json::from_value(fault).unwrap();
                         // Some faults are refused in some states (the last rendition, a jump
                         // below zero); a refusal must leave the stream as it was.
                         let before = origin.status("demo").unwrap().faults;
-                        match origin.apply_fault("demo", parsed) {
-                            Ok(_) => {
-                                faults_in_force += 1;
-                                if fault["kind"] == "http_status" && fault["target"] == "segment" {
-                                    let status = u16::try_from(fault["status"].as_u64().unwrap()).unwrap();
-                                    segment_statuses.push(StatusCode::from_u16(status).unwrap());
-                                }
-                            }
-                            Err(_) => prop_assert_eq!(origin.status("demo").unwrap().faults, before),
+                        if origin.apply_fault("demo", parsed).is_err() {
+                            prop_assert_eq!(origin.status("demo").unwrap().faults, before);
                         }
                     }
                     Step::Clear => {
                         origin.clear_faults("demo").unwrap();
-                        segment_statuses.clear();
-                        faults_in_force = 0;
+                    }
+                    Step::ClearKind(kind) => {
+                        origin.clear_fault_kind("demo", kind).unwrap();
                     }
                 }
+                let faults = origin.status("demo").unwrap().faults;
 
                 let master = get(&origin, "/live/demo/master.m3u8?token=tok").await;
                 if master.status == StatusCode::OK {
                     parse_clean(&master.body);
+                } else {
+                    prop_assert_eq!(Some(master.status), injected(&faults, Target::Multivariant, ""));
                 }
-                for rendition in ["a", "b", "c"] {
+                for rendition in RENDITIONS {
                     let reply = get(&origin, &format!("/live/demo/{rendition}/index.m3u8?token=tok")).await;
                     if reply.status != StatusCode::OK {
-                        // Only an injected status or a stream that has not started yet.
-                        prop_assert!(
-                            reply.status.as_u16() >= 400 && (faults_in_force > 0 || reply.status == StatusCode::NOT_FOUND),
-                            "{} for {rendition}", reply.status
-                        );
+                        let expected = injected(&faults, Target::Media, rendition);
+                        if expected != Some(reply.status) {
+                            // Only a stream the client has never seen start may say so.
+                            prop_assert_eq!(reply.status, StatusCode::NOT_FOUND);
+                            prop_assert_eq!(&reply.body[..], &b"the stream has not started"[..]);
+                            prop_assert!(!started.contains(rendition), "{} says it has not started", rendition);
+                        }
                         continue;
                     }
                     let Playlist::Media(media) = parse_clean(&reply.body) else {
                         panic!("not a media playlist");
                     };
+                    started.insert(rendition);
+                    let seconds = listed_seconds(&media);
+                    if seconds >= 3.0 * target_seconds {
+                        full.insert(rendition);
+                    } else {
+                        prop_assert!(!full.contains(rendition), "{} lists {} s, under three target durations", rendition, seconds);
+                    }
+                    let failing = injected(&faults, Target::Segment, rendition);
                     for uri in [&media.segments[0].uri, &media.segments[media.segments.len() - 1].uri] {
                         let segment = get(&origin, &format!("/live/demo/{rendition}/{uri}")).await;
                         prop_assert!(
-                            segment.status == StatusCode::OK || segment_statuses.contains(&segment.status),
-                            "{uri} answered {}", segment.status
+                            segment.status == StatusCode::OK || Some(segment.status) == failing,
+                            "{} answered {}", uri, segment.status
                         );
                     }
-                    if faults_in_force == 0 {
+                    if faults.is_empty() {
                         let elapsed = elapsed_millis(&clock, epoch);
                         let completed = u64::try_from(elapsed / millis).unwrap();
                         let first = completed - 1 - u64::from(window - 1).min(completed - 1);

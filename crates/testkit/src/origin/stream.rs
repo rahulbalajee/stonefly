@@ -1,14 +1,18 @@
 //! One stream at run time: its configuration, its timeline and the faults in force. Requests
 //! are answered here as plain data; `server` turns the answers into HTTP.
+//!
+//! What a playlist shows is decided by one instant, its view: the wall clock, held back by a
+//! freeze and by a stale cache. Every fault moves the view continuously when it is applied and
+//! only forwards when it is removed, so the newest segment a client sees never goes back.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 
 use super::config::{Name, StreamConfig};
-use super::faults::{ActiveFault, Effects, Fault, FaultError, Request, Token};
+use super::faults::{ActiveFault, Effects, Fault, FaultError, Request, Stale, Token};
 use super::playlists::{
     MediaInputs, Window, media_playlist, multivariant_playlist, published, unpublished,
 };
@@ -21,8 +25,8 @@ pub struct StreamStatus {
     /// The origin's clock when the status was taken.
     pub now: Timestamp,
     pub target_duration: u64,
-    /// The newest media sequence number a fresh playlist lists; `None` before the first
-    /// segment completes.
+    /// The newest media sequence number the origin has produced (what a playlist lists without
+    /// a stale cache in between); `None` before the first segment completes.
     pub newest_sequence: Option<u64>,
     /// When a stall or an end of stream froze the playlists.
     pub frozen_since: Option<Timestamp>,
@@ -52,7 +56,8 @@ pub(crate) struct Credentials<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlaylistBody {
     pub(crate) text: String,
-    /// Seconds a stale copy is behind, for the `Age` header.
+    /// Whole seconds since a cached copy was filled, for the `Age` header; `None` when no
+    /// cache is in between.
     pub(crate) age: Option<u64>,
 }
 
@@ -67,16 +72,29 @@ pub(crate) struct SegmentPlan {
 pub(crate) struct StreamRuntime {
     config: StreamConfig,
     timeline: Timeline,
+    discontinuities: Discontinuities,
     state: Mutex<FaultState>,
 }
 
-#[derive(Debug)]
+/// Everything the faults keep. It lives in process memory only, so the origin runs as one
+/// replica: a second one, or a restart, would not know of a fault applied here.
+#[derive(Debug, Default)]
 struct FaultState {
     faults: Vec<ActiveFault>,
+    /// When a freezing fault (a stall, an end of stream) began holding the playlists still.
     frozen_since: Option<Timestamp>,
-    discontinuities: Discontinuities,
-    /// Media playlist requests per rendition since the stale-cache fault was applied.
-    stale_requests: HashMap<String, u64>,
+    /// Playlists a freeze held, whose segments stay available after it ends.
+    released: Vec<Released>,
+}
+
+/// The segments of a playlist a freeze held, kept available after the freeze ends for their
+/// duration plus the playlist's (RFC 8216 section 6.2.2), however far behind the wall clock
+/// they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Released {
+    first: u64,
+    newest: u64,
+    until: Timestamp,
 }
 
 impl StreamRuntime {
@@ -86,12 +104,8 @@ impl StreamRuntime {
         Some(Self {
             config,
             timeline,
-            state: Mutex::new(FaultState {
-                faults: Vec::new(),
-                frozen_since: None,
-                discontinuities: Discontinuities::new(loop_length),
-                stale_requests: HashMap::new(),
-            }),
+            discontinuities: Discontinuities::new(loop_length),
+            state: Mutex::new(FaultState::default()),
         })
     }
 
@@ -125,14 +139,8 @@ impl StreamRuntime {
         now: Timestamp,
         credentials: Credentials<'_>,
     ) -> Answer<PlaylistBody> {
-        let mut guard = self.lock();
-        let FaultState {
-            faults,
-            frozen_since,
-            discontinuities,
-            stale_requests,
-        } = &mut *guard;
-        let effects = Effects::of(faults, Request::Media(rendition));
+        let state = self.lock();
+        let effects = Effects::of(&state.faults, Request::Media(rendition));
         let Some(query) = admit(effects.token, credentials) else {
             return Answer::Forbidden;
         };
@@ -142,23 +150,12 @@ impl StreamRuntime {
         if let Some(status) = effects.status {
             return Answer::Status(status);
         }
-        let mut at = frozen_view(*frozen_since, now);
-        let mut age = None;
-        if let Some(stale) = effects.stale {
-            let count = stale_requests.entry(rendition.to_owned()).or_insert(0);
-            *count = count.saturating_add(1);
-            if count.is_multiple_of(u64::from(stale.every))
-                && let Some(behind) = self.segments(stale.behind)
-                && let Ok(earlier) = at.checked_sub(behind)
-            {
-                at = earlier;
-                age = Some(whole_seconds_up(behind));
-            }
-        }
+        let (as_of, age) = self.cached(effects.stale, now);
+        let view = frozen_view(state.frozen_since, as_of);
         let Some(window) = Window::at(
             &self.timeline,
             self.config.window,
-            at,
+            view,
             effects.sequence_offset,
         ) else {
             return Answer::NotFound("the stream has not started");
@@ -169,12 +166,12 @@ impl StreamRuntime {
             end_list: effects.end_list,
             sequence_offset: effects.sequence_offset,
             pdt_skew: effects.pdt_skew,
-            discontinuities,
+            discontinuities: self.discontinuities,
             query: &query,
         });
         Answer::Serve(PlaylistBody {
             text: playlist.render(),
-            age,
+            age: age.map(whole_seconds),
         })
     }
 
@@ -196,30 +193,34 @@ impl StreamRuntime {
         if let Some(status) = effects.status {
             return Answer::Status(status);
         }
-        let Some(sequence) = segment_number(file) else {
+        let Some(index) = segment_number(file)
+            .and_then(|sequence| unpublished(sequence, effects.sequence_offset))
+        else {
             return Answer::NotFound("not a segment name");
         };
-        let at = frozen_view(state.frozen_since, now);
-        let window = Window::at(
+        // Segments are what the origin holds now: a cached playlist is at most a playlist's
+        // duration old, and the window keeps that much behind it.
+        let view = frozen_view(state.frozen_since, now);
+        let in_window = Window::at(
             &self.timeline,
             self.config.window,
-            at,
+            view,
             effects.sequence_offset,
-        );
-        let index = unpublished(sequence, effects.sequence_offset);
-        match (window, index) {
-            (Some(window), Some(index))
-                if (window.oldest_available(self.config.window)..=window.newest)
-                    .contains(&index) =>
-            {
-                Answer::Serve(SegmentPlan {
-                    index,
-                    delay: effects.delay,
-                })
-            }
-            (Some(_) | None, Some(_) | None) => {
-                Answer::NotFound("the segment is outside the window")
-            }
+        )
+        .is_some_and(|window| {
+            (window.oldest_available(self.config.window)..=window.newest).contains(&index)
+        });
+        let released = state
+            .released
+            .iter()
+            .any(|held| now < held.until && (held.first..=held.newest).contains(&index));
+        if in_window || released {
+            Answer::Serve(SegmentPlan {
+                index,
+                delay: effects.delay,
+            })
+        } else {
+            Answer::NotFound("the segment is outside the window")
         }
     }
 
@@ -227,14 +228,15 @@ impl StreamRuntime {
         fault.validate(&self.config)?;
         let mut state = self.lock();
         let replaced = fault.slot();
-        let others = || {
-            state
-                .faults
-                .iter()
-                .filter(|active| active.fault.slot() != replaced)
-        };
+        let mut faults: Vec<ActiveFault> = state
+            .faults
+            .iter()
+            .filter(|active| active.fault.slot() != replaced)
+            .cloned()
+            .collect();
         if let Fault::DropRendition { rendition } = &fault {
-            let mut dropped: HashSet<&Name> = others()
+            let mut dropped: HashSet<&Name> = faults
+                .iter()
                 .filter_map(|active| {
                     if let Fault::DropRendition { rendition } = &active.fault {
                         Some(rendition)
@@ -251,54 +253,52 @@ impl StreamRuntime {
                 )));
             }
         }
-        if let Fault::SequenceJump { by } = &fault {
-            let at = frozen_view(state.frozen_since, now);
-            let first = self.timeline.newest(at).map_or(0, |newest| {
-                newest.saturating_sub(u64::from(self.config.window) - 1)
-            });
-            if published(first, *by).is_none() {
-                return Err(FaultError::Invalid(format!(
-                    "a jump of {by} would number segment {first} below zero"
-                )));
-            }
-        }
-
-        state
-            .faults
-            .retain(|active| active.fault.slot() != replaced);
-        if fault.freezes() && state.frozen_since.is_none() {
-            state.frozen_since = Some(now);
-        }
-        if let Fault::StaleCache { .. } = fault {
-            state.stale_requests.clear();
-        }
-        tracing::info!(stream = %self.config.name, fault = fault.kind(), "fault applied");
-        state.faults.push(ActiveFault {
+        let kind = fault.kind();
+        faults.push(ActiveFault {
             fault,
             applied_at: now,
         });
+        let frozen_since = state.frozen_since.or_else(|| {
+            faults
+                .iter()
+                .any(|active| active.fault.freezes())
+                .then_some(now)
+        });
+        self.check_numbering(&faults, frozen_since, now)?;
+
+        state.faults = faults;
+        state.frozen_since = frozen_since;
+        prune(&mut state.released, now);
+        tracing::info!(stream = %self.config.name, fault = kind, "fault applied");
         Ok(self.status_of(&state, now))
     }
 
-    /// Clears every fault. A frozen stream resumes at the wall-clock window, with a
-    /// discontinuity before the first segment the freeze held back.
-    pub(crate) fn clear(&self, now: Timestamp) -> StreamStatus {
+    /// Removes the faults of one `kind`, or every fault. A stream no fault freezes any more
+    /// resumes at the wall-clock window, and the segments of the playlist it held stay
+    /// available for a while.
+    pub(crate) fn remove(&self, kind: Option<&str>, now: Timestamp) -> StreamStatus {
         let mut state = self.lock();
-        if let Some(since) = state.frozen_since.take() {
-            let seam = self.timeline.completed(since);
-            if seam > 0 {
-                state.discontinuities.mark(seam);
+        let held = self.frozen_window(&state);
+        state
+            .faults
+            .retain(|active| kind.is_some_and(|kind| active.fault.kind() != kind));
+        if state.frozen_since.is_some() && !state.faults.iter().any(|f| f.fault.freezes()) {
+            state.frozen_since = None;
+            if let Some(window) = held {
+                state.released.push(Released {
+                    first: window.oldest_available(self.config.window),
+                    newest: window.newest,
+                    until: now
+                        .checked_add(
+                            self.playlist_duration()
+                                .saturating_add(self.timeline.segment_duration()),
+                        )
+                        .unwrap_or(Timestamp::MAX),
+                });
             }
         }
-        state.faults.clear();
-        state.stale_requests.clear();
-        if let Some(window) = Window::at(&self.timeline, self.config.window, now, 0) {
-            // A stale copy is at most a window behind, so no playlist served from now on
-            // starts before this; the seams before it can become a count.
-            let horizon = window.first.saturating_sub(u64::from(self.config.window));
-            state.discontinuities.retire_before(horizon);
-        }
-        tracing::info!(stream = %self.config.name, "faults cleared");
+        prune(&mut state.released, now);
+        tracing::info!(stream = %self.config.name, kind = kind.unwrap_or("all"), "faults cleared");
         self.status_of(&state, now)
     }
 
@@ -309,31 +309,96 @@ impl StreamRuntime {
 
     fn status_of(&self, state: &FaultState, now: Timestamp) -> StreamStatus {
         let effects = Effects::of(&state.faults, Request::Multivariant);
-        let at = frozen_view(state.frozen_since, now);
+        let view = frozen_view(state.frozen_since, now);
         StreamStatus {
             stream: self.config.name.to_string(),
             now,
             target_duration: self.timeline.target_duration(),
             newest_sequence: self
                 .timeline
-                .newest(at)
+                .newest(view)
                 .and_then(|newest| published(newest, effects.sequence_offset)),
             frozen_since: state.frozen_since,
             faults: state.faults.clone(),
         }
     }
 
-    /// `count` segment durations.
-    fn segments(&self, count: u32) -> Option<SignedDuration> {
-        self.timeline
-            .segment_duration()
-            .checked_mul(i32::try_from(count).ok()?)
+    /// The window a freeze holds, in timeline indices; `None` without a freeze.
+    fn frozen_window(&self, state: &FaultState) -> Option<Window> {
+        let since = state.frozen_since?;
+        Window::at(&self.timeline, self.config.window, since, 0)
+    }
+
+    /// Refuses a set of faults that would number a listed segment below zero. A negative
+    /// sequence jump shifts every number down; the oldest segment any playlist lists from now
+    /// on is the first of the window at the earliest view in force now, because views only
+    /// move forward. Refusing here keeps every playlist a full window, never a clipped one
+    /// or a "not started" answer from a stream that has started.
+    fn check_numbering(
+        &self,
+        faults: &[ActiveFault],
+        frozen_since: Option<Timestamp>,
+        now: Timestamp,
+    ) -> Result<(), FaultError> {
+        let effects = Effects::of(faults, Request::Multivariant);
+        let by = effects.sequence_offset;
+        if by >= 0 {
+            return Ok(());
+        }
+        let (as_of, _) = self.cached(effects.stale, now);
+        let view = frozen_view(frozen_since, as_of);
+        let first = self.timeline.newest(view).map_or(0, |newest| {
+            newest.saturating_sub(u64::from(self.config.window) - 1)
+        });
+        if published(first, by).is_none() {
+            return Err(FaultError::Invalid(format!(
+                "a jump of {by} would number segment {first}, the oldest a playlist lists, \
+                 below zero"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The instant a cached copy shows at `now`, and its age; `now` itself without a cache.
+    fn cached(&self, stale: Option<Stale>, now: Timestamp) -> (Timestamp, Option<SignedDuration>) {
+        let Some(stale) = stale else {
+            return (now, None);
+        };
+        let fill = cache_fill(self.timeline.epoch(), stale.ttl, now)
+            .max(stale.since)
+            .min(now);
+        (fill, Some(now.duration_since(fill)))
+    }
+
+    fn playlist_duration(&self) -> SignedDuration {
+        i32::try_from(self.config.window)
+            .ok()
+            .and_then(|window| self.timeline.segment_duration().checked_mul(window))
+            .unwrap_or(SignedDuration::MAX)
     }
 }
 
-/// The instant the playlists show: now, or the moment a freeze began.
-fn frozen_view(frozen_since: Option<Timestamp>, now: Timestamp) -> Timestamp {
-    frozen_since.map_or(now, |since| since.min(now))
+/// The latest fill of a cache refilled every `ttl` from `epoch`: `epoch + floor((now -
+/// epoch) / ttl) * ttl`. A pure function of the clock, so every replica agrees.
+fn cache_fill(epoch: Timestamp, ttl: SignedDuration, now: Timestamp) -> Timestamp {
+    let period = ttl.as_nanos().max(1);
+    let elapsed = now.as_nanosecond() - epoch.as_nanosecond();
+    let filled = elapsed.div_euclid(period) * period;
+    epoch
+        .as_nanosecond()
+        .checked_add(filled)
+        .and_then(|nanos| Timestamp::from_nanosecond(nanos).ok())
+        .unwrap_or(now)
+}
+
+/// Drops the released playlists whose segments may go.
+fn prune(released: &mut Vec<Released>, now: Timestamp) {
+    released.retain(|held| now < held.until);
+}
+
+/// The instant the playlists show: `at`, or the moment a freeze began if that is earlier.
+fn frozen_view(frozen_since: Option<Timestamp>, at: Timestamp) -> Timestamp {
+    frozen_since.map_or(at, |since| since.min(at))
 }
 
 /// Whether the request may proceed, and the query suffix its playlist URIs carry: the token
@@ -367,14 +432,20 @@ fn segment_number(file: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-fn whole_seconds_up(duration: SignedDuration) -> u64 {
-    let seconds = duration.as_secs() + i64::from(duration.subsec_nanos() > 0);
-    u64::try_from(seconds).unwrap_or(0)
+/// Whole seconds, rounded down, as the HTTP `Age` header counts them (RFC 9111 section 5.1).
+fn whole_seconds(duration: SignedDuration) -> u64 {
+    u64::try_from(duration.as_secs()).unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(seconds: i64) -> Timestamp {
+        Timestamp::UNIX_EPOCH
+            .checked_add(SignedDuration::from_secs(seconds))
+            .unwrap()
+    }
 
     #[test]
     fn segment_names_are_digits_and_ts() {
@@ -395,9 +466,29 @@ mod tests {
     }
 
     #[test]
-    fn ages_round_up_to_whole_seconds() {
-        assert_eq!(whole_seconds_up(SignedDuration::from_secs(4)), 4);
-        assert_eq!(whole_seconds_up(SignedDuration::from_millis(1_500)), 2);
+    fn ages_count_whole_seconds() {
+        assert_eq!(whole_seconds(SignedDuration::from_secs(4)), 4);
+        assert_eq!(whole_seconds(SignedDuration::from_millis(1_999)), 1);
+        assert_eq!(whole_seconds(SignedDuration::ZERO), 0);
+    }
+
+    #[test]
+    fn a_cache_fills_on_multiples_of_its_ttl_from_the_epoch() {
+        let ttl = SignedDuration::from_secs(8);
+        let epoch = at(100);
+        assert_eq!(cache_fill(epoch, ttl, at(100)), at(100));
+        assert_eq!(cache_fill(epoch, ttl, at(107)), at(100));
+        assert_eq!(cache_fill(epoch, ttl, at(108)), at(108));
+        assert_eq!(cache_fill(epoch, ttl, at(4_103)), at(4_100));
+        // Before the epoch too: floor, not truncation towards zero.
+        assert_eq!(cache_fill(epoch, ttl, at(99)), at(92));
+        // Never goes back as the clock moves on.
+        let mut previous = cache_fill(epoch, ttl, at(0));
+        for second in 0..1_000 {
+            let fill = cache_fill(epoch, ttl, at(second));
+            assert!(fill >= previous && fill <= at(second), "{second}");
+            previous = fill;
+        }
     }
 
     #[test]

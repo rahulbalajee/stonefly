@@ -429,7 +429,7 @@ async fn looping_media_marks_a_discontinuity_at_every_wrap() {
 // --- faults --------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_stall_freezes_the_playlists_and_resumes_after_a_discontinuity() {
+async fn a_stall_freezes_the_playlists_and_resumes_on_the_wall_clock() {
     let harness = Harness::new();
     let before = harness.get(MEDIA).await.body;
     let status = harness.fault(json!({"kind": "stall"})).await;
@@ -455,37 +455,81 @@ async fn a_stall_freezes_the_playlists_and_resumes_after_a_discontinuity() {
     assert_eq!(cleared["faults"], json!([]));
     assert_eq!(cleared["frozen_since"], Value::Null);
     let resumed = harness.media("720p").await;
-    // Back on the wall clock: 1,005 complete, so 999 to 1004, with the seam marked.
+    // Back on the wall clock: 1,005 complete, so 999 to 1004. Segment 1000 is file
+    // 1000 mod L of the loop and follows 999 without a seam, so there is no discontinuity.
     assert_eq!(resumed.media_sequence, 999);
-    assert_eq!(discontinuities(&resumed), [1_000]);
+    assert!(discontinuities(&resumed).is_empty());
     assert_eq!(resumed.discontinuity_sequence, 0);
     assert_eq!(
         harness.get("/live/demo/720p/1000.ts").await.status,
         StatusCode::OK
     );
-
-    // Once the seam leaves the window, the discontinuity sequence counts it.
-    harness.advance(seconds(8));
-    let later = harness.media("540p").await;
-    assert_eq!(later.media_sequence, 1_001);
-    assert!(discontinuities(&later).is_empty());
-    assert_eq!(later.discontinuity_sequence, 1);
 }
 
 #[tokio::test]
-async fn a_seam_on_a_loop_wrap_counts_once() {
-    let harness = Harness::with_source(Arc::new(Looping(4)));
+async fn after_a_stall_is_cleared_a_restarted_origin_serves_the_same_playlists() {
+    // RFC 8216 section 6.2.2 forbids a lower EXT-X-DISCONTINUITY-SEQUENCE on a later reload.
+    // Faults live in memory, so whatever a cleared fault leaves behind must not show in the
+    // playlists, or a restarted origin (or a second replica) would serve different ones.
+    for looping in [None, Some(4), Some(16)] {
+        let harness = match looping {
+            Some(length) => Harness::with_source(Arc::new(Looping(length))),
+            None => Harness::new(),
+        };
+        harness.fault(json!({"kind": "stall"})).await;
+        harness.advance(seconds(10));
+        harness.clear().await;
+        harness.fault(json!({"kind": "end_list"})).await;
+        harness.advance(seconds(9));
+        harness.clear().await;
+        for step in 0..20 {
+            harness.advance(SignedDuration::from_millis(1_300 * step));
+            let restarted = Origin::new(
+                OriginConfig::builtin().unwrap(),
+                harness.clock.clone(),
+                match looping {
+                    Some(length) => Arc::new(Looping(length)),
+                    None => Arc::new(SyntheticSegments),
+                },
+            )
+            .unwrap();
+            for path in [MEDIA, "/live/demo/360p/index.m3u8"] {
+                let request = Request::get(path).body(Body::empty()).unwrap();
+                assert_eq!(
+                    harness.get(path).await.text(),
+                    send(restarted.router(), request).await.text(),
+                    "{looping:?} step {step} {path}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn segments_of_a_cleared_long_stall_stay_available_for_their_playlist() {
+    let harness = Harness::new();
     harness.fault(json!({"kind": "stall"})).await;
-    harness.advance(seconds(4));
+    harness.advance(seconds(300));
+    let frozen = harness.media("720p").await;
+    assert_eq!(frozen.media_sequence, 994);
     harness.clear().await;
-    // The stall held 999; the seam is at 1,000, which is also a wrap.
-    let media = harness.media("720p").await;
-    assert_eq!(discontinuities(&media), [996, 1_000]);
-    harness.advance(seconds(24));
-    let later = harness.media("720p").await;
-    assert_eq!(later.media_sequence, 1_001);
-    // Wraps 4 to 1,000: 250, with the seam on 1,000 not counted again.
-    assert_eq!(later.discontinuity_sequence, 250);
+    // RFC 8216 section 6.2.2: a segment removed from the playlist stays available for its
+    // duration plus the playlist's. The frozen playlist listed 994 to 999 a moment ago.
+    for sequence in [987, 994, 999] {
+        let reply = harness.get(&format!("/live/demo/720p/{sequence}.ts")).await;
+        assert_eq!(reply.status, StatusCode::OK, "{sequence}");
+    }
+    // 4 s + 6 x 4 s later they may go.
+    harness.advance(seconds(27));
+    assert_eq!(
+        harness.get("/live/demo/720p/999.ts").await.status,
+        StatusCode::OK
+    );
+    harness.advance(seconds(2));
+    assert_eq!(
+        harness.get("/live/demo/720p/999.ts").await.status,
+        StatusCode::NOT_FOUND
+    );
 }
 
 #[tokio::test]
@@ -501,7 +545,7 @@ async fn end_list_ends_the_stream_until_cleared() {
     let resumed = harness.media("720p").await;
     assert!(!resumed.end_list);
     assert_eq!(resumed.media_sequence, 996);
-    assert_eq!(discontinuities(&resumed), [1_000]);
+    assert!(discontinuities(&resumed).is_empty());
 }
 
 #[tokio::test]
@@ -737,41 +781,140 @@ async fn require_token_refuses_requests_without_it() {
 }
 
 #[tokio::test]
-async fn stale_cache_serves_the_previous_playlist_intermittently() {
+async fn stale_cache_serves_the_playlist_as_of_its_latest_fill() {
     let harness = Harness::new();
-    harness.fault(json!({"kind": "stale_cache"})).await;
-    let mut seen = Vec::new();
-    for _ in 0..4 {
-        let reply = harness.get(MEDIA).await;
-        let media = as_media(parse_clean(&reply.body));
-        seen.push((
-            media.media_sequence,
-            reply.header(header::AGE).map(str::to_owned),
-        ));
-    }
-    assert_eq!(
-        seen,
-        [
-            (994, None),
-            (993, Some("4".to_owned())),
-            (994, None),
-            (993, Some("4".to_owned())),
-        ]
-    );
-    // Each rendition counts its own requests.
-    assert_eq!(harness.media("360p").await.media_sequence, 994);
-
-    // Every request, two segments behind; what a stale copy lists is still served.
+    // Applied at 4,001 s after the epoch: the cache fills now, then at every multiple of 8 s
+    // after the epoch.
     harness
-        .fault(json!({"kind": "stale_cache", "every": 1, "behind": 2}))
+        .fault(json!({"kind": "stale_cache", "ttl": "8s"}))
         .await;
-    let reply = harness.get(MEDIA).await;
-    assert_eq!(reply.header(header::AGE), Some("8"));
-    let stale = as_media(parse_clean(&reply.body));
-    assert_eq!(stale.media_sequence, 992);
-    for uri in uris(&stale) {
+    let fresh = harness.get(MEDIA).await;
+    assert_eq!(fresh.header(header::AGE), Some("0"));
+    assert_eq!(as_media(parse_clean(&fresh.body)).media_sequence, 994);
+
+    harness.advance(seconds(6));
+    let stale = harness.get(MEDIA).await;
+    assert_eq!(stale.header(header::AGE), Some("6"));
+    assert_eq!(as_media(parse_clean(&stale.body)).media_sequence, 994);
+    // However many clients ask, at one instant they all get the same copy.
+    for rendition in ["720p", "540p", "360p", "720p"] {
+        let reply = harness
+            .get(&format!("/live/demo/{rendition}/index.m3u8"))
+            .await;
+        assert_eq!(reply.header(header::AGE), Some("6"));
+        assert_eq!(as_media(parse_clean(&reply.body)).media_sequence, 994);
+    }
+
+    // 4,008 s: a fill, so the copy is the playlist of 4,008 s.
+    harness.advance(seconds(1));
+    let refilled = harness.get(MEDIA).await;
+    assert_eq!(refilled.header(header::AGE), Some("0"));
+    assert_eq!(as_media(parse_clean(&refilled.body)).media_sequence, 996);
+    harness.advance(SignedDuration::from_millis(7_999));
+    let aged = harness.get(MEDIA).await;
+    assert_eq!(aged.header(header::AGE), Some("7"));
+    assert_eq!(as_media(parse_clean(&aged.body)).media_sequence, 996);
+
+    // Every segment a cached copy lists is still served.
+    for uri in uris(&as_media(parse_clean(&aged.body))) {
         let segment = harness.get(&format!("/live/demo/720p/{uri}")).await;
         assert_eq!(segment.status, StatusCode::OK, "{uri}");
+    }
+
+    // Cleared, the playlist is fresh again and carries no Age.
+    harness.clear().await;
+    let cleared = harness.get(MEDIA).await;
+    assert_eq!(cleared.header(header::AGE), None);
+    // 4,015.999 s: 1,003 complete, so 997 to 1,002.
+    assert_eq!(as_media(parse_clean(&cleared.body)).media_sequence, 997);
+}
+
+#[tokio::test]
+async fn under_stale_cache_the_newest_segment_never_goes_back() {
+    let harness = Harness::new();
+    let mut newest: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+    let mut check = async |harness: &Harness, step: u64| {
+        for rendition in ["720p", "540p", "360p"] {
+            let media = harness.media(rendition).await;
+            let now = media.newest_sequence().unwrap();
+            let before = newest.insert(rendition, now).unwrap_or(0);
+            assert!(
+                now >= before,
+                "step {step} {rendition}: {before} then {now}"
+            );
+        }
+    };
+    for step in 0..400u64 {
+        // Steps of 0.3 s to 2.9 s, so polls land everywhere in a fill period.
+        harness.advance(SignedDuration::from_millis(
+            i64::try_from(300 + (step * 700) % 2_700).unwrap(),
+        ));
+        let change = match step {
+            10 => Some(json!({"kind": "stale_cache", "ttl": "9s"})),
+            150 => Some(json!({"kind": "stall"})),
+            200 => Some(json!({"kind": "stale_cache", "ttl": "20s"})),
+            300 => Some(json!({"kind": "stale_cache", "ttl": "24s"})),
+            _ => None,
+        };
+        if let Some(fault) = change {
+            harness.fault(fault).await;
+        }
+        if step == 250 {
+            harness.clear().await;
+        }
+        check(&harness, step).await;
+    }
+}
+
+#[tokio::test]
+async fn stale_cache_is_the_same_on_every_replica_whoever_polls_it() {
+    let busy = Harness::new();
+    let idle = Harness::new();
+    for harness in [&busy, &idle] {
+        harness
+            .fault(json!({"kind": "stale_cache", "ttl": "10s"}))
+            .await;
+    }
+    for step in 0..60 {
+        busy.advance(SignedDuration::from_millis(700));
+        idle.advance(SignedDuration::from_millis(700));
+        // One origin is polled ten times a step, the other once every fifth step.
+        for _ in 0..10 {
+            busy.get(MEDIA).await;
+        }
+        if step % 5 == 0 {
+            let (a, b) = (busy.get(MEDIA).await, idle.get(MEDIA).await);
+            assert_eq!(a.text(), b.text(), "step {step}");
+            assert_eq!(a.header(header::AGE), b.header(header::AGE), "step {step}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn after_a_negative_jump_a_stale_cache_never_clips_the_window() {
+    // Early in the stream: 8 segments complete, the window lists 2 to 7.
+    let clock = Arc::new(FixedClock::at(start_of(8).checked_add(seconds(1)).unwrap()));
+    let origin = Origin::new(
+        OriginConfig::builtin().unwrap(),
+        clock.clone(),
+        Arc::new(SyntheticSegments),
+    )
+    .unwrap();
+    let harness = Harness { clock, origin };
+    harness
+        .fault(json!({"kind": "sequence_jump", "by": -2}))
+        .await;
+    harness
+        .fault(json!({"kind": "stale_cache", "ttl": "24s"}))
+        .await;
+    let refused = harness
+        .refused(json!({"kind": "sequence_jump", "by": -3}))
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    for step in 0..40 {
+        harness.advance(SignedDuration::from_millis(1_100));
+        let media = harness.media("720p").await;
+        assert_eq!(media.segments.len(), 6, "step {step}");
     }
 }
 
@@ -798,6 +941,29 @@ async fn faults_combine_and_clear_together() {
     let cleared = harness.clear().await;
     assert_eq!(cleared["faults"], json!([]));
     assert_eq!(harness.media("720p").await.media_sequence, 997);
+}
+
+#[tokio::test]
+async fn the_bearer_scheme_is_case_insensitive() {
+    // RFC 7235 section 2.1: the authentication scheme is case-insensitive, and one or more
+    // spaces separate it from the credentials.
+    let harness = Harness::new();
+    harness
+        .fault(json!({"kind": "require_token", "token": "t0ken"}))
+        .await;
+    for value in [
+        "Bearer t0ken",
+        "bearer t0ken",
+        "BEARER t0ken",
+        "Bearer   t0ken",
+    ] {
+        let reply = harness.get_with(MEDIA, &[("authorization", value)]).await;
+        assert_eq!(reply.status, StatusCode::OK, "{value}");
+    }
+    for value in ["Bearer", "Bearer ", "Basic t0ken", "Bearert0ken", "t0ken"] {
+        let reply = harness.get_with(MEDIA, &[("authorization", value)]).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{value}");
+    }
 }
 
 // --- control API ---------------------------------------------------------------------------
@@ -863,6 +1029,70 @@ async fn the_control_api_reports_and_refuses_with_reasons() {
     assert_eq!(harness.status().await["faults"], json!([]));
 }
 
+#[tokio::test]
+async fn one_kind_of_fault_can_be_cleared_alone() {
+    let harness = Harness::new();
+    harness.fault(json!({"kind": "stall"})).await;
+    harness
+        .fault(json!({"kind": "pdt_skew", "by": "10s"}))
+        .await;
+    harness
+        .fault(
+            json!({"kind": "http_status", "target": "media", "status": 503, "rendition": "720p"}),
+        )
+        .await;
+    harness
+        .fault(json!({"kind": "http_status", "target": "segment", "status": 404}))
+        .await;
+    harness.advance(seconds(12));
+
+    let reply = harness
+        .control(
+            Method::DELETE,
+            "/control/streams/demo/faults/http_status",
+            None,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let kinds: Vec<String> = reply.json()["faults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|fault| fault["kind"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds, ["stall", "pdt_skew"]);
+    // Still frozen, still skewed, no longer failing.
+    let media = harness.media("720p").await;
+    assert_eq!(media.media_sequence, 994);
+    assert_eq!(
+        media.segments[0].program_date_time,
+        Some(start_of(994).checked_add(seconds(10)).unwrap())
+    );
+
+    let reply = harness
+        .control(Method::DELETE, "/control/streams/demo/faults/stall", None)
+        .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.json()["frozen_since"], Value::Null);
+    assert_eq!(harness.media("720p").await.media_sequence, 997);
+
+    // Clearing a kind that is not in force changes nothing and still answers.
+    let reply = harness
+        .control(Method::DELETE, "/control/streams/demo/faults/stall", None)
+        .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.json()["faults"].as_array().unwrap().len(), 1);
+
+    for (path, expected) in [
+        ("/control/streams/demo/faults/earthquake", "earthquake"),
+        ("/control/streams/nope/faults/stall", "nope"),
+    ] {
+        let reply = harness.control(Method::DELETE, path, None).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}");
+        assert!(reply.text().contains(expected), "{}", reply.text());
+    }
+}
+
 // --- zero diagnostics everywhere -----------------------------------------------------------
 
 #[tokio::test]
@@ -875,13 +1105,13 @@ async fn every_playlist_served_parses_with_zero_diagnostics() {
         vec![json!({"kind": "sequence_jump", "by": 123_456})],
         vec![json!({"kind": "sequence_jump", "by": -990})],
         vec![json!({"kind": "pdt_skew", "by": "-90s"})],
-        vec![json!({"kind": "stale_cache", "every": 1, "behind": 6})],
+        vec![json!({"kind": "stale_cache", "ttl": "24s"})],
         vec![json!({"kind": "require_token", "token": "tok"})],
         vec![
             json!({"kind": "stall"}),
             json!({"kind": "end_list"}),
             json!({"kind": "pdt_skew", "by": "1s"}),
-            json!({"kind": "stale_cache", "every": 1, "behind": 1}),
+            json!({"kind": "stale_cache", "ttl": "4s"}),
         ],
     ];
     for looping in [None, Some(3), Some(15)] {

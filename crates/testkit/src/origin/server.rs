@@ -105,7 +105,7 @@ fn credentials<'a>(headers: &'a HeaderMap, query: Option<&'a str>) -> Credential
         bearer: headers
             .get(AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer ")),
+            .and_then(bearer),
         query: query.and_then(|query| {
             query
                 .split('&')
@@ -114,11 +114,19 @@ fn credentials<'a>(headers: &'a HeaderMap, query: Option<&'a str>) -> Credential
     }
 }
 
+/// The credentials of a `Bearer` authorization. RFC 7235 section 2.1: the scheme is
+/// case-insensitive and one or more spaces separate it from the credentials.
+fn bearer(value: &str) -> Option<&str> {
+    let (scheme, credentials) = value.split_once(' ')?;
+    let credentials = credentials.trim_start_matches(' ');
+    (scheme.eq_ignore_ascii_case("bearer") && !credentials.is_empty()).then_some(credentials)
+}
+
 fn playlist(answer: Answer<PlaylistBody>) -> Response {
     match answer {
         Answer::Serve(body) => {
-            // The origin is the source of truth; caching is what the stale-cache fault
-            // simulates, on purpose.
+            // Players and probes must not cache: the stale-cache fault is the only cache, so
+            // a test controls exactly how old a playlist is.
             let mut response = (
                 [(CONTENT_TYPE, PLAYLIST), (CACHE_CONTROL, "no-cache")],
                 body.text,

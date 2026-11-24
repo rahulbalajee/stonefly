@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc fe618146dc855c956f311e2d13f43bb4917abd90f2c3be2c955ea9fe3b5d7402 # shrinks to (millis, window) = (1000, 4), loop_length = None, start = 0, steps = [Advance(1000), Apply(Object {"by": Number(-1), "kind": String("sequence_jump")})]
+cc c2c7bf84ee05ff66bb37630cafa3b39d0148312d7f1d1fb91780544be643bd4a # shrinks to (millis, window) = (2000, 11), loop_length = None, start = 0, steps = [Advance(2000), Apply(Object {"kind": String("stale_cache"), "ttl": String("3ms")})]

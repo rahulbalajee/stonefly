@@ -1,10 +1,9 @@
 //! Where a stream's segments fall on the wall clock, and where its discontinuities are.
 //!
-//! The timeline is a pure function of the clock. Segment `n` covers
-//! `[epoch + n * d, epoch + (n + 1) * d)` and is listed once it is complete, so a restarted
-//! origin, or a second replica, serves the same playlist at the same moment.
-
-use std::collections::BTreeSet;
+//! Both are pure functions of the clock. Segment `n` covers
+//! `[epoch + n * d, epoch + (n + 1) * d)` and is listed once it is complete, and the only
+//! discontinuities are the wraps of looping media, so a restarted origin serves the same
+//! playlist at the same moment.
 
 use jiff::{SignedDuration, Timestamp};
 
@@ -62,70 +61,36 @@ impl Timeline {
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 
 /// The segments that carry `EXT-X-DISCONTINUITY`: every wrap of looping media, whose
-/// timestamps restart, and the seams faults leave behind (a stall cleared).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// timestamps restart there. Nothing else: faults never leave a seam behind, because a seam
+/// kept in memory would be lost on a restart and the next playlist would show a lower
+/// `EXT-X-DISCONTINUITY-SEQUENCE`, which RFC 8216 section 6.2.2 forbids.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Discontinuities {
     /// Media that repeats every `loop_length` segments restarts its timestamps there.
     loop_length: Option<u64>,
-    /// Seams from faults, by timeline index.
-    events: BTreeSet<u64>,
-    /// Seams from faults that were dropped from `events` once far behind every window, and
-    /// were not on a loop wrap (so they are not counted twice).
-    retired: u64,
 }
 
 impl Discontinuities {
     pub(crate) fn new(loop_length: Option<u64>) -> Self {
         Self {
             loop_length: loop_length.filter(|length| *length > 0),
-            events: BTreeSet::new(),
-            retired: 0,
         }
     }
 
-    /// Marks segment `index` as starting after a discontinuity.
-    pub(crate) fn mark(&mut self, index: u64) {
-        self.events.insert(index);
-    }
-
     /// Whether segment `index` carries `EXT-X-DISCONTINUITY`.
-    pub(crate) fn has(&self, index: u64) -> bool {
-        self.is_wrap(index) || self.events.contains(&index)
+    pub(crate) fn has(self, index: u64) -> bool {
+        self.loop_length
+            .is_some_and(|length| index > 0 && index.is_multiple_of(length))
     }
 
     /// `EXT-X-DISCONTINUITY-SEQUENCE` of a playlist whose first segment is `first`: the
     /// discontinuities on segments before it (RFC 8216 section 6.2.2).
-    pub(crate) fn before(&self, first: u64) -> u64 {
-        let wraps = match self.loop_length {
+    pub(crate) fn before(self, first: u64) -> u64 {
+        match self.loop_length {
             // Wraps sit at length, 2 x length, and so on; segment 0 starts the stream.
             Some(length) => first.saturating_sub(1) / length,
             None => 0,
-        };
-        let seams = self
-            .events
-            .range(..first)
-            .filter(|index| !self.is_wrap(**index))
-            .count();
-        wraps
-            .saturating_add(u64::try_from(seams).unwrap_or(u64::MAX))
-            .saturating_add(self.retired)
-    }
-
-    /// Folds the seams before `index` into a count, so the set stays small however many
-    /// faults a soak test clears. Answers for playlists starting at or after `index` do not
-    /// change.
-    pub(crate) fn retire_before(&mut self, index: u64) {
-        let kept = self.events.split_off(&index);
-        let retired = std::mem::replace(&mut self.events, kept);
-        let counted = retired.iter().filter(|seam| !self.is_wrap(**seam)).count();
-        self.retired = self
-            .retired
-            .saturating_add(u64::try_from(counted).unwrap_or(u64::MAX));
-    }
-
-    fn is_wrap(&self, index: u64) -> bool {
-        self.loop_length
-            .is_some_and(|length| index > 0 && index.is_multiple_of(length))
+        }
     }
 }
 
@@ -238,33 +203,14 @@ mod tests {
     }
 
     #[test]
-    fn seams_add_to_wraps_and_a_seam_on_a_wrap_counts_once() {
-        let mut discontinuities = Discontinuities::new(Some(3));
-        discontinuities.mark(5);
-        discontinuities.mark(6);
-        assert!(discontinuities.has(5));
-        // Wraps at 3 and 6, seams at 5 and 6: three distinct tagged segments before 7.
-        assert_eq!(discontinuities.before(7), 3);
-        assert_eq!(discontinuities.before(6), 2);
-    }
-
-    #[test]
-    fn retiring_old_seams_keeps_every_later_answer() {
-        let mut discontinuities = Discontinuities::new(Some(4));
-        for seam in [2, 5, 8, 11, 13] {
-            discontinuities.mark(seam);
+    fn the_discontinuity_sequence_never_decreases_as_the_window_slides() {
+        let looping = Discontinuities::new(Some(16));
+        let mut previous = 0;
+        for first in 0..1_000 {
+            let sequence = looping.before(first);
+            assert!(sequence >= previous, "{first}");
+            previous = sequence;
         }
-        let before: Vec<u64> = (11..20)
-            .map(|first| discontinuities.before(first))
-            .collect();
-        let tags: Vec<bool> = (11..20).map(|index| discontinuities.has(index)).collect();
-        discontinuities.retire_before(11);
-        let after: Vec<u64> = (11..20)
-            .map(|first| discontinuities.before(first))
-            .collect();
-        let tags_after: Vec<bool> = (11..20).map(|index| discontinuities.has(index)).collect();
-        assert_eq!(before, after);
-        assert_eq!(tags, tags_after);
-        assert_eq!(discontinuities.events.len(), 2, "{discontinuities:?}");
+        assert_eq!(Discontinuities::new(Some(0)), Discontinuities::new(None));
     }
 }

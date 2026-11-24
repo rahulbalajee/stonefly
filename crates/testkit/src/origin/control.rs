@@ -5,9 +5,12 @@
 //! - `POST /control/streams/{name}/faults`: apply a [`Fault`] (JSON); a fault in the same
 //!   slot as one in force replaces it. Answers the new status.
 //! - `DELETE /control/streams/{name}/faults`: clear every fault. Answers the new status.
+//! - `DELETE /control/streams/{name}/faults/{kind}`: clear the faults of one kind, for
+//!   example `stall`, and leave the others. Answers the new status, also when no fault of that
+//!   kind was in force.
 //!
 //! Errors are `{"error": "..."}`: 400 for malformed JSON, 415 without a JSON content type,
-//! 422 for a fault that cannot apply, 404 for an unknown stream.
+//! 422 for a fault that cannot apply, 404 for an unknown stream or fault kind.
 //!
 //! [`StreamStatus`]: super::StreamStatus
 
@@ -15,7 +18,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{delete, get};
 use axum::{Json, Router};
 use serde_json::json;
 
@@ -28,6 +31,10 @@ pub(crate) fn control_router(origin: Origin) -> Router {
         .route(
             "/control/streams/{stream}/faults",
             get(status).post(apply).delete(clear),
+        )
+        .route(
+            "/control/streams/{stream}/faults/{kind}",
+            delete(clear_kind),
         )
         .fallback(not_found)
         .with_state(origin)
@@ -66,13 +73,23 @@ async fn clear(State(origin): State<Origin>, Path(stream): Path<String>) -> Resp
     }
 }
 
+async fn clear_kind(
+    State(origin): State<Origin>,
+    Path((stream, kind)): Path<(String, String)>,
+) -> Response {
+    match origin.clear_fault_kind(&stream, &kind) {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => fault_error(&err),
+    }
+}
+
 async fn not_found() -> Response {
     error(StatusCode::NOT_FOUND, "not found")
 }
 
 fn fault_error(err: &FaultError) -> Response {
     let status = match err {
-        FaultError::UnknownStream(_) => StatusCode::NOT_FOUND,
+        FaultError::UnknownStream(_) | FaultError::UnknownKind(_) => StatusCode::NOT_FOUND,
         FaultError::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
     };
     error(status, &err.to_string())

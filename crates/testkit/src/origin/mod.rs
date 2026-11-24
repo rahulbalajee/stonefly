@@ -4,9 +4,13 @@
 //!
 //! **Timeline.** Each stream's segments come from the clock: segment `n` covers
 //! `[epoch + n * d, epoch + (n + 1) * d)` and is listed once complete, with
-//! `EXT-X-PROGRAM-DATE-TIME` on every segment. A restarted origin, or a second replica, serves
-//! the same playlist at the same moment. Faults are the only state, held in memory by each
-//! process.
+//! `EXT-X-PROGRAM-DATE-TIME` on every segment. With no fault in force, a restarted origin
+//! serves the same playlist at the same moment, and so does one with faults once they are
+//! cleared: a cleared fault leaves nothing behind in the playlists.
+//!
+//! **Faults live in process memory.** Applying one changes only the process that took the
+//! request, so the origin runs as one replica (the Helm chart sets `replicas: 1`). Two
+//! replicas behind one Service would answer the same request differently.
 //!
 //! **Media routes**, on one listener:
 //!
@@ -24,6 +28,7 @@
 //! - `GET /control/streams`, `GET /control/streams/{name}/faults`: state.
 //! - `POST /control/streams/{name}/faults` with a [`Fault`] as JSON: apply it.
 //! - `DELETE /control/streams/{name}/faults`: clear every fault.
+//! - `DELETE /control/streams/{name}/faults/{kind}`: clear the faults of one kind.
 //!
 //! **Segments** come from a [`SegmentSource`]: synthetic null packets of the right size in
 //! tests, real looping media in the container image.
@@ -130,7 +135,18 @@ impl Origin {
     }
 
     pub fn clear_faults(&self, stream: &str) -> Result<StreamStatus, FaultError> {
-        Ok(self.runtime(stream)?.clear(self.now()))
+        Ok(self.runtime(stream)?.remove(None, self.now()))
+    }
+
+    /// Clears the faults of one kind (`stall`, `http_status`, ...), leaving the others in
+    /// force. Clearing a kind that is not in force changes nothing.
+    pub fn clear_fault_kind(&self, stream: &str, kind: &str) -> Result<StreamStatus, FaultError> {
+        let runtime = self.runtime(stream)?;
+        let kind = Fault::KINDS
+            .into_iter()
+            .find(|known| *known == kind)
+            .ok_or_else(|| FaultError::UnknownKind(kind.to_owned()))?;
+        Ok(runtime.remove(Some(kind), self.now()))
     }
 
     pub fn status(&self, stream: &str) -> Result<StreamStatus, FaultError> {

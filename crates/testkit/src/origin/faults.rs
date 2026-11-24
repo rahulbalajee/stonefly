@@ -23,9 +23,12 @@ const MAX_TOKEN_LENGTH: usize = 128;
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Fault {
     /// Media playlists stop advancing, as when the encoder stops feeding the packager.
-    /// Cleared, the playlists return to the wall-clock window at once, with
-    /// `EXT-X-DISCONTINUITY` before the first segment the stall held back, as an encoder
-    /// restart marks it.
+    /// Cleared, the playlists return to the wall-clock window at once. The media is
+    /// continuous across it (segment `n` is file `n mod L` of the loop, which follows file
+    /// `n - 1`), so there is no `EXT-X-DISCONTINUITY`: nothing the fault leaves behind may
+    /// change the playlists, because a restarted origin would not know of it. The segments of
+    /// the frozen playlist stay available for their duration plus the playlist's (RFC 8216
+    /// section 6.2.2).
     ///
     /// Written `Stall {}` rather than `Stall` because serde checks unknown fields only on
     /// struct variants: `{"kind": "stall", "for": "10s"}` must be refused, not taken as a
@@ -62,8 +65,9 @@ pub enum Fault {
     /// numbers shift back.
     SequenceJump { by: i64 },
 
-    /// `EXT-X-PROGRAM-DATE-TIME` runs `by` ahead of the timeline (behind when negative), as
-    /// with an encoder whose clock drifted. At most 24 h either way.
+    /// `EXT-X-PROGRAM-DATE-TIME` runs `by` ahead of the timeline (behind when negative): a
+    /// step of the encoder's clock, as when it is set by hand or resynchronised. Every listed
+    /// segment moves at once, and the offset then stays constant. At most 24 h either way.
     PdtSkew { by: SignedDuration },
 
     /// Every request needs `Authorization: Bearer <token>` or the query parameter
@@ -71,24 +75,30 @@ pub enum Fault {
     /// carries it on its URIs, as CDN token propagation does, so players can follow it.
     RequireToken { token: Token },
 
-    /// Every `every`-th media playlist request of a rendition (default 2) answers with the
-    /// playlist as it was `behind` segments earlier (default 1), with an `Age` header, as an
-    /// edge cache holding a stale copy does. It is the case the probe's tolerance of 2.5
-    /// target durations before calling a stall exists for.
-    StaleCache {
-        #[serde(default = "default_every")]
-        every: u32,
-        #[serde(default = "default_behind")]
-        behind: u32,
-    },
+    /// Media playlists come from a cache in front of the origin that refills every `ttl`, as
+    /// a CDN edge does: each one is the playlist as it stood at the latest fill, with an `Age`
+    /// header. Fills fall at the stream's epoch plus whole multiples of `ttl`, and the cache
+    /// starts with a fill when the fault is applied, so what a playlist shows is a function of
+    /// the clock alone: the same on every replica, however many clients poll, and never going
+    /// back. `ttl` is at most the playlist's duration (`window` segments), so every segment a
+    /// cached copy lists can still be fetched. A `ttl` up to about two target durations is the
+    /// apparent stall the probe's 2.5 target duration tolerance exists for.
+    StaleCache { ttl: SignedDuration },
 }
 
-fn default_every() -> u32 {
-    2
-}
-
-fn default_behind() -> u32 {
-    1
+impl Fault {
+    /// Every `kind` the control API knows, in declaration order.
+    pub const KINDS: [&'static str; 9] = [
+        "stall",
+        "http_status",
+        "slow_segments",
+        "drop_rendition",
+        "end_list",
+        "sequence_jump",
+        "pdt_skew",
+        "require_token",
+        "stale_cache",
+    ];
 }
 
 /// Which requests an [`Fault::HttpStatus`] answers.
@@ -157,6 +167,9 @@ pub enum FaultError {
     #[error("no stream named {0:?}")]
     UnknownStream(String),
 
+    #[error("no fault kind named {0:?}")]
+    UnknownKind(String),
+
     #[error("invalid fault: {0}")]
     Invalid(String),
 }
@@ -194,11 +207,11 @@ impl<'r> Request<'r> {
     }
 }
 
-/// Every-n-th staleness of [`Fault::StaleCache`].
+/// A [`Fault::StaleCache`] in force: its refill period and when it was applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Staleness {
-    pub(crate) every: u32,
-    pub(crate) behind: u32,
+pub(crate) struct Stale {
+    pub(crate) ttl: SignedDuration,
+    pub(crate) since: Timestamp,
 }
 
 /// What the faults in force do to one request.
@@ -211,7 +224,7 @@ pub(crate) struct Effects<'f> {
     pub(crate) end_list: bool,
     pub(crate) sequence_offset: i64,
     pub(crate) pdt_skew: SignedDuration,
-    pub(crate) stale: Option<Staleness>,
+    pub(crate) stale: Option<Stale>,
 }
 
 impl<'f> Effects<'f> {
@@ -220,7 +233,9 @@ impl<'f> Effects<'f> {
     pub(crate) fn of(faults: &'f [ActiveFault], request: Request<'_>) -> Self {
         let mut effects = Self::default();
         for active in faults {
-            active.fault.contribute(request, &mut effects);
+            active
+                .fault
+                .contribute(request, active.applied_at, &mut effects);
         }
         effects
     }
@@ -342,16 +357,17 @@ impl Fault {
                 }
                 Ok(())
             }
-            Self::StaleCache { every, behind } => {
-                if *every == 0 {
-                    return invalid(
-                        "every must be 1 or more (1: every request is stale)".to_owned(),
-                    );
-                }
-                if *behind == 0 || *behind > stream.window {
+            Self::StaleCache { ttl } => {
+                let playlist = i32::try_from(stream.window)
+                    .ok()
+                    .and_then(|window| stream.segment_duration.checked_mul(window))
+                    .unwrap_or(SignedDuration::MAX);
+                if !ttl.is_positive() || *ttl > playlist {
                     return invalid(format!(
-                        "behind {behind} must be 1 to the window ({} segments)",
-                        stream.window
+                        "ttl {ttl} must be more than zero and at most the playlist's duration, \
+                         {playlist} ({} segments of {}), so every segment a cached copy lists \
+                         can still be fetched",
+                        stream.window, stream.segment_duration
                     ));
                 }
                 Ok(())
@@ -359,7 +375,12 @@ impl Fault {
         }
     }
 
-    fn contribute<'f>(&'f self, request: Request<'_>, effects: &mut Effects<'f>) {
+    fn contribute<'f>(
+        &'f self,
+        request: Request<'_>,
+        applied_at: Timestamp,
+        effects: &mut Effects<'f>,
+    ) {
         let narrows = |rendition: Option<&Name>| {
             rendition.is_none_or(|name| request.rendition() == Some(name.as_str()))
         };
@@ -385,10 +406,10 @@ impl Fault {
             Self::SequenceJump { by } => effects.sequence_offset = *by,
             Self::PdtSkew { by } => effects.pdt_skew = *by,
             Self::RequireToken { token } => effects.token = Some(token),
-            Self::StaleCache { every, behind } => {
-                effects.stale = Some(Staleness {
-                    every: *every,
-                    behind: *behind,
+            Self::StaleCache { ttl } => {
+                effects.stale = Some(Stale {
+                    ttl: *ttl,
+                    since: applied_at,
                 });
             }
         }
@@ -463,23 +484,21 @@ mod tests {
                 },
             ),
             (
-                r#"{"kind": "stale_cache"}"#,
+                r#"{"kind": "stale_cache", "ttl": "8s"}"#,
                 Fault::StaleCache {
-                    every: 2,
-                    behind: 1,
-                },
-            ),
-            (
-                r#"{"kind": "stale_cache", "every": 3, "behind": 2}"#,
-                Fault::StaleCache {
-                    every: 3,
-                    behind: 2,
+                    ttl: SignedDuration::from_secs(8),
                 },
             ),
         ];
+        let mut kinds: Vec<&str> = Vec::new();
         for (json, expected) in cases {
-            assert_eq!(fault(json), Ok(expected), "{json}");
+            assert_eq!(fault(json), Ok(expected.clone()), "{json}");
+            if !kinds.contains(&expected.kind()) {
+                kinds.push(expected.kind());
+            }
         }
+        // Every variant has an example above, and KINDS lists each one once.
+        assert_eq!(kinds, Fault::KINDS);
     }
 
     #[test]
@@ -494,6 +513,9 @@ mod tests {
             r#"{"kind": "require_token", "token": ""}"#,
             r#"{"kind": "pdt_skew", "by": "soon"}"#,
             r#"{"target": "media", "status": 503}"#,
+            r#"{"kind": "stale_cache"}"#,
+            r#"{"kind": "stale_cache", "every": 2, "behind": 1}"#,
+            r#"{"kind": "stale_cache", "ttl": "soon"}"#,
         ] {
             assert!(fault(json).is_err(), "{json} was accepted");
         }
@@ -534,9 +556,12 @@ mod tests {
             (r#"{"kind": "sequence_jump", "by": 2000000000}"#, "jump"),
             (r#"{"kind": "pdt_skew", "by": "0s"}"#, "skew"),
             (r#"{"kind": "pdt_skew", "by": "25h"}"#, "skew"),
-            (r#"{"kind": "stale_cache", "every": 0}"#, "every"),
-            (r#"{"kind": "stale_cache", "behind": 0}"#, "behind"),
-            (r#"{"kind": "stale_cache", "behind": 7}"#, "behind"),
+            (r#"{"kind": "stale_cache", "ttl": "0s"}"#, "ttl"),
+            (r#"{"kind": "stale_cache", "ttl": "-1s"}"#, "ttl"),
+            (
+                r#"{"kind": "stale_cache", "ttl": "24001ms"}"#,
+                "at most the playlist",
+            ),
         ];
         for (json, expected) in cases {
             let parsed = fault(json).unwrap();
@@ -549,7 +574,8 @@ mod tests {
             r#"{"kind": "slow_segments", "delay": "60s"}"#,
             r#"{"kind": "sequence_jump", "by": -5}"#,
             r#"{"kind": "pdt_skew", "by": "-24h"}"#,
-            r#"{"kind": "stale_cache", "behind": 6}"#,
+            r#"{"kind": "stale_cache", "ttl": "24s"}"#,
+            r#"{"kind": "stale_cache", "ttl": "1ms"}"#,
         ] {
             assert!(fault(json).unwrap().validate(&stream).is_ok(), "{json}");
         }
@@ -587,7 +613,7 @@ mod tests {
             active(r#"{"kind": "sequence_jump", "by": 7}"#),
             active(r#"{"kind": "pdt_skew", "by": "5s"}"#),
             active(r#"{"kind": "end_list"}"#),
-            active(r#"{"kind": "stale_cache"}"#),
+            active(r#"{"kind": "stale_cache", "ttl": "8s"}"#),
         ];
         let master = Effects::of(&faults, Request::Multivariant);
         assert_eq!(master.status, None);
@@ -605,9 +631,9 @@ mod tests {
         assert_eq!(low.pdt_skew, SignedDuration::from_secs(5));
         assert_eq!(
             low.stale,
-            Some(Staleness {
-                every: 2,
-                behind: 1
+            Some(Stale {
+                ttl: SignedDuration::from_secs(8),
+                since: at
             })
         );
 
@@ -625,7 +651,7 @@ mod tests {
             r#"{"kind": "stall"}"#,
             r#"{"kind": "end_list"}"#,
             r#"{"kind": "sequence_jump", "by": 1}"#,
-            r#"{"kind": "stale_cache"}"#,
+            r#"{"kind": "stale_cache", "ttl": "4s"}"#,
         ]
         .iter()
         .map(|json| fault(json).unwrap())
