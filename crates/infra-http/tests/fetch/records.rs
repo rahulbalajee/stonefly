@@ -111,6 +111,26 @@ async fn connections_are_reused_like_a_player() {
 }
 
 #[tokio::test]
+async fn path_parameters_and_a_bare_query_token_are_recorded_redacted() {
+    let server = serve(Router::new().route("/{token}/live.m3u8", get(|| async { PLAYLIST }))).await;
+    let request = playlist(url(
+        server,
+        "/hdntl=exp=1700000000~hmac=0123abcd/live.m3u8?s3cr3t-signature",
+    ));
+    let fetch = fetcher(&no_dns()).fetch(&request).await;
+    assert!(fetch.outcome.is_ok(), "{fetch:?}");
+    assert_eq!(
+        fetch.record.url.as_str(),
+        format!("http://{server}/hdntl=REDACTED=REDACTED~hmac=REDACTED/live.m3u8?REDACTED")
+    );
+    let shown = format!("{fetch:?} {request:?}");
+    assert!(
+        !shown.contains("0123abcd") && !shown.contains("s3cr3t"),
+        "{shown}"
+    );
+}
+
+#[tokio::test]
 async fn urls_and_the_redirect_chain_are_recorded_redacted() {
     let server = serve(
         Router::new()
