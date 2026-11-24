@@ -128,15 +128,18 @@ pub struct Thresholds {
     /// How far back, in target durations, the live edge's floor (its lowest lag) is taken from:
     /// at least the trend window. Growth is measured from the floor, so this sets the slowest
     /// fall behind the check catches, and how long a lag that rose and then held (an encoder
-    /// back at real time without catching up, or a timeline that jumped back) is still called
-    /// falling behind. An encoder at 0.97x real time needed up to about 98 target durations in
-    /// the simulations (behind caches up to 2.5 segments, at any reload cadence); 150 leaves
-    /// half as much again. ADR 0012 has the trade-off measured.
+    /// back at real time without catching up, or a timeline that jumped back without the
+    /// playlist signalling a break) is still called falling behind. An encoder at 0.97x real
+    /// time needed up to about 98 target durations in the simulations (behind caches up to 2.5
+    /// segments, at any reload cadence); 150 leaves half as much again. ADR 0012 has the
+    /// trade-off measured.
     pub lag_growth_window_targets: f64,
     /// Margin, in target durations, on top of what a playlist's staleness can explain before a
     /// rise in the lag counts as falling behind. The bound itself is exact for one cache in
     /// front of an origin; the margin covers what it does not model, such as jitter in when the
-    /// packager publishes a segment and in its timestamps.
+    /// packager publishes a segment and in its timestamps. It is also the largest timestamp jump
+    /// across a signalled timeline break that the live edge measures straight through (see
+    /// [`Self::timeline_jump_tolerance_for`]).
     pub lag_growth_margin_targets: f64,
     /// Lag, in segment durations, above which growth fails the check. Below it the stream is
     /// tracking real time whatever the trend says.
@@ -237,6 +240,21 @@ impl Thresholds {
         SignedDuration::try_from_secs_f64(target.as_secs_f64() * self.lag_growth_window_targets)
             .unwrap_or(trend)
             .max(trend)
+    }
+
+    /// The largest jump of the timestamps across a signalled timeline break that the live edge
+    /// measures straight through, for a playlist with this target duration. A larger jump,
+    /// either way, starts the measurement afresh as a sequence restart does. It is the growth
+    /// margin (`lag_growth_margin_targets` target durations): a step back within it cannot pass
+    /// for growth on its own, because the staleness bound already covers everything else a
+    /// sighting can exceed the floor by, while a larger one can. Timestamps that run on across
+    /// a break, over a loop of the same media or a well-made splice, jump by nothing more than
+    /// rounding, far inside it.
+    pub fn timeline_jump_tolerance_for(&self, target: SignedDuration) -> SignedDuration {
+        // An absurd target cannot be turned into a duration; measuring through every break is
+        // what the rule did before breaks were read at all.
+        SignedDuration::try_from_secs_f64(target.as_secs_f64() * self.lag_growth_margin_targets)
+            .unwrap_or(SignedDuration::MAX)
     }
 
     /// Rejects values that would make a check meaningless: non-positive factors and durations,
@@ -362,6 +380,27 @@ mod tests {
     #[test]
     fn default_thresholds_are_valid() {
         Thresholds::default().validate().unwrap();
+    }
+
+    #[test]
+    fn a_timestamp_jump_within_the_growth_margin_is_measured_through() {
+        let thresholds = Thresholds::default();
+        assert_eq!(
+            thresholds.timeline_jump_tolerance_for(SignedDuration::from_secs(4)),
+            SignedDuration::from_secs(1)
+        );
+        assert_eq!(
+            thresholds.timeline_jump_tolerance_for(SignedDuration::from_secs(6)),
+            SignedDuration::from_millis(1_500)
+        );
+        let wider = Thresholds {
+            lag_growth_margin_targets: 0.5,
+            ..Thresholds::default()
+        };
+        assert_eq!(
+            wider.timeline_jump_tolerance_for(SignedDuration::from_secs(6)),
+            SignedDuration::from_secs(3)
+        );
     }
 
     #[test]

@@ -11,7 +11,7 @@ use jiff::{SignedDuration, Timestamp};
 use stonefly_domain::probe::{
     CheckKind, CheckSet, EndpointState, FailureKind, FetchFailure, LadderOutcome, LadderRead,
     LadderSnapshot, Observations, ReadOutcome, RenditionKey, RenditionRead, RenditionSnapshot,
-    SampleOutcome, SegmentSample, Status, StatusChange, Thresholds, Verdict,
+    SampleOutcome, SegmentSample, Status, StatusChange, Thresholds, TimelineBreak, Verdict,
 };
 
 pub const KEY: &str = "720p.m3u8";
@@ -61,6 +61,26 @@ pub fn with_lag(
 ) -> RenditionSnapshot {
     let segment = snapshot.newest_segment_duration.as_secs_f64();
     snapshot.newest_segment_start = Some(plus(completed, -(lag + segment)));
+    snapshot
+}
+
+/// The same snapshot listing a timeline break before segment `sequence`, across which the
+/// timestamps jump `jump` seconds (`None` when they are not known on both sides), if the
+/// snapshot's window still lists that segment.
+pub fn with_break(
+    mut snapshot: RenditionSnapshot,
+    sequence: u64,
+    jump: Option<f64>,
+) -> RenditionSnapshot {
+    let oldest = snapshot
+        .newest_sequence
+        .saturating_sub(u64::from(snapshot.segment_count.saturating_sub(1)));
+    if (oldest..=snapshot.newest_sequence).contains(&sequence) {
+        snapshot.timeline_breaks.push(TimelineBreak {
+            sequence,
+            timestamp_jump: jump.map(secs),
+        });
+    }
     snapshot
 }
 

@@ -5,7 +5,7 @@ use jiff::{SignedDuration, Timestamp};
 use super::{per_rendition, secs};
 use crate::probe::{
     Check, CheckKind, EndpointHistory, LagReading, LagSample, RenditionSnapshot, Thresholds,
-    Verdict,
+    TimelineStep, Verdict,
 };
 
 /// How far the live edge (the end of the newest segment) sits behind the wall clock, and
@@ -17,6 +17,11 @@ use crate::probe::{
 /// explain (the origin receives segments slower than real time); a steady lag above 6 segment
 /// durations warns. Ported from the NOC console's egress rule and `live-stream-health.py`, with
 /// growth measured differently (see [`Growth`] and ADR 0012).
+///
+/// A new timeline is measured afresh: after a sequence restart, and after a timeline break the
+/// playlist signals across which its timestamps jump by more than the growth margin (an encoder
+/// stepping its clock, a failover). A jump the playlist does not signal is still judged as
+/// growth: nothing tells it from an encoder that fell behind at once.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LiveEdge;
 
@@ -52,6 +57,7 @@ impl Check for LiveEdge {
                     *at,
                     secs(*lag),
                     snapshot,
+                    rendition.timeline_step(),
                     thresholds,
                 ),
             };
@@ -65,6 +71,7 @@ fn judge(
     now: Timestamp,
     lag: f64,
     snapshot: &RenditionSnapshot,
+    step: Option<&TimelineStep>,
     thresholds: &Thresholds,
 ) -> Verdict {
     let segment = snapshot.segment_seconds();
@@ -89,7 +96,8 @@ fn judge(
     } else if lag > behind && !known {
         Verdict::unknown(format!(
             "live edge {lag:.0} s behind real time; measuring whether it is steady (latency) \
-             or growing (stall)"
+             or growing (stall){}",
+            afresh_since(step, now, segment, thresholds)
         ))
     } else if lag > thresholds.lag_steady_warn_segments * segment {
         Verdict::warn(format!(
@@ -117,6 +125,30 @@ fn judge(
             "live edge {lag:.0} s behind real time, tracking it"
         ))
     }
+}
+
+/// Why the trend starts late, when a signalled timeline break started it afresh within the
+/// trend window: an operator who sees the live edge unjudged after a clock step should read
+/// that the playlist said so.
+fn afresh_since(
+    step: Option<&TimelineStep>,
+    now: Timestamp,
+    segment: f64,
+    thresholds: &Thresholds,
+) -> String {
+    let Some(step) =
+        step.filter(|step| now.duration_since(step.at) <= thresholds.lag_window_for(segment))
+    else {
+        return String::new();
+    };
+    let jump = secs(step.jump);
+    let direction = if jump < 0.0 { "back" } else { "ahead" };
+    let by = jump.abs();
+    format!(
+        " afresh since segment {}, where the playlist signalled a timeline break and its \
+         timestamps stepped {direction} {by:.0} s",
+        step.sequence
+    )
 }
 
 /// The lag over the trend window before `now`: whether enough of it was seen to call it

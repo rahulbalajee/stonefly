@@ -16,7 +16,7 @@ use stonefly_domain::probe::{
 };
 use support::{
     KEY, Probe, READ_TIME, assert_verdict, failed_read, ladder, ladder_failed, ok_read, plus,
-    sample, sample_failed, secs, snapshot, ts, with_lag,
+    sample, sample_failed, secs, snapshot, ts, with_break, with_lag,
 };
 
 fn t0() -> jiff::Timestamp {
@@ -355,6 +355,226 @@ mod live_edge {
             "measuring whether it is steady",
         );
         assert!(probe.changes.iter().all(|change| change.to != Status::Down));
+    }
+
+    /// A read at `offset` listing segment `sequence` with the live edge `lag` seconds behind,
+    /// whose playlist signals a timeline break before segment `at` across which the
+    /// timestamps jump `jump` seconds, while its window still lists that segment.
+    fn breaking(
+        offset: f64,
+        sequence: u64,
+        lag: f64,
+        at: u64,
+        jump: Option<f64>,
+    ) -> stonefly_domain::probe::RenditionRead {
+        let completed = super::at(offset + READ_TIME);
+        let snapshot = with_break(with_lag(snapshot(sequence), completed, lag), at, jump);
+        ok_read(KEY, super::at(offset), snapshot)
+    }
+
+    /// Reads 6 s apart from `from`, one new segment each from `first_sequence`, the lag steady
+    /// at `lag`, each signalling the timeline break before segment `at` while it is listed.
+    fn after_break(
+        probe: &mut Probe,
+        from: f64,
+        first_sequence: u64,
+        count: u32,
+        lag: f64,
+        at: u64,
+        jump: f64,
+    ) {
+        for index in 0..count {
+            let offset = from + 6.0 * f64::from(index);
+            let sequence = first_sequence + u64::from(index);
+            probe.read(breaking(offset, sequence, lag, at, Some(jump)));
+        }
+    }
+
+    #[test]
+    fn a_signalled_clock_step_back_measures_the_new_timeline_afresh() {
+        // The encoder's clock steps back 60 s at segment 120 and the playlist says so: the lag
+        // goes from 25 s to 85 s and stays there. That is a new timeline, not the stream
+        // falling behind, so the live edge is measured afresh as after a restart.
+        let mut probe = Probe::default();
+        steady_lag(&mut probe, 0.0, 100, 25.0);
+        after_break(&mut probe, 120.0, 120, 4, 85.0, 120, -60.0);
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Unknown,
+            "measuring whether it is steady (latency) or growing (stall) afresh since segment \
+             120, where the playlist signalled a timeline break and its timestamps stepped back \
+             60 s",
+        );
+        // Once the new timeline spans the trend's minimum (48 s), its lag is a steady latency.
+        after_break(&mut probe, 144.0, 124, 8, 85.0, 120, -60.0);
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Warn,
+            "steady (85 to 85 s over the last 66 s)",
+        );
+        assert!(probe.changes.iter().all(|change| change.to != Status::Down));
+    }
+
+    #[test]
+    fn a_signalled_clock_step_ahead_measures_the_new_timeline_afresh() {
+        // A step ahead of 20 s takes the lag from 60 s to 40 s. The samples of the old
+        // timeline say nothing about the new one, so the trend no longer spans both.
+        let mut probe = Probe::default();
+        steady_lag(&mut probe, 0.0, 100, 60.0);
+        assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Warn, "steady");
+        after_break(&mut probe, 120.0, 120, 4, 40.0, 120, 20.0);
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Unknown,
+            "afresh since segment 120, where the playlist signalled a timeline break and its \
+             timestamps stepped ahead 20 s",
+        );
+        after_break(&mut probe, 144.0, 124, 8, 40.0, 120, 20.0);
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Warn,
+            "steady (40 to 40 s",
+        );
+    }
+
+    #[test]
+    fn an_unsignalled_clock_step_back_is_still_falling_behind() {
+        // The same step without a break in the playlist: nothing says the timeline changed,
+        // so a lag that jumps and holds is judged as growth (ADR 0012).
+        let mut probe = Probe::default();
+        steady_lag(&mut probe, 0.0, 100, 25.0);
+        for index in 0..4_u32 {
+            probe.read(lagging(
+                120.0 + 6.0 * f64::from(index),
+                120 + u64::from(index),
+                85.0,
+            ));
+        }
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Fail,
+            "falling behind real time: 85 s now, up from 25 s",
+        );
+    }
+
+    #[test]
+    fn a_break_whose_timestamps_run_on_measures_through() {
+        // Loops of the same media and splices signal a break while the clock runs on. A jump
+        // up to the growth margin (0.25 target durations, 1.5 s here) cannot pass for growth,
+        // and one that is not known on both sides is no evidence of a new timeline either.
+        let mut probe = Probe::default();
+        steady_lag(&mut probe, 0.0, 100, 25.0);
+        probe.read(breaking(120.0, 120, 25.0, 120, Some(0.0)));
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Ok,
+            "pipeline latency",
+        );
+        probe.read(breaking(126.0, 121, 25.0, 121, None));
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Ok,
+            "pipeline latency",
+        );
+        probe.read(breaking(132.0, 122, 26.5, 122, Some(-1.5)));
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Ok,
+            "pipeline latency",
+        );
+        probe.read(breaking(138.0, 123, 24.5, 123, Some(1.5)));
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Ok,
+            "pipeline latency",
+        );
+        // Just past the margin, the timeline is new.
+        probe.read(breaking(144.0, 124, 26.1, 124, Some(-1.6)));
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Unknown,
+            "measuring whether it is steady",
+        );
+    }
+
+    #[test]
+    fn a_break_still_listed_does_not_start_the_measurement_again() {
+        // A long playlist keeps the break listed for 30 reads. Only the read that first
+        // listed the segment after it starts the measurement afresh; if every read that still
+        // lists it did, the new timeline would never be judged.
+        let mut probe = Probe::default();
+        steady_lag(&mut probe, 0.0, 100, 25.0);
+        for index in 0..12_u32 {
+            let offset = 120.0 + 6.0 * f64::from(index);
+            let completed = at(offset + READ_TIME);
+            let mut long = snapshot(120 + u64::from(index));
+            long.segment_count = 30;
+            let long = with_break(with_lag(long, completed, 85.0), 120, Some(-60.0));
+            assert_eq!(long.timeline_breaks.len(), 1);
+            probe.read(ok_read(KEY, at(offset), long));
+        }
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Warn,
+            "steady (85 to 85 s over the last 66 s)",
+        );
+    }
+
+    #[test]
+    fn a_break_is_named_only_while_it_explains_the_measuring() {
+        // A restart after the break starts the measurement for its own reason.
+        let mut probe = Probe::default();
+        steady_lag(&mut probe, 0.0, 100, 25.0);
+        after_break(&mut probe, 120.0, 120, 2, 85.0, 120, -60.0);
+        probe.read(lagging(132.0, 1, 85.0));
+        let verdict = probe.verdict(CheckKind::LiveEdge);
+        assert_verdict(verdict, Level::Unknown, "measuring whether it is steady");
+        assert!(!verdict.summary.contains("timeline break"), "{verdict:?}");
+
+        // Lags unmeasured for longer than the trend window (two minutes) after the break: the
+        // measuring that follows is not the break's doing.
+        let mut probe = Probe::default();
+        steady_lag(&mut probe, 0.0, 100, 25.0);
+        after_break(&mut probe, 120.0, 120, 12, 85.0, 120, -60.0);
+        for index in 0..30_u32 {
+            let offset = 192.0 + 6.0 * f64::from(index);
+            probe.read(ok_read(KEY, at(offset), snapshot(132 + u64::from(index))));
+        }
+        probe.read(lagging(372.0, 162, 85.0));
+        let verdict = probe.verdict(CheckKind::LiveEdge);
+        assert_verdict(verdict, Level::Unknown, "measuring whether it is steady");
+        assert!(!verdict.summary.contains("timeline break"), "{verdict:?}");
+    }
+
+    #[test]
+    fn a_starve_after_a_signalled_step_is_still_caught() {
+        // A failover to a pipeline 60 s behind, which then starves: growth is measured from
+        // the new timeline's floor, so the starve fails the check as it would have before.
+        let mut probe = Probe::default();
+        steady_lag(&mut probe, 0.0, 100, 25.0);
+        after_break(&mut probe, 120.0, 120, 12, 85.0, 120, -60.0);
+        assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Warn, "steady");
+        assert!(probe.changes.iter().all(|change| change.to != Status::Down));
+        // The lag now grows 2 s with every 6 s segment. A sighting is the lag less the 6.1 s
+        // since the previous read; above 85 s plus a segment and the margin (92.5 s) at two
+        // new segments in a row, the stream is falling behind: at 99 s and 101 s.
+        for step in 1..=8_u32 {
+            let offset = 186.0 + 6.0 * f64::from(step);
+            let lag = 85.0 + 2.0 * f64::from(step);
+            probe.read(lagging(offset, 131 + u64::from(step), lag));
+            if step < 8 {
+                assert_ne!(
+                    probe.verdict(CheckKind::LiveEdge).level,
+                    Level::Fail,
+                    "{lag}"
+                );
+            }
+        }
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Fail,
+            "falling behind real time: 101 s now, up from 85 s",
+        );
     }
 
     #[test]
