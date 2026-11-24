@@ -1,11 +1,12 @@
 //! Credentials added to outgoing requests: the `CredentialScheme` port (plan 4.0) and its first
 //! kind, static credentials.
 //!
-//! A scheme only adds to a request: headers and query parameters. It cannot change the host or
-//! the path, because a CDN token is bound to the host it was issued for (CloudFront refuses a
-//! token whose edge hostname differs from Host) and re-pointing a request is not a credential's
-//! job. Secret values are held as [`SecretString`], marked sensitive on the wire (never
-//! indexed by HTTP/2 header compression), and never shown by `Debug`.
+//! A scheme only adds to a request: headers, cookies and query parameters, through the setters
+//! of [`OutgoingRequest`], which refuse what no credential of any kind may set. It cannot change
+//! the host or the path, because a CDN token is bound to the host it was issued for (CloudFront
+//! refuses a token whose edge hostname differs from Host) and re-pointing a request is not a
+//! credential's job. Secret values are held as [`SecretString`], marked sensitive on the wire
+//! (never indexed by HTTP/2 header compression), and never shown by `Debug`.
 //!
 //! Later kinds, such as signed-URL generators per CDN, are a new [`CredentialKind`], a new
 //! [`CredentialSpec`] variant and a new adapter. Nothing else changes.
@@ -48,11 +49,16 @@ impl fmt::Display for CredentialKind {
     }
 }
 
-/// One request about to be sent, as a credential scheme may change it.
+/// One request about to be sent, as a credential scheme may change it. Every scheme writes
+/// through these setters, so what no credential may set is refused here, for every kind,
+/// instead of by each scheme's own checks.
 pub struct OutgoingRequest {
     url: Url,
     headers: HeaderMap,
     at: Timestamp,
+    /// The first thing a scheme tried to set and was refused. The fetcher does not send the
+    /// request then, even if the scheme ignored the setter's error.
+    refused: Option<CredentialError>,
 }
 
 impl OutgoingRequest {
@@ -61,6 +67,7 @@ impl OutgoingRequest {
             url,
             headers: HeaderMap::new(),
             at,
+            refused: None,
         }
     }
 
@@ -77,15 +84,57 @@ impl OutgoingRequest {
         &self.headers
     }
 
-    /// Sets a header, replacing any earlier value, and marks it sensitive.
-    pub fn set_header(&mut self, name: HeaderName, mut value: HeaderValue) {
+    /// Sets a header, replacing any earlier value, and marks it sensitive. A header the
+    /// fetcher owns is refused (`Host`, `Accept-Encoding`, framing and connection headers), and
+    /// so is `Cookie`, which [`OutgoingRequest::set_cookie`] builds.
+    pub fn set_header(
+        &mut self,
+        name: HeaderName,
+        mut value: HeaderValue,
+    ) -> Result<(), CredentialError> {
+        if let Err(error) = check_header_name(&name) {
+            return Err(self.refuse(error));
+        }
         value.set_sensitive(true);
         self.headers.insert(name, value);
+        Ok(())
+    }
+
+    /// Adds a cookie to the request's one `Cookie` header, replacing a cookie of the same
+    /// name. Held to RFC 6265, a token for the name and cookie octets for the value, so a
+    /// value cannot carry cookies of its own.
+    pub fn set_cookie(&mut self, name: &str, value: &str) -> Result<(), CredentialError> {
+        if let Err(error) = check_cookie(name, value) {
+            return Err(self.refuse(error));
+        }
+        let existing = self
+            .headers
+            .get(header::COOKIE)
+            .and_then(|cookies| cookies.to_str().ok())
+            .unwrap_or_default();
+        let mut cookies: Vec<String> = existing
+            .split("; ")
+            .filter(|pair| {
+                !pair.is_empty() && pair.split_once('=').is_none_or(|(other, _)| other != name)
+            })
+            .map(str::to_owned)
+            .collect();
+        cookies.push(format!("{name}={value}"));
+        // Cannot fail: names and values were checked above, and "; " is visible ASCII.
+        let Ok(mut cookies) = HeaderValue::from_str(&cookies.join("; ")) else {
+            return Err(self.refuse(CredentialError::Value(format!("cookie {name}"))));
+        };
+        cookies.set_sensitive(true);
+        self.headers.insert(header::COOKIE, cookies);
+        Ok(())
     }
 
     /// Sets a query parameter, replacing any of the same name. The other parameters keep
     /// their exact spelling: re-encoding them could break a signature computed over them.
-    pub fn set_query_param(&mut self, name: &str, value: &str) {
+    pub fn set_query_param(&mut self, name: &str, value: &str) -> Result<(), CredentialError> {
+        if name.is_empty() {
+            return Err(self.refuse(CredentialError::EmptyQueryName));
+        }
         let kept = self
             .url
             .query()
@@ -105,10 +154,21 @@ impl OutgoingRequest {
             .collect::<Vec<_>>()
             .join("&");
         self.url.set_query(Some(&query));
+        Ok(())
     }
 
-    pub(crate) fn into_parts(self) -> (Url, HeaderMap) {
-        (self.url, self.headers)
+    /// Notes the first refusal and hands the error back to the scheme.
+    fn refuse(&mut self, error: CredentialError) -> CredentialError {
+        self.refused.get_or_insert_with(|| error.clone());
+        error
+    }
+
+    /// The URL and headers to send, or the first thing the scheme was refused.
+    pub(crate) fn into_parts(self) -> Result<(Url, HeaderMap), CredentialError> {
+        match self.refused {
+            Some(error) => Err(error),
+            None => Ok((self.url, self.headers)),
+        }
     }
 }
 
@@ -134,9 +194,12 @@ impl fmt::Debug for OutgoingRequest {
 pub trait CredentialScheme: fmt::Debug + Send + Sync {
     fn kind(&self) -> CredentialKind;
 
-    /// Adds this scheme's credentials to one request. It cannot fail: a scheme checks its
-    /// configuration when it is built, so a bad profile is refused when saved, not mid-probe.
-    fn apply(&self, request: &mut OutgoingRequest);
+    /// Adds this scheme's credentials to one request. A scheme checks its configuration when
+    /// it is built, so a bad profile is refused when saved, not mid-probe. An error here means
+    /// the scheme tried to set what no credential may, such as a header the fetcher owns or a
+    /// malformed cookie: the request is not sent and fails as blocked. Ignoring a setter's
+    /// error changes nothing, because the request remembers the refusal.
+    fn apply(&self, request: &mut OutgoingRequest) -> Result<(), CredentialError>;
 
     /// The query parameters this scheme sets. Records redact their values even when the
     /// endpoint keeps query values, in case a server echoes them in a redirect.
@@ -164,12 +227,13 @@ impl CredentialSpec {
     }
 }
 
-/// Why a credential configuration was refused. Names the field, never the value.
+/// Why a credential configuration, or a scheme's change to a request, was refused. Names the
+/// field, never the value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CredentialError {
     #[error("{0:?} is not a valid header name")]
     HeaderName(String),
-    #[error("the header {0} is managed by the fetcher and cannot come from an auth profile")]
+    #[error("the header {0} is managed by the fetcher and cannot be set by a credential")]
     ReservedHeader(String),
     #[error("the value of {0} is not valid in an HTTP request")]
     Value(String),
@@ -181,8 +245,12 @@ pub enum CredentialError {
     Duplicate(String),
 }
 
-/// Headers the fetcher owns: framing, connection management, the host the token is bound to,
-/// and decompression, which the body caps rely on. Cookies have their own setter.
+/// Headers no credential may set. Framing and connection management belong to the HTTP
+/// stack. Host must stay the host of the URL the fetcher checked: hyper sends a Host it is
+/// given instead of the URL's, so the server at the checked address would route it to another
+/// virtual host, and a CDN token is bound to the URL's host anyway. Accept-Encoding is
+/// negotiated by the decompression the body caps rely on. Cookie is built by
+/// [`OutgoingRequest::set_cookie`], which holds every cookie to RFC 6265.
 const RESERVED_HEADERS: [&str; 12] = [
     "host",
     "content-length",
@@ -216,9 +284,7 @@ impl StaticCredentials {
     pub fn header(mut self, name: &str, value: SecretString) -> Result<Self, CredentialError> {
         let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| CredentialError::HeaderName(name.to_owned()))?;
-        if RESERVED_HEADERS.contains(&name.as_str()) {
-            return Err(CredentialError::ReservedHeader(name.as_str().to_owned()));
-        }
+        check_header_name(&name)?;
         let field = format!("header {name}");
         let taken = self.headers.iter().any(|(existing, _)| *existing == name)
             || (name == header::AUTHORIZATION && self.bearer.is_some());
@@ -245,18 +311,12 @@ impl StaticCredentials {
         Ok(self)
     }
 
-    /// A cookie, held to RFC 6265: a token for the name, cookie octets for the value, so it
-    /// cannot break out of the `Cookie` header.
+    /// A cookie, held to RFC 6265 as [`OutgoingRequest::set_cookie`] holds it, checked here
+    /// too so a bad profile is refused when it is saved.
     pub fn cookie(mut self, name: &str, value: SecretString) -> Result<Self, CredentialError> {
-        if name.is_empty() || !name.bytes().all(is_token_byte) {
-            return Err(CredentialError::CookieName(name.to_owned()));
-        }
-        let field = format!("cookie {name}");
+        check_cookie(name, value.expose_secret())?;
         if self.cookies.iter().any(|(existing, _)| existing == name) {
-            return Err(CredentialError::Duplicate(field));
-        }
-        if !value.expose_secret().bytes().all(is_cookie_octet) {
-            return Err(CredentialError::Value(field));
+            return Err(CredentialError::Duplicate(format!("cookie {name}")));
         }
         self.cookies.push((name.to_owned(), value));
         Ok(self)
@@ -279,6 +339,26 @@ impl StaticCredentials {
         self.bearer = Some(token);
         Ok(self)
     }
+}
+
+/// Refuses a header no credential may set, whichever scheme asks.
+fn check_header_name(name: &HeaderName) -> Result<(), CredentialError> {
+    if RESERVED_HEADERS.contains(&name.as_str()) {
+        return Err(CredentialError::ReservedHeader(name.as_str().to_owned()));
+    }
+    Ok(())
+}
+
+/// RFC 6265: a token for the name, cookie octets for the value, so a cookie cannot break out
+/// of the `Cookie` header or add cookies of its own.
+fn check_cookie(name: &str, value: &str) -> Result<(), CredentialError> {
+    if name.is_empty() || !name.bytes().all(is_token_byte) {
+        return Err(CredentialError::CookieName(name.to_owned()));
+    }
+    if !value.bytes().all(is_cookie_octet) {
+        return Err(CredentialError::Value(format!("cookie {name}")));
+    }
+    Ok(())
 }
 
 /// RFC 9110 `tchar`.
@@ -337,33 +417,26 @@ impl CredentialScheme for StaticCredentials {
         CredentialKind::Static
     }
 
-    fn apply(&self, request: &mut OutgoingRequest) {
-        // Every value was checked when the credentials were built, so the conversions below
-        // cannot fail; a value that somehow did would be skipped rather than sent malformed.
+    fn apply(&self, request: &mut OutgoingRequest) -> Result<(), CredentialError> {
+        // Every value was checked when the credentials were built, so none of this fails; if
+        // something did, the request fails as blocked instead of going out malformed.
         for (name, value) in &self.headers {
-            if let Ok(value) = HeaderValue::from_str(value.expose_secret()) {
-                request.set_header(name.clone(), value);
-            }
+            let value = HeaderValue::from_str(value.expose_secret())
+                .map_err(|_| CredentialError::Value(format!("header {name}")))?;
+            request.set_header(name.clone(), value)?;
         }
-        if let Some(token) = &self.bearer
-            && let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", token.expose_secret()))
-        {
-            request.set_header(header::AUTHORIZATION, value);
+        if let Some(token) = &self.bearer {
+            let value = HeaderValue::from_str(&format!("Bearer {}", token.expose_secret()))
+                .map_err(|_| CredentialError::Value("the bearer token".to_owned()))?;
+            request.set_header(header::AUTHORIZATION, value)?;
         }
-        if !self.cookies.is_empty() {
-            let cookies = self
-                .cookies
-                .iter()
-                .map(|(name, value)| format!("{name}={}", value.expose_secret()))
-                .collect::<Vec<_>>()
-                .join("; ");
-            if let Ok(value) = HeaderValue::from_str(&cookies) {
-                request.set_header(header::COOKIE, value);
-            }
+        for (name, value) in &self.cookies {
+            request.set_cookie(name, value.expose_secret())?;
         }
         for (name, value) in &self.query {
-            request.set_query_param(name, value.expose_secret());
+            request.set_query_param(name, value.expose_secret())?;
         }
+        Ok(())
     }
 
     fn secret_query_names(&self) -> Vec<String> {
@@ -412,7 +485,7 @@ mod tests {
     #[test]
     fn static_credentials_reach_the_request_marked_sensitive() {
         let mut outgoing = request("https://cdn.example.com/live/index.m3u8?a=1");
-        full().apply(&mut outgoing);
+        full().apply(&mut outgoing).unwrap();
         assert_eq!(outgoing.at(), Timestamp::UNIX_EPOCH);
         let headers = outgoing.headers();
         assert_eq!(headers["x-token"], "header-secret");
@@ -430,14 +503,67 @@ mod tests {
     fn a_query_credential_replaces_its_namesake_and_leaves_the_rest_as_written() {
         let mut outgoing =
             request("https://cdn.example.com/a.m3u8?hdnts=exp=1~acl=/*~hmac=ff&tok%65n=old&b=%7E");
-        outgoing.set_query_param("token", "new");
+        outgoing.set_query_param("token", "new").unwrap();
         assert_eq!(
             outgoing.url().query(),
             Some("hdnts=exp=1~acl=/*~hmac=ff&b=%7E&token=new")
         );
         let mut bare = request("https://cdn.example.com/a.m3u8");
-        bare.set_query_param("token", "x");
+        bare.set_query_param("token", "x").unwrap();
         assert_eq!(bare.url().query(), Some("token=x"));
+    }
+
+    #[test]
+    fn the_request_refuses_what_no_scheme_may_set() {
+        for name in RESERVED_HEADERS {
+            let mut outgoing = request("https://cdn.example.com/a.m3u8");
+            let refused =
+                outgoing.set_header(HeaderName::from_static(name), HeaderValue::from_static("v"));
+            let expected = CredentialError::ReservedHeader(name.to_owned());
+            assert_eq!(refused, Err(expected.clone()));
+            assert!(outgoing.headers().is_empty(), "{name}");
+            assert_eq!(outgoing.into_parts().err(), Some(expected));
+        }
+        let cases = [
+            (
+                request("https://cdn.example.com/a.m3u8?a=1").set_query_param("", "v-secret"),
+                CredentialError::EmptyQueryName,
+            ),
+            (
+                request("https://cdn.example.com/").set_cookie("se;ssion", "v-secret"),
+                CredentialError::CookieName("se;ssion".to_owned()),
+            ),
+            (
+                request("https://cdn.example.com/").set_cookie("session", "a-secret; admin=1"),
+                CredentialError::Value("cookie session".to_owned()),
+            ),
+        ];
+        for (result, expected) in cases {
+            assert_eq!(result.as_ref().err(), Some(&expected));
+            assert!(!expected.to_string().contains("secret"), "{expected}");
+        }
+        // The refusal outlives the setter's error: a scheme that ignores it and goes on to set
+        // something valid still has its request refused, with the first reason.
+        let mut outgoing = request("https://cdn.example.com/a.m3u8?a=1");
+        let _ignored = outgoing.set_query_param("", "v");
+        let _ignored = outgoing.set_header(header::HOST, HeaderValue::from_static("x"));
+        outgoing.set_cookie("session", "ok").unwrap();
+        assert_eq!(outgoing.url().query(), Some("a=1"));
+        assert_eq!(
+            outgoing.into_parts().err(),
+            Some(CredentialError::EmptyQueryName)
+        );
+    }
+
+    #[test]
+    fn cookies_share_one_header_and_replace_their_namesakes() {
+        let mut outgoing = request("https://cdn.example.com/a.m3u8");
+        for (name, value) in [("a", "1"), ("b", ""), ("a", "3")] {
+            outgoing.set_cookie(name, value).unwrap();
+        }
+        let (_, headers) = outgoing.into_parts().unwrap();
+        assert_eq!(headers[header::COOKIE], "b=; a=3");
+        assert!(headers[header::COOKIE].is_sensitive());
     }
 
     #[test]
@@ -547,7 +673,7 @@ mod tests {
             assert!(!shown.contains(value), "{shown}");
         }
         let mut outgoing = request("https://cdn.example.com/a.m3u8");
-        credentials.apply(&mut outgoing);
+        credentials.apply(&mut outgoing).unwrap();
         let shown = format!("{outgoing:?}");
         assert!(!shown.contains("secret"), "{shown}");
         assert!(shown.contains("authorization"), "{shown}");

@@ -7,16 +7,17 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use secrecy::SecretString;
+use stonefly_domain::probe::FailureKind;
 use stonefly_infra_http::{
-    CredentialScheme, CredentialSpec, Fetch, FetchRequest, Redaction, RequestKind,
-    StaticCredentials,
+    CredentialError, CredentialKind, CredentialScheme, CredentialSpec, Fetch, FetchRequest,
+    OutgoingRequest, Redaction, RequestKind, StaticCredentials,
 };
 use url::Url;
 
-use crate::support::{FakeResolver, fetcher, named, no_dns, playlist, serve, url};
+use crate::support::{FakeResolver, failure, fetcher, kind, named, no_dns, playlist, serve, url};
 
 const SECRETS: [&str; 4] = [
     "hdr-s3cret-value",
@@ -210,6 +211,63 @@ async fn credentials_are_dropped_on_a_cross_origin_redirect() {
         assert!(!s.query.contains("token"), "{s:?}");
     }
     assert_no_secret(&fetch, &request);
+}
+
+/// A scheme written without care: it sets one header, which may be one the fetcher owns, and
+/// either passes the setter's refusal on or ignores it.
+#[derive(Debug)]
+struct Overreaching {
+    name: HeaderName,
+    value: &'static str,
+    ignores_refusals: bool,
+}
+
+impl CredentialScheme for Overreaching {
+    fn kind(&self) -> CredentialKind {
+        CredentialKind::Static
+    }
+
+    fn apply(&self, request: &mut OutgoingRequest) -> Result<(), CredentialError> {
+        let set = request.set_header(self.name.clone(), HeaderValue::from_static(self.value));
+        if self.ignores_refusals { Ok(()) } else { set }
+    }
+
+    fn secret_query_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+#[tokio::test]
+async fn no_scheme_can_set_a_header_the_fetcher_owns() {
+    let (server, log) = logging_server().await;
+    let fetcher = fetcher(&no_dns());
+    for (name, value) in [
+        // Host would re-point the request after its URL and address were checked.
+        (header::HOST, "internal.example.com"),
+        // The body caps rely on the decompression the fetcher negotiates.
+        (header::ACCEPT_ENCODING, "identity"),
+        // Cookies go through their own setter, which holds them to RFC 6265.
+        (header::COOKIE, "a=b; injected=c"),
+        (header::PROXY_AUTHORIZATION, "Basic czNjcmV0"),
+    ] {
+        for ignores_refusals in [false, true] {
+            let scheme = Arc::new(Overreaching {
+                name: name.clone(),
+                value,
+                ignores_refusals,
+            });
+            let request = playlist(url(server, "/live.m3u8")).credentials(scheme);
+            let fetch = fetcher.fetch(&request).await;
+            assert_eq!(kind(&fetch), FailureKind::Blocked, "{name}: {fetch:?}");
+            let shown = failure(&fetch).to_string();
+            assert!(
+                shown.contains(&format!("the header {name} is managed by the fetcher"))
+                    && !shown.contains(value),
+                "{shown}"
+            );
+        }
+    }
+    assert!(log.lock().unwrap().is_empty(), "nothing may be sent");
 }
 
 #[tokio::test]

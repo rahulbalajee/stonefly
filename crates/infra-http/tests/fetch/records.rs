@@ -11,7 +11,8 @@ use axum::routing::get;
 use jiff::{SignedDuration, Timestamp};
 use stonefly_domain::probe::FailureKind;
 use stonefly_infra_http::{
-    CredentialKind, CredentialScheme, Fetcher, HostResolver, OutgoingRequest, Redaction,
+    CredentialError, CredentialKind, CredentialScheme, Fetcher, HostResolver, OutgoingRequest,
+    Redaction,
 };
 use stonefly_testkit::FixedClock;
 
@@ -92,8 +93,9 @@ impl CredentialScheme for SigningTimes {
         CredentialKind::Static
     }
 
-    fn apply(&self, request: &mut OutgoingRequest) {
+    fn apply(&self, request: &mut OutgoingRequest) -> Result<(), CredentialError> {
         self.0.lock().unwrap().push(request.at());
+        Ok(())
     }
 
     fn secret_query_names(&self) -> Vec<String> {

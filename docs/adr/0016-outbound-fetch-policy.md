@@ -128,7 +128,7 @@ URIs. The outcome is the body or a domain `FetchFailure`:
 | Final status outside 2xx, or a redirect without a usable `Location` | `HttpStatus` |
 | A DNS, connect, first-byte or total limit ran out, or too many lookups in flight | `Timeout` |
 | Unknown host, refused connection, TLS error, connection lost mid-body | `Network` |
-| Address policy, URL rules, redirect rules | `Blocked` |
+| Address policy, URL rules, redirect rules, something a credential scheme was refused | `Blocked` |
 | Body over its cap, declared or counted | `TooLarge` |
 
 **Redaction.** URLs reach records, failure texts and logs only through `Redaction`, whose
@@ -163,13 +163,29 @@ not possible, it needs a redaction rule of its own, decided when such a stream a
 `CredentialKind` names the kinds (endpoints store the name, agents advertise the kinds they
 support). `CredentialSpec::into_scheme` is the one place a kind is registered. The first kind,
 `static`, holds headers, query parameters, cookies and a bearer token as `SecretString`,
-validated when built (headers the fetcher owns, such as `Host`, `Cookie` and
-`Accept-Encoding`, are refused; cookie and bearer values follow their RFC grammars), so applying
-them cannot fail. A scheme can only add headers and query parameters; it cannot re-point a
-request, because CDN tokens are bound to their host. Values are marked sensitive on the wire,
-and `Debug` shows names only. Credentials are sent while the redirect chain stays on the
-endpoint's origin; once it leaves, they are not sent again for the rest of the chain, even if
-it comes back.
+validated when built so a bad profile is refused when it is saved. A scheme can only add
+headers, cookies and query parameters; it cannot re-point a request, because CDN tokens are
+bound to their host. Every scheme, of any kind, adds them through the setters of
+`OutgoingRequest`, and those setters, not each scheme's own checks, refuse what no credential
+may set:
+
+- a header the fetcher owns: framing and connection headers, `Proxy-Authorization`, `Host`
+  (hyper sends a `Host` it is given instead of the checked URL's, so the server at the checked
+  address would route the request to another virtual host) and `Accept-Encoding` (negotiated
+  by the decompression the body caps rely on);
+- a `Cookie` header written by hand: cookies go through `set_cookie`, which holds names and
+  values to RFC 6265, so a value cannot carry cookies of its own, and keeps one `Cookie`
+  header;
+- a query parameter without a name.
+
+A refused setter hands the error to the scheme, which passes it on from `apply`, and the
+request remembers it too, so a scheme that ignores the error still has its request refused.
+Either way nothing is sent and the fetch fails as `Blocked`, with a detail that names the
+scheme's kind and the refused field, never a value: a request the scheme did not mean to make
+would otherwise read as a stream fault, such as a 403 for a missing header. Values are marked
+sensitive on the wire, and `Debug` shows names only. Credentials are sent while the redirect
+chain stays on the endpoint's origin; once it leaves, they are not sent again for the rest of
+the chain, even if it comes back.
 
 **Trusting a test origin.** The TLS tests need the fetcher to trust a throwaway certificate
 authority. `FetcherBuilder::trust_only_test_root` exists only under the crate's
@@ -190,9 +206,9 @@ tests of the policy and the resolver refuse 127.0.0.1 and `::ffff:127.0.0.1` the
 the default policy. The client settings have end-to-end tests too: proxy variables are set on a
 child run of the test binary (setting them in-process needs the unsafe `std::env::set_var`) and
 the proxy must see no connection, and a refused HTTP/2 stream must reach the origin once. The
-downgrade guard, the proxy setting, the retry setting and the IPv6 rule were each removed in
-turn and their tests seen to fail. The crate holds a 90% line-coverage floor in CI, as the rule
-crates do.
+downgrade guard, the proxy setting, the retry setting, the IPv6 rule, the reserved-header
+check and the request's memory of a refusal were each removed in turn and their tests seen to
+fail. The crate holds a 90% line-coverage floor in CI, as the rule crates do.
 
 The secret test of task 1.2.2 here fetches with credentials through success, an error status,
 a refused redirect, a timeout and a network failure, and finds no secret value in any record,

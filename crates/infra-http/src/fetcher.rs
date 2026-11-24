@@ -13,7 +13,7 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use jiff::{SignedDuration, Timestamp};
 use reqwest::Response;
-use reqwest::header::{HeaderValue, LOCATION};
+use reqwest::header::{HeaderMap, HeaderValue, LOCATION};
 use stonefly_application::ports::Clock;
 use stonefly_application::system::SystemClock;
 use stonefly_domain::probe::{FailureKind, FetchFailure};
@@ -341,11 +341,7 @@ impl Attempt<'_> {
         with_credentials: bool,
         record: &mut FetchRecord,
     ) -> Result<Response, FetchFailure> {
-        let mut outgoing = OutgoingRequest::new(url.clone(), self.started_at);
-        if with_credentials && let Some(scheme) = self.scheme {
-            scheme.apply(&mut outgoing);
-        }
-        let (url, headers) = outgoing.into_parts();
+        let (url, headers) = self.prepare(url, with_credentials)?;
         let sending = self.fetcher.client.get(url).headers(headers).send();
         let first_byte = self.fetcher.limits.first_byte;
         let first_byte_by = after(Instant::now(), first_byte);
@@ -369,6 +365,27 @@ impl Attempt<'_> {
                 format!("no response headers within {:#}", signed(first_byte)),
             )),
         }
+    }
+
+    /// The URL and headers of one request, with the scheme's credentials when they go to it.
+    /// Something the scheme was refused fails the request as blocked before it is sent, even
+    /// when the scheme ignored the error: a request it did not mean to make would read as a
+    /// stream fault (a 403 for a missing header), and the cause belongs in the failure. The
+    /// failure names what was refused, never a value.
+    fn prepare(&self, url: &Url, with_credentials: bool) -> Result<(Url, HeaderMap), FetchFailure> {
+        let Some(scheme) = self.scheme.filter(|_| with_credentials) else {
+            return Ok((url.clone(), HeaderMap::new()));
+        };
+        let mut outgoing = OutgoingRequest::new(url.clone(), self.started_at);
+        scheme
+            .apply(&mut outgoing)
+            .and_then(|()| outgoing.into_parts())
+            .map_err(|error| {
+                FetchFailure::new(
+                    FailureKind::Blocked,
+                    format!("the {} credentials were refused: {error}", scheme.kind()),
+                )
+            })
     }
 
     /// Where a response redirects to, after every rule is checked; `None` when it is final.
