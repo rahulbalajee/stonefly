@@ -6,9 +6,10 @@ use jiff::{SignedDuration, Timestamp};
 use proptest::prelude::*;
 use stonefly_infra_media::hls::{
     ByteRange, IFrameStream, Key, KeyMethod, MediaPlaylist, MediaSegment, MediaType,
-    MultivariantPlaylist, Playlist, PlaylistType, Rendition, Resolution, VariantStream, parse,
-    rendition_snapshot,
+    MultivariantPlaylist, Playlist, PlaylistType, Rendition, Resolution, VariantStream,
+    ladder_keys, parse, rendition_snapshot,
 };
+use stonefly_infra_media::{HlsReader, ManifestReader, ManifestView};
 
 const VOCABULARY: [&str; 24] = [
     "#EXTM3U",
@@ -111,6 +112,43 @@ proptest! {
         let rendered = playlist.render();
         let parsed = parse(rendered.as_bytes()).map_err(|invalid| TestCaseError::fail(format!("{invalid}\n{rendered}")))?;
         prop_assert_eq!(parsed.playlist, Playlist::Multivariant(playlist), "{}", rendered);
+    }
+
+    /// A session reads every rendition the checks expect, keyed the same way: the ladder view
+    /// lists exactly the ladder's keys, in order, each with a URI that names it.
+    #[test]
+    fn ladder_views_list_exactly_the_ladder_keys(playlist in multivariant_playlist()) {
+        let rendered = playlist.render();
+        let ManifestView::Ladder(view) = HlsReader.view(rendered.as_bytes())
+            .map_err(|unreadable| TestCaseError::fail(format!("{unreadable}\n{rendered}")))?
+        else {
+            return Err(TestCaseError::fail("a multivariant playlist read as a rendition"));
+        };
+        let keys: Vec<_> = view.renditions.iter().map(|entry| entry.key.clone()).collect();
+        prop_assert_eq!(&keys, &ladder_keys(&playlist));
+        prop_assert_eq!(&keys, &view.snapshot.renditions);
+        for entry in &view.renditions {
+            prop_assert!(entry.uri.starts_with(entry.key.as_str()), "{:?}", entry);
+        }
+    }
+
+    /// Every listed segment is a link, numbered as the snapshot numbers the newest one.
+    #[test]
+    fn rendition_views_link_every_segment(playlist in media_playlist()) {
+        let rendered = playlist.render();
+        let ManifestView::Rendition(view) = HlsReader.view(rendered.as_bytes())
+            .map_err(|unreadable| TestCaseError::fail(format!("{unreadable}\n{rendered}")))?
+        else {
+            return Err(TestCaseError::fail("a media playlist read as a ladder"));
+        };
+        prop_assert_eq!(view.segments.len(), playlist.segments.len());
+        for (index, (link, segment)) in view.segments.iter().zip(&playlist.segments).enumerate() {
+            prop_assert_eq!(link.sequence, playlist.sequence_of(index));
+            prop_assert_eq!(&link.uri, &segment.uri);
+            prop_assert_eq!(link.gap, segment.gap);
+            prop_assert_eq!(link.byte_range, segment.byte_range.is_some());
+        }
+        prop_assert_eq!(view.segments.last().map(|link| link.sequence), Some(view.snapshot.newest_sequence));
     }
 }
 

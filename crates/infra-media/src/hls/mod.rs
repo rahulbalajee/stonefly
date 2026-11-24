@@ -26,7 +26,7 @@ pub use model::{
     MultivariantPlaylist, Playlist, PlaylistType, Rendition, Resolution, VariantStream,
 };
 pub(crate) use snapshot::spec_warnings;
-pub use snapshot::{ladder_keys, rendition_snapshot};
+pub use snapshot::{ladder_entries, ladder_keys, rendition_snapshot, segment_links};
 
 /// A playlist that parsed, with the warnings found on the way.
 #[derive(Debug, Clone, PartialEq)]
