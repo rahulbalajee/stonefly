@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "insert into rollup_progress (rollup, done_through) values ($1, $2)\n         on conflict (rollup) do nothing",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1e014ec248c1cbbc85d7a2b05d0a9b705ea032fc2d0121a699ca6908154ec6ed"
+}

@@ -1,0 +1,201 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "with next as (\n                select t.id\n                  from probe_tests t\n                  join agents g on g.id = $2 and g.tenant_id = t.tenant_id\n                  left join auth_profiles ap\n                         on ap.id = t.auth_profile_id and ap.tenant_id = t.tenant_id\n                 where t.tenant_id = $1 and t.status = 'pending' and t.expires_at > $3\n                   and t.format = any(g.formats) and t.source_kind = any(g.source_kinds)\n                   and (t.auth_profile_id is null or ap.credential_kind = any(g.credential_kinds))\n                 order by t.created_at, t.id\n                 limit $4\n                   for update of t skip locked\n             )\n             update probe_tests t\n                set status = 'running', agent_id = $2, claimed_at = $3\n               from next\n              where t.id = next.id\n             returning t.id, t.tenant_id, t.requested_by, t.format, t.source_kind,\n                       t.source_config, t.auth_profile_id, t.status, t.agent_id, t.result,\n                       t.created_at as \"created_at: Timestamp\",\n                       t.claimed_at as \"claimed_at: Timestamp\",\n                       t.completed_at as \"completed_at: Timestamp\",\n                       t.expires_at as \"expires_at: Timestamp\",\n                       (select ap.allowed_hosts from auth_profiles ap\n                         where ap.id = t.auth_profile_id and ap.deleted_at is null)\n                           as \"allowed_hosts?\",\n                       (select ap.version from auth_profiles ap\n                         where ap.id = t.auth_profile_id and ap.deleted_at is null)\n                           as \"profile_version?\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "requested_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "requested_by"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "format",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "format"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "source_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "source_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "source_config",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "source_config"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "auth_profile_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "auth_profile_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "agent_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "agent_id"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "result",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "result"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "created_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "claimed_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "claimed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "completed_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "completed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "expires_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "allowed_hosts?",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "profile_version?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "d9f1ac9c6d04fccf0cb6670622a05f031517288694e1c224d419e71286f8b721"
+}

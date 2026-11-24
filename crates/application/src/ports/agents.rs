@@ -1,0 +1,559 @@
+//! Ports for the probe agents, ingestion and the engine (PR 1.4).
+//!
+//! Re-exported from [`crate::ports`]; kept in a file of their own because they form one
+//! family: who an agent is, what it is assigned, how its reports are judged and stored, and
+//! the time-driven work the engine does over the same tables.
+
+use std::fmt;
+
+use async_trait::async_trait;
+use jiff::{SignedDuration, Timestamp};
+use secrecy::SecretString;
+use serde_json::Value;
+use stonefly_domain::agents::{
+    AgentId, AgentName, AgentTokenId, Capabilities, Region, Requirements,
+};
+use stonefly_domain::identity::{TenantId, UserId};
+use stonefly_domain::monitoring::{
+    AllowedHosts, AuthProfileId, ChannelId, Endpoint, EndpointId, EndpointSource, StreamFormat,
+};
+use stonefly_domain::probe::{EndpointState, ProfileKind, Status, StatusChange};
+use uuid::Uuid;
+
+use super::{IdGenerator, RepoError, WriteOutcome};
+use crate::audit::AuditEntry;
+
+// --- agent tokens -----------------------------------------------------------------------------
+
+/// The SHA-256 of an agent token: all the server keeps of it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TokenHash(pub [u8; 32]);
+
+impl fmt::Debug for TokenHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Not secret, but nothing reads it either; a log line has no use for it.
+        f.write_str("TokenHash(..)")
+    }
+}
+
+/// The operating system's random number generator failed, so no token was minted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the operating system's random number generator is unavailable")]
+pub struct EntropyUnavailable;
+
+/// Mints agent tokens and hashes the ones agents present. An adapter, because it needs the
+/// operating system's random number generator and a hash function.
+pub trait TokenMinter: Send + Sync {
+    /// A new token: 256 random bits in a printable form.
+    fn mint(&self) -> Result<SecretString, EntropyUnavailable>;
+
+    fn hash(&self, token: &str) -> TokenHash;
+}
+
+/// An agent token as stored, without its hash. The agents that present it probe from its
+/// region, for its tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentToken {
+    pub id: AgentTokenId,
+    pub tenant_id: TenantId,
+    pub name: AgentName,
+    pub region: Region,
+    pub created_at: Timestamp,
+    pub revoked_at: Option<Timestamp>,
+}
+
+/// Agent tokens. Every write stores its audit entry in the same transaction.
+#[async_trait]
+pub trait AgentTokenRepository: Send + Sync {
+    /// `NameTaken` when a live token of the tenant has the name.
+    async fn insert(
+        &self,
+        token: &AgentToken,
+        hash: &TokenHash,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError>;
+
+    /// Every token of the tenant, revoked ones included, oldest first.
+    async fn list(&self, tenant: TenantId) -> Result<Vec<AgentToken>, RepoError>;
+
+    /// `NotFound` when there is no live token with this id in the tenant.
+    async fn revoke(
+        &self,
+        tenant: TenantId,
+        id: AgentTokenId,
+        at: Timestamp,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError>;
+
+    /// The live (not revoked) token with this hash.
+    async fn find_live(&self, hash: &TokenHash) -> Result<Option<AgentToken>, RepoError>;
+}
+
+// --- agents and assignments -------------------------------------------------------------------
+
+/// An agent process as it registers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRegistration {
+    pub id: AgentId,
+    pub tenant_id: TenantId,
+    pub token_id: AgentTokenId,
+    pub region: Region,
+    pub name: AgentName,
+    pub agent_version: String,
+    pub protocol_version: u32,
+    pub capabilities: Capabilities,
+    pub at: Timestamp,
+}
+
+/// What a registration did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterOutcome {
+    Registered,
+    /// The agent id is already registered under another token. Ids are random per process, so
+    /// this is a misconfiguration or an impersonation attempt; refused either way.
+    TokenMismatch,
+}
+
+/// An agent as the console lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRecord {
+    pub id: AgentId,
+    pub tenant_id: TenantId,
+    pub token_id: AgentTokenId,
+    pub region: Region,
+    pub name: AgentName,
+    pub agent_version: String,
+    pub protocol_version: u32,
+    pub capabilities: Capabilities,
+    pub registered_at: Timestamp,
+    pub last_seen_at: Timestamp,
+    pub clock_offset: Option<SignedDuration>,
+    /// Endpoints assigned to it now.
+    pub assigned: i64,
+}
+
+/// The auth profile of an assigned endpoint, without its secret: which one to open, where its
+/// credential may go, and its version (a new version can mean new hosts or a new credential).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssignedProfile {
+    pub id: AuthProfileId,
+    pub allowed_hosts: AllowedHosts,
+    pub version: i64,
+}
+
+/// One endpoint assigned to an agent, with everything its assignment payload needs except the
+/// opened credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssignedEndpoint {
+    pub endpoint: Endpoint,
+    pub generation: i64,
+    pub auth_profile: Option<AssignedProfile>,
+    pub probe_profile: ProfileKind,
+}
+
+#[async_trait]
+pub trait AgentRepository: Send + Sync {
+    /// Records the agent, or updates it when it registers again (a reconnect).
+    async fn register(
+        &self,
+        registration: &AgentRegistration,
+    ) -> Result<RegisterOutcome, RepoError>;
+
+    /// A heartbeat. `false` when no agent with this id belongs to this token: it must register
+    /// (again).
+    async fn touch(
+        &self,
+        token: AgentTokenId,
+        agent: AgentId,
+        at: Timestamp,
+        clock_offset: Option<SignedDuration>,
+    ) -> Result<bool, RepoError>;
+
+    /// The endpoints assigned to the agent now, in endpoint id order.
+    async fn assignments(
+        &self,
+        tenant: TenantId,
+        agent: AgentId,
+    ) -> Result<Vec<AssignedEndpoint>, RepoError>;
+
+    /// Every agent of the tenant, most recently seen first.
+    async fn list(&self, tenant: TenantId) -> Result<Vec<AgentRecord>, RepoError>;
+}
+
+// --- probe tests ------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeTestStatus {
+    /// Waiting for an agent to claim it.
+    Pending,
+    /// Claimed; the agent is running it.
+    Running,
+    /// The agent posted its result.
+    Completed,
+    /// No result before the deadline.
+    Expired,
+}
+
+impl ProbeTestStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Expired => "expired",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        [Self::Pending, Self::Running, Self::Completed, Self::Expired]
+            .into_iter()
+            .find(|status| status.as_str() == raw)
+    }
+}
+
+/// A probe test: the console's Test button. Run by an agent, so the API never fetches a URL.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeTest {
+    pub id: Uuid,
+    pub tenant_id: TenantId,
+    pub requested_by: Option<UserId>,
+    pub format: StreamFormat,
+    pub source: EndpointSource,
+    pub auth_profile_id: Option<AuthProfileId>,
+    pub status: ProbeTestStatus,
+    pub agent_id: Option<AgentId>,
+    /// The agent's report, as the agent protocol defines it.
+    pub result: Option<Value>,
+    pub created_at: Timestamp,
+    pub claimed_at: Option<Timestamp>,
+    pub completed_at: Option<Timestamp>,
+    pub expires_at: Timestamp,
+}
+
+/// A claimed probe test with what running it needs, except the opened credential.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaimedProbeTest {
+    pub test: ProbeTest,
+    pub auth_profile: Option<AssignedProfile>,
+}
+
+/// What posting a probe test's result did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompleteOutcome {
+    Completed,
+    /// No such test in the tenant, or another agent claimed it.
+    NotFound,
+    /// The deadline passed (or a result was already posted).
+    Closed,
+}
+
+#[async_trait]
+pub trait ProbeTestRepository: Send + Sync {
+    /// `MissingReference(AuthProfile)` for an auth profile that is not live in the tenant;
+    /// `HostNotAllowed` when the URL's host is not one of its allowed hosts, checked under a
+    /// shared lock on the profile, as endpoint writes are.
+    async fn insert(&self, test: &ProbeTest, audit: &AuditEntry)
+    -> Result<WriteOutcome, RepoError>;
+
+    async fn get(&self, tenant: TenantId, id: Uuid) -> Result<Option<ProbeTest>, RepoError>;
+
+    /// Claims up to `limit` pending, unexpired tests of the tenant that the agent can run (by
+    /// the capabilities it registered), oldest first, each by one agent only: concurrent claims
+    /// skip each other's rows.
+    async fn claim(
+        &self,
+        tenant: TenantId,
+        agent: AgentId,
+        now: Timestamp,
+        limit: u32,
+    ) -> Result<Vec<ClaimedProbeTest>, RepoError>;
+
+    /// Stores the result of a test this agent claimed, if it is still running.
+    async fn complete(
+        &self,
+        tenant: TenantId,
+        id: Uuid,
+        agent: AgentId,
+        result: &Value,
+        at: Timestamp,
+    ) -> Result<CompleteOutcome, RepoError>;
+
+    /// Marks every pending or running test past its deadline as expired; how many.
+    async fn expire(&self, now: Timestamp) -> Result<u64, RepoError>;
+}
+
+// --- ingestion --------------------------------------------------------------------------------
+
+/// A ladder read as received: the domain's read to judge, and the read as the agent sent it
+/// (redacted, validated) to store.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LadderInput {
+    pub read: stonefly_domain::probe::LadderRead,
+    pub stored: Value,
+    /// Body bytes the request read.
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadInput {
+    pub read: stonefly_domain::probe::RenditionRead,
+    pub stored: Value,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleInput {
+    pub sample: stonefly_domain::probe::SegmentSample,
+    /// The redacted request behind it, for the request log.
+    pub request: Option<Value>,
+}
+
+/// One reload round.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PollInput {
+    pub ladder: Option<LadderInput>,
+    pub renditions: Vec<ReadInput>,
+}
+
+/// What one probe session reported for one endpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReportInput {
+    pub endpoint_id: EndpointId,
+    pub generation: i64,
+    pub clock_offset: Option<SignedDuration>,
+    pub polls: Vec<PollInput>,
+    pub samples: Vec<SampleInput>,
+}
+
+/// A poll as stored: the round's reads with what judging them showed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JudgedPoll {
+    pub observed_at: Timestamp,
+    /// The endpoint's status once the round was judged.
+    pub status: Status,
+    pub max_lag: Option<SignedDuration>,
+    pub failed_reads: u32,
+    pub bytes: u64,
+    pub ladder: Option<Value>,
+    pub renditions: Vec<Value>,
+}
+
+/// A segment sample as stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JudgedSample {
+    pub observed_at: Timestamp,
+    pub rendition: String,
+    pub sequence: u64,
+    pub segment_duration: SignedDuration,
+    /// `None` when downloaded; the failure (`{kind, status, detail}`) otherwise.
+    pub failure: Option<Value>,
+    pub time_to_first_byte: Option<SignedDuration>,
+    pub total: Option<SignedDuration>,
+    pub bytes: u64,
+    pub speed_ratio: Option<f64>,
+    pub request: Option<Value>,
+}
+
+/// What judging one report produced, for the store to write.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Judgement {
+    pub polls: Vec<JudgedPoll>,
+    pub samples: Vec<JudgedSample>,
+    pub changes: Vec<StatusChange>,
+}
+
+/// Judges a report against an endpoint's stored state: pure, called by the store under the
+/// state row's lock, inside the transaction that writes the result.
+pub trait ReportJudge: Send + Sync {
+    fn judge(&self, state: &mut EndpointState, profile: ProfileKind) -> Judgement;
+}
+
+/// The report to ingest and who sent it.
+#[derive(Debug, Clone, Copy)]
+pub struct IngestUnit<'a> {
+    pub tenant: TenantId,
+    pub agent: AgentId,
+    pub batch_id: Uuid,
+    pub report: &'a ReportInput,
+    pub received_at: Timestamp,
+}
+
+/// What ingesting one report did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngestOutcome {
+    /// Judged and stored, with the status changes it caused.
+    Stored { changes: Vec<StatusChange> },
+    /// This batch's report for the endpoint was stored before: nothing written again.
+    Duplicate,
+    /// The session no longer holds the assignment (another agent or a newer generation, or the
+    /// endpoint is assigned to nobody): nothing written.
+    Fenced { current_generation: Option<i64> },
+}
+
+#[async_trait]
+pub trait IngestStore: Send + Sync {
+    /// One endpoint's report, all or nothing, in one transaction: check the assignment's agent
+    /// and generation under a shared lock (so a reassignment waits for it, and it for a
+    /// reassignment), lock the endpoint's state row, skip a batch already stored, run `judge`
+    /// on the stored state, then write the observations, the new state, the channel's state and
+    /// a row per status change, and notify listeners of each change on commit.
+    async fn ingest(
+        &self,
+        unit: IngestUnit<'_>,
+        judge: &dyn ReportJudge,
+        ids: &dyn IdGenerator,
+    ) -> Result<IngestOutcome, RepoError>;
+}
+
+// --- the engine -------------------------------------------------------------------------------
+
+/// What the staleness pass found for one endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expiry {
+    /// Not stale yet (its profile's window grew since the row was scheduled): look again then.
+    NotYet { stale_after: Timestamp },
+    /// The reports stopped: the measurements are forgotten, with the status change if the
+    /// endpoint was not unknown already. Nothing more to expire until the next report.
+    Expired(Option<StatusChange>),
+}
+
+/// Turns an endpoint unknown when its reports stopped: pure, called under the state row's lock.
+pub trait StaleJudge: Send + Sync {
+    fn expire(&self, state: &mut EndpointState, profile: ProfileKind, now: Timestamp) -> Expiry;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StalenessSummary {
+    /// Rows past their staleness time that this pass claimed.
+    pub examined: u32,
+    /// Of those, the ones whose status changed.
+    pub changed: u32,
+}
+
+#[async_trait]
+pub trait StalenessStore: Send + Sync {
+    /// Expires up to `limit` endpoint states whose staleness time has passed, each in its own
+    /// transaction with its status change and channel state. Each row is claimed with
+    /// `SKIP LOCKED`, so a row an ingestion or the other engine holds is left to it.
+    async fn expire_stale(
+        &self,
+        now: Timestamp,
+        limit: u32,
+        judge: &dyn StaleJudge,
+        ids: &dyn IdGenerator,
+    ) -> Result<StalenessSummary, RepoError>;
+}
+
+/// A live agent, as the assignment planner sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveAgent {
+    pub id: AgentId,
+    pub tenant_id: TenantId,
+    pub region: Region,
+    pub capabilities: Capabilities,
+}
+
+/// An endpoint the planner places, with what probing it needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceableEndpoint {
+    pub id: EndpointId,
+    pub tenant_id: TenantId,
+    pub channel_id: ChannelId,
+    /// Disabled or deleted endpoints are placed nowhere.
+    pub probed: bool,
+    pub requirements: Requirements,
+}
+
+/// Where the planner puts an endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Placement {
+    Agent(AgentId),
+    /// Nobody, with the reason the console shows.
+    Nobody(String),
+}
+
+pub trait AssignmentPlanner: Send + Sync {
+    fn place(&self, agents: &[LiveAgent], endpoint: &PlaceableEndpoint) -> Placement;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RebalanceSummary {
+    pub live_agents: u32,
+    /// Assignments whose agent changed (each took a new generation).
+    pub moved: u32,
+    pub unassigned: u32,
+}
+
+#[async_trait]
+pub trait AssignmentStore: Send + Sync {
+    /// Reads the agents seen since `live_since` and every endpoint that is or was assigned,
+    /// asks `planner` where each belongs, and writes the assignments that change, each with a
+    /// new generation. One engine at a time: `None` when another replica holds the turn.
+    async fn rebalance(
+        &self,
+        now: Timestamp,
+        live_since: Timestamp,
+        planner: &dyn AssignmentPlanner,
+    ) -> Result<Option<RebalanceSummary>, RepoError>;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RollupSummary {
+    /// Minute buckets recomputed (one per minute of time, across every endpoint).
+    pub minutes: u32,
+    pub hours: u32,
+}
+
+#[async_trait]
+pub trait RollupStore: Send + Sync {
+    /// Recomputes the minute rollups from the raw observations and the hour rollups from the
+    /// minutes, with upserts, for every bucket that closed at least `settle` before `now` and
+    /// is not older than `recompute` before the last bucket done (late observations land in
+    /// it). One engine per rollup at a time: `None` when the other replica holds both turns.
+    async fn roll_up(
+        &self,
+        now: Timestamp,
+        settle: SignedDuration,
+        recompute: SignedDuration,
+    ) -> Result<Option<RollupSummary>, RepoError>;
+}
+
+/// One partition to create: a table's child for the range `[from, to)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionSpec {
+    pub table: &'static str,
+    pub name: String,
+    pub from: Timestamp,
+    pub to: Timestamp,
+}
+
+/// What partition maintenance should do to one table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartitionActions {
+    pub create: Vec<PartitionSpec>,
+    pub drop: Vec<String>,
+}
+
+pub trait PartitionPlanner: Send + Sync {
+    /// The tables to maintain.
+    fn tables(&self) -> Vec<&'static str>;
+
+    /// Given the partitions a table has, which to create and which to drop.
+    fn actions(&self, table: &'static str, existing: &[String]) -> PartitionActions;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartitionSummary {
+    pub created: Vec<String>,
+    pub dropped: Vec<String>,
+}
+
+#[async_trait]
+pub trait PartitionStore: Send + Sync {
+    /// Lists each table's partitions and applies the planner's actions. One engine at a time:
+    /// `None` when another replica holds the turn.
+    async fn maintain(
+        &self,
+        planner: &dyn PartitionPlanner,
+    ) -> Result<Option<PartitionSummary>, RepoError>;
+}

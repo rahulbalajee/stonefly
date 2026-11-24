@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select allowed_hosts from auth_profiles\n                  where tenant_id = $1 and id = $2 and deleted_at is null\n                  for share",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "allowed_hosts",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "auth_profiles",
+            "name": "allowed_hosts"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "824a24ed8feaa0b59479ab42654d1614c75c70bcce8c911202938f17b962a46f"
+}

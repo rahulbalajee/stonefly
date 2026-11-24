@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "insert into status_changes\n                (id, tenant_id, endpoint_id, channel_id, from_status, to_status, at, reason,\n                 source, recorded_at)\n             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "89f802118d2493d2a93e4c4344b1386a5e40748a32fb916cc8b772b8f4e7de28"
+}

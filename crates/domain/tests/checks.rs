@@ -1786,6 +1786,8 @@ mod state_machine {
             probe.state.staleness_window(&thresholds),
             SignedDuration::from_secs(18)
         );
+        // The engine schedules its pass by stale_after: expiry happens strictly after it.
+        assert_eq!(probe.state.stale_after(&thresholds), Some(at(30.1)));
         assert_eq!(probe.state.expire(at(30.1), &thresholds), None);
         let change = probe.state.expire(at(31.0), &thresholds).unwrap();
         assert_eq!((change.from, change.to), (Status::Up, Status::Unknown));
@@ -1811,6 +1813,7 @@ mod state_machine {
     #[test]
     fn an_endpoint_never_heard_from_does_not_expire() {
         let mut state = EndpointState::default();
+        assert_eq!(state.stale_after(&Thresholds::default()), None);
         assert_eq!(state.expire(at(1000.0), &Thresholds::default()), None);
         assert_eq!(
             state.staleness_window(&Thresholds::default()),

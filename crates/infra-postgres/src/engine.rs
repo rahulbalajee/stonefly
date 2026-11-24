@@ -1,0 +1,540 @@
+//! The engine's stores: assignment, staleness, rollups and partitions (ADR 0013, ADR 0015).
+//!
+//! Each method is one turn of one engine loop, safe to run from two replicas at once: a turn
+//! that works on the whole fleet takes a transaction-scoped advisory lock and is skipped by the
+//! replica that does not get it; a turn that works row by row claims rows with
+//! `FOR UPDATE SKIP LOCKED`.
+
+use async_trait::async_trait;
+use jiff::{SignedDuration, Timestamp};
+use jiff_sqlx::ToSqlx;
+use sqlx::{AssertSqlSafe, PgConnection, PgPool};
+use stonefly_application::ports::{
+    AssignmentPlanner, AssignmentStore, Expiry, IdGenerator, LiveAgent, PartitionPlanner,
+    PartitionStore, PartitionSummary, PlaceableEndpoint, Placement, RebalanceSummary, RepoError,
+    RollupStore, RollupSummary, StaleJudge, StalenessStore, StalenessSummary,
+};
+use stonefly_domain::ValidationError;
+use stonefly_domain::agents::{AgentId, Region, Requirements};
+use stonefly_domain::identity::TenantId;
+use stonefly_domain::monitoring::{
+    ChannelId, CredentialKind, EndpointId, SourceKind, StreamFormat,
+};
+
+use crate::agents::capabilities_from;
+use crate::error::{corrupt, map_sqlx};
+use crate::state::{self, ChangeSource};
+
+/// Keys of the transaction-scoped advisory locks, one per fleet-wide turn. Arbitrary but
+/// fixed: every replica and release must use the same ones.
+const REBALANCE_LOCK: i64 = 0x5f0f_1a01;
+const PARTITIONS_LOCK: i64 = 0x5f0f_1a02;
+
+#[derive(Debug, Clone)]
+pub struct PgEngineStore {
+    pool: PgPool,
+}
+
+impl PgEngineStore {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+async fn try_lock(conn: &mut PgConnection, key: i64) -> Result<bool, RepoError> {
+    sqlx::query_scalar!("select pg_try_advisory_xact_lock($1) as \"locked!\"", key)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_sqlx)
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+#[async_trait]
+impl AssignmentStore for PgEngineStore {
+    async fn rebalance(
+        &self,
+        now: Timestamp,
+        live_since: Timestamp,
+        planner: &dyn AssignmentPlanner,
+    ) -> Result<Option<RebalanceSummary>, RepoError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        if !try_lock(&mut tx, REBALANCE_LOCK).await? {
+            return Ok(None);
+        }
+        let agents: Vec<LiveAgent> = sqlx::query!(
+            "select id, tenant_id, region, source_kinds, credential_kinds, formats
+               from agents
+              where last_seen_at >= $1",
+            live_since.to_sqlx() as _,
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .into_iter()
+        .map(|row| LiveAgent {
+            id: AgentId::from_uuid(row.id),
+            tenant_id: TenantId::from_uuid(row.tenant_id),
+            region: Region::restore(row.region),
+            capabilities: capabilities_from(&row.source_kinds, &row.credential_kinds, &row.formats),
+        })
+        .collect();
+        // Every live endpoint, and every deleted one still assigned to somebody.
+        let endpoints = sqlx::query!(
+            "select e.id, e.tenant_id, e.channel_id, e.enabled,
+                    (e.deleted_at is not null) as \"deleted!\", e.source_kind, e.format,
+                    ap.credential_kind as \"credential_kind?\",
+                    a.agent_id as \"current_agent?\", a.generation as \"generation?\",
+                    a.unassigned_reason as \"reason?\"
+               from endpoints e
+               left join assignments a on a.endpoint_id = e.id
+               left join auth_profiles ap on ap.id = e.auth_profile_id and ap.tenant_id = e.tenant_id
+              where e.deleted_at is null or a.agent_id is not null
+              order by e.id",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let mut summary = RebalanceSummary {
+            live_agents: count(agents.len()),
+            ..RebalanceSummary::default()
+        };
+        for row in endpoints {
+            let credential = row
+                .credential_kind
+                .as_deref()
+                .map(CredentialKind::parse)
+                .transpose()
+                .map_err(corrupt)?;
+            let endpoint = PlaceableEndpoint {
+                id: EndpointId::from_uuid(row.id),
+                tenant_id: TenantId::from_uuid(row.tenant_id),
+                channel_id: ChannelId::from_uuid(row.channel_id),
+                probed: row.enabled && !row.deleted,
+                requirements: Requirements {
+                    source: SourceKind::parse(&row.source_kind).map_err(corrupt)?,
+                    format: StreamFormat::parse(&row.format).map_err(corrupt)?,
+                    credential,
+                },
+            };
+            let (agent, reason) = match planner.place(&agents, &endpoint) {
+                Placement::Agent(agent) => (Some(agent.as_uuid()), None),
+                Placement::Nobody(reason) => (None, Some(reason)),
+            };
+            if agent.is_none() {
+                summary.unassigned += 1;
+            }
+            match row.generation {
+                None => {
+                    sqlx::query!(
+                        "insert into assignments
+                            (endpoint_id, tenant_id, agent_id, generation, changed_at,
+                             unassigned_reason)
+                         values ($1, $2, $3, $4, $5, $6)",
+                        row.id,
+                        row.tenant_id,
+                        agent,
+                        i64::from(agent.is_some()),
+                        now.to_sqlx() as _,
+                        reason,
+                    )
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx)?;
+                    if agent.is_some() {
+                        summary.moved += 1;
+                    }
+                }
+                Some(_) if row.current_agent != agent => {
+                    // Waits for every ingestion holding the row's share lock, so no report
+                    // of the old generation is written after this commits.
+                    sqlx::query!(
+                        "update assignments
+                            set agent_id = $2, generation = generation + 1, changed_at = $3,
+                                unassigned_reason = $4
+                          where endpoint_id = $1",
+                        row.id,
+                        agent,
+                        now.to_sqlx() as _,
+                        reason,
+                    )
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx)?;
+                    summary.moved += 1;
+                }
+                Some(_) if row.reason != reason => {
+                    // Still nobody's, for another reason: no new generation is needed.
+                    sqlx::query!(
+                        "update assignments set unassigned_reason = $2 where endpoint_id = $1",
+                        row.id,
+                        reason,
+                    )
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx)?;
+                }
+                Some(_) => {}
+            }
+        }
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(Some(summary))
+    }
+}
+
+#[async_trait]
+impl StalenessStore for PgEngineStore {
+    async fn expire_stale(
+        &self,
+        now: Timestamp,
+        limit: u32,
+        judge: &dyn StaleJudge,
+        ids: &dyn IdGenerator,
+    ) -> Result<StalenessSummary, RepoError> {
+        let mut summary = StalenessSummary::default();
+        for _ in 0..limit {
+            // One row per transaction, so the channel lock a status change takes is held for
+            // one endpoint only, never for a whole batch of them.
+            let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+            // SKIP LOCKED: a row the other engine or an ingestion holds is left to it. A row an
+            // ingestion refreshed no longer matches once its lock is released. Strictly before
+            // now, as the domain expires strictly after the window.
+            let claimed = sqlx::query!(
+                "select tenant_id, endpoint_id
+                   from endpoint_state
+                  where stale_after < $1
+                  order by stale_after
+                  limit 1
+                    for update skip locked",
+                now.to_sqlx() as _,
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+            let Some(row) = claimed else {
+                break;
+            };
+            summary.examined += 1;
+            let tenant = TenantId::from_uuid(row.tenant_id);
+            let endpoint = EndpointId::from_uuid(row.endpoint_id);
+            let Some(mut locked) = state::lock(&mut tx, tenant, endpoint).await? else {
+                continue;
+            };
+            match judge.expire(&mut locked.state, locked.profile, now) {
+                Expiry::NotYet { stale_after } => {
+                    state::write(&mut tx, &locked, Some(stale_after), now).await?;
+                }
+                Expiry::Expired(change) => {
+                    if let Some(change) = &change {
+                        locked.reason.clone_from(&change.reason);
+                    }
+                    state::write(&mut tx, &locked, None, now).await?;
+                    if let Some(change) = change {
+                        state::record_changes(
+                            &mut tx,
+                            &locked,
+                            std::slice::from_ref(&change),
+                            ChangeSource::Staleness,
+                            ids,
+                            now,
+                        )
+                        .await?;
+                        summary.changed += 1;
+                    }
+                }
+            }
+            tx.commit().await.map_err(map_sqlx)?;
+        }
+        Ok(summary)
+    }
+}
+
+fn floor_minute(at: Timestamp) -> Timestamp {
+    let seconds = at.as_second();
+    Timestamp::from_second(seconds - seconds.rem_euclid(60)).unwrap_or(at)
+}
+
+fn floor_hour(at: Timestamp) -> Timestamp {
+    let seconds = at.as_second();
+    Timestamp::from_second(seconds - seconds.rem_euclid(3600)).unwrap_or(at)
+}
+
+fn buckets(from: Timestamp, to: Timestamp, size: i64) -> u32 {
+    let seconds = to.as_second() - from.as_second();
+    u32::try_from((seconds / size).max(0)).unwrap_or(u32::MAX)
+}
+
+/// Locks a rollup's progress row, creating it at `start` first if it has none. `None` when
+/// the other replica holds it.
+async fn claim_progress(
+    conn: &mut PgConnection,
+    rollup: &str,
+    start: Timestamp,
+) -> Result<Option<Timestamp>, RepoError> {
+    sqlx::query!(
+        "insert into rollup_progress (rollup, done_through) values ($1, $2)
+         on conflict (rollup) do nothing",
+        rollup,
+        start.to_sqlx() as _,
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    let done = sqlx::query_scalar!(
+        "select done_through as \"done_through: jiff_sqlx::Timestamp\"
+           from rollup_progress where rollup = $1
+           for update skip locked",
+        rollup,
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(done.map(|t| t.to_jiff()))
+}
+
+async fn set_progress(
+    conn: &mut PgConnection,
+    rollup: &str,
+    done: Timestamp,
+) -> Result<(), RepoError> {
+    sqlx::query!(
+        "update rollup_progress set done_through = greatest(done_through, $2) where rollup = $1",
+        rollup,
+        done.to_sqlx() as _,
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(())
+}
+
+/// The most minutes one pass recomputes. After an outage the rollups catch up an hour per
+/// pass (every 30 s) instead of in one statement over everything since.
+const MAX_PASS: SignedDuration = SignedDuration::from_hours(1);
+
+#[async_trait]
+impl RollupStore for PgEngineStore {
+    async fn roll_up(
+        &self,
+        now: Timestamp,
+        settle: SignedDuration,
+        recompute: SignedDuration,
+    ) -> Result<Option<RollupSummary>, RepoError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // A minute is final once it closed `settle` ago.
+        let closed = floor_minute(now.checked_sub(settle).unwrap_or(now));
+        // A first pass starts one recompute window back: nothing older exists on a fresh
+        // install, and finding the oldest row would scan every partition.
+        let start = floor_minute(closed.checked_sub(recompute).unwrap_or(closed));
+        let Some(minutes_done) = claim_progress(&mut tx, "minute", start).await? else {
+            return Ok(None);
+        };
+        let Some(hours_done) = claim_progress(&mut tx, "hour", floor_hour(start)).await? else {
+            return Ok(None);
+        };
+        // Late observations land up to the ingestion window back: recompute that far.
+        let from = floor_minute(minutes_done.checked_sub(recompute).unwrap_or(minutes_done));
+        let to = closed.min(from.checked_add(MAX_PASS).unwrap_or(closed));
+        let mut summary = RollupSummary::default();
+        let mut done = minutes_done;
+        if to > from {
+            roll_up_minutes(&mut tx, from, to, now).await?;
+            set_progress(&mut tx, "minute", to).await?;
+            summary.minutes = buckets(from, to, 60);
+            done = done.max(to);
+        }
+        // An hour is final once every minute in it is; recompute the hours whose minutes were.
+        let hours_to = floor_hour(done);
+        let hours_from = floor_hour(hours_done.min(from));
+        if hours_to > hours_from {
+            roll_up_hours(&mut tx, hours_from, hours_to, now).await?;
+            set_progress(&mut tx, "hour", hours_to).await?;
+            summary.hours = buckets(hours_from, hours_to, 3600);
+        }
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(Some(summary))
+    }
+}
+
+/// Recomputes every endpoint's minutes in `[from, to)` from the raw rows. Minutes are UTC
+/// whatever the session's time zone.
+async fn roll_up_minutes(
+    conn: &mut PgConnection,
+    from: Timestamp,
+    to: Timestamp,
+    now: Timestamp,
+) -> Result<(), RepoError> {
+    sqlx::query!(
+        "with polls as (
+            select tenant_id, endpoint_id, date_trunc('minute', observed_at, 'UTC') as minute,
+                   max(case status when 'down' then 3 when 'degraded' then 2
+                                   when 'up' then 1 else 0 end) as worst,
+                   count(*) filter (where status = 'up') as up,
+                   count(*) filter (where status = 'degraded') as degraded,
+                   count(*) filter (where status = 'down') as down,
+                   count(*) filter (where status = 'unknown') as unknown,
+                   sum(failed_reads) as failed_reads,
+                   max(max_lag_ms) as max_lag_ms,
+                   sum(bytes) as bytes
+              from probe_polls
+             where observed_at >= $1 and observed_at < $2
+             group by 1, 2, 3
+         ), samples as (
+            select tenant_id, endpoint_id, date_trunc('minute', observed_at, 'UTC') as minute,
+                   count(*) as samples,
+                   count(*) filter (where outcome = 'failed') as failed_samples,
+                   max(speed_ratio) as max_speed_ratio,
+                   sum(bytes) as bytes
+              from segment_samples
+             where observed_at >= $1 and observed_at < $2
+             group by 1, 2, 3
+         )
+         insert into endpoint_minute
+            (tenant_id, endpoint_id, minute, worst_status, polls_up, polls_degraded,
+             polls_down, polls_unknown, failed_reads, samples, failed_samples, max_lag_ms,
+             max_speed_ratio, bytes, computed_at)
+         select coalesce(p.tenant_id, s.tenant_id), coalesce(p.endpoint_id, s.endpoint_id),
+                coalesce(p.minute, s.minute),
+                case coalesce(p.worst, 0) when 3 then 'down' when 2 then 'degraded'
+                                          when 1 then 'up' else 'unknown' end,
+                coalesce(p.up, 0)::int, coalesce(p.degraded, 0)::int, coalesce(p.down, 0)::int,
+                coalesce(p.unknown, 0)::int, coalesce(p.failed_reads, 0)::int,
+                coalesce(s.samples, 0)::int, coalesce(s.failed_samples, 0)::int,
+                p.max_lag_ms, s.max_speed_ratio,
+                (coalesce(p.bytes, 0) + coalesce(s.bytes, 0))::bigint, $3
+           from polls p
+           full outer join samples s on s.endpoint_id = p.endpoint_id and s.minute = p.minute
+         on conflict (endpoint_id, minute) do update
+            set worst_status = excluded.worst_status, polls_up = excluded.polls_up,
+                polls_degraded = excluded.polls_degraded, polls_down = excluded.polls_down,
+                polls_unknown = excluded.polls_unknown, failed_reads = excluded.failed_reads,
+                samples = excluded.samples, failed_samples = excluded.failed_samples,
+                max_lag_ms = excluded.max_lag_ms, max_speed_ratio = excluded.max_speed_ratio,
+                bytes = excluded.bytes, computed_at = excluded.computed_at",
+        from.to_sqlx() as _,
+        to.to_sqlx() as _,
+        now.to_sqlx() as _,
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(())
+}
+
+/// Recomputes every endpoint's hours in `[from, to)` from its minutes.
+async fn roll_up_hours(
+    conn: &mut PgConnection,
+    from: Timestamp,
+    to: Timestamp,
+    now: Timestamp,
+) -> Result<(), RepoError> {
+    sqlx::query!(
+        "insert into endpoint_hour
+            (tenant_id, endpoint_id, hour, worst_status, polls_up, polls_degraded, polls_down,
+             polls_unknown, failed_reads, samples, failed_samples, max_lag_ms, max_speed_ratio,
+             bytes, computed_at)
+         select tenant_id, endpoint_id, date_trunc('hour', minute, 'UTC'),
+                case max(case worst_status when 'down' then 3 when 'degraded' then 2
+                                           when 'up' then 1 else 0 end)
+                     when 3 then 'down' when 2 then 'degraded' when 1 then 'up'
+                     else 'unknown' end,
+                sum(polls_up)::int, sum(polls_degraded)::int, sum(polls_down)::int,
+                sum(polls_unknown)::int, sum(failed_reads)::int, sum(samples)::int,
+                sum(failed_samples)::int, max(max_lag_ms), max(max_speed_ratio),
+                sum(bytes)::bigint, $3
+           from endpoint_minute
+          where minute >= $1 and minute < $2
+          group by tenant_id, endpoint_id, date_trunc('hour', minute, 'UTC')
+         on conflict (endpoint_id, hour) do update
+            set worst_status = excluded.worst_status, polls_up = excluded.polls_up,
+                polls_degraded = excluded.polls_degraded, polls_down = excluded.polls_down,
+                polls_unknown = excluded.polls_unknown, failed_reads = excluded.failed_reads,
+                samples = excluded.samples, failed_samples = excluded.failed_samples,
+                max_lag_ms = excluded.max_lag_ms, max_speed_ratio = excluded.max_speed_ratio,
+                bytes = excluded.bytes, computed_at = excluded.computed_at",
+        from.to_sqlx() as _,
+        to.to_sqlx() as _,
+        now.to_sqlx() as _,
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(())
+}
+
+/// A partition or table name this module may put into DDL: lowercase letters, digits and
+/// underscores only. Names come from the planner, never from a request; this keeps a bug
+/// there from becoming SQL.
+fn safe_identifier(name: &str) -> Result<&str, RepoError> {
+    if !name.is_empty()
+        && name.len() <= 63
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        Ok(name)
+    } else {
+        Err(corrupt(ValidationError::new(
+            "partition",
+            "a partition name must be lowercase letters, digits and underscores",
+        )))
+    }
+}
+
+#[async_trait]
+impl PartitionStore for PgEngineStore {
+    async fn maintain(
+        &self,
+        planner: &dyn PartitionPlanner,
+    ) -> Result<Option<PartitionSummary>, RepoError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        if !try_lock(&mut tx, PARTITIONS_LOCK).await? {
+            return Ok(None);
+        }
+        let mut summary = PartitionSummary::default();
+        for table in planner.tables() {
+            let existing = sqlx::query_scalar!(
+                "select c.relname as \"name!\"
+                   from pg_inherits i
+                   join pg_class c on c.oid = i.inhrelid
+                   join pg_class p on p.oid = i.inhparent
+                  where p.relname = $1
+                  order by c.relname",
+                table,
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+            let actions = planner.actions(table, &existing);
+            for spec in actions.create {
+                let sql = format!(
+                    "create table if not exists {} partition of {} for values from ('{}') to ('{}')",
+                    safe_identifier(&spec.name)?,
+                    safe_identifier(spec.table)?,
+                    spec.from,
+                    spec.to,
+                );
+                // Audited: every name passed `safe_identifier`, and the bounds are timestamps
+                // the planner computed, printed in RFC 3339.
+                sqlx::query(AssertSqlSafe(sql))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx)?;
+                summary.created.push(spec.name);
+            }
+            for name in actions.drop {
+                let sql = format!("drop table if exists {}", safe_identifier(&name)?);
+                // Audited: the name passed `safe_identifier`.
+                sqlx::query(AssertSqlSafe(sql))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx)?;
+                summary.dropped.push(name);
+            }
+        }
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(Some(summary))
+    }
+}

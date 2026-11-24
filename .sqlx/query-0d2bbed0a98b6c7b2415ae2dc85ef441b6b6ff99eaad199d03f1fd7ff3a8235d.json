@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select s.status\n           from endpoint_state s\n           join endpoints e on e.id = s.endpoint_id and e.deleted_at is null\n          where s.tenant_id = $1 and s.channel_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "endpoint_state",
+            "name": "status"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0d2bbed0a98b6c7b2415ae2dc85ef441b6b6ff99eaad199d03f1fd7ff3a8235d"
+}

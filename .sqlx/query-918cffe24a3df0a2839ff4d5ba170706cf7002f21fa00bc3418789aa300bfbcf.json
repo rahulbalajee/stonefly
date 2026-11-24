@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select tenant_id, endpoint_id\n                   from endpoint_state\n                  where stale_after < $1\n                  order by stale_after\n                  limit 1\n                    for update skip locked",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tenant_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoint_state",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "endpoint_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoint_state",
+            "name": "endpoint_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "918cffe24a3df0a2839ff4d5ba170706cf7002f21fa00bc3418789aa300bfbcf"
+}

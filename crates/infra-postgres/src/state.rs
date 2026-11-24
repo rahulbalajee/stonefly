@@ -1,0 +1,302 @@
+//! The endpoint and channel state rows, shared by ingestion and the engine: locking a state
+//! row with the state machine's memory, writing it back, recording status changes with their
+//! notification, and keeping the channel's status in step.
+
+use jiff_sqlx::{Timestamp, ToSqlx};
+use serde_json::Value;
+use sqlx::PgConnection;
+use stonefly_application::ports::{IdGenerator, RepoError};
+use stonefly_domain::identity::TenantId;
+use stonefly_domain::monitoring::{ChannelId, EndpointId};
+use stonefly_domain::probe::{EndpointState, ProfileKind, Status, StatusChange, channel_status};
+use uuid::Uuid;
+
+use crate::error::{corrupt, map_sqlx};
+
+/// The channel every status change is announced on. The payload is a small JSON object with
+/// the change's id and tenant; listeners read the row itself.
+pub const STATUS_CHANNEL: &str = "stonefly_status";
+
+/// How many batch ids a state row remembers for recognising a retried batch.
+const RECENT_BATCHES: usize = 32;
+
+/// An endpoint's state row, locked for the rest of the transaction.
+pub(crate) struct LockedState {
+    pub(crate) tenant: TenantId,
+    pub(crate) endpoint: EndpointId,
+    pub(crate) channel: ChannelId,
+    pub(crate) profile: ProfileKind,
+    pub(crate) state: EndpointState,
+    pub(crate) reason: String,
+    pub(crate) recent_batches: Vec<Uuid>,
+}
+
+impl LockedState {
+    pub(crate) fn has_batch(&self, batch: Uuid) -> bool {
+        self.recent_batches.contains(&batch)
+    }
+
+    pub(crate) fn remember_batch(&mut self, batch: Uuid) {
+        self.recent_batches.push(batch);
+        let excess = self.recent_batches.len().saturating_sub(RECENT_BATCHES);
+        self.recent_batches.drain(..excess);
+    }
+}
+
+/// The memory of a new state, serialised.
+fn fresh_memory() -> Result<Value, RepoError> {
+    serde_json::to_value(EndpointState::new()).map_err(|err| RepoError::Other(Box::new(err)))
+}
+
+pub(crate) fn status_from(raw: &str) -> Result<Status, RepoError> {
+    Status::ALL
+        .into_iter()
+        .find(|status| status.as_str() == raw)
+        .ok_or_else(|| {
+            corrupt(stonefly_domain::ValidationError::new(
+                "status",
+                "is not a known status",
+            ))
+        })
+}
+
+pub(crate) fn profile_from(raw: &str) -> Result<ProfileKind, RepoError> {
+    ProfileKind::parse(raw).map_err(corrupt)
+}
+
+/// Creates the endpoint's state row if it has none, then locks it. `None` when the endpoint
+/// does not exist in the tenant. Rows are created lazily, by the first report or staleness
+/// pass that needs them, so creating an endpoint touches nothing here.
+pub(crate) async fn lock_or_create(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    endpoint: EndpointId,
+    now: jiff::Timestamp,
+) -> Result<Option<LockedState>, RepoError> {
+    sqlx::query!(
+        "insert into endpoint_state
+            (endpoint_id, tenant_id, channel_id, status, reason, memory, memory_format, updated_at)
+         select id, tenant_id, channel_id, 'unknown', 'no successful read yet', $3, $4, $5
+           from endpoints
+          where tenant_id = $1 and id = $2
+         on conflict (endpoint_id) do nothing",
+        tenant.as_uuid(),
+        endpoint.as_uuid(),
+        fresh_memory()?,
+        i32::try_from(EndpointState::MEMORY_FORMAT).unwrap_or(i32::MAX),
+        now.to_sqlx() as _,
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    lock(conn, tenant, endpoint).await
+}
+
+/// Locks an existing state row. `None` when there is none.
+pub(crate) async fn lock(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    endpoint: EndpointId,
+) -> Result<Option<LockedState>, RepoError> {
+    let row = sqlx::query!(
+        "select s.channel_id, s.status, s.status_since as \"status_since: Timestamp\",
+                s.reason, s.last_observation_at as \"last_observation_at: Timestamp\",
+                s.memory, s.memory_format, s.recent_batches, p.kind as profile
+           from endpoint_state s
+           join endpoints e on e.id = s.endpoint_id
+           join probe_profiles p on p.id = e.probe_profile_id
+          where s.tenant_id = $1 and s.endpoint_id = $2
+          for update of s",
+        tenant.as_uuid(),
+        endpoint.as_uuid(),
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let status = status_from(&row.status)?;
+    let since = row.status_since.map(|t| t.to_jiff());
+    let last = row.last_observation_at.map(|t| t.to_jiff());
+    // A memory of another format, or one that no longer reads, resumes from the status alone:
+    // ingestion keeps working, and only the measurements behind the status are lost.
+    let state = if u32::try_from(row.memory_format).ok() == Some(EndpointState::MEMORY_FORMAT) {
+        serde_json::from_value(row.memory)
+            .unwrap_or_else(|_| EndpointState::resume(status, since, last))
+    } else {
+        EndpointState::resume(status, since, last)
+    };
+    Ok(Some(LockedState {
+        tenant,
+        endpoint,
+        channel: ChannelId::from_uuid(row.channel_id),
+        profile: profile_from(&row.profile)?,
+        state,
+        reason: row.reason,
+        recent_batches: row.recent_batches,
+    }))
+}
+
+/// Writes a locked state back. `stale_after` is when the engine should turn the endpoint
+/// unknown unless another report arrives; `None` once it has.
+pub(crate) async fn write(
+    conn: &mut PgConnection,
+    locked: &LockedState,
+    stale_after: Option<jiff::Timestamp>,
+    now: jiff::Timestamp,
+) -> Result<(), RepoError> {
+    let memory =
+        serde_json::to_value(&locked.state).map_err(|err| RepoError::Other(Box::new(err)))?;
+    let checks = serde_json::to_value(locked.state.results().collect::<Vec<_>>())
+        .map_err(|err| RepoError::Other(Box::new(err)))?;
+    sqlx::query!(
+        "update endpoint_state
+            set status = $3, status_since = $4, reason = $5, checks = $6,
+                last_observation_at = $7, stale_after = $8, memory = $9, memory_format = $10,
+                recent_batches = $11, updated_at = $12
+          where tenant_id = $1 and endpoint_id = $2",
+        locked.tenant.as_uuid(),
+        locked.endpoint.as_uuid(),
+        locked.state.status().as_str(),
+        locked.state.status_since().map(|t| t.to_sqlx()) as _,
+        locked.reason,
+        checks,
+        locked.state.last_observation_at().map(|t| t.to_sqlx()) as _,
+        stale_after.map(|t| t.to_sqlx()) as _,
+        memory,
+        i32::try_from(EndpointState::MEMORY_FORMAT).unwrap_or(i32::MAX),
+        &locked.recent_batches,
+        now.to_sqlx() as _,
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(())
+}
+
+/// What judged a status change.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ChangeSource {
+    Ingest,
+    Staleness,
+}
+
+impl ChangeSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ingest => "ingest",
+            Self::Staleness => "staleness",
+        }
+    }
+}
+
+/// Records each change, announces it on commit, and brings the channel's status in step.
+pub(crate) async fn record_changes(
+    conn: &mut PgConnection,
+    locked: &LockedState,
+    changes: &[StatusChange],
+    source: ChangeSource,
+    ids: &dyn IdGenerator,
+    now: jiff::Timestamp,
+) -> Result<(), RepoError> {
+    for change in changes {
+        let id = ids.new_id();
+        sqlx::query!(
+            "insert into status_changes
+                (id, tenant_id, endpoint_id, channel_id, from_status, to_status, at, reason,
+                 source, recorded_at)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            id,
+            locked.tenant.as_uuid(),
+            locked.endpoint.as_uuid(),
+            locked.channel.as_uuid(),
+            change.from.as_str(),
+            change.to.as_str(),
+            change.at.to_sqlx() as _,
+            change.reason,
+            source.as_str(),
+            now.to_sqlx() as _,
+        )
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx)?;
+        // Delivered when the transaction commits, never before, and not at all if it rolls
+        // back: a listener only hears of changes that are stored.
+        sqlx::query!(
+            "select pg_notify($1, json_build_object('id', $2::uuid, 'tenant_id', $3::uuid)::text)",
+            STATUS_CHANNEL,
+            id,
+            locked.tenant.as_uuid(),
+        )
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx)?;
+    }
+    if let Some(last) = changes.last() {
+        update_channel(conn, locked.tenant, locked.channel, last.at, now).await?;
+    }
+    Ok(())
+}
+
+/// Recomputes a channel's status from its live endpoints' states, under the channel state
+/// row's lock, so two endpoints of one channel changing at once leave it right: the second
+/// waits for the first and reads its committed status.
+async fn update_channel(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    channel: ChannelId,
+    at: jiff::Timestamp,
+    now: jiff::Timestamp,
+) -> Result<(), RepoError> {
+    sqlx::query!(
+        "insert into channel_state (channel_id, tenant_id, status, updated_at)
+         values ($1, $2, 'unknown', $3)
+         on conflict (channel_id) do nothing",
+        channel.as_uuid(),
+        tenant.as_uuid(),
+        now.to_sqlx() as _,
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    let current = sqlx::query_scalar!(
+        "select status from channel_state where tenant_id = $1 and channel_id = $2 for update",
+        tenant.as_uuid(),
+        channel.as_uuid(),
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    let statuses = sqlx::query_scalar!(
+        "select s.status
+           from endpoint_state s
+           join endpoints e on e.id = s.endpoint_id and e.deleted_at is null
+          where s.tenant_id = $1 and s.channel_id = $2",
+        tenant.as_uuid(),
+        channel.as_uuid(),
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    let statuses = statuses
+        .iter()
+        .map(|raw| status_from(raw))
+        .collect::<Result<Vec<_>, _>>()?;
+    let next = channel_status(statuses);
+    if status_from(&current)? != next {
+        sqlx::query!(
+            "update channel_state set status = $3, status_since = $4, updated_at = $5
+              where tenant_id = $1 and channel_id = $2",
+            tenant.as_uuid(),
+            channel.as_uuid(),
+            next.as_str(),
+            at.to_sqlx() as _,
+            now.to_sqlx() as _,
+        )
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx)?;
+    }
+    Ok(())
+}

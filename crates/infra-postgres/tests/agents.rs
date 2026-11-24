@@ -1,0 +1,1371 @@
+//! Agents, assignments, ingestion and the engine against a real PostgreSQL (ADR 0013, ADR
+//! 0015): tokens stored hashed, fencing by generation, exactly one status change under two
+//! ingesters, staleness and claims that skip each other's rows, rollups that are exact and
+//! idempotent, and partitions created and dropped on a fixed clock. Start the database first:
+//! `just deps-up`.
+
+#![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use jiff::{SignedDuration, Timestamp};
+use serde_json::json;
+use sqlx::PgPool;
+use stonefly_application::audit::{AuditActor, AuditEntry};
+use stonefly_application::engine::{NOT_PROBED, RendezvousPlanner, RetentionPlan};
+use stonefly_application::ingest::judge_report;
+use stonefly_application::ports::{
+    AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository, AssignmentStore,
+    CompleteOutcome, Expiry, IngestOutcome, IngestStore, IngestUnit, Judgement, PartitionStore,
+    PollInput, ProbeTest, ProbeTestRepository, ProbeTestStatus, ReadInput, RegisterOutcome,
+    ReportInput, ReportJudge, RollupStore, SampleInput, StaleJudge, StalenessStore, TokenHash,
+    WriteOutcome,
+};
+use stonefly_application::ports::{AuthProfileRepository, ChannelRepository, TenantRepository};
+use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
+use stonefly_domain::identity::{Tenant, TenantId, TenantName, TenantSlug};
+use stonefly_domain::monitoring::{
+    AllowedHosts, AuthProfile, AuthProfileId, AuthProfileName, Channel, ChannelId, ChannelName,
+    CredentialSummary, Endpoint, EndpointId, EndpointName, EndpointSource, Labels, NewAuthProfile,
+    NewChannel, NewEndpoint, PlaybackUrl, ProbeProfileId, StreamFormat,
+};
+use stonefly_domain::probe::{
+    EndpointState, FailureKind, FetchFailure, ProbeProfile, ProfileKind, ReadOutcome, RenditionKey,
+    RenditionRead, RenditionSnapshot, SampleOutcome, SegmentSample, Status,
+};
+use stonefly_infra_postgres::{
+    PgAgentRepository, PgAgentTokenRepository, PgAuthProfileRepository, PgChannelRepository,
+    PgEngineStore, PgIngestStore, PgProbeTestRepository, PgTenantRepository,
+};
+use stonefly_testkit::SequentialIds;
+use uuid::Uuid;
+
+/// 2027-01-15T08:00:00Z, at microsecond precision as PostgreSQL stores it.
+fn now() -> Timestamp {
+    Timestamp::constant(1_800_000_000, 0)
+}
+
+fn plus(seconds: f64) -> Timestamp {
+    now()
+        .checked_add(SignedDuration::from_secs_f64(seconds))
+        .unwrap()
+}
+
+const HOME: u128 = 1;
+const OTHER: u128 = 2;
+const CHANNEL: u128 = 10;
+const ENDPOINT: u128 = 20;
+const TOKEN: u128 = 30;
+const AGENT_A: u128 = 40;
+const AGENT_B: u128 = 41;
+
+fn tenant(n: u128) -> TenantId {
+    TenantId::from_uuid(Uuid::from_u128(n))
+}
+
+fn endpoint_id(n: u128) -> EndpointId {
+    EndpointId::from_uuid(Uuid::from_u128(n))
+}
+
+fn agent_id(n: u128) -> AgentId {
+    AgentId::from_uuid(Uuid::from_u128(n))
+}
+
+fn audit(n: u128, tenant: TenantId, action: &'static str) -> AuditEntry {
+    AuditEntry {
+        id: Uuid::from_u128(n),
+        tenant_id: tenant,
+        occurred_at: now(),
+        actor: AuditActor::System("test"),
+        action,
+        target_kind: "test",
+        target_id: None,
+        details: json!({}),
+    }
+}
+
+async fn seed_tenants(pool: &PgPool) {
+    let repo = PgTenantRepository::new(pool.clone());
+    for (n, slug) in [(HOME, "home"), (OTHER, "other")] {
+        let t = Tenant::new(
+            tenant(n),
+            TenantSlug::parse(slug).unwrap(),
+            TenantName::parse(slug).unwrap(),
+            now(),
+        );
+        repo.insert(&t, &audit(9000 + n, tenant(n), "tenant.created"))
+            .await
+            .unwrap();
+    }
+}
+
+fn endpoint(n: u128, auth: Option<AuthProfileId>) -> Endpoint {
+    Endpoint::new(NewEndpoint {
+        id: endpoint_id(n),
+        tenant_id: tenant(HOME),
+        channel_id: ChannelId::from_uuid(Uuid::from_u128(CHANNEL)),
+        name: EndpointName::parse(&format!("cdn {n}")).unwrap(),
+        labels: Labels::default(),
+        format: StreamFormat::Hls,
+        source: EndpointSource::Static {
+            url: PlaybackUrl::parse("https://cdn.example.com/live/master.m3u8").unwrap(),
+        },
+        auth_profile_id: auth,
+        probe_profile_id: ProbeProfileId::STANDARD,
+        enabled: true,
+        now: now(),
+    })
+}
+
+/// A channel with endpoints `ENDPOINT..ENDPOINT + count`.
+async fn seed_channel(pool: &PgPool, count: u128) -> Vec<Endpoint> {
+    let channel = Channel::new(NewChannel {
+        id: ChannelId::from_uuid(Uuid::from_u128(CHANNEL)),
+        tenant_id: tenant(HOME),
+        name: ChannelName::parse("Sports 1").unwrap(),
+        labels: Labels::default(),
+        now: now(),
+    });
+    let endpoints: Vec<_> = (0..count).map(|i| endpoint(ENDPOINT + i, None)).collect();
+    let outcome = PgChannelRepository::new(pool.clone())
+        .insert(
+            &channel,
+            &endpoints,
+            &[audit(100, tenant(HOME), "channel.created")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, WriteOutcome::Written);
+    endpoints
+}
+
+fn token(n: u128, tenant_n: u128, name: &str) -> AgentToken {
+    AgentToken {
+        id: AgentTokenId::from_uuid(Uuid::from_u128(n)),
+        tenant_id: tenant(tenant_n),
+        name: AgentName::parse(name).unwrap(),
+        region: Region::parse("home").unwrap(),
+        created_at: now(),
+        revoked_at: None,
+    }
+}
+
+fn hash(byte: u8) -> TokenHash {
+    TokenHash([byte; 32])
+}
+
+async fn seed_token(pool: &PgPool) {
+    let outcome = PgAgentTokenRepository::new(pool.clone())
+        .insert(
+            &token(TOKEN, HOME, "home agents"),
+            &hash(7),
+            &audit(200, tenant(HOME), "agent_token.created"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, WriteOutcome::Written);
+}
+
+fn registration(agent: u128, at: Timestamp) -> AgentRegistration {
+    AgentRegistration {
+        id: agent_id(agent),
+        tenant_id: tenant(HOME),
+        token_id: AgentTokenId::from_uuid(Uuid::from_u128(TOKEN)),
+        region: Region::parse("home").unwrap(),
+        name: AgentName::parse(&format!("agent {agent}")).unwrap(),
+        agent_version: "0.1.0".to_owned(),
+        protocol_version: 1,
+        capabilities: Capabilities::all(),
+        at,
+    }
+}
+
+async fn register(pool: &PgPool, agent: u128, at: Timestamp) {
+    let outcome = PgAgentRepository::new(pool.clone())
+        .register(&registration(agent, at))
+        .await
+        .unwrap();
+    assert_eq!(outcome, RegisterOutcome::Registered);
+}
+
+/// Partitions for the test's clock, as the engine creates them at start.
+async fn partitions(pool: &PgPool) {
+    let plan = RetentionPlan::default();
+    PgEngineStore::new(pool.clone())
+        .maintain(&plan.at(now()))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// Everything ingestion needs: tenant, channel, endpoints, a token, agent A live, partitions,
+/// and every endpoint assigned (to A, the only agent).
+async fn seed_assigned(pool: &PgPool, endpoints: u128) {
+    seed_tenants(pool).await;
+    seed_channel(pool, endpoints).await;
+    seed_token(pool).await;
+    register(pool, AGENT_A, now()).await;
+    partitions(pool).await;
+    let summary = PgEngineStore::new(pool.clone())
+        .rebalance(now(), plus(-15.0), &RendezvousPlanner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary.moved, u32::try_from(endpoints).unwrap());
+}
+
+fn key() -> RenditionKey {
+    RenditionKey::parse("video/720p.m3u8").unwrap()
+}
+
+fn healthy(sequence: u64) -> RenditionSnapshot {
+    RenditionSnapshot {
+        target_duration: SignedDuration::from_secs(6),
+        newest_sequence: sequence,
+        segment_count: 5,
+        newest_segment_duration: SignedDuration::from_secs(6),
+        newest_segment_start: None,
+        mean_segment_duration: SignedDuration::from_secs(6),
+        cadence_spread: Some(SignedDuration::ZERO),
+        ended: false,
+        gaps: None,
+        spec_warnings: Vec::new(),
+    }
+}
+
+fn read(at: f64, outcome: ReadOutcome) -> ReadInput {
+    ReadInput {
+        read: RenditionRead {
+            rendition: key(),
+            started_at: plus(at),
+            elapsed: SignedDuration::from_millis(80),
+            outcome,
+        },
+        stored: json!({ "rendition": "video/720p.m3u8", "at": at }),
+        bytes: 900,
+    }
+}
+
+fn ok(at: f64, sequence: u64) -> ReadInput {
+    read(at, ReadOutcome::Ok(healthy(sequence)))
+}
+
+fn failed(at: f64) -> ReadInput {
+    read(
+        at,
+        ReadOutcome::Failed(FetchFailure {
+            kind: FailureKind::HttpStatus(503),
+            detail: "503 from the origin".to_owned(),
+        }),
+    )
+}
+
+fn sample(at: f64, sequence: u64) -> SampleInput {
+    SampleInput {
+        sample: SegmentSample {
+            rendition: key(),
+            sequence,
+            started_at: plus(at),
+            segment_duration: SignedDuration::from_secs(6),
+            outcome: SampleOutcome::Downloaded {
+                time_to_first_byte: SignedDuration::from_millis(40),
+                total: SignedDuration::from_millis(600),
+                bytes: 250_000,
+            },
+        },
+        request: Some(json!({ "url": "https://cdn.example.com/live/seg.ts" })),
+    }
+}
+
+fn report(endpoint: u128, generation: i64, polls: Vec<ReadInput>) -> ReportInput {
+    ReportInput {
+        endpoint_id: endpoint_id(endpoint),
+        generation,
+        clock_offset: Some(SignedDuration::ZERO),
+        polls: polls
+            .into_iter()
+            .map(|read| PollInput {
+                ladder: None,
+                renditions: vec![read],
+            })
+            .collect(),
+        samples: Vec::new(),
+    }
+}
+
+/// The ingestion service's judge, without the service.
+struct Judge<'a>(&'a ReportInput);
+
+impl ReportJudge for Judge<'_> {
+    fn judge(&self, state: &mut EndpointState, profile: ProfileKind) -> Judgement {
+        judge_report(state, self.0, profile)
+    }
+}
+
+async fn ingest(
+    pool: &PgPool,
+    agent: u128,
+    batch: u128,
+    report: &ReportInput,
+    ids: &SequentialIds,
+) -> IngestOutcome {
+    PgIngestStore::new(pool.clone())
+        .ingest(
+            IngestUnit {
+                tenant: tenant(HOME),
+                agent: agent_id(agent),
+                batch_id: Uuid::from_u128(batch),
+                report,
+                received_at: plus(30.0),
+            },
+            &Judge(report),
+            ids,
+        )
+        .await
+        .unwrap()
+}
+
+async fn changes(pool: &PgPool) -> Vec<(String, String, String)> {
+    sqlx::query_as("select from_status, to_status, source from status_changes order by at, id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+async fn count(pool: &PgPool, table: &str) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select count(*) from {table}")))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+// --- tokens and agents ------------------------------------------------------------------------
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn tokens_are_found_by_hash_named_uniquely_and_revoked_for_good(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let tokens = PgAgentTokenRepository::new(pool.clone());
+    let home = token(TOKEN, HOME, "home agents");
+    tokens
+        .insert(
+            &home,
+            &hash(7),
+            &audit(200, tenant(HOME), "agent_token.created"),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        tokens.find_live(&hash(7)).await.unwrap(),
+        Some(home.clone())
+    );
+    assert_eq!(tokens.find_live(&hash(8)).await.unwrap(), None);
+    // Names are unique among live tokens, ignoring case; another tenant may reuse one.
+    assert_eq!(
+        tokens
+            .insert(
+                &token(TOKEN + 1, HOME, "HOME AGENTS"),
+                &hash(8),
+                &audit(201, tenant(HOME), "agent_token.created"),
+            )
+            .await
+            .unwrap(),
+        WriteOutcome::NameTaken
+    );
+    assert_eq!(
+        tokens
+            .insert(
+                &token(TOKEN + 2, OTHER, "home agents"),
+                &hash(9),
+                &audit(202, tenant(OTHER), "agent_token.created"),
+            )
+            .await
+            .unwrap(),
+        WriteOutcome::Written
+    );
+
+    let id = home.id;
+    assert_eq!(
+        tokens
+            .revoke(tenant(OTHER), id, now(), &audit(203, tenant(OTHER), "x"))
+            .await
+            .unwrap(),
+        WriteOutcome::NotFound
+    );
+    assert_eq!(
+        tokens
+            .revoke(
+                tenant(HOME),
+                id,
+                plus(1.0),
+                &audit(204, tenant(HOME), "agent_token.revoked")
+            )
+            .await
+            .unwrap(),
+        WriteOutcome::Written
+    );
+    assert_eq!(tokens.find_live(&hash(7)).await.unwrap(), None);
+    assert_eq!(
+        tokens
+            .revoke(tenant(HOME), id, plus(2.0), &audit(205, tenant(HOME), "x"))
+            .await
+            .unwrap(),
+        WriteOutcome::NotFound
+    );
+    let listed = tokens.list(tenant(HOME)).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].revoked_at, Some(plus(1.0)));
+    // Only the hash is stored, and the audit rows carry no token material.
+    let stored: Vec<u8> = sqlx::query_scalar("select token_hash from agent_tokens where id = $1")
+        .bind(id.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, [7; 32]);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_agent_id_belongs_to_the_token_that_registered_it(pool: PgPool) {
+    seed_tenants(&pool).await;
+    seed_token(&pool).await;
+    let agents = PgAgentRepository::new(pool.clone());
+    register(&pool, AGENT_A, now()).await;
+    // A reconnect updates the row.
+    register(&pool, AGENT_A, plus(5.0)).await;
+    PgAgentTokenRepository::new(pool.clone())
+        .insert(
+            &token(TOKEN + 1, HOME, "second"),
+            &hash(8),
+            &audit(201, tenant(HOME), "agent_token.created"),
+        )
+        .await
+        .unwrap();
+    let mut stolen = registration(AGENT_A, plus(6.0));
+    stolen.token_id = AgentTokenId::from_uuid(Uuid::from_u128(TOKEN + 1));
+    assert_eq!(
+        agents.register(&stolen).await.unwrap(),
+        RegisterOutcome::TokenMismatch
+    );
+    assert!(
+        !agents
+            .touch(stolen.token_id, agent_id(AGENT_A), plus(7.0), None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        agents
+            .touch(
+                AgentTokenId::from_uuid(Uuid::from_u128(TOKEN)),
+                agent_id(AGENT_A),
+                plus(8.0),
+                Some(SignedDuration::from_millis(-250)),
+            )
+            .await
+            .unwrap()
+    );
+    let listed = agents.list(tenant(HOME)).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].last_seen_at, plus(8.0));
+    assert_eq!(listed[0].registered_at, plus(5.0));
+    assert_eq!(
+        listed[0].clock_offset,
+        Some(SignedDuration::from_millis(-250))
+    );
+    assert_eq!(listed[0].capabilities, Capabilities::all());
+    assert!(agents.list(tenant(OTHER)).await.unwrap().is_empty());
+}
+
+// --- assignment -------------------------------------------------------------------------------
+
+async fn owners(pool: &PgPool) -> Vec<(Uuid, Option<Uuid>, i64)> {
+    sqlx::query_as("select endpoint_id, agent_id, generation from assignments order by endpoint_id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn rendezvous_moves_only_the_dead_agents_endpoints(pool: PgPool) {
+    seed_tenants(&pool).await;
+    seed_channel(&pool, 40).await;
+    seed_token(&pool).await;
+    for agent in [AGENT_A, AGENT_B, AGENT_B + 1] {
+        register(&pool, agent, now()).await;
+    }
+    let engine = PgEngineStore::new(pool.clone());
+    engine
+        .rebalance(now(), plus(-15.0), &RendezvousPlanner)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = owners(&pool).await;
+    let held_by = |owners: &[(Uuid, Option<Uuid>, i64)], agent: u128| {
+        owners
+            .iter()
+            .filter(|(_, owner, _)| *owner == Some(Uuid::from_u128(agent)))
+            .count()
+    };
+    // Every agent got a share, every endpoint generation 1.
+    for agent in [AGENT_A, AGENT_B, AGENT_B + 1] {
+        assert!(held_by(&before, agent) > 0, "agent {agent} got nothing");
+    }
+    assert!(
+        before
+            .iter()
+            .all(|(_, owner, g)| owner.is_some() && *g == 1)
+    );
+
+    // A again later; B and B+1 stay quiet past the liveness timeout... only B+1 does.
+    let agents = PgAgentRepository::new(pool.clone());
+    let token = AgentTokenId::from_uuid(Uuid::from_u128(TOKEN));
+    for agent in [AGENT_A, AGENT_B] {
+        agents
+            .touch(token, agent_id(agent), plus(20.0), None)
+            .await
+            .unwrap();
+    }
+    let summary = engine
+        .rebalance(plus(20.0), plus(5.0), &RendezvousPlanner)
+        .await
+        .unwrap()
+        .unwrap();
+    let after = owners(&pool).await;
+    let dead = Some(Uuid::from_u128(AGENT_B + 1));
+    for ((endpoint, old, generation), (_, new, new_generation)) in before.iter().zip(&after) {
+        if *old == dead {
+            assert_ne!(new, old, "{endpoint} stayed with the dead agent");
+            assert_eq!(*new_generation, generation + 1);
+        } else {
+            assert_eq!(new, old, "{endpoint} moved although its agent is alive");
+            assert_eq!(new_generation, generation);
+        }
+    }
+    assert_eq!(
+        summary.moved,
+        u32::try_from(held_by(&before, AGENT_B + 1)).unwrap()
+    );
+    assert_eq!(summary.live_agents, 2);
+
+    // Nothing changes when nothing changed.
+    let again = engine
+        .rebalance(plus(21.0), plus(6.0), &RendezvousPlanner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.moved, 0);
+    assert_eq!(owners(&pool).await, after);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_disabled_endpoint_is_unassigned_with_a_reason_and_a_new_generation(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    sqlx::query("update endpoints set enabled = false where id = $1")
+        .bind(Uuid::from_u128(ENDPOINT))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let summary = PgEngineStore::new(pool.clone())
+        .rebalance(plus(1.0), plus(-14.0), &RendezvousPlanner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((summary.moved, summary.unassigned), (1, 1));
+    let (agent, generation, reason): (Option<Uuid>, i64, Option<String>) = sqlx::query_as(
+        "select agent_id, generation, unassigned_reason from assignments where endpoint_id = $1",
+    )
+    .bind(Uuid::from_u128(ENDPOINT))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((agent, generation), (None, 2));
+    assert_eq!(reason.as_deref(), Some(NOT_PROBED));
+    assert!(
+        PgAgentRepository::new(pool.clone())
+            .assignments(tenant(HOME), agent_id(AGENT_A))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_engine_rebalances_at_a_time(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    // The other replica's turn, held open.
+    let mut other = pool.begin().await.unwrap();
+    let locked: bool = sqlx::query_scalar("select pg_try_advisory_xact_lock($1)")
+        .bind(0x5f0f_1a01_i64)
+        .fetch_one(&mut *other)
+        .await
+        .unwrap();
+    assert!(locked);
+    let turn = PgEngineStore::new(pool.clone())
+        .rebalance(plus(1.0), plus(-14.0), &RendezvousPlanner)
+        .await
+        .unwrap();
+    assert_eq!(turn, None);
+    other.rollback().await.unwrap();
+}
+
+// --- ingestion --------------------------------------------------------------------------------
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_report_is_judged_and_stored_with_its_status_change(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let ids = SequentialIds::default();
+    let mut first = report(ENDPOINT, 1, vec![ok(0.0, 100), ok(6.0, 101)]);
+    first.samples.push(sample(6.5, 101));
+    let outcome = ingest(&pool, AGENT_A, 1, &first, &ids).await;
+    let IngestOutcome::Stored { changes: stored } = outcome else {
+        panic!("not stored: {outcome:?}");
+    };
+    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        (stored[0].from, stored[0].to),
+        (Status::Unknown, Status::Up)
+    );
+    assert_eq!(stored[0].at, plus(0.08));
+    assert_eq!(
+        changes(&pool).await,
+        [("unknown".into(), "up".into(), "ingest".into())]
+    );
+    assert_eq!(count(&pool, "probe_polls").await, 2);
+    assert_eq!(count(&pool, "segment_samples").await, 1);
+    let (status, reason, stale_after): (String, String, Option<Timestamp>) = {
+        let row: (String, String, Option<jiff_sqlx::Timestamp>) = sqlx::query_as(
+            "select status, reason, stale_after from endpoint_state where endpoint_id = $1",
+        )
+        .bind(Uuid::from_u128(ENDPOINT))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        (row.0, row.1, row.2.map(|t| t.to_jiff()))
+    };
+    assert_eq!(status, "up");
+    assert_eq!(reason, "all checks pass");
+    // The last observation (the sample at 6.5 s) plus max(15 s, 3 x 6 s).
+    assert_eq!(stale_after, Some(plus(24.5)));
+    let channel: String = sqlx::query_scalar("select status from channel_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(channel, "up");
+
+    // The same batch again (a retry after a lost answer) writes nothing.
+    assert_eq!(
+        ingest(&pool, AGENT_A, 1, &first, &ids).await,
+        IngestOutcome::Duplicate
+    );
+    assert_eq!(count(&pool, "probe_polls").await, 2);
+
+    // Later failures turn it down; each poll records the status judged after it.
+    let failing = report(
+        ENDPOINT,
+        1,
+        (0..10).map(|i| failed(12.0 + f64::from(i) * 2.0)).collect(),
+    );
+    let IngestOutcome::Stored { changes: later } = ingest(&pool, AGENT_A, 2, &failing, &ids).await
+    else {
+        panic!("not stored");
+    };
+    assert!(
+        later.iter().any(|change| change.to == Status::Down),
+        "{later:?}"
+    );
+    let last_poll: String =
+        sqlx::query_scalar("select status from probe_polls order by observed_at desc limit 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(last_poll, "down");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_report_from_an_old_generation_or_another_agent_is_fenced(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    register(&pool, AGENT_B, now()).await;
+    let ids = SequentialIds::default();
+    assert_eq!(
+        ingest(
+            &pool,
+            AGENT_A,
+            1,
+            &report(ENDPOINT, 0, vec![ok(0.0, 1)]),
+            &ids
+        )
+        .await,
+        IngestOutcome::Fenced {
+            current_generation: Some(1)
+        }
+    );
+    assert_eq!(
+        ingest(
+            &pool,
+            AGENT_B,
+            2,
+            &report(ENDPOINT, 1, vec![ok(0.0, 1)]),
+            &ids
+        )
+        .await,
+        IngestOutcome::Fenced {
+            current_generation: Some(1)
+        }
+    );
+    // An endpoint nobody was ever assigned is fenced too.
+    assert_eq!(
+        ingest(
+            &pool,
+            AGENT_A,
+            3,
+            &report(ENDPOINT + 5, 1, vec![ok(0.0, 1)]),
+            &ids
+        )
+        .await,
+        IngestOutcome::Fenced {
+            current_generation: None
+        }
+    );
+    assert_eq!(count(&pool, "probe_polls").await, 0);
+    assert_eq!(count(&pool, "endpoint_state").await, 0);
+}
+
+/// Holds an endpoint's state row locked, as a slow ingestion would, until dropped or committed.
+async fn hold_state(pool: &PgPool, endpoint: u128) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("select 1 from endpoint_state where endpoint_id = $1 for update")
+        .bind(Uuid::from_u128(endpoint))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_ingesters_on_one_endpoint_record_exactly_one_status_change(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let ids = Arc::new(SequentialIds::default());
+    // Create the state row (still unknown: a failed read changes nothing from unknown).
+    ingest(
+        &pool,
+        AGENT_A,
+        1,
+        &report(ENDPOINT, 1, vec![failed(0.0)]),
+        &ids,
+    )
+    .await;
+    assert!(changes(&pool).await.is_empty());
+
+    // Both replicas receive a healthy report while the row is held, so both reach the lock
+    // before either judges. Only the first to get it may see the transition.
+    let gate = hold_state(&pool, ENDPOINT).await;
+    let mut replicas = Vec::new();
+    for (batch, at) in [(2_u128, 1.0), (3, 2.0)] {
+        let pool = pool.clone();
+        let ids = ids.clone();
+        replicas.push(tokio::spawn(async move {
+            ingest(
+                &pool,
+                AGENT_A,
+                batch,
+                &report(ENDPOINT, 1, vec![ok(at, 7)]),
+                &ids,
+            )
+            .await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    gate.commit().await.unwrap();
+    for replica in replicas {
+        assert!(matches!(
+            replica.await.unwrap(),
+            IngestOutcome::Stored { .. }
+        ));
+    }
+    assert_eq!(
+        changes(&pool).await,
+        [("unknown".into(), "up".into(), "ingest".into())]
+    );
+    assert_eq!(count(&pool, "probe_polls").await, 3);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_engine_cannot_move_an_endpoint_while_a_report_for_it_is_written(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    register(&pool, AGENT_B, now()).await;
+    let ids = Arc::new(SequentialIds::default());
+    ingest(
+        &pool,
+        AGENT_A,
+        1,
+        &report(ENDPOINT, 1, vec![ok(0.0, 1)]),
+        &ids,
+    )
+    .await;
+
+    // A report from A is past the fence and waiting for the state row...
+    let gate = hold_state(&pool, ENDPOINT).await;
+    let writer = {
+        let pool = pool.clone();
+        let ids = ids.clone();
+        tokio::spawn(async move {
+            ingest(
+                &pool,
+                AGENT_A,
+                2,
+                &report(ENDPOINT, 1, vec![ok(1.0, 2)]),
+                &ids,
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // ...when A dies and the engine moves its endpoint to B. The move waits for the report.
+    let mover = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            PgEngineStore::new(pool)
+                .rebalance(plus(40.0), plus(25.0), &OnlyAgent(AGENT_B))
+                .await
+                .unwrap()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !mover.is_finished(),
+        "the endpoint moved under a report being written"
+    );
+    gate.commit().await.unwrap();
+    assert!(matches!(
+        writer.await.unwrap(),
+        IngestOutcome::Stored { .. }
+    ));
+    assert_eq!(mover.await.unwrap().unwrap().moved, 1);
+    // And from now on A's reports are fenced.
+    assert_eq!(
+        ingest(
+            &pool,
+            AGENT_A,
+            3,
+            &report(ENDPOINT, 1, vec![ok(2.0, 3)]),
+            &ids
+        )
+        .await,
+        IngestOutcome::Fenced {
+            current_generation: Some(2)
+        }
+    );
+}
+
+/// Places every probed endpoint on one agent, whoever is live: lets a test move endpoints
+/// without waiting out a liveness timeout.
+struct OnlyAgent(u128);
+
+impl stonefly_application::ports::AssignmentPlanner for OnlyAgent {
+    fn place(
+        &self,
+        _agents: &[stonefly_application::ports::LiveAgent],
+        _endpoint: &stonefly_application::ports::PlaceableEndpoint,
+    ) -> stonefly_application::ports::Placement {
+        stonefly_application::ports::Placement::Agent(agent_id(self.0))
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ingesting_a_thousand_observations_is_timed(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let ids = SequentialIds::default();
+    // 500 polls and 500 samples: one batch at the protocol's limit.
+    let mut big = report(
+        ENDPOINT,
+        1,
+        (0..500_u32)
+            .map(|i| ok(f64::from(i) * 0.5, u64::from(i / 12)))
+            .collect(),
+    );
+    big.samples = (0..500_u32)
+        .map(|i| sample(f64::from(i) * 0.5, u64::from(i)))
+        .collect();
+    let started = std::time::Instant::now();
+    let outcome = ingest(&pool, AGENT_A, 1, &big, &ids).await;
+    let elapsed = started.elapsed();
+    assert!(matches!(outcome, IngestOutcome::Stored { .. }));
+    assert_eq!(count(&pool, "probe_polls").await, 500);
+    assert_eq!(count(&pool, "segment_samples").await, 500);
+    // Reported, not asserted tightly: CI machines vary. A generous bound catches a regression
+    // to one statement per row.
+    eprintln!("ingested 1,000 observations in {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+}
+
+// --- staleness --------------------------------------------------------------------------------
+
+struct EngineExpire;
+
+impl StaleJudge for EngineExpire {
+    fn expire(&self, state: &mut EndpointState, profile: ProfileKind, now: Timestamp) -> Expiry {
+        let thresholds = ProbeProfile::builtin(profile).thresholds;
+        match state.stale_after(&thresholds) {
+            Some(due) if now <= due => Expiry::NotYet { stale_after: due },
+            Some(_) | None => Expiry::Expired(state.expire(now, &thresholds)),
+        }
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_engines_record_one_unknown_per_stale_endpoint(pool: PgPool) {
+    seed_assigned(&pool, 6).await;
+    let ids = Arc::new(SequentialIds::default());
+    for i in 0..6 {
+        ingest(
+            &pool,
+            AGENT_A,
+            10 + i,
+            &report(ENDPOINT + i, 1, vec![ok(0.0, 1)]),
+            &ids,
+        )
+        .await;
+    }
+    // Stale after 15.08 s; nothing to do at 15 s.
+    let engine = PgEngineStore::new(pool.clone());
+    let early = engine
+        .expire_stale(plus(15.0), 100, &EngineExpire, ids.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(early.examined, 0);
+
+    let mut engines = Vec::new();
+    for _ in 0..2 {
+        let pool = pool.clone();
+        let ids = ids.clone();
+        engines.push(tokio::spawn(async move {
+            PgEngineStore::new(pool)
+                .expire_stale(plus(60.0), 100, &EngineExpire, ids.as_ref())
+                .await
+                .unwrap()
+        }));
+    }
+    let mut changed = 0;
+    for engine in engines {
+        changed += engine.await.unwrap().changed;
+    }
+    assert_eq!(changed, 6);
+    let unknowns: Vec<_> = changes(&pool)
+        .await
+        .into_iter()
+        .filter(|(_, to, _)| to == "unknown")
+        .collect();
+    assert_eq!(unknowns.len(), 6);
+    assert!(
+        unknowns
+            .iter()
+            .all(|(from, _, source)| from == "up" && source == "staleness")
+    );
+    let channel: String = sqlx::query_scalar("select status from channel_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(channel, "unknown");
+    // Nothing left to expire.
+    let after = engine
+        .expire_stale(plus(120.0), 100, &EngineExpire, ids.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(after.examined, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn staleness_skips_a_row_an_ingestion_holds_instead_of_waiting(pool: PgPool) {
+    seed_assigned(&pool, 2).await;
+    let ids = SequentialIds::default();
+    for i in 0..2 {
+        ingest(
+            &pool,
+            AGENT_A,
+            10 + i,
+            &report(ENDPOINT + i, 1, vec![ok(0.0, 1)]),
+            &ids,
+        )
+        .await;
+    }
+    let gate = hold_state(&pool, ENDPOINT).await;
+    let pass = tokio::time::timeout(
+        Duration::from_secs(3),
+        PgEngineStore::new(pool.clone()).expire_stale(plus(60.0), 100, &EngineExpire, &ids),
+    )
+    .await
+    .expect("the staleness pass waited for a locked row")
+    .unwrap();
+    assert_eq!((pass.examined, pass.changed), (1, 1));
+    gate.rollback().await.unwrap();
+}
+
+// --- rollups ----------------------------------------------------------------------------------
+
+async fn minute_rows(pool: &PgPool) -> Vec<(String, i32, i32, i32, i32, i64)> {
+    sqlx::query_as(
+        "select worst_status, polls_up, polls_down, samples, failed_reads, bytes
+           from endpoint_minute order by minute",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn rollups_are_exact_and_idempotent_from_either_engine(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let ids = SequentialIds::default();
+    // Minute 0: 2 healthy polls and a sample. Minute 1: failures.
+    let mut first = report(ENDPOINT, 1, vec![ok(0.0, 1), ok(6.0, 2)]);
+    first.samples.push(sample(7.0, 2));
+    ingest(&pool, AGENT_A, 1, &first, &ids).await;
+    let failing = report(
+        ENDPOINT,
+        1,
+        (0..10).map(|i| failed(60.0 + f64::from(i) * 2.0)).collect(),
+    );
+    ingest(&pool, AGENT_A, 2, &failing, &ids).await;
+
+    let settle = SignedDuration::from_mins(2);
+    let recompute = SignedDuration::from_mins(5);
+    let at = plus(300.0);
+    let mut engines = Vec::new();
+    for _ in 0..2 {
+        let pool = pool.clone();
+        engines.push(tokio::spawn(async move {
+            PgEngineStore::new(pool)
+                .roll_up(at, settle, recompute)
+                .await
+                .unwrap()
+        }));
+    }
+    for engine in engines {
+        engine.await.unwrap();
+    }
+    let rows = minute_rows(&pool).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    // (worst status, up polls, down polls, samples, failed reads, bytes)
+    assert_eq!(rows[0], ("up".to_owned(), 2, 0, 1, 0, 2 * 900 + 250_000));
+    let (worst, _, down, samples, failed_reads, bytes) = rows[1].clone();
+    assert_eq!(
+        (worst.as_str(), samples, failed_reads, bytes),
+        ("down", 0, 10, 10 * 900)
+    );
+    assert!(down > 0);
+    // Every poll of minute 1 is counted under some status.
+    let counted: i32 = sqlx::query_scalar(
+        "select polls_up + polls_degraded + polls_down + polls_unknown from endpoint_minute
+          order by minute desc limit 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counted, 10);
+
+    // Again, later, and from scratch: the same rows.
+    PgEngineStore::new(pool.clone())
+        .roll_up(plus(400.0), settle, recompute)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(minute_rows(&pool).await, rows);
+    let hours: Vec<(String, i32, i64)> =
+        sqlx::query_as("select worst_status, samples, bytes from endpoint_hour")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(hours, []);
+    // An hour later: the first pass catches up an hour of minutes, the next closes the hour.
+    for _ in 0..2 {
+        PgEngineStore::new(pool.clone())
+            .roll_up(plus(3600.0 + 180.0), settle, recompute)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(minute_rows(&pool).await, rows);
+    let hours: Vec<(String, i32, i64)> =
+        sqlx::query_as("select worst_status, samples, bytes from endpoint_hour")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(hours, [("down".to_owned(), 1, rows[0].5 + rows[1].5)]);
+}
+
+// --- partitions -------------------------------------------------------------------------------
+
+async fn partition_names(pool: &PgPool, table: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "select c.relname::text from pg_inherits i
+           join pg_class c on c.oid = i.inhrelid
+           join pg_class p on p.oid = i.inhparent
+          where p.relname = $1 order by 1",
+    )
+    .bind(table)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn partitions_are_created_ahead_and_dropped_past_retention(pool: PgPool) {
+    let engine = PgEngineStore::new(pool.clone());
+    let plan = RetentionPlan::default();
+    let created = engine.maintain(&plan.at(now())).await.unwrap().unwrap();
+    assert_eq!(created.created.len(), 6 * 3 + 1);
+    assert_eq!(
+        partition_names(&pool, "probe_polls").await,
+        [
+            "probe_polls_p20270113",
+            "probe_polls_p20270114",
+            "probe_polls_p20270115",
+            "probe_polls_p20270116",
+            "probe_polls_p20270117",
+            "probe_polls_p20270118",
+        ]
+    );
+    assert_eq!(
+        partition_names(&pool, "endpoint_hour").await,
+        ["endpoint_hour_p202701"]
+    );
+    // Idempotent.
+    let again = engine.maintain(&plan.at(now())).await.unwrap().unwrap();
+    assert!(again.created.is_empty() && again.dropped.is_empty());
+
+    // Three days later: three more ahead, the expired raw days dropped, rollups kept.
+    let later = now().checked_add(SignedDuration::from_hours(72)).unwrap();
+    let moved = engine.maintain(&plan.at(later)).await.unwrap().unwrap();
+    assert_eq!(
+        partition_names(&pool, "probe_polls").await,
+        [
+            "probe_polls_p20270116",
+            "probe_polls_p20270117",
+            "probe_polls_p20270118",
+            "probe_polls_p20270119",
+            "probe_polls_p20270120",
+            "probe_polls_p20270121",
+        ]
+    );
+    assert!(moved.dropped.contains(&"probe_polls_p20270113".to_owned()));
+    assert_eq!(partition_names(&pool, "endpoint_minute").await.len(), 9);
+
+    // A row outside every partition fails loudly instead of landing somewhere retention never
+    // reaches.
+    let orphan = sqlx::query(
+        "insert into probe_polls (tenant_id, endpoint_id, observed_at, agent_id, generation,
+                                  status, failed_reads, bytes, renditions, received_at)
+         values (gen_random_uuid(), gen_random_uuid(), '2020-01-01T00:00:00Z',
+                 gen_random_uuid(), 1, 'up', 0, 0, '[]', now())",
+    )
+    .execute(&pool)
+    .await;
+    assert!(orphan.is_err());
+}
+
+// --- probe tests ------------------------------------------------------------------------------
+
+fn probe_test(n: u128, auth: Option<AuthProfileId>, url: &str) -> ProbeTest {
+    ProbeTest {
+        id: Uuid::from_u128(n),
+        tenant_id: tenant(HOME),
+        requested_by: None,
+        format: StreamFormat::Hls,
+        source: EndpointSource::Static {
+            url: PlaybackUrl::parse(url).unwrap(),
+        },
+        auth_profile_id: auth,
+        status: ProbeTestStatus::Pending,
+        agent_id: None,
+        result: None,
+        created_at: plus(f64::from(u32::try_from(n % 100).unwrap())),
+        claimed_at: None,
+        completed_at: None,
+        expires_at: plus(30.0),
+    }
+}
+
+async fn seed_profile(pool: &PgPool) -> AuthProfileId {
+    let profile = AuthProfile::new(NewAuthProfile {
+        id: AuthProfileId::from_uuid(Uuid::from_u128(60)),
+        tenant_id: tenant(HOME),
+        name: AuthProfileName::parse("cdn token").unwrap(),
+        allowed_hosts: AllowedHosts::parse(&["cdn.example.com"]).unwrap(),
+        summary: CredentialSummary::Static {
+            header_names: vec!["x-token".to_owned()],
+            query_parameter_names: Vec::new(),
+            cookie_names: Vec::new(),
+            bearer_token_set: false,
+        },
+        now: now(),
+    });
+    let outcome = PgAuthProfileRepository::new(pool.clone())
+        .insert(
+            &profile,
+            &stonefly_application::ports::SealedSecret {
+                key_id: "local:0011223344556677".to_owned(),
+                ciphertext: vec![1; 40],
+            },
+            &audit(300, tenant(HOME), "auth_profile.created"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, WriteOutcome::Written);
+    profile.id()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn probe_tests_are_claimed_once_completed_by_their_agent_and_expire(pool: PgPool) {
+    seed_tenants(&pool).await;
+    seed_token(&pool).await;
+    register(&pool, AGENT_A, now()).await;
+    register(&pool, AGENT_B, now()).await;
+    let profile = seed_profile(&pool).await;
+    let tests = PgProbeTestRepository::new(pool.clone());
+    let ok_url = "https://cdn.example.com/live/master.m3u8";
+    assert_eq!(
+        tests
+            .insert(
+                &probe_test(501, Some(profile), "https://elsewhere.example.net/m.m3u8"),
+                &audit(400, tenant(HOME), "probe_test.requested"),
+            )
+            .await
+            .unwrap(),
+        WriteOutcome::HostNotAllowed {
+            endpoint: endpoint_id(501)
+        }
+    );
+    assert_eq!(
+        tests
+            .insert(
+                &probe_test(
+                    502,
+                    Some(AuthProfileId::from_uuid(Uuid::from_u128(61))),
+                    ok_url
+                ),
+                &audit(401, tenant(HOME), "probe_test.requested"),
+            )
+            .await
+            .unwrap(),
+        WriteOutcome::MissingReference(stonefly_application::ports::Reference::AuthProfile)
+    );
+    for (n, auth) in [(503, Some(profile)), (504, None), (505, None)] {
+        tests
+            .insert(
+                &probe_test(n, auth, ok_url),
+                &audit(400 + n, tenant(HOME), "x"),
+            )
+            .await
+            .unwrap();
+    }
+
+    // Two agents claim at once: three tests, none twice.
+    let a = tests.claim(tenant(HOME), agent_id(AGENT_A), plus(1.0), 2);
+    let b = tests.claim(tenant(HOME), agent_id(AGENT_B), plus(1.0), 2);
+    let (a, b) = tokio::join!(a, b);
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let mut claimed: Vec<Uuid> = a.iter().chain(&b).map(|c| c.test.id).collect();
+    claimed.sort();
+    assert_eq!(
+        claimed,
+        [
+            Uuid::from_u128(503),
+            Uuid::from_u128(504),
+            Uuid::from_u128(505)
+        ]
+    );
+    let with_profile = a
+        .iter()
+        .chain(&b)
+        .find(|c| c.test.id == Uuid::from_u128(503))
+        .unwrap();
+    assert_eq!(
+        with_profile.auth_profile.as_ref().map(|p| p.id),
+        Some(profile)
+    );
+    assert_eq!(with_profile.test.status, ProbeTestStatus::Running);
+
+    let mine = a[0].test.id;
+    let result = json!({ "outcome": "reachable" });
+    assert_eq!(
+        tests
+            .complete(tenant(HOME), mine, agent_id(AGENT_B), &result, plus(2.0))
+            .await
+            .unwrap(),
+        if b.iter().any(|c| c.test.id == mine) {
+            CompleteOutcome::Completed
+        } else {
+            CompleteOutcome::NotFound
+        }
+    );
+    assert_eq!(
+        tests
+            .complete(tenant(HOME), mine, agent_id(AGENT_A), &result, plus(2.0))
+            .await
+            .unwrap(),
+        CompleteOutcome::Completed
+    );
+    assert_eq!(
+        tests
+            .complete(tenant(HOME), mine, agent_id(AGENT_A), &result, plus(3.0))
+            .await
+            .unwrap(),
+        CompleteOutcome::Closed
+    );
+    let done = tests.get(tenant(HOME), mine).await.unwrap().unwrap();
+    assert_eq!(done.status, ProbeTestStatus::Completed);
+    assert_eq!(done.result, Some(result));
+    assert_eq!(tests.get(tenant(OTHER), mine).await.unwrap(), None);
+
+    // The rest expire at their deadline.
+    assert_eq!(tests.expire(plus(29.0)).await.unwrap(), 0);
+    assert_eq!(tests.expire(plus(30.0)).await.unwrap(), 2);
+    let late = b.first().map_or(a[1].test.id, |c| c.test.id);
+    assert_eq!(
+        tests
+            .complete(
+                tenant(HOME),
+                late,
+                b.first().map_or(agent_id(AGENT_A), |_| agent_id(AGENT_B)),
+                &json!({}),
+                plus(31.0)
+            )
+            .await
+            .unwrap(),
+        CompleteOutcome::Closed
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_agent_claims_only_the_tests_it_can_run(pool: PgPool) {
+    seed_tenants(&pool).await;
+    seed_token(&pool).await;
+    let mut limited = registration(AGENT_A, now());
+    limited.capabilities.credential_kinds.clear();
+    PgAgentRepository::new(pool.clone())
+        .register(&limited)
+        .await
+        .unwrap();
+    let profile = seed_profile(&pool).await;
+    let tests = PgProbeTestRepository::new(pool.clone());
+    let url = "https://cdn.example.com/live/master.m3u8";
+    tests
+        .insert(
+            &probe_test(503, Some(profile), url),
+            &audit(400, tenant(HOME), "x"),
+        )
+        .await
+        .unwrap();
+    tests
+        .insert(&probe_test(504, None, url), &audit(401, tenant(HOME), "x"))
+        .await
+        .unwrap();
+    let claimed = tests
+        .claim(tenant(HOME), agent_id(AGENT_A), plus(1.0), 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        claimed.iter().map(|c| c.test.id).collect::<Vec<_>>(),
+        [Uuid::from_u128(504)]
+    );
+}

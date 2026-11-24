@@ -1,0 +1,269 @@
+//! Ingestion's transaction (ADR 0015): fence, lock, judge, write, announce.
+
+use async_trait::async_trait;
+use jiff_sqlx::ToSqlx;
+use sqlx::{PgConnection, PgPool};
+use stonefly_application::ports::{
+    IdGenerator, IngestOutcome, IngestStore, IngestUnit, JudgedPoll, JudgedSample, RepoError,
+    ReportJudge,
+};
+use stonefly_domain::agents::AgentId;
+use stonefly_domain::identity::TenantId;
+use stonefly_domain::monitoring::EndpointId;
+
+use crate::error::map_sqlx;
+use crate::state::{self, ChangeSource};
+
+#[derive(Debug, Clone)]
+pub struct PgIngestStore {
+    pool: PgPool,
+}
+
+impl PgIngestStore {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+/// Whether `agent` holds the endpoint's assignment at `generation`. The row stays share-locked
+/// until the transaction ends, so the engine cannot move the endpoint while this report is
+/// written, and a report cannot be written once it has moved: the engine's update waits for
+/// this transaction, and a later ingestion sees the new generation.
+async fn fence(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    endpoint: EndpointId,
+    agent: AgentId,
+    generation: i64,
+) -> Result<Option<IngestOutcome>, RepoError> {
+    let row = sqlx::query!(
+        "select agent_id, generation from assignments
+          where tenant_id = $1 and endpoint_id = $2
+          for share",
+        tenant.as_uuid(),
+        endpoint.as_uuid(),
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(match row {
+        Some(row) if row.agent_id == Some(agent.as_uuid()) && row.generation == generation => None,
+        Some(row) => Some(IngestOutcome::Fenced {
+            current_generation: row.agent_id.map(|_| row.generation),
+        }),
+        None => Some(IngestOutcome::Fenced {
+            current_generation: None,
+        }),
+    })
+}
+
+#[async_trait]
+impl IngestStore for PgIngestStore {
+    async fn ingest(
+        &self,
+        unit: IngestUnit<'_>,
+        judge: &dyn ReportJudge,
+        ids: &dyn IdGenerator,
+    ) -> Result<IngestOutcome, RepoError> {
+        let report = unit.report;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        if let Some(fenced) = fence(
+            &mut tx,
+            unit.tenant,
+            report.endpoint_id,
+            unit.agent,
+            report.generation,
+        )
+        .await?
+        {
+            return Ok(fenced);
+        }
+        let Some(mut locked) =
+            state::lock_or_create(&mut tx, unit.tenant, report.endpoint_id, unit.received_at)
+                .await?
+        else {
+            return Ok(IngestOutcome::Fenced {
+                current_generation: None,
+            });
+        };
+        if locked.has_batch(unit.batch_id) {
+            return Ok(IngestOutcome::Duplicate);
+        }
+        let judgement = judge.judge(&mut locked.state, locked.profile);
+        locked.remember_batch(unit.batch_id);
+        locked.reason = locked.state.reason();
+        insert_polls(&mut tx, &unit, &judgement.polls).await?;
+        insert_samples(&mut tx, &unit, &judgement.samples).await?;
+        let stale_after = stale_after(&locked);
+        state::write(&mut tx, &locked, stale_after, unit.received_at).await?;
+        state::record_changes(
+            &mut tx,
+            &locked,
+            &judgement.changes,
+            ChangeSource::Ingest,
+            ids,
+            unit.received_at,
+        )
+        .await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(IngestOutcome::Stored {
+            changes: judgement.changes,
+        })
+    }
+}
+
+/// When the endpoint turns unknown unless another report arrives: its last observation plus
+/// its staleness window (the larger of 15 s and three target durations, by default).
+fn stale_after(locked: &state::LockedState) -> Option<jiff::Timestamp> {
+    let thresholds = stonefly_domain::probe::ProbeProfile::builtin(locked.profile).thresholds;
+    locked.state.stale_after(&thresholds)
+}
+
+fn millis(duration: jiff::SignedDuration) -> f64 {
+    duration.as_secs_f64() * 1000.0
+}
+
+fn lag_millis(duration: jiff::SignedDuration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// Every poll of the report in one statement.
+async fn insert_polls(
+    conn: &mut PgConnection,
+    unit: &IngestUnit<'_>,
+    polls: &[JudgedPoll],
+) -> Result<(), RepoError> {
+    if polls.is_empty() {
+        return Ok(());
+    }
+    let observed_at: Vec<jiff_sqlx::Timestamp> = polls
+        .iter()
+        .map(|poll| poll.observed_at.to_sqlx())
+        .collect();
+    let status: Vec<&str> = polls.iter().map(|poll| poll.status.as_str()).collect();
+    let max_lag: Vec<Option<i64>> = polls
+        .iter()
+        .map(|poll| poll.max_lag.map(lag_millis))
+        .collect();
+    let failed: Vec<i32> = polls
+        .iter()
+        .map(|poll| i32::try_from(poll.failed_reads).unwrap_or(i32::MAX))
+        .collect();
+    let bytes: Vec<i64> = polls
+        .iter()
+        .map(|poll| i64::try_from(poll.bytes).unwrap_or(i64::MAX))
+        .collect();
+    let ladder: Vec<Option<serde_json::Value>> =
+        polls.iter().map(|poll| poll.ladder.clone()).collect();
+    let renditions: Vec<serde_json::Value> = polls
+        .iter()
+        .map(|poll| serde_json::Value::Array(poll.renditions.clone()))
+        .collect();
+    sqlx::query!(
+        "insert into probe_polls
+            (tenant_id, endpoint_id, observed_at, agent_id, generation, status, max_lag_ms,
+             failed_reads, bytes, ladder, renditions, received_at)
+         select $1, $2, observed_at, $3, $4, status, max_lag_ms, failed_reads, bytes, ladder,
+                renditions, $5
+           from unnest($6::timestamptz[], $7::text[], $8::bigint[], $9::int[], $10::bigint[],
+                       $11::jsonb[], $12::jsonb[])
+                as p (observed_at, status, max_lag_ms, failed_reads, bytes, ladder, renditions)",
+        unit.tenant.as_uuid(),
+        unit.report.endpoint_id.as_uuid(),
+        unit.agent.as_uuid(),
+        unit.report.generation,
+        unit.received_at.to_sqlx() as _,
+        &observed_at as _,
+        &status as _,
+        &max_lag as _,
+        &failed,
+        &bytes,
+        &ladder as _,
+        &renditions,
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(())
+}
+
+/// Every sample of the report in one statement.
+async fn insert_samples(
+    conn: &mut PgConnection,
+    unit: &IngestUnit<'_>,
+    samples: &[JudgedSample],
+) -> Result<(), RepoError> {
+    if samples.is_empty() {
+        return Ok(());
+    }
+    let observed_at: Vec<jiff_sqlx::Timestamp> = samples
+        .iter()
+        .map(|sample| sample.observed_at.to_sqlx())
+        .collect();
+    let rendition: Vec<&str> = samples.iter().map(|s| s.rendition.as_str()).collect();
+    let sequence: Vec<i64> = samples
+        .iter()
+        .map(|s| i64::try_from(s.sequence).unwrap_or(i64::MAX))
+        .collect();
+    let duration: Vec<f64> = samples.iter().map(|s| millis(s.segment_duration)).collect();
+    let outcome: Vec<&str> = samples
+        .iter()
+        .map(|s| {
+            if s.failure.is_some() {
+                "failed"
+            } else {
+                "downloaded"
+            }
+        })
+        .collect();
+    let failure: Vec<Option<serde_json::Value>> =
+        samples.iter().map(|s| s.failure.clone()).collect();
+    let ttfb: Vec<Option<f64>> = samples
+        .iter()
+        .map(|s| s.time_to_first_byte.map(millis))
+        .collect();
+    let total: Vec<Option<f64>> = samples.iter().map(|s| s.total.map(millis)).collect();
+    let bytes: Vec<i64> = samples
+        .iter()
+        .map(|s| i64::try_from(s.bytes).unwrap_or(i64::MAX))
+        .collect();
+    let ratio: Vec<Option<f64>> = samples
+        .iter()
+        .map(|s| s.speed_ratio.filter(|ratio| ratio.is_finite()))
+        .collect();
+    let request: Vec<Option<serde_json::Value>> =
+        samples.iter().map(|s| s.request.clone()).collect();
+    sqlx::query!(
+        "insert into segment_samples
+            (tenant_id, endpoint_id, observed_at, agent_id, generation, rendition, sequence,
+             segment_duration_ms, outcome, failure, time_to_first_byte_ms, total_ms, bytes,
+             speed_ratio, request, received_at)
+         select $1, $2, observed_at, $3, $4, rendition, sequence, segment_duration_ms, outcome,
+                failure, time_to_first_byte_ms, total_ms, bytes, speed_ratio, request, $5
+           from unnest($6::timestamptz[], $7::text[], $8::bigint[], $9::float8[], $10::text[],
+                       $11::jsonb[], $12::float8[], $13::float8[], $14::bigint[], $15::float8[],
+                       $16::jsonb[])
+                as s (observed_at, rendition, sequence, segment_duration_ms, outcome, failure,
+                      time_to_first_byte_ms, total_ms, bytes, speed_ratio, request)",
+        unit.tenant.as_uuid(),
+        unit.report.endpoint_id.as_uuid(),
+        unit.agent.as_uuid(),
+        unit.report.generation,
+        unit.received_at.to_sqlx() as _,
+        &observed_at as _,
+        &rendition as _,
+        &sequence,
+        &duration,
+        &outcome as _,
+        &failure as _,
+        &ttfb as _,
+        &total as _,
+        &bytes,
+        &ratio as _,
+        &request as _,
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(())
+}

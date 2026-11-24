@@ -8,6 +8,7 @@
 #[cfg(feature = "origin")]
 pub mod origin;
 
+mod agents;
 mod cipher;
 mod monitoring;
 
@@ -17,13 +18,16 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use jiff::{SignedDuration, Timestamp};
+use secrecy::SecretString;
 use stonefly_application::audit::AuditEntry;
 use stonefly_application::ports::{
-    Clock, DependencyCheck, IdGenerator, InsertOutcome, RepoError, TenantRepository, UserRepository,
+    Clock, DependencyCheck, EntropyUnavailable, IdGenerator, InsertOutcome, RepoError,
+    TenantRepository, TokenHash, TokenMinter, UserRepository,
 };
 use stonefly_domain::identity::{Email, Tenant, TenantId, TenantSlug, User, UserId};
 use uuid::Uuid;
 
+pub use agents::{InMemoryAgentStore, StoredEndpoint};
 pub use cipher::FakeCipher;
 pub use monitoring::InMemoryMonitoringStore;
 
@@ -68,6 +72,26 @@ pub struct SequentialIds(AtomicU64);
 impl IdGenerator for SequentialIds {
     fn new_id(&self) -> Uuid {
         Uuid::from_u128(u128::from(self.0.fetch_add(1, Ordering::SeqCst) + 1))
+    }
+}
+
+/// Agent tokens `agent-token-1`, `agent-token-2` and so on, hashed by copying their bytes, so
+/// tests can present a token they know and see what the store keeps. Not a hash: test only.
+#[derive(Debug, Default)]
+pub struct FakeTokenMinter(AtomicU64);
+
+impl TokenMinter for FakeTokenMinter {
+    fn mint(&self) -> Result<SecretString, EntropyUnavailable> {
+        let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(SecretString::from(format!("agent-token-{n}")))
+    }
+
+    fn hash(&self, token: &str) -> TokenHash {
+        let mut hash = [0_u8; 32];
+        for (slot, byte) in hash.iter_mut().zip(token.bytes()) {
+            *slot = byte;
+        }
+        TokenHash(hash)
     }
 }
 

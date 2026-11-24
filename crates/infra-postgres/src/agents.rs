@@ -1,0 +1,363 @@
+//! Agent tokens, agents and what they are assigned.
+
+use std::collections::BTreeSet;
+
+use async_trait::async_trait;
+use jiff::SignedDuration;
+use jiff_sqlx::{Timestamp, ToSqlx};
+use sqlx::PgPool;
+use stonefly_application::audit::AuditEntry;
+use stonefly_application::ports::{
+    AgentRecord, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository,
+    AssignedEndpoint, AssignedProfile, RegisterOutcome, RepoError, TokenHash, WriteOutcome,
+};
+use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
+use stonefly_domain::identity::TenantId;
+use stonefly_domain::monitoring::{
+    AllowedHosts, AuthProfileId, CredentialKind, Endpoint, SourceKind, StreamFormat,
+};
+use uuid::Uuid;
+
+use crate::audit;
+use crate::endpoints::EndpointRow;
+use crate::error::map_sqlx;
+use crate::rows::violates;
+use crate::state::profile_from;
+
+const LIVE_TOKEN_NAME: &str = "agent_tokens_live_name";
+
+#[derive(Debug, Clone)]
+pub struct PgAgentTokenRepository {
+    pool: PgPool,
+}
+
+impl PgAgentTokenRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+struct TokenRow {
+    id: Uuid,
+    tenant_id: Uuid,
+    name: String,
+    region: String,
+    created_at: Timestamp,
+    revoked_at: Option<Timestamp>,
+}
+
+impl From<TokenRow> for AgentToken {
+    fn from(row: TokenRow) -> Self {
+        Self {
+            id: AgentTokenId::from_uuid(row.id),
+            tenant_id: TenantId::from_uuid(row.tenant_id),
+            name: AgentName::restore(row.name),
+            region: Region::restore(row.region),
+            created_at: row.created_at.to_jiff(),
+            revoked_at: row.revoked_at.map(|t| t.to_jiff()),
+        }
+    }
+}
+
+#[async_trait]
+impl AgentTokenRepository for PgAgentTokenRepository {
+    async fn insert(
+        &self,
+        token: &AgentToken,
+        hash: &TokenHash,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let inserted = sqlx::query!(
+            "insert into agent_tokens (id, tenant_id, name, region, token_hash, created_at)
+             values ($1, $2, $3, $4, $5, $6)",
+            token.id.as_uuid(),
+            token.tenant_id.as_uuid(),
+            token.name.as_str(),
+            token.region.as_str(),
+            &hash.0[..],
+            token.created_at.to_sqlx() as _,
+        )
+        .execute(&mut *tx)
+        .await;
+        match inserted {
+            Ok(_) => {}
+            Err(err) if violates(&err, LIVE_TOKEN_NAME) => return Ok(WriteOutcome::NameTaken),
+            Err(err) => return Err(map_sqlx(err)),
+        }
+        audit::append(&mut tx, audit).await.map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(WriteOutcome::Written)
+    }
+
+    async fn list(&self, tenant: TenantId) -> Result<Vec<AgentToken>, RepoError> {
+        let rows = sqlx::query_as!(
+            TokenRow,
+            "select id, tenant_id, name, region,
+                    created_at as \"created_at: Timestamp\",
+                    revoked_at as \"revoked_at: Timestamp\"
+               from agent_tokens
+              where tenant_id = $1
+              order by created_at, id",
+            tenant.as_uuid(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(rows.into_iter().map(AgentToken::from).collect())
+    }
+
+    async fn revoke(
+        &self,
+        tenant: TenantId,
+        id: AgentTokenId,
+        at: jiff::Timestamp,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let revoked = sqlx::query!(
+            "update agent_tokens set revoked_at = $3
+              where tenant_id = $1 and id = $2 and revoked_at is null",
+            tenant.as_uuid(),
+            id.as_uuid(),
+            at.to_sqlx() as _,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if revoked.rows_affected() != 1 {
+            return Ok(WriteOutcome::NotFound);
+        }
+        audit::append(&mut tx, audit).await.map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(WriteOutcome::Written)
+    }
+
+    async fn find_live(&self, hash: &TokenHash) -> Result<Option<AgentToken>, RepoError> {
+        let row = sqlx::query_as!(
+            TokenRow,
+            "select id, tenant_id, name, region,
+                    created_at as \"created_at: Timestamp\",
+                    revoked_at as \"revoked_at: Timestamp\"
+               from agent_tokens
+              where token_hash = $1 and revoked_at is null",
+            &hash.0[..],
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(row.map(AgentToken::from))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PgAgentRepository {
+    pool: PgPool,
+}
+
+impl PgAgentRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+/// The kinds by their stored names. Names this build does not know are kept in the row but
+/// left out here, so an agent newer than the server is still served what the server knows.
+pub(crate) fn capabilities_from(
+    source_kinds: &[String],
+    credential_kinds: &[String],
+    formats: &[String],
+) -> Capabilities {
+    Capabilities {
+        source_kinds: source_kinds
+            .iter()
+            .filter_map(|name| SourceKind::parse(name).ok())
+            .collect(),
+        credential_kinds: credential_kinds
+            .iter()
+            .filter_map(|name| CredentialKind::parse(name).ok())
+            .collect(),
+        formats: formats
+            .iter()
+            .filter_map(|name| StreamFormat::parse(name).ok())
+            .collect(),
+    }
+}
+
+fn names<T: Copy>(kinds: &BTreeSet<T>, name: fn(T) -> &'static str) -> Vec<String> {
+    kinds.iter().map(|kind| name(*kind).to_owned()).collect()
+}
+
+#[async_trait]
+impl AgentRepository for PgAgentRepository {
+    async fn register(
+        &self,
+        registration: &AgentRegistration,
+    ) -> Result<RegisterOutcome, RepoError> {
+        let capabilities = &registration.capabilities;
+        // A second registration of the same process updates its row, but only under the token
+        // that first registered it: no other token's agents can take over its assignments.
+        let registered = sqlx::query_scalar!(
+            "insert into agents
+                (id, tenant_id, token_id, region, name, agent_version, protocol_version,
+                 source_kinds, credential_kinds, formats, registered_at, last_seen_at)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
+             on conflict (id) do update
+                set name = excluded.name, agent_version = excluded.agent_version,
+                    protocol_version = excluded.protocol_version,
+                    source_kinds = excluded.source_kinds,
+                    credential_kinds = excluded.credential_kinds, formats = excluded.formats,
+                    registered_at = excluded.registered_at,
+                    last_seen_at = greatest(agents.last_seen_at, excluded.last_seen_at)
+              where agents.token_id = excluded.token_id
+                and agents.tenant_id = excluded.tenant_id
+             returning id",
+            registration.id.as_uuid(),
+            registration.tenant_id.as_uuid(),
+            registration.token_id.as_uuid(),
+            registration.region.as_str(),
+            registration.name.as_str(),
+            registration.agent_version,
+            i32::try_from(registration.protocol_version).unwrap_or(i32::MAX),
+            &names(&capabilities.source_kinds, SourceKind::as_str),
+            &names(&capabilities.credential_kinds, CredentialKind::as_str),
+            &names(&capabilities.formats, StreamFormat::as_str),
+            registration.at.to_sqlx() as _,
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(match registered {
+            Some(_) => RegisterOutcome::Registered,
+            None => RegisterOutcome::TokenMismatch,
+        })
+    }
+
+    async fn touch(
+        &self,
+        token: AgentTokenId,
+        agent: AgentId,
+        at: jiff::Timestamp,
+        clock_offset: Option<SignedDuration>,
+    ) -> Result<bool, RepoError> {
+        let offset = clock_offset.map(|offset| i64::try_from(offset.as_millis()).unwrap_or(0));
+        let touched = sqlx::query!(
+            "update agents
+                set last_seen_at = greatest(last_seen_at, $3),
+                    clock_offset_ms = coalesce($4, clock_offset_ms)
+              where token_id = $1 and id = $2",
+            token.as_uuid(),
+            agent.as_uuid(),
+            at.to_sqlx() as _,
+            offset,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(touched.rows_affected() == 1)
+    }
+
+    async fn assignments(
+        &self,
+        tenant: TenantId,
+        agent: AgentId,
+    ) -> Result<Vec<AssignedEndpoint>, RepoError> {
+        let rows = sqlx::query!(
+            "select e.id, e.tenant_id, e.channel_id, e.name, e.labels, e.format, e.source_kind,
+                    e.source_config, e.auth_profile_id, e.probe_profile_id, e.enabled,
+                    e.created_at as \"created_at: Timestamp\",
+                    e.updated_at as \"updated_at: Timestamp\", e.version,
+                    a.generation, p.kind as probe_kind,
+                    ap.allowed_hosts as \"allowed_hosts?\", ap.version as \"profile_version?\"
+               from assignments a
+               join endpoints e on e.id = a.endpoint_id and e.tenant_id = a.tenant_id
+               join probe_profiles p on p.id = e.probe_profile_id
+               left join auth_profiles ap
+                      on ap.id = e.auth_profile_id and ap.tenant_id = e.tenant_id
+                     and ap.deleted_at is null
+              where a.tenant_id = $1 and a.agent_id = $2
+                and e.deleted_at is null and e.enabled
+              order by e.id",
+            tenant.as_uuid(),
+            agent.as_uuid(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        rows.into_iter()
+            .map(|row| {
+                // A profile deleted under the endpoint leaves no hosts: the endpoint is then
+                // probed without a credential rather than with one it may no longer use.
+                let auth_profile = row
+                    .auth_profile_id
+                    .zip(row.allowed_hosts.zip(row.profile_version))
+                    .map(|(id, (hosts, version))| AssignedProfile {
+                        id: AuthProfileId::from_uuid(id),
+                        allowed_hosts: AllowedHosts::restore(hosts),
+                        version,
+                    });
+                let endpoint = Endpoint::try_from(EndpointRow {
+                    id: row.id,
+                    tenant_id: row.tenant_id,
+                    channel_id: row.channel_id,
+                    name: row.name,
+                    labels: row.labels,
+                    format: row.format,
+                    source_kind: row.source_kind,
+                    source_config: row.source_config,
+                    auth_profile_id: row.auth_profile_id,
+                    probe_profile_id: row.probe_profile_id,
+                    enabled: row.enabled,
+                    created_at: row.created_at,
+                    updated_at: row.updated_at,
+                    version: row.version,
+                })?;
+                Ok(AssignedEndpoint {
+                    endpoint,
+                    generation: row.generation,
+                    auth_profile,
+                    probe_profile: profile_from(&row.probe_kind)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn list(&self, tenant: TenantId) -> Result<Vec<AgentRecord>, RepoError> {
+        let rows = sqlx::query!(
+            "select g.id, g.tenant_id, g.token_id, g.region, g.name, g.agent_version,
+                    g.protocol_version, g.source_kinds, g.credential_kinds, g.formats,
+                    g.registered_at as \"registered_at: Timestamp\",
+                    g.last_seen_at as \"last_seen_at: Timestamp\", g.clock_offset_ms,
+                    (select count(*) from assignments a where a.agent_id = g.id)
+                        as \"assigned!\"
+               from agents g
+              where g.tenant_id = $1
+              order by g.last_seen_at desc, g.id",
+            tenant.as_uuid(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| AgentRecord {
+                id: AgentId::from_uuid(row.id),
+                tenant_id: TenantId::from_uuid(row.tenant_id),
+                token_id: AgentTokenId::from_uuid(row.token_id),
+                region: Region::restore(row.region),
+                name: AgentName::restore(row.name),
+                agent_version: row.agent_version,
+                protocol_version: u32::try_from(row.protocol_version).unwrap_or(0),
+                capabilities: capabilities_from(
+                    &row.source_kinds,
+                    &row.credential_kinds,
+                    &row.formats,
+                ),
+                registered_at: row.registered_at.to_jiff(),
+                last_seen_at: row.last_seen_at.to_jiff(),
+                clock_offset: row.clock_offset_ms.map(SignedDuration::from_millis),
+                assigned: row.assigned,
+            })
+            .collect())
+    }
+}

@@ -1,0 +1,131 @@
+//! Probe tests as the public API sees them: an operator asks for one, an agent runs it, the
+//! console reads the result.
+
+use std::sync::Arc;
+
+use jiff::SignedDuration;
+use serde_json::json;
+use stonefly_domain::ValidationError;
+use stonefly_domain::identity::{Actor, Permission};
+use stonefly_domain::monitoring::{AuthProfileId, EndpointSource, StreamFormat};
+use uuid::Uuid;
+
+use crate::AppError;
+use crate::audit::{AuditActor, AuditEntry};
+use crate::ports::{
+    Clock, IdGenerator, ProbeTest, ProbeTestRepository, ProbeTestStatus, Reference, WriteOutcome,
+};
+
+/// What to test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewProbeTest {
+    pub format: StreamFormat,
+    pub source: EndpointSource,
+    pub auth_profile_id: Option<AuthProfileId>,
+}
+
+pub struct ProbeTestService {
+    tests: Arc<dyn ProbeTestRepository>,
+    clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdGenerator>,
+    /// How long a test may wait for an agent and run before it expires.
+    ttl: SignedDuration,
+}
+
+impl std::fmt::Debug for ProbeTestService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProbeTestService")
+            .field("ttl", &self.ttl)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProbeTestService {
+    /// Thirty seconds: an agent picks a test up within a second of its next poll check, and a
+    /// test's fetches are bounded by the fetcher's own limits well inside that.
+    pub const DEFAULT_TTL: SignedDuration = SignedDuration::from_secs(30);
+
+    pub fn new(
+        tests: Arc<dyn ProbeTestRepository>,
+        clock: Arc<dyn Clock>,
+        ids: Arc<dyn IdGenerator>,
+        ttl: SignedDuration,
+    ) -> Self {
+        Self {
+            tests,
+            clock,
+            ids,
+            ttl,
+        }
+    }
+
+    /// Queues a test for the agents. The URL's host must be one of the auth profile's allowed
+    /// hosts, as for an endpoint, or the test would send the credential where it may not go.
+    pub async fn create(&self, actor: &Actor, spec: NewProbeTest) -> Result<ProbeTest, AppError> {
+        actor.require(Permission::ProbeTestsRun)?;
+        let now = self.clock.now();
+        let test = ProbeTest {
+            id: self.ids.new_id(),
+            tenant_id: actor.tenant(),
+            requested_by: Some(actor.user()),
+            format: spec.format,
+            source: spec.source,
+            auth_profile_id: spec.auth_profile_id,
+            status: ProbeTestStatus::Pending,
+            agent_id: None,
+            result: None,
+            created_at: now,
+            claimed_at: None,
+            completed_at: None,
+            expires_at: now.checked_add(self.ttl).unwrap_or(now),
+        };
+        let audit = AuditEntry {
+            id: self.ids.new_id(),
+            tenant_id: actor.tenant(),
+            occurred_at: now,
+            actor: AuditActor::from(actor),
+            action: "probe_test.requested",
+            target_kind: "probe_test",
+            target_id: Some(test.id),
+            // The host only: a playback URL carries its token in the path or query.
+            details: json!({
+                "format": test.format.as_str(),
+                "source": { "kind": test.source.kind().as_str(), "host": test.source.host() },
+                "auth_profile_id": test.auth_profile_id.map(|id| id.as_uuid()),
+            }),
+        };
+        match self.tests.insert(&test, &audit).await? {
+            WriteOutcome::Written => Ok(test),
+            WriteOutcome::MissingReference(Reference::AuthProfile) => {
+                Err(ValidationError::new("auth_profile_id", "no such auth profile").into())
+            }
+            WriteOutcome::HostNotAllowed { .. } => Err(ValidationError::new(
+                "source.url",
+                "the URL's host is not one of the auth profile's allowed_hosts, so its \
+                 credential would be sent where it is not meant to go",
+            )
+            .into()),
+            other @ (WriteOutcome::NotFound
+            | WriteOutcome::VersionConflict { .. }
+            | WriteOutcome::NameTaken
+            | WriteOutcome::EndpointNameTaken { .. }
+            | WriteOutcome::MissingReference(
+                Reference::Channel | Reference::ProbeProfile,
+            )
+            | WriteOutcome::HostsInUse { .. }
+            | WriteOutcome::InUse { .. }) => {
+                Err(AppError::Conflict(format!("unexpected outcome {other:?}")))
+            }
+        }
+    }
+
+    pub async fn get(&self, actor: &Actor, id: Uuid) -> Result<ProbeTest, AppError> {
+        actor.require(Permission::ProbeTestsRun)?;
+        self.tests
+            .get(actor.tenant(), id)
+            .await?
+            .ok_or(AppError::NotFound {
+                entity: "probe test",
+            })
+    }
+}

@@ -1,0 +1,610 @@
+//! Agent-facing services against in-memory fakes: tokens shown once and resolved by hash,
+//! registration bound to the token, the assignment set and its version, credentials opened only
+//! here, ingestion's time window, fencing and heartbeat, probe tests and the console's agent
+//! list with their permissions.
+
+#![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
+
+use std::sync::Arc;
+
+use jiff::{SignedDuration, Timestamp};
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::json;
+use stonefly_application::AppError;
+use stonefly_application::agents::{
+    AgentDirectory, AgentPrincipal, AgentService, AgentSettings, AgentTokenService, NewProbeTest,
+    ProbeTestService, Registration,
+};
+use stonefly_application::ingest::{BatchInput, IngestService, IngestWindow};
+use stonefly_application::monitoring::{AuthProfileService, CreateAuthProfile, ProbeSecrets};
+use stonefly_application::ports::{
+    AssignedProfile, PollInput, ProbeTestStatus, ReadInput, ReportInput,
+};
+use stonefly_domain::agents::{AgentId, AgentName, Capabilities, Region};
+use stonefly_domain::identity::{Actor, Forbidden, Permission, Role, TenantId, UserId};
+use stonefly_domain::monitoring::{
+    AllowedHosts, AuthProfileName, ChannelId, Credential, Endpoint, EndpointId, EndpointName,
+    EndpointSource, Labels, NewEndpoint, PlaybackUrl, ProbeProfileId, StaticCredential,
+    StreamFormat,
+};
+use stonefly_domain::probe::{ReadOutcome, RenditionKey, RenditionRead, RenditionSnapshot, Status};
+use stonefly_testkit::{
+    FakeCipher, FakeTokenMinter, FixedClock, InMemoryAgentStore, InMemoryMonitoringStore,
+    SequentialIds,
+};
+use uuid::Uuid;
+
+const TENANT: u128 = 0xaaaa;
+const SECRET_VALUE: &str = "header-secret-value";
+
+struct Harness {
+    agents: Arc<InMemoryAgentStore>,
+    monitoring: Arc<InMemoryMonitoringStore>,
+    clock: Arc<FixedClock>,
+    tokens: AgentTokenService,
+    service: Arc<AgentService>,
+    ingest: IngestService,
+    tests: ProbeTestService,
+    directory: AgentDirectory,
+    auth: AuthProfileService,
+}
+
+fn harness() -> Harness {
+    let agents = Arc::new(InMemoryAgentStore::default());
+    let monitoring = Arc::new(InMemoryMonitoringStore::default());
+    let cipher = Arc::new(FakeCipher::default());
+    let clock = Arc::new(FixedClock::default_start());
+    let ids = Arc::new(SequentialIds::default());
+    let secrets = Arc::new(ProbeSecrets::new(monitoring.clone(), cipher.clone()));
+    let service = Arc::new(AgentService::new(
+        agents.clone(),
+        agents.clone(),
+        secrets,
+        clock.clone(),
+        AgentSettings::default(),
+    ));
+    Harness {
+        tokens: AgentTokenService::new(
+            agents.clone(),
+            Arc::new(FakeTokenMinter::default()),
+            clock.clone(),
+            ids.clone(),
+        ),
+        ingest: IngestService::new(
+            agents.clone(),
+            service.clone(),
+            clock.clone(),
+            ids.clone(),
+            IngestWindow::default(),
+        ),
+        tests: ProbeTestService::new(
+            agents.clone(),
+            clock.clone(),
+            ids.clone(),
+            ProbeTestService::DEFAULT_TTL,
+        ),
+        directory: AgentDirectory::new(
+            agents.clone(),
+            clock.clone(),
+            SignedDuration::from_secs(15),
+        ),
+        auth: AuthProfileService::new(monitoring.clone(), cipher, clock.clone(), ids),
+        service,
+        agents,
+        monitoring,
+        clock,
+    }
+}
+
+fn tenant() -> TenantId {
+    TenantId::from_uuid(Uuid::from_u128(TENANT))
+}
+
+fn actor(role: Role) -> Actor {
+    Actor::new(tenant(), UserId::from_uuid(Uuid::from_u128(0xbbbb)), role)
+}
+
+fn agent() -> AgentId {
+    AgentId::from_uuid(Uuid::from_u128(0xa1))
+}
+
+fn registration(id: AgentId) -> Registration {
+    Registration {
+        agent_id: id,
+        name: AgentName::parse("agent-0").unwrap(),
+        agent_version: "0.1.0".to_owned(),
+        protocol_version: 1,
+        capabilities: Capabilities::all(),
+    }
+}
+
+async fn principal(h: &Harness) -> AgentPrincipal {
+    let created = h
+        .tokens
+        .create(
+            tenant(),
+            AgentName::parse("home agents").unwrap(),
+            Region::parse("home").unwrap(),
+        )
+        .await
+        .unwrap();
+    h.tokens
+        .authenticate(created.secret.expose_secret())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn endpoint(n: u128, auth: Option<stonefly_domain::monitoring::AuthProfileId>) -> Endpoint {
+    Endpoint::new(NewEndpoint {
+        id: EndpointId::from_uuid(Uuid::from_u128(n)),
+        tenant_id: tenant(),
+        channel_id: ChannelId::from_uuid(Uuid::from_u128(10)),
+        name: EndpointName::parse(&format!("cdn {n}")).unwrap(),
+        labels: Labels::default(),
+        format: StreamFormat::Hls,
+        source: EndpointSource::Static {
+            url: PlaybackUrl::parse("https://cdn.example.com/live/master.m3u8").unwrap(),
+        },
+        auth_profile_id: auth,
+        probe_profile_id: ProbeProfileId::STANDARD,
+        enabled: true,
+        now: Timestamp::constant(1_800_000_000, 0),
+    })
+}
+
+fn plus(h: &Harness, seconds: f64) -> Timestamp {
+    use stonefly_application::ports::Clock;
+    h.clock
+        .now()
+        .checked_add(SignedDuration::from_secs_f64(seconds))
+        .unwrap()
+}
+
+fn ok_read(at: Timestamp, sequence: u64) -> ReadInput {
+    ReadInput {
+        read: RenditionRead {
+            rendition: RenditionKey::parse("v.m3u8").unwrap(),
+            started_at: at,
+            elapsed: SignedDuration::from_millis(50),
+            outcome: ReadOutcome::Ok(RenditionSnapshot {
+                target_duration: SignedDuration::from_secs(6),
+                newest_sequence: sequence,
+                segment_count: 5,
+                newest_segment_duration: SignedDuration::from_secs(6),
+                newest_segment_start: None,
+                mean_segment_duration: SignedDuration::from_secs(6),
+                cadence_spread: None,
+                ended: false,
+                gaps: None,
+                spec_warnings: Vec::new(),
+            }),
+        },
+        stored: json!({}),
+        bytes: 100,
+    }
+}
+
+fn report(endpoint: u128, generation: i64, reads: Vec<ReadInput>) -> ReportInput {
+    ReportInput {
+        endpoint_id: EndpointId::from_uuid(Uuid::from_u128(endpoint)),
+        generation,
+        clock_offset: None,
+        polls: reads
+            .into_iter()
+            .map(|read| PollInput {
+                ladder: None,
+                renditions: vec![read],
+            })
+            .collect(),
+        samples: Vec::new(),
+    }
+}
+
+// --- tokens -----------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_token_is_returned_once_stored_as_a_hash_and_refused_once_revoked() {
+    let h = harness();
+    let created = h
+        .tokens
+        .create(
+            tenant(),
+            AgentName::parse("home agents").unwrap(),
+            Region::parse("home").unwrap(),
+        )
+        .await
+        .unwrap();
+    let secret = created.secret.expose_secret().to_owned();
+    // The record and its Debug never show the token.
+    assert!(!format!("{created:?}").contains(&secret));
+    let principal = h.tokens.authenticate(&secret).await.unwrap().unwrap();
+    assert_eq!(principal.tenant, tenant());
+    assert_eq!(principal.region.as_str(), "home");
+    assert_eq!(h.tokens.authenticate("not-a-token").await.unwrap(), None);
+    // The audit entries name the token, never its value.
+    let audit = h.agents.audit_entries();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].action, "agent_token.created");
+    assert!(!audit[0].details.to_string().contains(&secret));
+
+    let again = h
+        .tokens
+        .create(
+            tenant(),
+            AgentName::parse("Home Agents").unwrap(),
+            Region::parse("home").unwrap(),
+        )
+        .await;
+    assert!(matches!(again, Err(AppError::Conflict(_))), "{again:?}");
+
+    h.tokens.revoke(tenant(), created.token.id).await.unwrap();
+    assert_eq!(h.tokens.authenticate(&secret).await.unwrap(), None);
+    assert!(matches!(
+        h.tokens.revoke(tenant(), created.token.id).await,
+        Err(AppError::NotFound { .. })
+    ));
+    assert_eq!(h.tokens.list(tenant()).await.unwrap().len(), 1);
+}
+
+// --- registration and assignments ------------------------------------------------------------
+
+#[tokio::test]
+async fn an_agent_must_register_before_it_polls_and_keeps_its_token() {
+    let h = harness();
+    let who = principal(&h).await;
+    assert!(matches!(
+        h.service.poll(&who, agent(), None, None).await,
+        Err(AppError::NotFound { entity: "agent" })
+    ));
+    let registered = h
+        .service
+        .register(&who, registration(agent()))
+        .await
+        .unwrap();
+    assert_eq!(registered.region.as_str(), "home");
+    assert_eq!(registered.liveness_timeout, SignedDuration::from_secs(15));
+
+    // Another token's agents cannot take the id over.
+    let other = h
+        .tokens
+        .create(
+            tenant(),
+            AgentName::parse("second").unwrap(),
+            Region::parse("home").unwrap(),
+        )
+        .await
+        .unwrap();
+    let thief = h
+        .tokens
+        .authenticate(other.secret.expose_secret())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        h.service.register(&thief, registration(agent())).await,
+        Err(AppError::Conflict(_))
+    ));
+    assert!(matches!(
+        h.service.poll(&thief, agent(), None, None).await,
+        Err(AppError::NotFound { entity: "agent" })
+    ));
+}
+
+#[tokio::test]
+async fn the_assignment_set_is_sent_whole_when_its_version_changes() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service
+        .register(&who, registration(agent()))
+        .await
+        .unwrap();
+
+    let empty = h.service.poll(&who, agent(), None, None).await.unwrap();
+    assert_eq!(empty.assignments.as_ref().map(Vec::len), Some(0));
+    let unchanged = h
+        .service
+        .poll(&who, agent(), Some(&empty.version), None)
+        .await
+        .unwrap();
+    assert!(unchanged.assignments.is_none());
+    assert!(!unchanged.has_news());
+
+    h.agents.assign(endpoint(20, None), Some(agent()), 1, None);
+    let one = h
+        .service
+        .poll(
+            &who,
+            agent(),
+            Some(&empty.version),
+            Some(SignedDuration::from_millis(30)),
+        )
+        .await
+        .unwrap();
+    assert_ne!(one.version, empty.version);
+    let assignments = one.assignments.as_ref().unwrap();
+    assert_eq!(assignments.len(), 1);
+    assert_eq!(assignments[0].generation, 1);
+    assert!(assignments[0].credential.is_none());
+    // The poll is a heartbeat and records the clock offset the agent measured.
+    assert_eq!(
+        h.agents.agents()[0].clock_offset,
+        Some(SignedDuration::from_millis(30))
+    );
+
+    // A new generation is a new version, even for the same endpoint.
+    h.agents.assign(endpoint(20, None), Some(agent()), 2, None);
+    let moved = h
+        .service
+        .poll(&who, agent(), Some(&one.version), None)
+        .await
+        .unwrap();
+    assert_ne!(moved.version, one.version);
+    assert_eq!(moved.assignments.unwrap()[0].generation, 2);
+}
+
+#[tokio::test]
+async fn credentials_are_opened_for_the_agent_with_their_allowed_hosts() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service
+        .register(&who, registration(agent()))
+        .await
+        .unwrap();
+    let profile = h
+        .auth
+        .create(
+            &actor(Role::Admin),
+            CreateAuthProfile {
+                name: AuthProfileName::parse("CDN token").unwrap(),
+                allowed_hosts: AllowedHosts::parse(&["cdn.example.com"]).unwrap(),
+                credential: Credential::Static(
+                    StaticCredential::new(
+                        vec![("X-Token".to_owned(), SecretString::from(SECRET_VALUE))],
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            },
+        )
+        .await
+        .unwrap();
+    let assigned = AssignedProfile {
+        id: profile.id(),
+        allowed_hosts: profile.allowed_hosts().clone(),
+        version: profile.version(),
+    };
+    h.agents.assign(
+        endpoint(20, Some(profile.id())),
+        Some(agent()),
+        1,
+        Some(assigned),
+    );
+    // A profile that no longer exists: its endpoint is withheld, not sent without a credential.
+    let gone = AssignedProfile {
+        id: stonefly_domain::monitoring::AuthProfileId::from_uuid(Uuid::from_u128(0xdead)),
+        allowed_hosts: AllowedHosts::parse(&["cdn.example.com"]).unwrap(),
+        version: 1,
+    };
+    h.agents
+        .assign(endpoint(21, None), Some(agent()), 1, Some(gone));
+
+    let view = h.service.poll(&who, agent(), None, None).await.unwrap();
+    let assignments = view.assignments.unwrap();
+    assert_eq!(assignments.len(), 1);
+    let Some(Credential::Static(credential)) = &assignments[0].credential else {
+        panic!("no credential");
+    };
+    let header = credential.headers().next().unwrap();
+    assert_eq!(header.1.expose_secret(), SECRET_VALUE);
+    assert!(
+        assignments[0]
+            .allowed_hosts
+            .as_ref()
+            .unwrap()
+            .permits("cdn.example.com")
+    );
+    assert_eq!(view.withheld.len(), 1);
+    assert_eq!(
+        view.withheld[0].0,
+        EndpointId::from_uuid(Uuid::from_u128(21))
+    );
+    // Nothing about the secret reached the monitoring store's audit trail from this path.
+    assert!(
+        h.monitoring
+            .audit_entries()
+            .iter()
+            .all(|entry| !entry.details.to_string().contains(SECRET_VALUE))
+    );
+}
+
+// --- ingestion --------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ingestion_judges_fences_and_drops_observations_outside_the_window() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service
+        .register(&who, registration(agent()))
+        .await
+        .unwrap();
+    h.agents.assign(endpoint(20, None), Some(agent()), 1, None);
+    h.agents.assign(endpoint(21, None), Some(agent()), 3, None);
+
+    let outcome = h
+        .ingest
+        .ingest(
+            &who,
+            BatchInput {
+                agent: agent(),
+                batch_id: Uuid::from_u128(1),
+                reports: vec![
+                    report(
+                        20,
+                        1,
+                        vec![
+                            // Too old, too new, and fine.
+                            ok_read(plus(&h, -301.0), 1),
+                            ok_read(plus(&h, 31.0), 2),
+                            ok_read(plus(&h, -2.0), 3),
+                        ],
+                    ),
+                    report(21, 2, vec![ok_read(plus(&h, -1.0), 1)]),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.refused_too_old, 1);
+    assert_eq!(outcome.refused_too_new, 1);
+    assert_eq!(outcome.stored, [EndpointId::from_uuid(Uuid::from_u128(20))]);
+    assert_eq!(
+        outcome.fenced,
+        [(EndpointId::from_uuid(Uuid::from_u128(21)), Some(3))]
+    );
+    assert_eq!(outcome.changes.len(), 1);
+    assert_eq!(outcome.changes[0].1.to, Status::Up);
+    let stored = h
+        .agents
+        .stored(EndpointId::from_uuid(Uuid::from_u128(20)))
+        .unwrap();
+    assert_eq!(stored.polls, 1);
+
+    // A report left empty by the window is not sent to the store at all.
+    let outcome = h
+        .ingest
+        .ingest(
+            &who,
+            BatchInput {
+                agent: agent(),
+                batch_id: Uuid::from_u128(2),
+                reports: vec![report(20, 1, vec![ok_read(plus(&h, -600.0), 1)])],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(outcome.stored.is_empty() && outcome.duplicates.is_empty());
+    assert_eq!(outcome.refused_too_old, 1);
+}
+
+#[tokio::test]
+async fn ingestion_needs_a_registered_agent_of_the_token() {
+    let h = harness();
+    let who = principal(&h).await;
+    let refused = h
+        .ingest
+        .ingest(
+            &who,
+            BatchInput {
+                agent: agent(),
+                batch_id: Uuid::from_u128(1),
+                reports: Vec::new(),
+            },
+        )
+        .await;
+    assert!(matches!(
+        refused,
+        Err(AppError::NotFound { entity: "agent" })
+    ));
+}
+
+// --- probe tests and the console --------------------------------------------------------------
+
+fn new_test() -> NewProbeTest {
+    NewProbeTest {
+        format: StreamFormat::Hls,
+        source: EndpointSource::Static {
+            url: PlaybackUrl::parse("https://cdn.example.com/live/master.m3u8").unwrap(),
+        },
+        auth_profile_id: None,
+    }
+}
+
+#[tokio::test]
+async fn probe_tests_need_their_permission_and_reach_one_agent() {
+    let h = harness();
+    let refused = h.tests.create(&actor(Role::Viewer), new_test()).await;
+    match refused {
+        Err(AppError::Forbidden(Forbidden(p))) => assert_eq!(p, Permission::ProbeTestsRun),
+        other => panic!("{other:?}"),
+    }
+    let test = h
+        .tests
+        .create(&actor(Role::Operator), new_test())
+        .await
+        .unwrap();
+    assert_eq!(test.status, ProbeTestStatus::Pending);
+    assert_eq!(test.expires_at, plus(&h, 30.0));
+    let audit = h.agents.audit_entries();
+    assert_eq!(audit.last().unwrap().action, "probe_test.requested");
+    // The audit entry has the host, never the URL (a URL can carry a token).
+    assert!(
+        !audit
+            .last()
+            .unwrap()
+            .details
+            .to_string()
+            .contains("master.m3u8")
+    );
+
+    let who = principal(&h).await;
+    h.service
+        .register(&who, registration(agent()))
+        .await
+        .unwrap();
+    let view = h.service.poll(&who, agent(), None, None).await.unwrap();
+    assert_eq!(view.probe_tests.len(), 1);
+    assert!(view.has_news());
+    let second = AgentId::from_uuid(Uuid::from_u128(0xa2));
+    h.service
+        .register(&who, registration(second))
+        .await
+        .unwrap();
+    assert!(
+        h.service
+            .poll(&who, second, None, None)
+            .await
+            .unwrap()
+            .probe_tests
+            .is_empty()
+    );
+
+    let result = json!({ "outcome": "reachable" });
+    assert!(matches!(
+        h.service
+            .complete_probe_test(&who, second, test.id, &result)
+            .await,
+        Err(AppError::NotFound { .. })
+    ));
+    h.service
+        .complete_probe_test(&who, agent(), test.id, &result)
+        .await
+        .unwrap();
+    assert!(matches!(
+        h.service
+            .complete_probe_test(&who, agent(), test.id, &result)
+            .await,
+        Err(AppError::Conflict(_))
+    ));
+    let done = h.tests.get(&actor(Role::Operator), test.id).await.unwrap();
+    assert_eq!(done.status, ProbeTestStatus::Completed);
+    assert_eq!(done.result, Some(result));
+}
+
+#[tokio::test]
+async fn every_role_lists_agents_with_whether_they_are_alive() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service
+        .register(&who, registration(agent()))
+        .await
+        .unwrap();
+    let (_, listed) = h.directory.list(&actor(Role::Viewer)).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].1);
+    h.clock.advance(SignedDuration::from_secs(16));
+    let (_, listed) = h.directory.list(&actor(Role::Viewer)).await.unwrap();
+    assert!(!listed[0].1);
+}

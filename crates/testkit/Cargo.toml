@@ -17,7 +17,6 @@ origin = [
     "dep:axum",
     "dep:futures-util",
     "dep:serde",
-    "dep:serde_json",
     "dep:stonefly-infra-media",
     "dep:thiserror",
     "dep:tokio",
@@ -37,7 +36,7 @@ stonefly-infra-media = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
+serde_json.workspace = true
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }

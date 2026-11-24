@@ -12,6 +12,7 @@ repository.workspace = true
 stonefly-application.workspace = true
 aes-gcm.workspace = true
 async-trait.workspace = true
+getrandom.workspace = true
 secrecy.workspace = true
 sha2.workspace = true
 thiserror.workspace = true

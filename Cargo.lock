@@ -2837,6 +2837,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
+ "getrandom 0.4.3",
  "secrecy",
  "sha2",
  "stonefly-application",

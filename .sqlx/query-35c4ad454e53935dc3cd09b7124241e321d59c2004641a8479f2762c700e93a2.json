@@ -1,0 +1,141 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select e.id, e.tenant_id, e.channel_id, e.enabled,\n                    (e.deleted_at is not null) as \"deleted!\", e.source_kind, e.format,\n                    ap.credential_kind as \"credential_kind?\",\n                    a.agent_id as \"current_agent?\", a.generation as \"generation?\",\n                    a.unassigned_reason as \"reason?\"\n               from endpoints e\n               left join assignments a on a.endpoint_id = e.id\n               left join auth_profiles ap on ap.id = e.auth_profile_id and ap.tenant_id = e.tenant_id\n              where e.deleted_at is null or a.agent_id is not null\n              order by e.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "channel_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "channel_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "enabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "enabled"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "deleted!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "source_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "source_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "format",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "format"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "credential_kind?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "auth_profiles",
+            "name": "credential_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "current_agent?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "assignments",
+            "name": "agent_id"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "generation?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "assignments",
+            "name": "generation"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "reason?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "assignments",
+            "name": "unassigned_reason"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "35c4ad454e53935dc3cd09b7124241e321d59c2004641a8479f2762c700e93a2"
+}

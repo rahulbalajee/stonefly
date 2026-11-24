@@ -78,6 +78,15 @@ impl EndpointState {
         self.last_observation_at
     }
 
+    /// Why the current results add up to the current status: the first failing check, else
+    /// the first warning one, else that every check passes (or nothing was read yet). The
+    /// reason can change while the status holds (down for a stall, then down because the
+    /// playlist is unreachable), which the console shows. After [`Self::expire`] the results
+    /// are gone and the expiry's own [`StatusChange`] carries the reason.
+    pub fn reason(&self) -> String {
+        self.derive_status().1
+    }
+
     pub fn history(&self) -> &EndpointHistory {
         &self.history
     }
@@ -190,6 +199,14 @@ impl EndpointState {
             })
             .unwrap_or(SignedDuration::ZERO);
         scaled.max(thresholds.staleness_min)
+    }
+
+    /// The moment after which [`Self::expire`] turns the endpoint unknown unless another
+    /// observation arrives: the last observation plus the staleness window. `None` before the
+    /// first observation. The engine schedules its staleness pass by this.
+    pub fn stale_after(&self, thresholds: &Thresholds) -> Option<Timestamp> {
+        let last = self.last_observation_at?;
+        last.checked_add(self.staleness_window(thresholds)).ok()
     }
 
     /// Turns the endpoint unknown when no report arrived within the staleness window before

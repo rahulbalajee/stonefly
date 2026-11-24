@@ -173,6 +173,7 @@ fn a_state_resumed_without_memory_keeps_its_status_and_forgets_its_measurements(
     assert_eq!(state.last_observation_at(), Some(last));
     assert!(!state.history().has_successful_read());
     assert_eq!(state.results().count(), 0);
+    assert_eq!(state.reason(), "no successful read yet");
 
     let thresholds = Thresholds::default();
     let reads = vec![RenditionRead {
@@ -197,6 +198,7 @@ fn a_state_resumed_without_memory_keeps_its_status_and_forgets_its_measurements(
             .collect::<Vec<_>>(),
         [(Status::Down, Status::Up)]
     );
+    assert_eq!(state.reason(), "all checks pass");
 }
 
 fn healthy(sequence: u64) -> RenditionSnapshot {

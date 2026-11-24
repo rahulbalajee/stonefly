@@ -17,6 +17,10 @@ use uuid::Uuid;
 
 use crate::audit::AuditEntry;
 
+mod agents;
+
+pub use agents::*;
+
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// A storage failure, classified by what the caller can do about it.

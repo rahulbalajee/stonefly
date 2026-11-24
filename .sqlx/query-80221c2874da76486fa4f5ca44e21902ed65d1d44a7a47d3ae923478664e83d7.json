@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "insert into segment_samples\n            (tenant_id, endpoint_id, observed_at, agent_id, generation, rendition, sequence,\n             segment_duration_ms, outcome, failure, time_to_first_byte_ms, total_ms, bytes,\n             speed_ratio, request, received_at)\n         select $1, $2, observed_at, $3, $4, rendition, sequence, segment_duration_ms, outcome,\n                failure, time_to_first_byte_ms, total_ms, bytes, speed_ratio, request, $5\n           from unnest($6::timestamptz[], $7::text[], $8::bigint[], $9::float8[], $10::text[],\n                       $11::jsonb[], $12::float8[], $13::float8[], $14::bigint[], $15::float8[],\n                       $16::jsonb[])\n                as s (observed_at, rendition, sequence, segment_duration_ms, outcome, failure,\n                      time_to_first_byte_ms, total_ms, bytes, speed_ratio, request)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Timestamptz",
+        "TimestamptzArray",
+        "TextArray",
+        "Int8Array",
+        "Float8Array",
+        "TextArray",
+        "JsonbArray",
+        "Float8Array",
+        "Float8Array",
+        "Int8Array",
+        "Float8Array",
+        "JsonbArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "80221c2874da76486fa4f5ca44e21902ed65d1d44a7a47d3ae923478664e83d7"
+}

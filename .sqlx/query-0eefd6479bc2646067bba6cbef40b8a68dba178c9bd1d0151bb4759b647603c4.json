@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "insert into probe_polls\n            (tenant_id, endpoint_id, observed_at, agent_id, generation, status, max_lag_ms,\n             failed_reads, bytes, ladder, renditions, received_at)\n         select $1, $2, observed_at, $3, $4, status, max_lag_ms, failed_reads, bytes, ladder,\n                renditions, $5\n           from unnest($6::timestamptz[], $7::text[], $8::bigint[], $9::int[], $10::bigint[],\n                       $11::jsonb[], $12::jsonb[])\n                as p (observed_at, status, max_lag_ms, failed_reads, bytes, ladder, renditions)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Timestamptz",
+        "TimestamptzArray",
+        "TextArray",
+        "Int8Array",
+        "Int4Array",
+        "Int8Array",
+        "JsonbArray",
+        "JsonbArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0eefd6479bc2646067bba6cbef40b8a68dba178c9bd1d0151bb4759b647603c4"
+}
