@@ -196,6 +196,36 @@ proptest! {
     }
 }
 
+/// Pinned from a CI failure of `a_long_cdn_cache_never_takes_a_healthy_stream_down` (proptest
+/// cc 0241826c4888c89bd25916b5ca5b4ce7e68ca839f4aabd786043f7a61e4fac76). The cache's TTL of
+/// 3.83 s sits just under the 4 s reload cadence, so each read finds the cached copy 0.17 s
+/// older than the read before; it also sits just under the 3.84 s segments, so the cache's
+/// refreshes creep against the segments until one misses a segment and the lag jumps by one.
+/// Together they made the lag a ramp from 8 s to 16 s over 88 s on a healthy stream, which the
+/// least-squares trend called falling behind.
+#[test]
+fn a_cache_ttl_beating_against_the_reload_cadence_is_not_falling_behind() {
+    let segment = 3.84;
+    let cache_ttl = segment * 0.996_316_157_812_544_6;
+    let origin = origin(
+        segment,
+        8.244_607_103_114_328,
+        cache_ttl,
+        cache_ttl * 0.039_552_811_310_768_63,
+    );
+    let reads = agent_reads(&origin, "v.m3u8", segment * 2.0, 900.0, 0.02);
+    let reports = batches(epoch(), reads, 1.0, SignedDuration::ZERO);
+    let (_, changes) = run(&reports);
+    let down: Vec<_> = changes
+        .iter()
+        .filter(|change| change.to == Status::Down)
+        .collect();
+    assert!(
+        down.is_empty(),
+        "cached healthy stream went down: {down:#?}"
+    );
+}
+
 fn arbitrary_report() -> impl Strategy<Value = Observations> {
     let read = (
         prop::sample::select(vec!["a.m3u8", "b.m3u8"]),

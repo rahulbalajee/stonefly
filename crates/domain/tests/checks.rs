@@ -15,8 +15,8 @@ use stonefly_domain::probe::{
     PlaylistStalled, SegmentGaps, SpecWarning, Status, StreamEnded, Thresholds,
 };
 use support::{
-    KEY, Probe, assert_verdict, failed_read, ladder, ladder_failed, ok_read, plus, sample,
-    sample_failed, secs, snapshot, ts, with_lag,
+    KEY, Probe, READ_TIME, assert_verdict, failed_read, ladder, ladder_failed, ok_read, plus,
+    sample, sample_failed, secs, snapshot, ts, with_lag,
 };
 
 fn t0() -> jiff::Timestamp {
@@ -279,6 +279,101 @@ mod live_edge {
         odd.mean_segment_duration = SignedDuration::ZERO;
         probe.read(ok_read(KEY, at(0.0), odd));
         assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Ok, "tracking");
+    }
+
+    /// A read at `offset` listing segment `sequence`, its live edge `lag` seconds behind when
+    /// the read completes.
+    fn lagging(offset: f64, sequence: u64, lag: f64) -> stonefly_domain::probe::RenditionRead {
+        let completed = at(offset + READ_TIME);
+        ok_read(
+            KEY,
+            at(offset),
+            with_lag(snapshot(sequence), completed, lag),
+        )
+    }
+
+    /// Twenty reads 6 s apart from `from`, each listing a new segment, the lag steady at `lag`.
+    fn steady_lag(probe: &mut Probe, from: f64, first_sequence: u64, lag: f64) {
+        for index in 0..20_u32 {
+            let offset = from + 6.0 * f64::from(index);
+            probe.read(lagging(offset, first_sequence + u64::from(index), lag));
+        }
+    }
+
+    #[test]
+    fn growth_must_outrun_a_segment_the_margin_and_the_reload_interval() {
+        // The floor is 30 s. A read 6 s after the previous one that lists a new segment saw it
+        // up to 6.1 s (the reload interval and the read) after it reached the playlist, whose
+        // newest segment is up to one segment (6 s) old: plus the 1.5 s margin, a lag up to
+        // 43.6 s is still staleness. It must be exceeded at two new segments in a row.
+        let mut probe = Probe::default();
+        steady_lag(&mut probe, 0.0, 100, 30.0);
+        probe.read(lagging(120.0, 120, 43.5));
+        probe.read(lagging(126.0, 121, 43.5));
+        assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Warn, "steady");
+        probe.read(lagging(132.0, 122, 43.7));
+        assert_eq!(probe.verdict(CheckKind::LiveEdge).level, Level::Warn);
+        probe.read(lagging(138.0, 123, 43.7));
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Fail,
+            "falling behind real time: 44 s now, up from 30 s 138 s ago",
+        );
+        assert_eq!(probe.status(), Status::Down);
+    }
+
+    #[test]
+    fn one_read_with_an_outlying_lag_cannot_fail_the_check() {
+        // One segment stamped 30 s early, or one view from a staler cache: a single new
+        // segment far above the floor is not yet falling behind.
+        let mut probe = Probe::default();
+        steady_lag(&mut probe, 0.0, 100, 30.0);
+        probe.read(lagging(120.0, 120, 60.0));
+        assert_ne!(probe.verdict(CheckKind::LiveEdge).level, Level::Fail);
+        probe.read(lagging(126.0, 121, 30.0));
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Ok,
+            "pipeline latency",
+        );
+        assert!(probe.changes.iter().all(|change| change.to != Status::Down));
+    }
+
+    #[test]
+    fn a_restart_measures_the_new_timeline_afresh() {
+        // A failover to a pipeline 20 s further behind restarts the sequence. Its latency says
+        // nothing about the old pipeline's, so the jump is not growth.
+        let mut probe = Probe::default();
+        steady_lag(&mut probe, 0.0, 100, 25.0);
+        for index in 0..4_u32 {
+            let offset = 120.0 + 6.0 * f64::from(index);
+            probe.read(lagging(offset, 1 + u64::from(index), 45.0));
+        }
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Unknown,
+            "measuring whether it is steady",
+        );
+        assert!(probe.changes.iter().all(|change| change.to != Status::Down));
+    }
+
+    #[test]
+    fn a_frozen_playlist_is_left_to_playlist_stalled() {
+        // The newest segment stops changing for 21 s, 3.5 target durations: the lag climbs
+        // with the clock, but no new segment shows it, so only the stall check speaks.
+        let mut probe = Probe::default();
+        steady_lag(&mut probe, 0.0, 100, 25.0);
+        for step in 1..=7_u32 {
+            let offset = 114.0 + 3.0 * f64::from(step);
+            probe.read(lagging(offset, 119, 25.0 + 3.0 * f64::from(step)));
+        }
+        assert_ne!(probe.verdict(CheckKind::LiveEdge).level, Level::Fail);
+        assert_verdict(
+            probe.verdict(CheckKind::PlaylistStalled),
+            Level::Warn,
+            "not advancing for 21 s",
+        );
+        assert_eq!(probe.status(), Status::Degraded);
     }
 }
 

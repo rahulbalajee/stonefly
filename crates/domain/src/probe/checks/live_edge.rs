@@ -1,19 +1,22 @@
 use std::collections::VecDeque;
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 
 use super::{per_rendition, secs};
-use crate::probe::{Check, CheckKind, EndpointHistory, LagReading, LagSample, Thresholds, Verdict};
+use crate::probe::{
+    Check, CheckKind, EndpointHistory, LagReading, LagSample, RenditionSnapshot, Thresholds,
+    Verdict,
+};
 
 /// How far the live edge (the end of the newest segment) sits behind the wall clock, and
 /// whether that distance is growing.
 ///
 /// A steady lag is latency, not a fault: contribution, encoder and packager together give a
 /// constant 20 to 30 s on healthy streams. The check fails only when the lag is above 3
-/// segment durations and its trend over the last two minutes rose by more than two (the origin
-/// receives segments slower than real time); a steady lag above 6 segment durations warns.
-/// Ported from the NOC console's egress rule and `live-stream-health.py`, with the trend
-/// measured differently (see [`Trend`] and ADR 0012).
+/// segment durations and has risen from its floor by more than the playlist's staleness can
+/// explain (the origin receives segments slower than real time); a steady lag above 6 segment
+/// durations warns. Ported from the NOC console's egress rule and `live-stream-health.py`, with
+/// growth measured differently (see [`Growth`] and ADR 0012).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LiveEdge;
 
@@ -44,16 +47,13 @@ impl Check for LiveEdge {
                          not judged"
                     ))
                 }
-                LagReading::Measured { at, lag } => {
-                    let segment = snapshot.segment_seconds();
-                    judge(
-                        rendition.lag_samples(),
-                        *at,
-                        secs(*lag),
-                        segment,
-                        thresholds,
-                    )
-                }
+                LagReading::Measured { at, lag } => judge(
+                    rendition.lag_samples(),
+                    *at,
+                    secs(*lag),
+                    snapshot,
+                    thresholds,
+                ),
             };
             Some(verdict)
         })
@@ -64,24 +64,27 @@ fn judge(
     samples: &VecDeque<LagSample>,
     now: Timestamp,
     lag: f64,
-    segment: f64,
+    snapshot: &RenditionSnapshot,
     thresholds: &Thresholds,
 ) -> Verdict {
-    let trend = Trend::measure(samples, now, lag, segment, thresholds);
-    let behind = thresholds.lag_behind_segments * segment;
+    let segment = snapshot.segment_seconds();
     let Trend {
         known,
-        growing,
-        first,
         min,
         max,
         span,
-    } = trend;
-    if lag > behind && growing {
+    } = Trend::measure(samples, now, lag, segment, thresholds);
+    let growth = Growth::measure(samples, now, segment, snapshot.target_duration, thresholds);
+    let behind = thresholds.lag_behind_segments * segment;
+    if let Some(Growth { floor, floor_ago }) = growth
+        && lag > behind
+        && known
+    {
         Verdict::fail(format!(
-            "live edge falling behind real time: {lag:.0} s now, {first:.0} s {span:.0} s ago: \
-             the origin receives segments slower than real time (encoder starved or packager \
-             backlog); players will reach the live edge and stall"
+            "live edge falling behind real time: {lag:.0} s now, up from {floor:.0} s \
+             {floor_ago:.0} s ago, more than a cached or late-read playlist explains: the origin \
+             receives segments slower than real time (encoder starved or packager backlog); \
+             players will reach the live edge and stall"
         ))
     } else if lag > behind && !known {
         Verdict::unknown(format!(
@@ -116,23 +119,12 @@ fn judge(
     }
 }
 
-/// The lag's trend over the window before `now`. Fewer earlier samples than the minimum, or a
-/// span shorter than the minimum, means nothing can be said yet.
-///
-/// "Growing" fits a least-squares line to the lag over the window and asks whether it rises
-/// by more than the growth threshold across the span. A stream falling behind drifts upward
-/// however its samples scatter. A playlist served from a CDN cache makes the lag a sawtooth (it
-/// climbs while the cached copy ages, then drops); a fit over several cycles averages it out,
-/// where any comparison of the window's two ends inherits up to a whole tooth of noise.
-///
-/// The NOC console compares the current lag with the mean of the oldest third. A property test
-/// showed the sawtooth's peaks making that rule call a healthy stream behind a cache "falling
-/// behind" (ADR 0012).
+/// The lag over the trend window before `now`: whether enough of it was seen to call it
+/// steady, and its range. Fewer earlier samples than the minimum, or a span shorter than the
+/// minimum, means nothing can be said yet.
 #[derive(Debug, Clone, Copy)]
 struct Trend {
     known: bool,
-    growing: bool,
-    first: f64,
     min: f64,
     max: f64,
     span: f64,
@@ -148,60 +140,93 @@ impl Trend {
     ) -> Self {
         let mut trend = Self {
             known: false,
-            growing: false,
-            first: lag,
             min: lag,
             max: lag,
             span: 0.0,
         };
         let window = thresholds.lag_window_for(segment);
-        let in_window =
-            |sample: &&LagSample| sample.at < now && now.duration_since(sample.at) <= window;
-        let Some(oldest) = samples.iter().find(in_window) else {
+        let earlier: Vec<&LagSample> = samples
+            .iter()
+            .filter(|sample| sample.at < now && now.duration_since(sample.at) <= window)
+            .collect();
+        let Some(oldest) = earlier.first() else {
             return trend;
         };
-        // (seconds since the oldest sample, lag), the current lag last.
-        let mut points: Vec<(f64, f64)> = samples
-            .iter()
-            .filter(in_window)
-            .map(|sample| (secs(sample.at.duration_since(oldest.at)), secs(sample.lag)))
-            .collect();
         trend.span = secs(now.duration_since(oldest.at));
-        let enough = u32::try_from(points.len())
+        let enough = u32::try_from(earlier.len())
             .is_ok_and(|count| count >= thresholds.lag_trend_min_samples);
         let min_span = secs(thresholds.lag_trend_min_span_for(segment));
         if !enough || trend.span < min_span {
             return trend;
         }
-        points.push((trend.span, lag));
         trend.known = true;
-        for (_, value) in &points {
-            trend.min = trend.min.min(*value);
-            trend.max = trend.max.max(*value);
+        for sample in earlier {
+            let value = secs(sample.lag);
+            trend.min = trend.min.min(value);
+            trend.max = trend.max.max(value);
         }
-        let slope = least_squares_slope(&points);
-        trend.first = lag - slope * trend.span;
-        trend.growing = slope * trend.span > thresholds.lag_growth_segments * segment;
         trend
     }
 }
 
-/// Slope of the least-squares line through `points`; 0 when they share one x.
-fn least_squares_slope(points: &[(f64, f64)]) -> f64 {
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "a live-edge window holds a few dozen samples"
-    )]
-    let count = points.len().max(1) as f64;
-    let mean_x = points.iter().map(|(x, _)| x).sum::<f64>() / count;
-    let mean_y = points.iter().map(|(_, y)| y).sum::<f64>() / count;
-    let (covariance, variance) = points.iter().fold((0.0, 0.0), |(cov, var), (x, y)| {
-        let dx = x - mean_x;
-        (cov + dx * (y - mean_y), var + dx * dx)
-    });
-    if variance > 0.0 {
-        covariance / variance
-    } else {
-        0.0
+/// Proof that the stream itself fell behind, as opposed to the playlist being stale when it
+/// was read.
+///
+/// A lag sample is the stream's latency plus the playlist's staleness: the age of the newest
+/// segment when the agent read it. A CDN cache and the reload cadence make that staleness a
+/// sawtooth whose period is the cache TTL and the segment duration beating against the reload
+/// interval. Sampled at a cadence near the TTL, or near a multiple of it, the sawtooth aliases
+/// into a slow ramp that rises steadily for minutes; a least-squares trend over two minutes
+/// read such a ramp as falling behind (a property test found a 3.83 s TTL under a 4 s reload
+/// rising 8 s in 88 s). No statistic over the lag alone can tell that ramp from a slow encoder
+/// within the alias period, so this check bounds the staleness instead:
+///
+/// - Every lag is at least the stream's latency, so the lowest lag in the growth window, the
+///   floor, is at least the latency the stream had then.
+/// - A read that first lists a segment saw it within `first_seen_within` (from the start of
+///   the previous successful read, which did not list it, to the end of this one) of its
+///   arrival in whichever copy served the read, and that copy's newest segment is never more
+///   than one segment older than the origin's. So such a read's lag minus
+///   `first_seen_within` is at most the latency plus one segment duration, whatever the cache
+///   TTL and the reload cadence.
+///
+/// The lag has therefore grown only when, at the two latest reads that each first listed a
+/// segment, the lag minus `first_seen_within` exceeds the floor by more than a segment
+/// duration plus a margin. Two in a row, so one read that took unusually long cannot page. A
+/// playlist that stops advancing produces no such read, which leaves stalls to
+/// `playlist_stalled`.
+#[derive(Debug, Clone, Copy)]
+struct Growth {
+    floor: f64,
+    floor_ago: f64,
+}
+
+impl Growth {
+    fn measure(
+        samples: &VecDeque<LagSample>,
+        now: Timestamp,
+        segment: f64,
+        target: SignedDuration,
+        thresholds: &Thresholds,
+    ) -> Option<Self> {
+        let window = thresholds.lag_growth_window_for(target, segment);
+        let in_window = |sample: &&LagSample| now.duration_since(sample.at) <= window;
+        let floor = samples
+            .iter()
+            .filter(in_window)
+            .min_by_key(|sample| sample.lag)?;
+        let mut sightings = samples.iter().filter(in_window).rev().filter_map(|sample| {
+            sample
+                .first_seen_within
+                .map(|within| secs(sample.lag) - secs(within))
+        });
+        let latest = sightings.next()?;
+        let before = sightings.next()?;
+        let allowed = segment + thresholds.lag_growth_margin_targets * secs(target);
+        let risen = latest.min(before) - secs(floor.lag);
+        (risen > allowed).then(|| Self {
+            floor: secs(floor.lag),
+            floor_ago: secs(now.duration_since(floor.at)),
+        })
     }
 }
