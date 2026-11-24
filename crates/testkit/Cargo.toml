@@ -19,7 +19,6 @@ origin = [
     "dep:serde",
     "dep:stonefly-infra-media",
     "dep:thiserror",
-    "dep:tokio",
     "dep:tokio-util",
     "dep:tracing",
 ]
@@ -38,7 +37,8 @@ futures-util = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json.workspace = true
 thiserror = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
+# The fake status feed announces changes over a channel.
+tokio.workspace = true
 tokio-util = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 

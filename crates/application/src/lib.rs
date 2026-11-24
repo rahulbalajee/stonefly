@@ -12,6 +12,7 @@ pub mod identity;
 pub mod ingest;
 pub mod monitoring;
 pub mod ports;
+pub mod status;
 pub mod system;
 
 pub use error::AppError;

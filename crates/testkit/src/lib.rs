@@ -11,6 +11,7 @@ pub mod origin;
 mod agents;
 mod cipher;
 mod monitoring;
+mod status;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,6 +31,7 @@ use uuid::Uuid;
 pub use agents::{InMemoryAgentStore, StoredEndpoint};
 pub use cipher::FakeCipher;
 pub use monitoring::InMemoryMonitoringStore;
+pub use status::{FakeStatusFeed, InMemoryStatusStore};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
