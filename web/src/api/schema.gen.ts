@@ -427,7 +427,7 @@ export interface components {
          * @description One thing a user may do. Checks are always made on permissions, never on role names.
          * @enum {string}
          */
-        Permission: "view_monitoring" | "manage_monitoring" | "manage_alerting" | "administer" | "channels:read" | "channels:write" | "auth_profiles:read" | "auth_profiles:write";
+        Permission: "view_monitoring" | "manage_monitoring" | "manage_alerting" | "administer" | "channels:read" | "channels:write" | "auth_profiles:read" | "auth_profiles:write" | "probe_tests:run" | "agents:read";
         /** @description A probe profile an endpoint can select. */
         ProbeProfile: {
             /** @description Built-ins are shared by every tenant and cannot be changed. */
