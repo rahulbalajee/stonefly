@@ -1,7 +1,7 @@
 //! Servers echo what they receive: a CDN that reflects a header into `x-cache`, a redirect
 //! that carries a token on in its Location, an error that quotes a host it could not find.
 //! Nothing the fetch sent may come back into its record or its failure that way, written as
-//! it was sent or under any percent-encoding.
+//! it was sent, under any percent-encoding or in another case.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -27,8 +27,12 @@ const BEARER: &str = "brr.s3cret-value/4=";
 /// A value as short as ordinary text. The scheme set it, so it is scrubbed all the same.
 const SHORT: &str = "eu";
 /// Credential values shorter than `REDACTED`, in the same places: a scheme may set them, so
-/// an echo of one must not be recorded either. Lower case, so a host name keeps them as sent.
+/// an echo of one must not be recorded either. Lower case, so the leak checks below can look
+/// for them as written; the upper-case values after them cover a change of case.
 const SHORT_VALUES: [&str; 4] = ["hq7xk2", "qq7xk2", "cq7xk2", "bq7xk2"];
+/// Credential values with upper-case letters, which a host name or a server may change.
+const UPPER_HEADER: &str = "Hdr S3CRET/Value+8";
+const UPPER_COOKIE: &str = "Cke-S3CRET-Value9";
 
 /// A synthetic JWT, built from parts so no tool mistakes the source for a real one.
 fn jwt() -> String {
@@ -63,6 +67,14 @@ fn short_credentials() -> Arc<dyn CredentialScheme> {
     CredentialSpec::Static(credentials).into_scheme()
 }
 
+fn upper_case_credentials() -> Arc<dyn CredentialScheme> {
+    let credentials = StaticCredentials::new()
+        .header("X-Origin-Token", SecretString::from(UPPER_HEADER))
+        .and_then(|c| c.cookie("session", SecretString::from(UPPER_COOKIE)))
+        .unwrap();
+    CredentialSpec::Static(credentials).into_scheme()
+}
+
 /// Every byte but letters and digits as `%XX`, as an over-eager encoder writes it.
 fn encode_all(raw: &str) -> String {
     raw.bytes()
@@ -71,6 +83,19 @@ fn encode_all(raw: &str) -> String {
                 char::from(byte).to_string()
             } else {
                 format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}
+
+/// The same with lower-case hex digits, as other encoders write it.
+fn encode_all_lower_hex(raw: &str) -> String {
+    raw.bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02x}")
             }
         })
         .collect()
@@ -138,6 +163,16 @@ async fn reflect(request: Request) -> Response {
                     wire_token(&query)
                 ),
             )],
+        )
+            .into_response(),
+        "/reflect-case" => (
+            [
+                ("server", token.to_lowercase()),
+                ("via", token.to_uppercase()),
+                ("x-cache", encode_all_lower_hex(&token.to_lowercase())),
+                ("cf-ray", encode_all_lower_hex(&session)),
+            ],
+            "#EXTM3U\n",
         )
             .into_response(),
         "/reflect-host" => (
@@ -325,6 +360,35 @@ async fn credential_values_echoed_into_a_failure_are_scrubbed() {
         "{detail}"
     );
     assert_nothing_echoed(&fetch);
+}
+
+#[tokio::test]
+async fn credential_values_echoed_in_another_case_are_scrubbed() {
+    // The URL parser lowercases a host name, so a value a server echoed into a redirect's
+    // host is recorded lowercased; and a server may change a value's case wherever it echoes
+    // it, percent-encoded with either case of hex digits too.
+    let server = reflecting_server().await;
+    let fetcher = fetcher(&no_dns());
+    let host = fetcher
+        .fetch(&playlist(url(server, "/reflect-host")).credentials(upper_case_credentials()))
+        .await;
+    assert_eq!(
+        host.record.redirects[0].to.as_str(),
+        "http://REDACTED.test/"
+    );
+    let detail = &host.outcome.as_ref().unwrap_err().detail;
+    assert!(detail.contains("REDACTED.test"), "{detail}");
+    let cased = fetcher
+        .fetch(&playlist(url(server, "/reflect-case")).credentials(upper_case_credentials()))
+        .await;
+    assert!(cased.outcome.is_ok(), "{cased:?}");
+    for name in ["server", "via", "x-cache", "cf-ray"] {
+        assert_eq!(recorded_header(&cased, name), "REDACTED", "{name}");
+    }
+    for fetch in [&host, &cased] {
+        let shown = shown(fetch).to_lowercase();
+        assert!(!shown.contains("s3cret"), "leaked:\n{shown}");
+    }
 }
 
 #[tokio::test]

@@ -219,6 +219,23 @@ searched.
   and the reverse. An echo is therefore found as sent, percent-encoded by any encoder, encoded
   twice or form-encoded. The rest of the text keeps its spelling, and overlapping or touching
   occurrences become one `REDACTED`.
+- Case: letters are compared without regard to ASCII case, everywhere in the text. The URL
+  parser lowercases a host name, so a credential with upper-case letters that a server echoes
+  into a redirect's host (`http://<value>.test/`) is recorded, and quoted by the failure,
+  lowercased; percent escapes may be written with either case of hex digits, and a server may
+  change a value's case in a header too. Folding only where text may have been normalised
+  (hosts) would leave the other places to an origin that uppercases what it reflects, and the
+  cost of folding everywhere is small: a credential matched in another case is still that
+  credential, and the short values that already garble diagnostics (a `region=eu` cookie) now
+  also hide `EU`. The `REDACTED` merge below compares without case too, so a short value
+  found inside a `redacted` the server wrote leaves one `REDACTED`. Non-ASCII letters are not
+  folded: a header or cookie credential is ASCII by grammar, and a non-ASCII value echoed into
+  a host becomes punycode, a transformation like those listed under "Not matched".
+- Time: each kept form is searched for in one pass over the text (Knuth, Morris and Pratt),
+  and the occurrences are merged in one more, so scrubbing is linear in the text for each
+  form, however long a credential is or however often the text nearly matches it; comparing
+  each value at every position would take the product of the two lengths, and a server
+  chooses the text.
 - Length: a value a credential scheme set is scrubbed whatever its length (only an empty one
   is skipped). The scheme declared it a credential, and a six-character query or bearer token
   is no guess away: a minimum would record it verbatim the moment an allowlisted header
@@ -239,7 +256,7 @@ searched.
   values reach the scrub, so that is where short values are handled.
 - Not matched: transformed echoes. Base64 is the cheapest to add for a value echoed alone, but
   inside a larger encoded blob it takes every value at three alignments in two alphabets, and
-  it would still leave hex, JSON and HTML escapes, hashes and case changes. The recorded
+  it would still leave hex, JSON and HTML escapes and hashes. The recorded
   headers are cache and server diagnostics, where CDNs do not transform request credentials,
   and an origin that does is one to stop sending credentials to. Also not scrubbed: host names
   in the resolver's debug log (it serves the shared connection pool and does not know which
@@ -324,11 +341,17 @@ credential value, as sent, percent-encoded, form-encoded and encoded twice, into
 headers (one across the cut), a redirect's path and query, a host name that does not resolve
 and a refused redirect, and a path JWT and a path parameter's value into a header; none reaches
 the record or the failure. The same holds for six-character header, query, cookie and bearer
-values and a two-character cookie. Scrubbing itself, the scrub before the header cut, keeping
+values and a two-character cookie, and for values with upper-case letters echoed into a
+redirect's host (which the URL parser lowercases), into headers lowercased and uppercased, and
+percent-encoded with lower-case hex. Scrubbing itself, the scrub before the header cut, keeping
 the values redaction hides, the final pass over the record and the failure, the absence of a
 minimum for scheme values, the minimum for values redaction hides, the merge with an earlier
 `REDACTED`, the second cut, showing a scheme by its kind and leaving a refused name unquoted
-were each removed in turn and their tests seen to fail. The other half of task 1.2.2, that a
+were each removed in turn and their tests seen to fail, and so were folding the case of the
+text, of the kept values and of the `REDACTED` merge. The search is checked against a
+comparison at every position over every short text of a small alphabet, and a megabyte of one
+letter against two 100 KB values that match it everywhere or nearly is scrubbed in a fraction
+of a second. The other half of task 1.2.2, that a
 serialized observation never holds a secret, lands with PR 1.4, which defines the observation.
 Records and `RedactedUrl` will need serde then, and the rule that only `Redaction` makes a
 `RedactedUrl` must survive it: a `Deserialize` implementation would be a second way to make
