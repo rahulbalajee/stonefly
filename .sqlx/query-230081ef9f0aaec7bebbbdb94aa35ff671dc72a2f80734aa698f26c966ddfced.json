@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update endpoints\n                set deleted_at = $3, updated_at = $3, version = version + 1\n              where tenant_id = $1 and channel_id = $2 and deleted_at is null",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "230081ef9f0aaec7bebbbdb94aa35ff671dc72a2f80734aa698f26c966ddfced"
+}

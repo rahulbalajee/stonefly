@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select version from auth_profiles\n          where tenant_id = $1 and id = $2 and deleted_at is null\n          for update",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "auth_profiles",
+            "name": "version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "91d773977edafd2f4676c9b51f390b16559b35daaa4bc1ffea60150ff9e569b3"
+}

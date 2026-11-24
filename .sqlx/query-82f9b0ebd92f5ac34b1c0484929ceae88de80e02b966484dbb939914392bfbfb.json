@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update channels\n                set deleted_at = $2, updated_at = $2, version = version + 1\n              where id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "82f9b0ebd92f5ac34b1c0484929ceae88de80e02b966484dbb939914392bfbfb"
+}

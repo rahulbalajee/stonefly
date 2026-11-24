@@ -6,12 +6,21 @@
 //! a query or migration changes.
 
 mod audit;
+mod auth_profiles;
+mod channels;
+mod endpoints;
 mod error;
 mod pool;
+mod probe_profiles;
+mod rows;
 mod tenants;
 mod users;
 
+pub use auth_profiles::PgAuthProfileRepository;
+pub use channels::PgChannelRepository;
+pub use endpoints::PgEndpointRepository;
 pub use pool::{DbConfig, PostgresCheck, connect_lazy, statement_timeout_millis};
+pub use probe_profiles::PgProbeProfileRepository;
 pub use sqlx::PgPool;
 pub use sqlx::migrate::MigrateError;
 pub use tenants::PgTenantRepository;

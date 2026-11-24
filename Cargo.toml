@@ -25,6 +25,7 @@ repository = "https://github.com/rahulbalajee/stonefly"
 stonefly-domain = { path = "crates/domain" }
 stonefly-application = { path = "crates/application" }
 stonefly-infra-postgres = { path = "crates/infra-postgres" }
+stonefly-infra-crypto = { path = "crates/infra-crypto" }
 stonefly-api = { path = "crates/api" }
 stonefly-telemetry = { path = "crates/telemetry" }
 stonefly-testkit = { path = "crates/testkit" }

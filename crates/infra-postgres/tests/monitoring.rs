@@ -1,0 +1,1198 @@
+//! Monitoring configuration repositories against a real PostgreSQL: round trips, versions,
+//! names, references, soft deletes, pages, audit rows written with each change, and secrets
+//! that never reach an audit row or move between profiles. Start the database first:
+//! `just deps-up`.
+
+#![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
+
+use std::sync::Arc;
+
+use jiff::Timestamp;
+use secrecy::SecretString;
+use serde_json::json;
+use sqlx::PgPool;
+use stonefly_application::AppError;
+use stonefly_application::audit::{AuditActor, AuditEntry};
+use stonefly_application::monitoring::{
+    AuthProfileService, ChannelService, CreateAuthProfile, CreateChannel, EndpointSpec,
+};
+use stonefly_application::ports::{
+    AuthProfileRepository, ChannelRepository, EndpointFilter, EndpointRepository, PageRequest,
+    ProbeProfileRepository, Reference, SealedSecret, TenantRepository, WriteOutcome,
+};
+use stonefly_domain::identity::{Actor, Role, Tenant, TenantId, TenantName, TenantSlug, UserId};
+use stonefly_domain::monitoring::{
+    AuthProfile, AuthProfileId, AuthProfileName, Channel, ChannelChanges, ChannelId, ChannelName,
+    Credential, CredentialSummary, Endpoint, EndpointChanges, EndpointId, EndpointName,
+    EndpointSource, LabelSelector, Labels, NamedProbeProfile, NewAuthProfile, NewChannel,
+    NewEndpoint, PlaybackUrl, ProbeProfileId, StaticCredential, StreamFormat,
+};
+use stonefly_infra_crypto::{AesGcmCipher, LocalKey};
+use stonefly_infra_postgres::{
+    PgAuthProfileRepository, PgChannelRepository, PgEndpointRepository, PgProbeProfileRepository,
+    PgTenantRepository,
+};
+use stonefly_testkit::{FixedClock, SequentialIds};
+use uuid::Uuid;
+
+fn now() -> Timestamp {
+    // Microsecond precision, as PostgreSQL stores it, so round trips compare equal.
+    Timestamp::constant(1_800_000_000, 123_456_000)
+}
+
+const HOME: u128 = 1;
+const OTHER: u128 = 2;
+
+fn tenant(n: u128) -> TenantId {
+    TenantId::from_uuid(Uuid::from_u128(n))
+}
+
+async fn seed_tenants(pool: &PgPool) {
+    let repo = PgTenantRepository::new(pool.clone());
+    for (n, slug) in [(HOME, "home"), (OTHER, "other")] {
+        let t = Tenant::new(
+            tenant(n),
+            TenantSlug::parse(slug).unwrap(),
+            TenantName::parse(slug).unwrap(),
+            now(),
+        );
+        repo.insert(&t, &audit(9000 + n, tenant(n), "tenant.created"))
+            .await
+            .unwrap();
+    }
+}
+
+fn audit(n: u128, tenant: TenantId, action: &'static str) -> AuditEntry {
+    AuditEntry {
+        id: Uuid::from_u128(n),
+        tenant_id: tenant,
+        occurred_at: now(),
+        actor: AuditActor::System("test"),
+        action,
+        target_kind: "test",
+        target_id: None,
+        details: json!({ "n": n.to_string() }),
+    }
+}
+
+fn labels(raw: &[(&str, &str)]) -> Labels {
+    Labels::parse(raw.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))).unwrap()
+}
+
+fn channel(n: u128, tenant_n: u128, name: &str, tier: &str) -> Channel {
+    Channel::new(NewChannel {
+        id: ChannelId::from_uuid(Uuid::from_u128(n)),
+        tenant_id: tenant(tenant_n),
+        name: ChannelName::parse(name).unwrap(),
+        labels: labels(&[("tier", tier), ("customer", "Example Sports")]),
+        now: now(),
+    })
+}
+
+fn endpoint(n: u128, channel: &Channel, name: &str, auth: Option<AuthProfileId>) -> Endpoint {
+    Endpoint::new(NewEndpoint {
+        id: EndpointId::from_uuid(Uuid::from_u128(n)),
+        tenant_id: channel.tenant_id(),
+        channel_id: channel.id(),
+        name: EndpointName::parse(name).unwrap(),
+        labels: labels(&[("cdn", "a")]),
+        format: StreamFormat::Hls,
+        source: EndpointSource::Static {
+            url: PlaybackUrl::parse("https://cdn.example.com/job/eyJ0b2tlbiI6MX0/live.m3u8")
+                .unwrap(),
+        },
+        auth_profile_id: auth,
+        probe_profile_id: ProbeProfileId::STANDARD,
+        enabled: true,
+        now: now(),
+    })
+}
+
+fn profile(n: u128, tenant_n: u128, name: &str) -> AuthProfile {
+    AuthProfile::new(NewAuthProfile {
+        id: AuthProfileId::from_uuid(Uuid::from_u128(n)),
+        tenant_id: tenant(tenant_n),
+        name: AuthProfileName::parse(name).unwrap(),
+        summary: CredentialSummary::Static {
+            header_names: vec!["x-token".to_owned()],
+            query_parameter_names: vec!["t".to_owned()],
+            cookie_names: Vec::new(),
+            bearer_token_set: true,
+        },
+        now: now(),
+    })
+}
+
+fn sealed(byte: u8) -> SealedSecret {
+    SealedSecret {
+        key_id: "local:0011223344556677".to_owned(),
+        ciphertext: vec![byte; 40],
+    }
+}
+
+async fn audit_actions(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar("select action from audit_log where action not like 'tenant.%' order by id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+fn first_page() -> PageRequest {
+    PageRequest {
+        after: None,
+        limit: 50,
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_migration_seeds_exactly_the_built_in_probe_profiles(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let repo = PgProbeProfileRepository::new(pool.clone());
+
+    let listed = repo.list(tenant(HOME)).await.unwrap();
+
+    assert_eq!(listed, NamedProbeProfile::builtins());
+    assert_eq!(
+        repo.get(tenant(OTHER), ProbeProfileId::FULL).await.unwrap(),
+        Some(NamedProbeProfile::builtin(
+            stonefly_domain::probe::ProfileKind::Full
+        ))
+    );
+    assert_eq!(
+        repo.get(tenant(HOME), ProbeProfileId::from_uuid(Uuid::from_u128(77)))
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_channel_and_its_endpoints_round_trip_within_their_tenant(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let channels = PgChannelRepository::new(pool.clone());
+    let endpoints = PgEndpointRepository::new(pool.clone());
+    let sports = channel(10, HOME, "Sports 1", "premium");
+    let primary = endpoint(20, &sports, "primary", None);
+    let backup = endpoint(21, &sports, "backup", None);
+
+    let outcome = channels
+        .insert(
+            &sports,
+            &[primary.clone(), backup.clone()],
+            &[
+                audit(100, tenant(HOME), "channel.created"),
+                audit(101, tenant(HOME), "endpoint.created"),
+            ],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, WriteOutcome::Written);
+    assert_eq!(
+        channels.get(tenant(HOME), sports.id()).await.unwrap(),
+        Some(sports.clone())
+    );
+    assert_eq!(
+        channels.get(tenant(OTHER), sports.id()).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        endpoints.get(tenant(HOME), primary.id()).await.unwrap(),
+        Some(primary.clone())
+    );
+    assert_eq!(
+        endpoints.get(tenant(OTHER), primary.id()).await.unwrap(),
+        None
+    );
+    let listed = endpoints
+        .list(
+            tenant(HOME),
+            &EndpointFilter {
+                channel: Some(sports.id()),
+                labels: LabelSelector::parse("cdn=a").unwrap(),
+            },
+            first_page(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.items, [primary, backup]);
+    assert_eq!(
+        audit_actions(&pool).await,
+        ["channel.created", "endpoint.created"]
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_channel_insert_writes_nothing(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let channels = PgChannelRepository::new(pool.clone());
+    let sports = channel(10, HOME, "Sports 1", "premium");
+    let missing = AuthProfileId::from_uuid(Uuid::from_u128(999));
+
+    let outcome = channels
+        .insert(
+            &sports,
+            &[endpoint(20, &sports, "primary", Some(missing))],
+            &[audit(100, tenant(HOME), "channel.created")],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        WriteOutcome::MissingReference(Reference::AuthProfile)
+    );
+    assert_eq!(channels.get(tenant(HOME), sports.id()).await.unwrap(), None);
+    assert!(audit_actions(&pool).await.is_empty());
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn channel_names_are_unique_among_live_channels_of_a_tenant(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let channels = PgChannelRepository::new(pool.clone());
+    let first = channel(10, HOME, "Sports 1", "premium");
+    channels
+        .insert(&first, &[], &[audit(100, tenant(HOME), "c")])
+        .await
+        .unwrap();
+
+    let same = channels
+        .insert(
+            &channel(11, HOME, "SPORTS 1", "basic"),
+            &[],
+            &[audit(101, tenant(HOME), "c")],
+        )
+        .await
+        .unwrap();
+    let other_tenant = channels
+        .insert(
+            &channel(12, OTHER, "Sports 1", "basic"),
+            &[],
+            &[audit(102, tenant(OTHER), "c")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(same, WriteOutcome::NameTaken);
+    assert_eq!(other_tenant, WriteOutcome::Written);
+
+    let renamed_onto = channel(13, HOME, "Sports 2", "basic");
+    channels
+        .insert(&renamed_onto, &[], &[audit(103, tenant(HOME), "c")])
+        .await
+        .unwrap();
+    let clash = renamed_onto
+        .apply(
+            ChannelChanges {
+                name: Some(ChannelName::parse("sports 1").unwrap()),
+                labels: None,
+            },
+            now(),
+        )
+        .unwrap();
+    assert_eq!(
+        channels
+            .update(&clash, 1, &audit(104, tenant(HOME), "c"))
+            .await
+            .unwrap(),
+        WriteOutcome::NameTaken
+    );
+
+    channels
+        .delete(
+            tenant(HOME),
+            first.id(),
+            1,
+            now(),
+            &audit(105, tenant(HOME), "c"),
+        )
+        .await
+        .unwrap();
+    let reused = channels
+        .insert(
+            &channel(14, HOME, "Sports 1", "basic"),
+            &[],
+            &[audit(106, tenant(HOME), "c")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(reused, WriteOutcome::Written);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stale_version_is_a_conflict_and_writes_nothing(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let channels = PgChannelRepository::new(pool.clone());
+    let original = channel(10, HOME, "Sports 1", "premium");
+    channels
+        .insert(
+            &original,
+            &[],
+            &[audit(100, tenant(HOME), "channel.created")],
+        )
+        .await
+        .unwrap();
+    let rename = |name: &str| {
+        original
+            .apply(
+                ChannelChanges {
+                    name: Some(ChannelName::parse(name).unwrap()),
+                    labels: None,
+                },
+                now(),
+            )
+            .unwrap()
+    };
+
+    let first = channels
+        .update(
+            &rename("Sports One"),
+            1,
+            &audit(101, tenant(HOME), "channel.updated"),
+        )
+        .await
+        .unwrap();
+    let stale = channels
+        .update(
+            &rename("Sports Uno"),
+            1,
+            &audit(102, tenant(HOME), "channel.updated"),
+        )
+        .await
+        .unwrap();
+    let missing = channels
+        .update(
+            &channel(99, HOME, "Ghost", "basic"),
+            1,
+            &audit(103, tenant(HOME), "channel.updated"),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(first, WriteOutcome::Written);
+    assert_eq!(stale, WriteOutcome::VersionConflict { current: 2 });
+    assert_eq!(missing, WriteOutcome::NotFound);
+    let stored = channels
+        .get(tenant(HOME), original.id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (stored.name().as_str(), stored.version()),
+        ("Sports One", 2)
+    );
+    assert_eq!(
+        audit_actions(&pool).await,
+        ["channel.created", "channel.updated"]
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn deleting_a_channel_soft_deletes_its_endpoints(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let channels = PgChannelRepository::new(pool.clone());
+    let endpoints = PgEndpointRepository::new(pool.clone());
+    let sports = channel(10, HOME, "Sports 1", "premium");
+    let primary = endpoint(20, &sports, "primary", None);
+    channels
+        .insert(
+            &sports,
+            std::slice::from_ref(&primary),
+            &[audit(100, tenant(HOME), "c")],
+        )
+        .await
+        .unwrap();
+
+    let stale = channels
+        .delete(
+            tenant(HOME),
+            sports.id(),
+            5,
+            now(),
+            &audit(101, tenant(HOME), "channel.deleted"),
+        )
+        .await
+        .unwrap();
+    let done = channels
+        .delete(
+            tenant(HOME),
+            sports.id(),
+            1,
+            now(),
+            &audit(102, tenant(HOME), "channel.deleted"),
+        )
+        .await
+        .unwrap();
+    let again = channels
+        .delete(
+            tenant(HOME),
+            sports.id(),
+            2,
+            now(),
+            &audit(103, tenant(HOME), "channel.deleted"),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(stale, WriteOutcome::VersionConflict { current: 1 });
+    assert_eq!(done, WriteOutcome::Written);
+    assert_eq!(again, WriteOutcome::NotFound);
+    assert_eq!(
+        endpoints.get(tenant(HOME), primary.id()).await.unwrap(),
+        None
+    );
+    let kept: i64 =
+        sqlx::query_scalar("select count(*) from endpoints where deleted_at is not null")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, 1, "the row stays for history");
+    let insert_into_deleted = endpoints
+        .insert(
+            &endpoint(21, &sports, "late", None),
+            &audit(104, tenant(HOME), "e"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        insert_into_deleted,
+        WriteOutcome::MissingReference(Reference::Channel)
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn endpoint_references_must_resolve_in_the_same_tenant(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let channels = PgChannelRepository::new(pool.clone());
+    let endpoints = PgEndpointRepository::new(pool.clone());
+    let profiles = PgAuthProfileRepository::new(pool.clone());
+    let sports = channel(10, HOME, "Sports 1", "premium");
+    channels
+        .insert(&sports, &[], &[audit(100, tenant(HOME), "c")])
+        .await
+        .unwrap();
+    let foreign = profile(30, OTHER, "Foreign token");
+    profiles
+        .insert(&foreign, &sealed(1), &audit(101, tenant(OTHER), "a"))
+        .await
+        .unwrap();
+    let unknown_probe = Endpoint::restore(stonefly_domain::monitoring::StoredEndpoint {
+        probe_profile_id: ProbeProfileId::from_uuid(Uuid::from_u128(77)),
+        ..stored(&endpoint(22, &sports, "probe", None))
+    });
+
+    let cases = [
+        (
+            endpoint(20, &channel(11, HOME, "Ghost", "x"), "a", None),
+            Reference::Channel,
+        ),
+        (
+            endpoint(21, &sports, "b", Some(foreign.id())),
+            Reference::AuthProfile,
+        ),
+        (unknown_probe, Reference::ProbeProfile),
+    ];
+    for (candidate, reference) in cases {
+        let outcome = endpoints
+            .insert(&candidate, &audit(102, tenant(HOME), "e"))
+            .await
+            .unwrap();
+        assert_eq!(outcome, WriteOutcome::MissingReference(reference));
+    }
+    let foreign_channel = endpoint(23, &channel(10, OTHER, "Sports 1", "x"), "c", None);
+    assert_eq!(
+        endpoints
+            .insert(&foreign_channel, &audit(103, tenant(OTHER), "e"))
+            .await
+            .unwrap(),
+        WriteOutcome::MissingReference(Reference::Channel)
+    );
+    assert!(audit_actions(&pool).await.iter().all(|a| a != "e"));
+}
+
+fn stored(endpoint: &Endpoint) -> stonefly_domain::monitoring::StoredEndpoint {
+    stonefly_domain::monitoring::StoredEndpoint {
+        id: endpoint.id(),
+        tenant_id: endpoint.tenant_id(),
+        channel_id: endpoint.channel_id(),
+        name: endpoint.name().clone(),
+        labels: endpoint.labels().clone(),
+        format: endpoint.format(),
+        source: endpoint.source().clone(),
+        auth_profile_id: endpoint.auth_profile_id(),
+        probe_profile_id: endpoint.probe_profile_id(),
+        enabled: endpoint.enabled(),
+        created_at: endpoint.created_at(),
+        updated_at: endpoint.updated_at(),
+        version: endpoint.version(),
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_endpoint_update_and_delete_follow_versions_and_names(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let channels = PgChannelRepository::new(pool.clone());
+    let endpoints = PgEndpointRepository::new(pool.clone());
+    let sports = channel(10, HOME, "Sports 1", "premium");
+    let news = channel(11, HOME, "News", "basic");
+    let primary = endpoint(20, &sports, "primary", None);
+    let backup = endpoint(21, &sports, "backup", None);
+    channels
+        .insert(
+            &sports,
+            &[primary.clone(), backup.clone()],
+            &[audit(100, tenant(HOME), "c")],
+        )
+        .await
+        .unwrap();
+    channels
+        .insert(
+            &news,
+            &[endpoint(22, &news, "primary", None)],
+            &[audit(101, tenant(HOME), "c")],
+        )
+        .await
+        .unwrap();
+
+    let changed = primary
+        .apply(
+            EndpointChanges {
+                source: Some(EndpointSource::Static {
+                    url: PlaybackUrl::parse("https://cdn-b.example.com/live.m3u8").unwrap(),
+                }),
+                probe_profile_id: Some(ProbeProfileId::LIGHT),
+                enabled: Some(false),
+                ..EndpointChanges::default()
+            },
+            now(),
+        )
+        .unwrap();
+    assert_eq!(
+        endpoints
+            .update(&changed, 1, &audit(102, tenant(HOME), "endpoint.updated"))
+            .await
+            .unwrap(),
+        WriteOutcome::Written
+    );
+    assert_eq!(
+        endpoints.get(tenant(HOME), primary.id()).await.unwrap(),
+        Some(changed.clone())
+    );
+    assert_eq!(
+        endpoints
+            .update(&changed, 1, &audit(103, tenant(HOME), "endpoint.updated"))
+            .await
+            .unwrap(),
+        WriteOutcome::VersionConflict { current: 2 }
+    );
+    let onto_backup = backup
+        .apply(
+            EndpointChanges {
+                name: Some(EndpointName::parse("PRIMARY").unwrap()),
+                ..EndpointChanges::default()
+            },
+            now(),
+        )
+        .unwrap();
+    assert_eq!(
+        endpoints
+            .update(
+                &onto_backup,
+                1,
+                &audit(104, tenant(HOME), "endpoint.updated")
+            )
+            .await
+            .unwrap(),
+        WriteOutcome::NameTaken
+    );
+
+    assert_eq!(
+        endpoints
+            .delete(
+                tenant(HOME),
+                primary.id(),
+                2,
+                now(),
+                &audit(105, tenant(HOME), "endpoint.deleted")
+            )
+            .await
+            .unwrap(),
+        WriteOutcome::Written
+    );
+    assert_eq!(
+        endpoints.get(tenant(HOME), primary.id()).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        audit_actions(&pool).await,
+        ["c", "c", "endpoint.updated", "endpoint.deleted"]
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn lists_page_in_id_order_and_filter_by_labels(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let channels = PgChannelRepository::new(pool.clone());
+    for (n, name, tier) in [
+        (10, "A", "premium"),
+        (11, "B", "basic"),
+        (12, "C", "premium"),
+        (13, "D", "premium"),
+    ] {
+        channels
+            .insert(
+                &channel(n, HOME, name, tier),
+                &[],
+                &[audit(100 + n, tenant(HOME), "c")],
+            )
+            .await
+            .unwrap();
+    }
+    channels
+        .insert(
+            &channel(14, OTHER, "E", "premium"),
+            &[],
+            &[audit(120, tenant(OTHER), "c")],
+        )
+        .await
+        .unwrap();
+    let premium = LabelSelector::parse("tier=premium,customer=Example Sports").unwrap();
+
+    let first = channels
+        .list(
+            tenant(HOME),
+            &premium,
+            PageRequest {
+                after: None,
+                limit: 2,
+            },
+        )
+        .await
+        .unwrap();
+    let second = channels
+        .list(
+            tenant(HOME),
+            &premium,
+            PageRequest {
+                after: first.next_after,
+                limit: 2,
+            },
+        )
+        .await
+        .unwrap();
+    let everything = channels
+        .list(tenant(HOME), &LabelSelector::default(), first_page())
+        .await
+        .unwrap();
+
+    let names = |items: &[Channel]| {
+        items
+            .iter()
+            .map(|c| c.name().as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&first.items), ["A", "C"]);
+    assert_eq!(first.next_after, Some(Uuid::from_u128(12)));
+    assert_eq!(names(&second.items), ["D"]);
+    assert_eq!(second.next_after, None);
+    assert_eq!(names(&everything.items), ["A", "B", "C", "D"]);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_auth_profile_keeps_its_secret_apart_and_erases_it_on_delete(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let profiles = PgAuthProfileRepository::new(pool.clone());
+    let channels = PgChannelRepository::new(pool.clone());
+    let token = profile(30, HOME, "CDN token");
+    assert_eq!(
+        profiles
+            .insert(
+                &token,
+                &sealed(1),
+                &audit(100, tenant(HOME), "auth_profile.created")
+            )
+            .await
+            .unwrap(),
+        WriteOutcome::Written
+    );
+    assert_eq!(
+        profiles
+            .insert(
+                &profile(31, HOME, "cdn TOKEN"),
+                &sealed(2),
+                &audit(101, tenant(HOME), "a")
+            )
+            .await
+            .unwrap(),
+        WriteOutcome::NameTaken
+    );
+    assert_eq!(
+        profiles.get(tenant(HOME), token.id()).await.unwrap(),
+        Some(token.clone())
+    );
+    assert_eq!(profiles.get(tenant(OTHER), token.id()).await.unwrap(), None);
+    assert_eq!(
+        profiles
+            .list(tenant(HOME), first_page())
+            .await
+            .unwrap()
+            .items,
+        std::slice::from_ref(&token)
+    );
+    assert_eq!(
+        profiles
+            .sealed_credential(tenant(HOME), token.id())
+            .await
+            .unwrap(),
+        Some(sealed(1))
+    );
+
+    let renamed = token
+        .apply(
+            stonefly_domain::monitoring::AuthProfileChanges {
+                name: Some(AuthProfileName::parse("CDN token v2").unwrap()),
+                summary: None,
+            },
+            now(),
+        )
+        .unwrap();
+    assert_eq!(
+        profiles
+            .update(
+                &renamed,
+                None,
+                1,
+                &audit(102, tenant(HOME), "auth_profile.updated")
+            )
+            .await
+            .unwrap(),
+        WriteOutcome::Written
+    );
+    assert_eq!(
+        profiles
+            .sealed_credential(tenant(HOME), token.id())
+            .await
+            .unwrap(),
+        Some(sealed(1))
+    );
+    let rotated = renamed
+        .apply(
+            stonefly_domain::monitoring::AuthProfileChanges {
+                name: None,
+                summary: Some(renamed.summary().clone()),
+            },
+            now(),
+        )
+        .unwrap();
+    assert_eq!(
+        profiles
+            .update(
+                &rotated,
+                Some(&sealed(3)),
+                2,
+                &audit(103, tenant(HOME), "auth_profile.updated")
+            )
+            .await
+            .unwrap(),
+        WriteOutcome::Written
+    );
+    assert_eq!(
+        profiles
+            .sealed_credential(tenant(HOME), token.id())
+            .await
+            .unwrap(),
+        Some(sealed(3))
+    );
+    assert_eq!(
+        profiles
+            .update(&rotated, None, 2, &audit(104, tenant(HOME), "a"))
+            .await
+            .unwrap(),
+        WriteOutcome::VersionConflict { current: 3 }
+    );
+
+    let sports = channel(10, HOME, "Sports 1", "premium");
+    channels
+        .insert(
+            &sports,
+            &[
+                endpoint(20, &sports, "primary", Some(token.id())),
+                endpoint(21, &sports, "backup", Some(token.id())),
+            ],
+            &[audit(105, tenant(HOME), "c")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        profiles
+            .delete(
+                tenant(HOME),
+                token.id(),
+                3,
+                now(),
+                &audit(106, tenant(HOME), "a")
+            )
+            .await
+            .unwrap(),
+        WriteOutcome::InUse { endpoints: 2 }
+    );
+    channels
+        .delete(
+            tenant(HOME),
+            sports.id(),
+            1,
+            now(),
+            &audit(107, tenant(HOME), "c"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        profiles
+            .delete(
+                tenant(HOME),
+                token.id(),
+                3,
+                now(),
+                &audit(108, tenant(HOME), "auth_profile.deleted")
+            )
+            .await
+            .unwrap(),
+        WriteOutcome::Written
+    );
+
+    assert_eq!(
+        profiles
+            .sealed_credential(tenant(HOME), token.id())
+            .await
+            .unwrap(),
+        None
+    );
+    let (key_id, ciphertext): (Option<String>, Option<Vec<u8>>) =
+        sqlx::query_as("select secret_key_id, secret_ciphertext from auth_profiles where id = $1")
+            .bind(token.id().as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (key_id, ciphertext),
+        (None, None),
+        "the ciphertext is erased, not hidden"
+    );
+}
+
+// --- concurrent writers -----------------------------------------------------------------------
+
+/// Long enough for a blocked writer to have reached its lock on any machine; the outcome, not
+/// the timing, is what each test asserts.
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_endpoint_write_waits_for_a_profile_delete_in_flight_and_then_sees_it(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let channels = PgChannelRepository::new(pool.clone());
+    let profiles = PgAuthProfileRepository::new(pool.clone());
+    let sports = channel(10, HOME, "Sports 1", "premium");
+    channels
+        .insert(&sports, &[], &[audit(100, tenant(HOME), "c")])
+        .await
+        .unwrap();
+    let token = profile(30, HOME, "CDN token");
+    profiles
+        .insert(&token, &sealed(1), &audit(101, tenant(HOME), "a"))
+        .await
+        .unwrap();
+
+    // A delete in flight: the profile row is locked and marked, not yet committed.
+    let mut deleting = pool.begin().await.unwrap();
+    sqlx::query(
+        "update auth_profiles set deleted_at = now(), secret_key_id = null,
+                secret_ciphertext = null where id = $1",
+    )
+    .bind(token.id().as_uuid())
+    .execute(&mut *deleting)
+    .await
+    .unwrap();
+    let endpoints = PgEndpointRepository::new(pool.clone());
+    let candidate = endpoint(20, &sports, "primary", Some(token.id()));
+    let insert = tokio::spawn(async move {
+        endpoints
+            .insert(&candidate, &audit(102, tenant(HOME), "e"))
+            .await
+    });
+    tokio::time::sleep(SETTLE).await;
+    assert!(
+        !insert.is_finished(),
+        "the insert did not wait for the profile lock"
+    );
+    deleting.commit().await.unwrap();
+
+    let outcome = insert.await.unwrap().unwrap();
+    assert_eq!(
+        outcome,
+        WriteOutcome::MissingReference(Reference::AuthProfile)
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_profile_delete_waits_for_an_endpoint_write_in_flight_and_then_refuses(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let channels = PgChannelRepository::new(pool.clone());
+    let profiles = PgAuthProfileRepository::new(pool.clone());
+    let sports = channel(10, HOME, "Sports 1", "premium");
+    channels
+        .insert(&sports, &[], &[audit(100, tenant(HOME), "c")])
+        .await
+        .unwrap();
+    let token = profile(30, HOME, "CDN token");
+    profiles
+        .insert(&token, &sealed(1), &audit(101, tenant(HOME), "a"))
+        .await
+        .unwrap();
+
+    // An endpoint write in flight, as the repository makes it: profile held FOR SHARE, the
+    // endpoint inserted, not yet committed.
+    let mut writing = pool.begin().await.unwrap();
+    sqlx::query("select id from auth_profiles where id = $1 for share")
+        .bind(token.id().as_uuid())
+        .execute(&mut *writing)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into endpoints (id, tenant_id, channel_id, name, format, source_kind,
+            source_config, auth_profile_id, probe_profile_id, enabled, created_at, updated_at,
+            version)
+         values ($1, $2, $3, 'primary', 'hls', 'static',
+            '{\"url\": \"https://cdn.example.com/live.m3u8\"}', $4, $5, true, now(), now(), 1)",
+    )
+    .bind(Uuid::from_u128(20))
+    .bind(tenant(HOME).as_uuid())
+    .bind(sports.id().as_uuid())
+    .bind(token.id().as_uuid())
+    .bind(ProbeProfileId::STANDARD.as_uuid())
+    .execute(&mut *writing)
+    .await
+    .unwrap();
+    let deleting = PgAuthProfileRepository::new(pool.clone());
+    let profile_id = token.id();
+    let delete = tokio::spawn(async move {
+        deleting
+            .delete(
+                tenant(HOME),
+                profile_id,
+                1,
+                now(),
+                &audit(102, tenant(HOME), "a"),
+            )
+            .await
+    });
+    tokio::time::sleep(SETTLE).await;
+    assert!(
+        !delete.is_finished(),
+        "the delete did not wait for the endpoint write"
+    );
+    writing.commit().await.unwrap();
+
+    let outcome = delete.await.unwrap().unwrap();
+    assert_eq!(outcome, WriteOutcome::InUse { endpoints: 1 });
+}
+
+// --- through the services, with the real cipher -------------------------------------------------
+
+const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+const SECRET: &str = "never-in-an-audit-row";
+
+fn auth_service(pool: &PgPool) -> AuthProfileService {
+    AuthProfileService::new(
+        Arc::new(PgAuthProfileRepository::new(pool.clone())),
+        Arc::new(AesGcmCipher::new(LocalKey::from_hex(KEY).unwrap())),
+        Arc::new(FixedClock::default_start()),
+        Arc::new(SequentialIds::default()),
+    )
+}
+
+fn create_profile(name: &str) -> CreateAuthProfile {
+    CreateAuthProfile {
+        name: AuthProfileName::parse(name).unwrap(),
+        credential: Credential::Static(
+            StaticCredential::new(
+                vec![("X-Token".to_owned(), SecretString::from(SECRET))],
+                vec![("t".to_owned(), SecretString::from(SECRET))],
+                vec![("sid".to_owned(), SecretString::from(SECRET))],
+                Some(SecretString::from("bearer.never.audited")),
+            )
+            .unwrap(),
+        ),
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn secrets_never_reach_an_audit_row_or_the_clear_columns(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let actor = Actor::new(
+        tenant(HOME),
+        UserId::from_uuid(Uuid::from_u128(5)),
+        Role::Admin,
+    );
+    sqlx::query(
+        "insert into users (id, tenant_id, email, display_name, role, created_at, updated_at, version)
+         values ($1, $2, 'ops@example.com', 'Ops', 'admin', now(), now(), 1)",
+    )
+    .bind(actor.user().as_uuid())
+    .bind(tenant(HOME).as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let service = auth_service(&pool);
+
+    let profile = service
+        .create(&actor, create_profile("CDN token"))
+        .await
+        .unwrap();
+    service
+        .update(
+            &actor,
+            profile.id(),
+            stonefly_application::monitoring::UpdateAuthProfile {
+                version: 1,
+                name: None,
+                credential: Some(create_profile("ignored").credential),
+            },
+        )
+        .await
+        .unwrap();
+
+    let rows: Vec<String> = sqlx::query_scalar(
+        "select details::text from audit_log
+         union all select credential_summary::text from auth_profiles
+         union all select encode(secret_ciphertext, 'escape') from auth_profiles",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    // Two tenant rows, the profile created and updated, its summary, its ciphertext.
+    assert_eq!(rows.len(), 6, "{rows:?}");
+    for row in &rows {
+        assert!(
+            !row.contains(SECRET) && !row.contains("bearer.never"),
+            "{row}"
+        );
+    }
+    let opened = service
+        .credential(tenant(HOME), profile.id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened.summary(), *profile.summary());
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_ciphertext_copied_onto_another_profile_does_not_open(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let actor = Actor::new(
+        tenant(HOME),
+        UserId::from_uuid(Uuid::from_u128(5)),
+        Role::Admin,
+    );
+    sqlx::query(
+        "insert into users (id, tenant_id, email, display_name, role, created_at, updated_at, version)
+         values ($1, $2, 'ops@example.com', 'Ops', 'admin', now(), now(), 1)",
+    )
+    .bind(actor.user().as_uuid())
+    .bind(tenant(HOME).as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let service = auth_service(&pool);
+    let source = service
+        .create(&actor, create_profile("Source"))
+        .await
+        .unwrap();
+    let target = service
+        .create(&actor, create_profile("Target"))
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "update auth_profiles set (secret_key_id, secret_ciphertext) =
+            (select secret_key_id, secret_ciphertext from auth_profiles where id = $1)
+         where id = $2",
+    )
+    .bind(source.id().as_uuid())
+    .bind(target.id().as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let err = service
+        .credential(tenant(HOME), target.id())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AppError::Secrets(stonefly_application::ports::CipherError::Open)
+        ),
+        "{err:?}"
+    );
+    service
+        .credential(tenant(HOME), source.id())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_channel_created_through_the_service_lands_with_its_endpoints(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let actor = Actor::new(
+        tenant(HOME),
+        UserId::from_uuid(Uuid::from_u128(5)),
+        Role::Operator,
+    );
+    sqlx::query(
+        "insert into users (id, tenant_id, email, display_name, role, created_at, updated_at, version)
+         values ($1, $2, 'ops@example.com', 'Ops', 'operator', now(), now(), 1)",
+    )
+    .bind(actor.user().as_uuid())
+    .bind(tenant(HOME).as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let service = ChannelService::new(
+        Arc::new(PgChannelRepository::new(pool.clone())),
+        Arc::new(FixedClock::default_start()),
+        Arc::new(SequentialIds::default()),
+    );
+
+    let created = service
+        .create(
+            &actor,
+            CreateChannel {
+                name: ChannelName::parse("Sports 1").unwrap(),
+                labels: labels(&[("tier", "premium")]),
+                endpoints: vec![EndpointSpec {
+                    name: EndpointName::parse("primary").unwrap(),
+                    labels: Labels::default(),
+                    format: StreamFormat::Hls,
+                    source: EndpointSource::Static {
+                        url: PlaybackUrl::parse("https://cdn.example.com/live.m3u8").unwrap(),
+                    },
+                    auth_profile_id: None,
+                    probe_profile_id: None,
+                    enabled: true,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(service.get(&actor, created.id()).await.unwrap(), created);
+    let details: serde_json::Value =
+        sqlx::query_scalar("select details from audit_log where action = 'endpoint.created'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        details["source"],
+        json!({ "kind": "static", "host": "cdn.example.com" })
+    );
+}
