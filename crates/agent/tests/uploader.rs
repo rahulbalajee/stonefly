@@ -1,0 +1,443 @@
+//! The uploader on paused time against a fake control plane that can go down: batches of at
+//! most 200 observations or 2 s, a 5-minute buffer through an outage (3 minutes loses nothing,
+//! 10 drops the oldest and counts them), retries that keep their batch id, and the 409
+//! `stale_generation` that stops a fenced session and is otherwise a receipt.
+
+#![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
+
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use jiff::{SignedDuration, Timestamp};
+use stonefly_agent_core::clock::ClockOffset;
+use stonefly_agent_core::control::{ControlError, ControlPlane, PollQuery};
+use stonefly_agent_core::link::Link;
+use stonefly_agent_core::sink::{Item, ObservationSink, Observed};
+use stonefly_agent_core::supervisor::Event;
+use stonefly_agent_core::uploader::{Uploader, UploaderSettings};
+use stonefly_application::ports::Clock;
+use stonefly_protocol::{
+    AssignmentsResponse, BatchReceipt, Capabilities, FencedEndpoint, ObservationBatch,
+    ProbeTestResult, RegisterRequest, RegisterResponse, Sample, SampleOutcome, StaleGeneration,
+};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+struct PausedClock {
+    start: tokio::time::Instant,
+}
+
+impl Clock for PausedClock {
+    fn now(&self) -> Timestamp {
+        let elapsed = SignedDuration::try_from(self.start.elapsed()).unwrap();
+        Timestamp::constant(1_800_000_000, 0)
+            .checked_add(elapsed)
+            .unwrap()
+    }
+}
+
+/// One batch the plane received, with when and whether it was down then.
+#[derive(Debug, Clone)]
+struct Received {
+    at: Duration,
+    batch: ObservationBatch,
+    answered: bool,
+}
+
+/// A control plane whose observations endpoint can be down, can lose its answers, and can
+/// fence endpoints. Dedups by batch id per endpoint, as the server does.
+struct FakePlane {
+    start: tokio::time::Instant,
+    clock: PausedClock,
+    down: AtomicBool,
+    lose_answers: AtomicBool,
+    fence: Mutex<Option<FencedEndpoint>>,
+    received: Mutex<Vec<Received>>,
+    stored: Mutex<Vec<(Uuid, Uuid)>>,
+    /// The sample sequence numbers stored, in the order stored.
+    stored_samples: Mutex<Vec<u64>>,
+}
+
+impl FakePlane {
+    fn new() -> Arc<Self> {
+        let start = tokio::time::Instant::now();
+        Arc::new(Self {
+            start,
+            clock: PausedClock { start },
+            down: AtomicBool::new(false),
+            lose_answers: AtomicBool::new(false),
+            fence: Mutex::new(None),
+            received: Mutex::new(Vec::new()),
+            stored: Mutex::new(Vec::new()),
+            stored_samples: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn received(&self) -> Vec<Received> {
+        self.received.lock().unwrap().clone()
+    }
+
+    fn stored_sequences(&self) -> Vec<u64> {
+        self.stored_samples.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ControlPlane for FakePlane {
+    async fn register(&self, request: &RegisterRequest) -> Result<RegisterResponse, ControlError> {
+        Ok(RegisterResponse {
+            agent_id: request.agent_id,
+            region: "home".to_owned(),
+            protocol_version: 1,
+            server_time: self.clock.now(),
+            liveness_timeout: SignedDuration::from_secs(15),
+        })
+    }
+
+    async fn assignments(&self, _query: &PollQuery) -> Result<AssignmentsResponse, ControlError> {
+        std::future::pending().await
+    }
+
+    async fn observations(&self, batch: &ObservationBatch) -> Result<BatchReceipt, ControlError> {
+        // The answer takes 50 ms, as a round trip would.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let down = self.down.load(Ordering::SeqCst);
+        let mut stored_now = !down;
+        let mut receipt = BatchReceipt::default();
+        let mut fenced = Vec::new();
+        if !down {
+            let fence = self.fence.lock().unwrap().clone();
+            let mut stored = self.stored.lock().unwrap();
+            for report in &batch.reports {
+                if let Some(fence) = fence.as_ref().filter(|fence| {
+                    fence.endpoint_id == report.endpoint_id
+                        && fence.current_generation != Some(report.generation)
+                }) {
+                    fenced.push(fence.clone());
+                    continue;
+                }
+                let key = (batch.batch_id, report.endpoint_id);
+                if stored.contains(&key) {
+                    receipt.duplicates.push(report.endpoint_id);
+                    stored_now = false;
+                } else {
+                    stored.push(key);
+                    receipt.stored.push(report.endpoint_id);
+                    self.stored_samples
+                        .lock()
+                        .unwrap()
+                        .extend(report.samples.iter().map(|sample| sample.sequence));
+                }
+            }
+        }
+        self.received.lock().unwrap().push(Received {
+            at: self.start.elapsed(),
+            batch: batch.clone(),
+            answered: stored_now,
+        });
+        if down {
+            return Err(ControlError::Unavailable("connection refused".to_owned()));
+        }
+        if self.lose_answers.swap(false, Ordering::SeqCst) {
+            return Err(ControlError::Unavailable("the answer was lost".to_owned()));
+        }
+        if !fenced.is_empty() {
+            return Err(ControlError::StaleGeneration(Box::new(
+                StaleGeneration::new(fenced, receipt),
+            )));
+        }
+        Ok(receipt)
+    }
+
+    async fn probe_test_result(
+        &self,
+        _agent_id: Uuid,
+        _test: Uuid,
+        _result: &ProbeTestResult,
+    ) -> Result<(), ControlError> {
+        Ok(())
+    }
+}
+
+fn sample(sequence: u64, at: Timestamp) -> Sample {
+    Sample {
+        rendition: "360p/index.m3u8".to_owned(),
+        sequence,
+        started_at: at,
+        segment_duration: SignedDuration::from_secs(4),
+        outcome: SampleOutcome::Downloaded {
+            time_to_first_byte: SignedDuration::from_millis(40),
+            total: SignedDuration::from_millis(300),
+            bytes: 500_000,
+        },
+        request: None,
+    }
+}
+
+fn observed(endpoint: u128, generation: i64, sequence: u64, at: Timestamp) -> Observed {
+    Observed {
+        endpoint_id: Uuid::from_u128(endpoint),
+        generation,
+        item: Item::Sample(sample(sequence, at)),
+    }
+}
+
+struct Running {
+    plane: Arc<FakePlane>,
+    clock: PausedClock,
+    sink: ObservationSink,
+    events: mpsc::UnboundedReceiver<Event>,
+    uploader: Uploader,
+    stop: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+fn start(settings: UploaderSettings) -> Running {
+    let plane = FakePlane::new();
+    let clock = plane.clock.clone();
+    let link = Arc::new(Link::new(
+        plane.clone(),
+        Arc::new(clock.clone()),
+        RegisterRequest {
+            agent_id: Uuid::from_u128(0xa1),
+            name: "agent-1".to_owned(),
+            agent_version: "0.1.0".to_owned(),
+            protocol_version: 1,
+            capabilities: Capabilities::default(),
+        },
+        ClockOffset::default(),
+    ));
+    let (sink, receiver) = ObservationSink::channel(100_000);
+    let (events_tx, events) = mpsc::unbounded_channel();
+    let uploader = Uploader::new(link, events_tx, settings);
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(uploader.clone().run(receiver, stop.clone()));
+    Running {
+        plane,
+        clock,
+        sink,
+        events,
+        uploader,
+        stop,
+        task,
+    }
+}
+
+impl Running {
+    /// One sample a second of endpoint 1 for `seconds`, from sequence `from`.
+    async fn produce(&self, from: u64, seconds: u64) {
+        for sequence in from..from + seconds {
+            assert!(self.sink.emit(observed(1, 1, sequence, self.clock.now())));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    async fn finish(self) -> (Arc<FakePlane>, Uploader) {
+        self.stop.cancel();
+        self.task.await.unwrap();
+        (self.plane, self.uploader)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_trickle_is_sent_every_2_s_and_a_burst_in_batches_of_200() {
+    let running = start(UploaderSettings::default());
+    // One observation: it waits 2 s for company, then goes alone.
+    running.sink.emit(observed(1, 1, 0, running.clock.now()));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // A burst of 450: two full batches at once, the rest 2 s later.
+    for sequence in 1..=450 {
+        running
+            .sink
+            .emit(observed(1, 1, sequence, running.clock.now()));
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (plane, uploader) = running.finish().await;
+    let shape: Vec<(u64, usize)> = plane
+        .received()
+        .iter()
+        .map(|received| {
+            (
+                u64::try_from(received.at.as_millis()).unwrap(),
+                received.batch.observation_count(),
+            )
+        })
+        .collect();
+    assert_eq!(shape, [(2_050, 1), (3_050, 200), (3_100, 200), (5_050, 50)]);
+    assert_eq!(plane.stored_sequences(), (0..=450).collect::<Vec<_>>());
+    assert_eq!(uploader.stats().delivered, 451);
+    assert_eq!(uploader.stats().dropped, 0);
+    // Reports carry the agent id and one report per endpoint and generation.
+    let batch = &plane.received()[1].batch;
+    assert_eq!(batch.agent_id, Uuid::from_u128(0xa1));
+    assert_eq!(batch.reports.len(), 1);
+    assert_eq!(batch.reports[0].generation, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_api_down_for_3_minutes_loses_nothing() {
+    let running = start(UploaderSettings::default());
+    running.produce(0, 10).await;
+    running.plane.down.store(true, Ordering::SeqCst);
+    running.produce(10, 180).await;
+    running.plane.down.store(false, Ordering::SeqCst);
+    running.produce(190, 60).await;
+    let (plane, uploader) = running.finish().await;
+
+    let stored = plane.stored_sequences();
+    assert_eq!(stored, (0..250).collect::<Vec<_>>(), "in order, each once");
+    assert_eq!(uploader.stats().dropped, 0);
+    assert_eq!(uploader.stats().delivered, 250);
+    // The backlog is delivered within the longest retry wait of the API coming back.
+    let caught_up = plane
+        .received()
+        .iter()
+        .find(|received| {
+            received.answered
+                && received.batch.reports[0]
+                    .samples
+                    .iter()
+                    .any(|sample| sample.sequence == 189)
+        })
+        .unwrap()
+        .at;
+    assert!(caught_up <= Duration::from_secs(190 + 11), "{caught_up:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_api_down_for_10_minutes_drops_the_oldest_and_counts_them() {
+    let running = start(UploaderSettings::default());
+    running.plane.down.store(true, Ordering::SeqCst);
+    running.produce(0, 600).await;
+    running.plane.down.store(false, Ordering::SeqCst);
+    running.produce(600, 30).await;
+    let (plane, uploader) = running.finish().await;
+
+    let stored = plane.stored_sequences();
+    let first = stored[0];
+    // What is kept is the newest five minutes, in order, without holes.
+    assert_eq!(stored, (first..630).collect::<Vec<_>>());
+    // Kept: what was under 5 minutes old when the first retry after recovery went, which is
+    // up to the longest retry wait (10 s) after it.
+    assert!((300..=312).contains(&first), "first kept {first}");
+    let stats = uploader.stats();
+    assert_eq!(stats.dropped, first);
+    assert_eq!(stats.delivered + stats.dropped, 630);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_buffer_drops_the_oldest_first() {
+    let settings = UploaderSettings {
+        max_buffered: 100,
+        ..UploaderSettings::default()
+    };
+    let running = start(settings);
+    running.plane.down.store(true, Ordering::SeqCst);
+    running.produce(0, 150).await;
+    running.plane.down.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let (plane, uploader) = running.finish().await;
+    let stored = plane.stored_sequences();
+    let first = stored[0];
+    assert_eq!(stored, (first..150).collect::<Vec<_>>());
+    assert!(stored.len() <= 100, "{}", stored.len());
+    assert_eq!(uploader.stats().dropped, first);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_keeps_its_batch_id_and_backs_off_with_jitter() {
+    let running = start(UploaderSettings::default());
+    running.plane.down.store(true, Ordering::SeqCst);
+    running.sink.emit(observed(1, 1, 0, running.clock.now()));
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    running.plane.down.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    let (plane, uploader) = running.finish().await;
+
+    let received = plane.received();
+    let ids: BTreeSet<Uuid> = received
+        .iter()
+        .map(|received| received.batch.batch_id)
+        .collect();
+    assert_eq!(ids.len(), 1, "one batch, sent {} times", received.len());
+    let waits: Vec<Duration> = received
+        .windows(2)
+        .map(|pair| pair[1].at - pair[0].at - Duration::from_millis(50))
+        .collect();
+    // Each wait lies between half its step and the step; steps double from 1 s up to 10 s.
+    let steps = [1, 2, 4, 8, 10, 10, 10, 10];
+    for (wait, step) in waits.iter().zip(steps) {
+        let step = Duration::from_secs(step);
+        assert!(
+            *wait >= step / 2 && *wait <= step,
+            "{wait:?} for a step of {step:?}"
+        );
+    }
+    assert!(received.last().unwrap().answered);
+    assert_eq!(uploader.stats().delivered, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_answer_is_sent_again_under_the_same_id_and_stored_once() {
+    let running = start(UploaderSettings::default());
+    running.plane.lose_answers.store(true, Ordering::SeqCst);
+    running.produce(0, 3).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (plane, uploader) = running.finish().await;
+    let received = plane.received();
+    assert_eq!(received[0].batch.batch_id, received[1].batch.batch_id);
+    assert_eq!(plane.stored_sequences(), [0, 1, 2]);
+    assert_eq!(uploader.stats().delivered, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stale_generation_stops_the_session_and_the_rest_counts_as_delivered() {
+    let mut running = start(UploaderSettings::default());
+    *running.plane.fence.lock().unwrap() = Some(FencedEndpoint {
+        endpoint_id: Uuid::from_u128(1),
+        current_generation: Some(2),
+    });
+    let now = running.clock.now();
+    running.sink.emit(observed(1, 1, 0, now));
+    running.sink.emit(observed(2, 5, 100, now));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // The fenced session's next observations are dropped; the new generation's go.
+    let now = running.clock.now();
+    running.sink.emit(observed(1, 1, 1, now));
+    running.sink.emit(observed(1, 2, 2, now));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let Event::Fenced(fenced) = running.events.try_recv().unwrap() else {
+        panic!("not a fence");
+    };
+    assert_eq!(fenced.endpoint_id, Uuid::from_u128(1));
+    assert_eq!(fenced.current_generation, Some(2));
+    let (plane, uploader) = running.finish().await;
+    let received = plane.received();
+    assert_eq!(received.len(), 2, "the fenced batch is not sent again");
+    let second: Vec<(u128, i64)> = received[1]
+        .batch
+        .reports
+        .iter()
+        .map(|report| (report.endpoint_id.as_u128(), report.generation))
+        .collect();
+    assert_eq!(second, [(1, 2)]);
+    assert_eq!(plane.stored_sequences(), [100, 2]);
+    let stats = uploader.stats();
+    assert_eq!((stats.delivered, stats.fenced), (2, 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_sends_what_is_buffered_first() {
+    let running = start(UploaderSettings::default());
+    running.sink.emit(observed(1, 1, 0, running.clock.now()));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (plane, _) = running.finish().await;
+    assert_eq!(plane.stored_sequences(), [0]);
+}

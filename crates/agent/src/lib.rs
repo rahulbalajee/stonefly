@@ -27,6 +27,7 @@ pub mod registry;
 pub mod session;
 pub mod sink;
 pub mod supervisor;
+pub mod uploader;
 
 mod backoff;
 mod records;
