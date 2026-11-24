@@ -94,9 +94,10 @@ impl OutgoingRequest {
     }
 
     /// Sets a header, replacing any earlier value, and marks it sensitive. A header the
-    /// fetcher owns is refused (`Host`, `Accept-Encoding`, framing and connection headers), and
-    /// so is `Cookie`, which [`OutgoingRequest::set_cookie`] builds; so is a name outside the
-    /// auth-profile grammar or one that holds a JWT.
+    /// fetcher owns is refused (`Host`, `Accept-Encoding`, framing and connection headers), as
+    /// are those that route a request (`X-Forwarded-Host`, the method overrides) and `Cookie`,
+    /// which [`OutgoingRequest::set_cookie`] builds; so is a name outside the auth-profile
+    /// grammar or one that holds a JWT.
     pub fn set_header(
         &mut self,
         name: HeaderName,
@@ -289,7 +290,10 @@ impl CredentialSpec {
 pub enum CredentialError {
     #[error("a header name is not an HTTP token of 1 to 128 characters")]
     HeaderName,
-    #[error("the header {0} is managed by the fetcher and cannot be set by a credential")]
+    #[error(
+        "the header {0} is managed by the fetcher or routes the request, so no credential may \
+         set it"
+    )]
     ReservedHeader(String),
     #[error("the value of {0} is not valid in an HTTP request")]
     Value(String),
@@ -309,26 +313,18 @@ pub enum CredentialError {
     Duplicate(String),
 }
 
-/// Headers no credential may set. Framing and connection management belong to the HTTP
-/// stack. Host must stay the host of the URL the fetcher checked: hyper sends a Host it is
-/// given instead of the URL's, so the server at the checked address would route it to another
-/// virtual host, and a CDN token is bound to the URL's host anyway. Accept-Encoding is
-/// negotiated by the decompression the body caps rely on. Cookie is built by
-/// [`OutgoingRequest::set_cookie`], which holds every cookie to RFC 6265.
-const RESERVED_HEADERS: [&str; 12] = [
-    "host",
-    "content-length",
-    "transfer-encoding",
-    "connection",
-    "keep-alive",
-    "upgrade",
-    "te",
-    "trailer",
-    "proxy-authorization",
-    "proxy-connection",
-    "accept-encoding",
-    "cookie",
-];
+/// Whether no credential may set this header. The auth-profile validation's list comes first,
+/// so the two cannot drift: framing and connection management belong to the HTTP stack; Host
+/// must stay the host of the URL the fetcher checked, because hyper sends a Host it is given
+/// instead of the URL's, so the server at the checked address would route it to another
+/// virtual host (and a CDN token is bound to the URL's host anyway); Accept-Encoding is
+/// negotiated by the decompression the body caps rely on; and the forwarding, rewrite and
+/// method override headers some CDNs and origins honour could send the request, and its
+/// credential, to another site, path or method than its URL names. Cookie is added here: it is
+/// built by [`OutgoingRequest::set_cookie`], which holds every cookie to RFC 6265.
+fn is_reserved(name: &HeaderName) -> bool {
+    *name == header::COOKIE || monitoring::RESERVED_HEADERS.contains(&name.as_str())
+}
 
 /// The `static` kind: the same headers, query parameters, cookies and bearer token on every
 /// request. Covers every standard BLIVE stream and most customer CDNs (plan D4).
@@ -405,7 +401,7 @@ impl StaticCredentials {
 
 /// Refuses a header no credential may set, whichever scheme asks: a name outside the
 /// auth-profile grammar (`HeaderName` takes up to 64 KiB, the grammar 128 bytes), one that
-/// holds a JWT, and a header the fetcher owns.
+/// holds a JWT, and a reserved header.
 fn check_header_name(name: &HeaderName) -> Result<(), CredentialError> {
     if monitoring::check_header_name(name.as_str()).is_err() {
         return Err(CredentialError::HeaderName);
@@ -413,7 +409,7 @@ fn check_header_name(name: &HeaderName) -> Result<(), CredentialError> {
     if name_holds_jwt(name.as_str()) {
         return Err(CredentialError::JwtInName("header"));
     }
-    if RESERVED_HEADERS.contains(&name.as_str()) {
+    if is_reserved(name) {
         return Err(CredentialError::ReservedHeader(name.as_str().to_owned()));
     }
     Ok(())
@@ -623,7 +619,7 @@ mod tests {
 
     #[test]
     fn the_request_refuses_what_no_scheme_may_set() {
-        for name in RESERVED_HEADERS {
+        for name in monitoring::RESERVED_HEADERS.into_iter().chain(["cookie"]) {
             let mut outgoing = request("https://cdn.example.com/a.m3u8");
             let refused =
                 outgoing.set_header(HeaderName::from_static(name), HeaderValue::from_static("v"));
@@ -714,6 +710,12 @@ mod tests {
             "cookie",
             "host",
             "authorization",
+            // Headers some CDNs and origins route by, and `Expect`.
+            "x-forwarded-host",
+            "Forwarded",
+            "x-original-url",
+            "x-http-method-override",
+            "expect",
         ]
         .map(str::to_owned)
         .to_vec();

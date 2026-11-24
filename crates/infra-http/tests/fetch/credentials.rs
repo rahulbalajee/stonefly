@@ -336,6 +336,13 @@ async fn no_scheme_can_set_a_header_the_fetcher_owns() {
         // Cookies go through their own setter, which holds them to RFC 6265.
         (header::COOKIE, "a=b; injected=c"),
         (header::PROXY_AUTHORIZATION, "Basic czNjcmV0"),
+        // Some CDNs and origins route by these, so they could send the request, and the
+        // credential on it, to another site or path than its URL names.
+        (
+            HeaderName::from_static("x-forwarded-host"),
+            "internal.example.com",
+        ),
+        (HeaderName::from_static("x-http-method-override"), "DELETE"),
     ] {
         for ignores_refusals in [false, true] {
             let scheme = Arc::new(Overreaching {

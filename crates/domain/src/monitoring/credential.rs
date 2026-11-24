@@ -104,8 +104,9 @@ const BEARER: &str = "credential.bearer_token";
 /// (framing, hop-by-hop, encoding). The rest route it: `host` above all, and the forwarding and
 /// rewrite headers some CDNs and origins honour, which could make a request (and the credential
 /// riding on it) reach another site or path than its URL names. The method override headers turn
-/// a GET into something else at origins that honour them.
-const RESERVED_HEADERS: [&str; 24] = [
+/// a GET into something else at origins that honour them. Lowercase. The fetcher's request
+/// setters refuse the same list, so no credential scheme of any kind can set one either.
+pub const RESERVED_HEADERS: [&str; 24] = [
     "host",
     "content-length",
     "transfer-encoding",

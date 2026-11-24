@@ -276,7 +276,13 @@ may set:
 - a header the fetcher owns: framing and connection headers, `Proxy-Authorization`, `Host`
   (hyper sends a `Host` it is given instead of the checked URL's, so the server at the checked
   address would route the request to another virtual host) and `Accept-Encoding` (negotiated
-  by the decompression the body caps rely on);
+  by the decompression the body caps rely on); `Expect`, which no GET needs; or a header that
+  routes the request, the forwarding, rewrite and method override headers some CDNs and
+  origins honour (`Forwarded`, `X-Forwarded-Host`, `X-Original-URL`, `X-HTTP-Method-Override`
+  and their kin), which could send the request and its credential to another site, path or
+  method than its URL names. The list is the auth-profile validation's own (`RESERVED_HEADERS`
+  in the domain crate), plus `Cookie`, so the two cannot drift: the fetcher's copy had kept
+  only the headers it owns;
 - a `Cookie` header written by hand: cookies go through `set_cookie`, which holds names and
   values to RFC 6265, so a value cannot carry cookies of its own, and keeps one `Cookie`
   header;
@@ -345,8 +351,9 @@ prefixes and the u-octet skip were each removed in turn and their tests seen to 
 setters are tested to take a name exactly when an auth profile does, over names at and past
 each length limit and the characters the grammars treat apart, and to refuse a name holding a
 JWT as written, after a prefix, percent-encoded and upper-cased; the shared grammar at each of
-the three setters, the JWT check at each, and its search in any case were each removed in turn
-and their tests seen to fail. The
+the three setters, the JWT check at each, its search in any case, and the reserved-header list
+shared with the auth-profile validation were each removed in turn and their tests seen to
+fail. The
 policy's NAT64 tests take their vectors from RFC 6052's own examples and cover every prefix
 length with private and public addresses embedded. Redaction's JWT scan is tested with
 prefixes, long suffixes, several tokens in one segment, ordinary file names and a half-megabyte
