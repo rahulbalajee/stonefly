@@ -1,0 +1,76 @@
+---
+source: crates/api/tests/status.rs
+expression: body
+---
+{
+  "cells": [
+    {
+      "bytes": 3750000,
+      "failed_reads": 0,
+      "failed_samples": 0,
+      "max_lag_ms": 9800,
+      "max_speed_ratio": 0.21,
+      "polls_degraded": 0,
+      "polls_down": 0,
+      "polls_unknown": 0,
+      "polls_up": 30,
+      "provisional": false,
+      "reason": "all checks pass",
+      "samples": 15,
+      "start": "2027-01-15T07:57:00Z",
+      "status": "up"
+    },
+    {
+      "bytes": 3750000,
+      "failed_reads": 0,
+      "failed_samples": 0,
+      "max_lag_ms": 9800,
+      "max_speed_ratio": 0.21,
+      "polls_degraded": 0,
+      "polls_down": 0,
+      "polls_unknown": 0,
+      "polls_up": 30,
+      "provisional": false,
+      "reason": "all checks pass",
+      "samples": 15,
+      "start": "2027-01-15T07:58:00Z",
+      "status": "up"
+    },
+    {
+      "bytes": 3750000,
+      "failed_reads": 0,
+      "failed_samples": 0,
+      "max_lag_ms": 9800,
+      "max_speed_ratio": 0.21,
+      "polls_degraded": 0,
+      "polls_down": 18,
+      "polls_unknown": 0,
+      "polls_up": 12,
+      "provisional": false,
+      "reason": "playlist_stalled: no new segment for 31 s",
+      "samples": 15,
+      "start": "2027-01-15T07:59:00Z",
+      "status": "down"
+    },
+    {
+      "bytes": 3750000,
+      "failed_reads": 0,
+      "failed_samples": 0,
+      "max_lag_ms": 9800,
+      "max_speed_ratio": 0.21,
+      "polls_degraded": 0,
+      "polls_down": 18,
+      "polls_unknown": 0,
+      "polls_up": 12,
+      "provisional": true,
+      "reason": "playlist_stalled: no new segment for 31 s",
+      "samples": 15,
+      "start": "2027-01-15T08:00:00Z",
+      "status": "down"
+    }
+  ],
+  "from": "2027-01-15T07:55:00Z",
+  "resolution": "minute",
+  "to": "2027-01-15T08:01:00Z",
+  "truncated": false
+}

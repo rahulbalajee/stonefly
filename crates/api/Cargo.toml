@@ -14,6 +14,8 @@ stonefly-application.workspace = true
 stonefly-protocol.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+# `Stream` and `unfold`, for the event stream's body.
+futures-util.workspace = true
 jiff.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true

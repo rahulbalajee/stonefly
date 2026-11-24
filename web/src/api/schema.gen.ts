@@ -4,6 +4,23 @@
  */
 
 export interface paths {
+    "/api/v1/agents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List the agents that registered for the tenant, with whether each is live. */
+        get: operations["listAgents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth-profiles": {
         parameters: {
             query?: never;
@@ -78,6 +95,23 @@ export interface paths {
         patch: operations["updateChannel"];
         trace?: never;
     };
+    "/api/v1/channels/{id}/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A channel's status with every endpoint's checks. */
+        get: operations["getChannelStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/endpoints": {
         parameters: {
             query?: never;
@@ -113,6 +147,124 @@ export interface paths {
         head?: never;
         /** Change an endpoint. Send the version you read. */
         patch: operations["updateEndpoint"];
+        trace?: never;
+    };
+    "/api/v1/endpoints/{id}/polls": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The request log: an endpoint's reload rounds in a range, newest first, each with every
+         *     request it made.
+         */
+        get: operations["listEndpointPolls"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/endpoints/{id}/samples": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The request log: an endpoint's timed segment downloads in a range, newest first. */
+        get: operations["listEndpointSamples"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/endpoints/{id}/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** An endpoint's status, its checks with their evidence, and its newest reads. */
+        get: operations["getEndpointStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/endpoints/{id}/status-changes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** An endpoint's status changes in a range, newest first. */
+        get: operations["listEndpointStatusChanges"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/endpoints/{id}/timeline": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * An endpoint's status over a range at poll, minute or hour resolution, each cell with the
+         *     reason behind its status.
+         */
+        get: operations["getEndpointTimeline"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Follow the tenant's status changes as Server-Sent Events.
+         * @description The first event is `ready`; load what you show after it. Then `status` events, one per
+         *     recorded status change, each with the change's id as its event id. To resume after a
+         *     disconnection send the last id received as `Last-Event-ID` (browsers do this by
+         *     themselves): the changes since are replayed, possibly with a few you already have (they
+         *     carry the current status, so applying one twice is harmless). When they cannot all be
+         *     replayed you get `resync` instead: reload. A comment comes every 15 seconds when nothing
+         *     else does. The server ends a stream with `closed`: when the client reads too slowly, and
+         *     at shutdown; reconnect with `Last-Event-ID`.
+         */
+        get: operations["streamEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/me": {
@@ -166,10 +318,141 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/probe-tests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Test a stream before saving it. An agent picks the test up within seconds; poll the
+         *     test's URL until it is `completed` or `expired` (after 30 seconds).
+         */
+        post: operations["createProbeTest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/probe-tests/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A probe test and, once an agent has run it, its result. */
+        get: operations["getProbeTest"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every channel with its status, why, and each endpoint's status, reason, live-edge lag,
+         *     speed ratio and the last hour minute by minute; and how many channels are at each status.
+         */
+        get: operations["getStatusOverview"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description A registered agent process. A restarted process registers as a new agent. */
+        Agent: {
+            /**
+             * Format: int64
+             * @description Endpoints assigned to it now.
+             */
+            assigned_endpoints: number;
+            capabilities: components["schemas"]["AgentCapabilities"];
+            /**
+             * Format: int64
+             * @description How far its clock is ahead of the server's (negative: behind), in milliseconds, as
+             *     measured at its newest poll; null before the first measurement.
+             */
+            clock_offset_ms?: number | null;
+            /** Format: uuid */
+            id: string;
+            /**
+             * Format: date-time
+             * @description Its newest poll, RFC 3339, UTC.
+             */
+            last_seen_at: string;
+            /** @description Seen within the liveness timeout: endpoints are assigned only to live agents. */
+            live: boolean;
+            name: string;
+            /** Format: int32 */
+            protocol_version: number;
+            region: string;
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC.
+             */
+            registered_at: string;
+            /** @description The agent's build. */
+            version: string;
+        };
+        /** @description What an agent can probe. */
+        AgentCapabilities: {
+            /** @description Auth profile credential kinds it can send: `static`. */
+            credential_kinds: string[];
+            /** @description Stream formats it reads: `hls`. */
+            formats: string[];
+            /** @description Endpoint source kinds it resolves: `static`. */
+            source_kinds: string[];
+        };
+        /** @description One page of agents, in registration order. */
+        AgentPage: {
+            /**
+             * Format: date-time
+             * @description When liveness was judged, RFC 3339, UTC.
+             */
+            as_of: string;
+            items: components["schemas"]["Agent"][];
+            /** @description Pass as `cursor` for the next page; null on the last page. */
+            next_cursor?: string | null;
+        };
+        /** @description Which agent probes an endpoint. */
+        AssignmentDto: {
+            /**
+             * Format: uuid
+             * @description Null when no live agent can probe it; `unassigned_reason` says why.
+             */
+            agent_id?: string | null;
+            /**
+             * Format: int64
+             * @description Moves on every reassignment; reports of an older generation are refused.
+             */
+            generation?: number | null;
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC.
+             */
+            since?: string | null;
+            unassigned_reason?: string | null;
+        };
         /** @description A named credential that endpoints refer to, shown without its secret values. */
         AuthProfile: {
             /**
@@ -204,6 +487,12 @@ export interface components {
             next_cursor?: string | null;
         };
         /**
+         * @description What recorded a status change: ingestion of an agent's report, or the engine finding the
+         *     reports had stopped (`staleness`).
+         * @enum {string}
+         */
+        ChangeSource: "ingest" | "staleness";
+        /**
          * @description A logical stream, as operators name it. Its endpoints are listed by
          *     `GET /api/v1/endpoints?channel_id=...`.
          */
@@ -230,12 +519,67 @@ export interface components {
              */
             version: number;
         };
+        /** @description A channel in the overview: the worst status of its endpoints. */
+        ChannelOverview: {
+            endpoints: components["schemas"]["EndpointOverview"][];
+            /** Format: uuid */
+            id: string;
+            labels: {
+                [key: string]: string;
+            };
+            name: string;
+            /** @description The worst endpoint's name and reason, `primary: playlist_stalled: ...`. */
+            reason: string;
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC; null before the first judgement.
+             */
+            since?: string | null;
+            status: components["schemas"]["Status"];
+        };
         /** @description One page of channels, oldest first. */
         ChannelPage: {
             items: components["schemas"]["Channel"][];
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor?: string | null;
         };
+        /** @description A channel's status with every endpoint's checks. */
+        ChannelStatus: {
+            endpoints: components["schemas"]["EndpointCurrentStatus"][];
+            /** Format: uuid */
+            id: string;
+            labels: {
+                [key: string]: string;
+            };
+            name: string;
+            reason: string;
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC; null before the first judgement.
+             */
+            since?: string | null;
+            status: components["schemas"]["Status"];
+        };
+        /** @description One check and its verdict. */
+        Check: {
+            /** @description `manifest_unreachable`, `playlist_stalled`, `live_edge`, `segment_slow` and so on. */
+            kind: string;
+            level: components["schemas"]["CheckLevel"];
+            /** @description The rendition it is about, when it is about one. */
+            rendition?: string | null;
+            /**
+             * Format: date-time
+             * @description Since when it has this level, RFC 3339, UTC.
+             */
+            since: string;
+            /** @description The evidence, in words. */
+            summary: string;
+        };
+        /**
+         * @description A check's verdict: `fail` makes the endpoint down, `warn` degraded.
+         * @enum {string}
+         */
+        CheckLevel: "ok" | "unknown" | "warn" | "fail";
         CreateAuthProfile: {
             /**
              * @description The hosts the credential may be sent to, 1 to 50: exact host names (`cdn.example.com`)
@@ -353,6 +697,85 @@ export interface components {
              */
             version: number;
         };
+        /** @description An endpoint's status now, with the checks behind it. */
+        EndpointCurrentStatus: {
+            assignment: components["schemas"]["AssignmentDto"];
+            /** Format: uuid */
+            channel_id: string;
+            /** @description Every check, in the order a reason is chosen. */
+            checks: components["schemas"]["Check"][];
+            enabled: boolean;
+            /** Format: uuid */
+            id: string;
+            /**
+             * Format: date-time
+             * @description The newest observation judged, RFC 3339, UTC.
+             */
+            last_observation_at?: string | null;
+            /**
+             * Format: int64
+             * @description As in the overview.
+             */
+            live_edge_lag_ms?: number | null;
+            name: string;
+            reason: string;
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC; null before the first judgement.
+             */
+            since?: string | null;
+            /** Format: double */
+            speed_ratio?: number | null;
+            /**
+             * Format: date-time
+             * @description Without a report by then the endpoint turns `unknown`, RFC 3339, UTC.
+             */
+            stale_after?: string | null;
+            status: components["schemas"]["Status"];
+        };
+        /** @description The endpoint's status now, with its reason. */
+        EndpointNowDto: {
+            reason: string;
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC; null before the first judgement.
+             */
+            since?: string | null;
+            status: components["schemas"]["Status"];
+        };
+        /** @description An endpoint in the overview. */
+        EndpointOverview: {
+            /** @description A disabled endpoint is not probed; it stays `unknown`. */
+            enabled: boolean;
+            /** Format: uuid */
+            id: string;
+            /**
+             * Format: int64
+             * @description The newest reload round's distance behind the live edge, in milliseconds; null
+             *     without a recent round or when the playlist has no timestamps.
+             */
+            live_edge_lag_ms?: number | null;
+            name: string;
+            /** @description Why it has its status: the failing (or warning) check and its evidence. */
+            reason: string;
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC; null before the first judgement.
+             */
+            since?: string | null;
+            /**
+             * Format: double
+             * @description The newest timed segment download: its time over the segment's duration. Above 1 the
+             *     stream downloads slower than it plays.
+             */
+            speed_ratio?: number | null;
+            status: components["schemas"]["Status"];
+            /**
+             * @description The worst status of each minute of the last hour, oldest first; null for a minute
+             *     without observations. The first cell starts at the overview's `strip_start`.
+             */
+            strip: (components["schemas"]["Status"] | null)[];
+        };
         /** @description One page of endpoints, oldest first. */
         EndpointPage: {
             items: components["schemas"]["Endpoint"][];
@@ -368,6 +791,11 @@ export interface components {
              *     in an auth profile), no fragment, at most 4096 characters.
              */
             url: string;
+        };
+        /** @description An endpoint's status now, its checks, and its newest reads. */
+        EndpointStatus: components["schemas"]["EndpointCurrentStatus"] & {
+            newest_ladder?: components["schemas"]["Poll"] | null;
+            newest_poll?: components["schemas"]["Poll"] | null;
         };
         /** @description One rejected input of a `validation_failed` problem. */
         FieldError: {
@@ -423,11 +851,58 @@ export interface components {
             probe_profile_id?: string | null;
             source: components["schemas"]["EndpointSource"];
         };
+        /** @description What to test: the fields of an endpoint that decide how it is fetched. */
+        NewProbeTest: {
+            /**
+             * Format: uuid
+             * @description The auth profile whose credential the test sends. The URL's host must be one of its
+             *     allowed hosts.
+             */
+            auth_profile_id?: string | null;
+            format?: components["schemas"]["StreamFormat"];
+            source: components["schemas"]["EndpointSource"];
+        };
         /**
          * @description One thing a user may do. Checks are always made on permissions, never on role names.
          * @enum {string}
          */
         Permission: "view_monitoring" | "manage_monitoring" | "manage_alerting" | "administer" | "channels:read" | "channels:write" | "auth_profiles:read" | "auth_profiles:write" | "probe_tests:run" | "agents:read";
+        /** @description One reload round: the renditions read in one go, and the status judged after it. */
+        Poll: {
+            /** Format: uuid */
+            agent_id: string;
+            /** Format: int64 */
+            bytes: number;
+            /** Format: int64 */
+            failed_reads: number;
+            /** Format: int64 */
+            generation: number;
+            /**
+             * @description The ladder (multivariant playlist) read of the round, when there was one, as the agent
+             *     reported it: URL redacted, timings, server IP and cache headers.
+             */
+            ladder?: Record<string, never> | null;
+            /**
+             * Format: int64
+             * @description The furthest any rendition read was behind the live edge, in milliseconds.
+             */
+            max_lag_ms?: number | null;
+            /**
+             * Format: date-time
+             * @description When the round started, RFC 3339, UTC.
+             */
+            observed_at: string;
+            /** @description Each rendition read, as the agent reported it. */
+            renditions: Record<string, never>[];
+            /** @description The endpoint's status judged after this round. */
+            status: components["schemas"]["Status"];
+        };
+        /** @description A page of reload rounds, newest first. */
+        PollPage: {
+            items: components["schemas"]["Poll"][];
+            /** @description Pass as `cursor` for the next page; null on the last page. */
+            next_cursor?: string | null;
+        };
         /** @description A probe profile an endpoint can select. */
         ProbeProfile: {
             /** @description Built-ins are shared by every tenant and cannot be changed. */
@@ -445,6 +920,46 @@ export interface components {
          * @enum {string}
          */
         ProbeProfileKind: "light" | "standard" | "full";
+        /** @description A test of an endpoint definition. */
+        ProbeTest: {
+            /**
+             * Format: uuid
+             * @description The agent that ran it.
+             */
+            agent_id?: string | null;
+            /** Format: uuid */
+            auth_profile_id?: string | null;
+            /** Format: date-time */
+            claimed_at?: string | null;
+            /** Format: date-time */
+            completed_at?: string | null;
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC.
+             */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description Without a result by then it expires.
+             */
+            expires_at: string;
+            format: components["schemas"]["StreamFormat"];
+            /** Format: uuid */
+            id: string;
+            /**
+             * @description What the agent found, once `completed`: `started_at`, every request it made
+             *     (redacted), and `outcome`, either `ok` with the ladder, target duration, live or VOD,
+             *     program date-time, encryption and diagnostics, or `failed` with why.
+             */
+            result?: Record<string, never> | null;
+            source: components["schemas"]["EndpointSource"];
+            status: components["schemas"]["ProbeTestStatus"];
+        };
+        /**
+         * @description Where a test is.
+         * @enum {string}
+         */
+        ProbeTestStatus: "pending" | "running" | "completed" | "expired";
         /** @description An RFC 9457 problem document, the body of every error response. */
         Problem: {
             /**
@@ -472,10 +987,53 @@ export interface components {
          */
         RenditionSelection: "top_and_bottom" | "all";
         /**
+         * @description Why the client must reload what it shows.
+         * @enum {string}
+         */
+        ResyncReason: "unknown_event_id" | "too_old" | "too_many" | "server_gap";
+        /**
          * @description A named set of permissions.
          * @enum {string}
          */
         Role: "viewer" | "operator" | "admin";
+        /** @description One timed segment download. */
+        Sample: {
+            /** Format: uuid */
+            agent_id: string;
+            /** Format: int64 */
+            bytes: number;
+            /** @description Why it failed, as the agent reported it; null when it downloaded. */
+            failure?: Record<string, never> | null;
+            /** Format: int64 */
+            generation: number;
+            /**
+             * Format: date-time
+             * @description When the download started, RFC 3339, UTC.
+             */
+            observed_at: string;
+            rendition: string;
+            /** @description The request as the agent reported it: URL redacted, server IP, cache headers. */
+            request?: Record<string, never> | null;
+            /** Format: double */
+            segment_duration_ms: number;
+            /** Format: int64 */
+            sequence: number;
+            /**
+             * Format: double
+             * @description Download time over segment duration.
+             */
+            speed_ratio?: number | null;
+            /** Format: double */
+            time_to_first_byte_ms?: number | null;
+            /** Format: double */
+            total_ms?: number | null;
+        };
+        /** @description A page of segment downloads, newest first. */
+        SamplePage: {
+            items: components["schemas"]["Sample"][];
+            /** @description Pass as `cursor` for the next page; null on the last page. */
+            next_cursor?: string | null;
+        };
         /** @description Which segments an agent downloads and times. */
         SegmentSampling: {
             /** Format: int64 */
@@ -492,10 +1050,199 @@ export interface components {
             mode: "every_new_segment";
         };
         /**
+         * @description A judged status. `unknown`: nothing to judge by (no recent reads, or not yet).
+         * @enum {string}
+         */
+        Status: "up" | "degraded" | "down" | "unknown";
+        /** @description A recorded status change. */
+        StatusChange: {
+            /**
+             * Format: date-time
+             * @description When it happened, RFC 3339, UTC.
+             */
+            at: string;
+            /** Format: uuid */
+            channel_id: string;
+            /** Format: uuid */
+            endpoint_id: string;
+            from: components["schemas"]["Status"];
+            /** Format: uuid */
+            id: string;
+            reason: string;
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC.
+             */
+            recorded_at: string;
+            source: components["schemas"]["ChangeSource"];
+            to: components["schemas"]["Status"];
+        };
+        /**
+         * @description The data of a `status` event: one recorded status change, and the status of its endpoint
+         *     and channel as they are now. Its event id is the change's id.
+         */
+        StatusChangeEvent: {
+            /**
+             * Format: date-time
+             * @description When the change happened, RFC 3339, UTC.
+             */
+            at: string;
+            channel: components["schemas"]["StatusNowDto"];
+            /** Format: uuid */
+            channel_id: string;
+            endpoint: components["schemas"]["EndpointNowDto"];
+            /** Format: uuid */
+            endpoint_id: string;
+            from: components["schemas"]["Status"];
+            /** Format: uuid */
+            id: string;
+            reason: string;
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC.
+             */
+            recorded_at: string;
+            source: components["schemas"]["ChangeSource"];
+            to: components["schemas"]["Status"];
+        };
+        /** @description A page of status changes, newest first. */
+        StatusChangePage: {
+            items: components["schemas"]["StatusChange"][];
+            /** @description Pass as `cursor` for the next page; null on the last page. */
+            next_cursor?: string | null;
+        };
+        /** @description Channels at each status. */
+        StatusCountsDto: {
+            /** Format: int64 */
+            degraded: number;
+            /** Format: int64 */
+            down: number;
+            /** Format: int64 */
+            unknown: number;
+            /** Format: int64 */
+            up: number;
+        };
+        /** @description The endpoint's or channel's status now, which may already be past the change. */
+        StatusNowDto: {
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC; null before the first judgement.
+             */
+            since?: string | null;
+            status: components["schemas"]["Status"];
+        };
+        /**
+         * @description One page of the overview: channels in creation order with their endpoints, and the
+         *     counts over every page.
+         */
+        StatusOverview: {
+            /**
+             * Format: date-time
+             * @description When it was read, RFC 3339, UTC.
+             */
+            as_of: string;
+            /**
+             * @description Channels at each status over every page, with the label filter applied (the status
+             *     filter is not, so the counts can serve as the filter's own buttons).
+             */
+            counts: components["schemas"]["StatusCountsDto"];
+            items: components["schemas"]["ChannelOverview"][];
+            /** @description Pass as `cursor` for the next page; null on the last page. */
+            next_cursor?: string | null;
+            /**
+             * Format: date-time
+             * @description The start of the first minute of every strip, RFC 3339, UTC.
+             */
+            strip_start: string;
+        };
+        /** @description The data of a `closed` event, the last of a stream the server ends. */
+        StreamClosedEvent: {
+            reason: components["schemas"]["StreamClosedReason"];
+        };
+        /**
+         * @description Why a stream was ended by the server.
+         * @enum {string}
+         */
+        StreamClosedReason: "slow_consumer" | "shutting_down";
+        /**
          * @description The streaming format an endpoint serves.
          * @enum {string}
          */
         StreamFormat: "hls";
+        /** @description The data of the `ready` event, the first of every stream. */
+        StreamReadyEvent: {
+            /**
+             * Format: date-time
+             * @description Every change after this moment arrives on the stream (RFC 3339, UTC). Load what you
+             *     show after this event, not before it.
+             */
+            live_from: string;
+            /** @description Changes replayed after this event because the request named a last event. */
+            replayed: number;
+        };
+        /**
+         * @description The data of a `resync` event: changes were missed that cannot be replayed. Reload the
+         *     overview and anything else shown; the stream goes on.
+         */
+        StreamResyncEvent: {
+            reason: components["schemas"]["ResyncReason"];
+        };
+        /** @description An endpoint's status over a range. */
+        Timeline: {
+            /** @description Oldest first; only cells with observations. */
+            cells: components["schemas"]["TimelineCell"][];
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC: the range is `[from, to)`.
+             */
+            from: string;
+            resolution: components["schemas"]["TimelineResolution"];
+            /** Format: date-time */
+            to: string;
+            /** @description More rounds fell in the range than a timeline holds (3,600): the newest are kept. */
+            truncated: boolean;
+        };
+        /** @description One cell of a timeline. */
+        TimelineCell: {
+            /** Format: int64 */
+            bytes: number;
+            /** Format: int64 */
+            failed_reads: number;
+            /** Format: int64 */
+            failed_samples: number;
+            /** Format: int64 */
+            max_lag_ms?: number | null;
+            /** Format: double */
+            max_speed_ratio?: number | null;
+            /** Format: int64 */
+            polls_degraded: number;
+            /** Format: int64 */
+            polls_down: number;
+            /** Format: int64 */
+            polls_unknown: number;
+            /** Format: int64 */
+            polls_up: number;
+            /** @description Still open: counted from what has arrived so far, and may grow. */
+            provisional: boolean;
+            /**
+             * @description Why the endpoint entered that status: the reason of the latest change into it before
+             *     the cell ends. Null when that change is older than the history read.
+             */
+            reason?: string | null;
+            /** Format: int64 */
+            samples: number;
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC.
+             */
+            start: string;
+            status?: components["schemas"]["Status"] | null;
+        };
+        /**
+         * @description How finely a timeline is cut.
+         * @enum {string}
+         */
+        TimelineResolution: "poll" | "minute" | "hour";
         /**
          * @description The fields to change; a field left out stays as it is. Leaving out `credential` keeps the
          *     stored secret; sending one replaces all of it.
@@ -561,6 +1308,78 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    listAgents: {
+        parameters: {
+            query?: {
+                /** @description `true`: only live agents; `false`: only those no longer seen. Default: all. */
+                live?: boolean;
+                /** @description Page size, 1 to 200. Default 50. */
+                limit?: number;
+                /** @description The `next_cursor` of the previous page. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of agents */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentPage"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listAuthProfiles: {
         parameters: {
             query?: {
@@ -1362,6 +2181,65 @@ export interface operations {
             };
         };
     };
+    getChannelStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Channel id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The channel's status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChannelStatus"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listEndpoints: {
         parameters: {
             query?: {
@@ -1772,6 +2650,472 @@ export interface operations {
             };
         };
     };
+    listEndpointPolls: {
+        parameters: {
+            query?: {
+                /**
+                 * @description RFC 3339. Default: a span before `to` (24 hours for status changes, 1 hour for the
+                 *     request log, which reaches back at most 48 hours).
+                 */
+                from?: string;
+                /** @description RFC 3339. Default: now. */
+                to?: string;
+                /** @description Page size, 1 to 200. Default 50. */
+                limit?: number;
+                /** @description The `next_cursor` of the previous page. */
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Endpoint id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of reload rounds */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PollPage"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listEndpointSamples: {
+        parameters: {
+            query?: {
+                /**
+                 * @description RFC 3339. Default: a span before `to` (24 hours for status changes, 1 hour for the
+                 *     request log, which reaches back at most 48 hours).
+                 */
+                from?: string;
+                /** @description RFC 3339. Default: now. */
+                to?: string;
+                /** @description Page size, 1 to 200. Default 50. */
+                limit?: number;
+                /** @description The `next_cursor` of the previous page. */
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Endpoint id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of segment downloads */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SamplePage"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getEndpointStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Endpoint id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The endpoint's status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EndpointStatus"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listEndpointStatusChanges: {
+        parameters: {
+            query?: {
+                /**
+                 * @description RFC 3339. Default: a span before `to` (24 hours for status changes, 1 hour for the
+                 *     request log, which reaches back at most 48 hours).
+                 */
+                from?: string;
+                /** @description RFC 3339. Default: now. */
+                to?: string;
+                /** @description Page size, 1 to 200. Default 50. */
+                limit?: number;
+                /** @description The `next_cursor` of the previous page. */
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Endpoint id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of status changes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StatusChangePage"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getEndpointTimeline: {
+        parameters: {
+            query?: {
+                /** @description Default `minute`. */
+                resolution?: components["schemas"]["TimelineResolution"];
+                /** @description RFC 3339. Default: the resolution's default span before `to`. */
+                from?: string;
+                /** @description RFC 3339. Default: now. */
+                to?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Endpoint id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The timeline */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Timeline"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    streamEvents: {
+        parameters: {
+            query?: {
+                /**
+                 * @description The id of the last event received, for clients that cannot send the `Last-Event-ID`
+                 *     header. The header wins when both are sent.
+                 */
+                last_event_id?: string;
+            };
+            header?: {
+                /** @description The id of the last event received */
+                "Last-Event-ID"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description An endless `text/event-stream`. Events: `ready` (`StreamReadyEvent`), `status` (`StatusChangeEvent`), `resync` (`StreamResyncEvent`), `closed` (`StreamClosedEvent`) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The server is shutting down or already serves as many streams as it can (`unavailable`): retry, another replica may answer */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getMe: {
         parameters: {
             query?: never;
@@ -1907,6 +3251,219 @@ export interface operations {
             };
             /** @description No such resource in the caller's tenant */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createProbeTest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewProbeTest"];
+            };
+        };
+        responses: {
+            /** @description Queued; `Location` names it */
+            202: {
+                headers: {
+                    /** @description The test's URL */
+                    Location?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeTest"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The body is not `application/json` */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getProbeTest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Probe test id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The probe test */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeTest"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getStatusOverview: {
+        parameters: {
+            query?: {
+                /** @description Label selector: comma-separated `key=value` terms that must all match. */
+                labels?: string;
+                /** @description Only channels at these statuses, comma-separated: `down,degraded`. */
+                status?: string;
+                /** @description Page size, 1 to 200. Default 50. */
+                limit?: number;
+                /** @description The `next_cursor` of the previous page. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of the overview */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StatusOverview"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

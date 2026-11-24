@@ -68,7 +68,7 @@ pub(crate) enum SourceDto {
 }
 
 impl SourceDto {
-    fn into_domain(self) -> Result<EndpointSource, ValidationError> {
+    pub(crate) fn into_domain(self) -> Result<EndpointSource, ValidationError> {
         match self {
             Self::Static { url } => {
                 PlaybackUrl::parse(&url).map(|url| EndpointSource::Static { url })

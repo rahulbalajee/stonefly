@@ -10,11 +10,13 @@
 //!   only and never routed through the gateway either.
 
 mod agent;
+mod agents;
 mod auth;
 mod auth_profiles;
 mod channels;
 mod endpoints;
 mod error;
+mod events;
 mod extract;
 mod fields;
 mod me;
@@ -22,8 +24,10 @@ mod middleware;
 mod openapi;
 mod ops;
 mod probe_profiles;
+mod probe_tests;
 mod problems;
 mod state;
+mod status;
 
 use axum::Router;
 use axum::routing::get;
@@ -34,6 +38,7 @@ pub use auth::{
     AuthError, Authenticated, Authenticator, DevAuthRefused, DevAuthenticator, Environment,
 };
 pub use error::{ApiError, FieldError, Problem};
+pub use events::{EventHub, EventStreamSettings};
 pub use middleware::{HttpLimits, apply_layers};
 pub use openapi::openapi;
 pub use ops::{OpsState, ops_router};

@@ -123,3 +123,52 @@ impl IntoResponses for DeleteProblems {
         ])
     }
 }
+
+/// An endpoint's history: a bad range, limit or cursor is 422; an unknown endpoint 404.
+pub(crate) struct HistoryProblems;
+
+impl IntoResponses for HistoryProblems {
+    fn responses() -> BTreeMap<String, RefOr<Response>> {
+        problems(&[
+            MALFORMED,
+            UNAUTHENTICATED,
+            FORBIDDEN,
+            NOT_FOUND,
+            INVALID,
+            UNAVAILABLE,
+        ])
+    }
+}
+
+/// Starting a probe test.
+pub(crate) struct ProbeTestProblems;
+
+impl IntoResponses for ProbeTestProblems {
+    fn responses() -> BTreeMap<String, RefOr<Response>> {
+        problems(&[
+            MALFORMED,
+            UNAUTHENTICATED,
+            FORBIDDEN,
+            NOT_JSON,
+            INVALID,
+            UNAVAILABLE,
+        ])
+    }
+}
+
+/// Opening the event stream. Once it is open, failures arrive as events.
+pub(crate) struct EventProblems;
+
+impl IntoResponses for EventProblems {
+    fn responses() -> BTreeMap<String, RefOr<Response>> {
+        problems(&[
+            UNAUTHENTICATED,
+            FORBIDDEN,
+            (
+                503,
+                "The server is shutting down or already serves as many streams as it can \
+                 (`unavailable`): retry, another replica may answer",
+            ),
+        ])
+    }
+}

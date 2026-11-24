@@ -8,22 +8,25 @@ use anyhow::Context;
 use jiff::SignedDuration;
 use secrecy::ExposeSecret;
 use stonefly_api::{
-    AgentState, AppState, Authenticator, DevAuthenticator, HttpLimits, LongPoll, OpsState,
-    agent_router, ops_router, router,
+    AgentState, AppState, Authenticator, DevAuthenticator, EventHub, EventStreamSettings,
+    HttpLimits, LongPoll, OpsState, agent_router, ops_router, router,
 };
-use stonefly_application::agents::{AgentService, AgentSettings, AgentTokenService};
+use stonefly_application::agents::{
+    AgentDirectory, AgentService, AgentSettings, AgentTokenService, ProbeTestService,
+};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::ingest::{IngestService, IngestWindow};
 use stonefly_application::monitoring::{
     AuthProfileService, ChannelService, EndpointService, ProbeProfileService, ProbeSecrets,
 };
 use stonefly_application::ports::{Cipher, Clock, IdGenerator};
+use stonefly_application::status::{EventSettings, StatusEvents, StatusService, StatusSettings};
 use stonefly_application::system::{SystemClock, UuidV7Generator};
 use stonefly_infra_crypto::RandomTokenMinter;
 use stonefly_infra_postgres::{
     PgAgentRepository, PgAgentTokenRepository, PgAuthProfileRepository, PgChannelRepository,
     PgEndpointRepository, PgIngestStore, PgPool, PgProbeProfileRepository, PgProbeTestRepository,
-    PgTenantRepository, PgUserRepository, PostgresCheck, connect_lazy,
+    PgStatusFeed, PgStatusStore, PgTenantRepository, PgUserRepository, PostgresCheck, connect_lazy,
 };
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -69,7 +72,11 @@ pub(crate) async fn run(args: ApiArgs) -> anyhow::Result<()> {
                 .context("agent body limit does not fit this platform")?,
         },
     );
-    let api = router(state(&pool, identity, auth, cipher), &limits);
+    let liveness_timeout = SignedDuration::try_from(args.agent.agent_liveness_timeout)
+        .context("liveness timeout out of range")?;
+    let state = state(&pool, identity, auth, cipher, liveness_timeout);
+    let events = state.events.clone();
+    let api = router(state, &limits);
     let ops_state = OpsState::new(
         vec![Arc::new(PostgresCheck::new(pool.clone()))],
         metrics.clone(),
@@ -107,6 +114,9 @@ pub(crate) async fn run(args: ApiArgs) -> anyhow::Result<()> {
         metrics,
         shutdown.clone().cancelled_owned(),
     ));
+    // The one listening connection of this process; at shutdown it ends every event stream,
+    // which the graceful shutdown would otherwise wait on for the whole grace period.
+    tokio::spawn(events.run(shutdown.clone().cancelled_owned()));
 
     let api_server =
         axum::serve(api_listener, api).with_graceful_shutdown(shutdown.clone().cancelled_owned());
@@ -205,15 +215,25 @@ fn nonzero(count: u32) -> anyhow::Result<NonZeroUsize> {
         .context("a count that must be at least 1 is not")
 }
 
+/// How often a quiet listening connection is checked: a connection that died without a word
+/// is found within about twice this.
+const LISTENER_HEARTBEAT: Duration = Duration::from_secs(10);
+
 /// The public API's services over PostgreSQL.
 fn state(
     pool: &PgPool,
     identity: Arc<IdentityService>,
     auth: Arc<dyn Authenticator>,
     cipher: Arc<dyn Cipher>,
+    liveness_timeout: SignedDuration,
 ) -> AppState {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let ids: Arc<dyn IdGenerator> = Arc::new(UuidV7Generator);
+    let events = Arc::new(StatusEvents::new(
+        Arc::new(PgStatusFeed::new(pool.clone(), LISTENER_HEARTBEAT)),
+        clock.clone(),
+        EventSettings::default(),
+    ));
     AppState {
         identity,
         auth,
@@ -230,11 +250,28 @@ fn state(
         auth_profiles: Arc::new(AuthProfileService::new(
             Arc::new(PgAuthProfileRepository::new(pool.clone())),
             cipher,
-            clock,
-            ids,
+            clock.clone(),
+            ids.clone(),
         )),
         probe_profiles: Arc::new(ProbeProfileService::new(Arc::new(
             PgProbeProfileRepository::new(pool.clone()),
         ))),
+        status: Arc::new(StatusService::new(
+            Arc::new(PgStatusStore::new(pool.clone())),
+            clock.clone(),
+            StatusSettings::default(),
+        )),
+        events: EventHub::new(events, EventStreamSettings::default()),
+        agents: Arc::new(AgentDirectory::new(
+            Arc::new(PgAgentRepository::new(pool.clone())),
+            clock.clone(),
+            liveness_timeout,
+        )),
+        probe_tests: Arc::new(ProbeTestService::new(
+            Arc::new(PgProbeTestRepository::new(pool.clone())),
+            clock,
+            ids,
+            ProbeTestService::DEFAULT_TTL,
+        )),
     }
 }

@@ -1,0 +1,626 @@
+//! Router tests for `GET /api/v1/events` against a fake status feed: a follower hears its own
+//! tenant's changes as they commit, resumes with `Last-Event-ID` or is told to reload, a slow
+//! follower is dropped without holding up another, the listener's lost connection loses no
+//! change, quiet streams carry keepalives with a fresh cursor, and shutdown ends every stream.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "tests"
+)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::Body;
+use axum::http::request::Parts;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use jiff::{SignedDuration, Timestamp};
+use serde_json::Value;
+use stonefly_api::{
+    AppState, AuthError, Authenticator, EventHub, EventStreamSettings, HttpLimits, router,
+};
+use stonefly_application::agents::{AgentDirectory, ProbeTestService};
+use stonefly_application::identity::IdentityService;
+use stonefly_application::monitoring::{
+    AuthProfileService, ChannelService, EndpointService, ProbeProfileService,
+};
+use stonefly_application::ports::{
+    Announcement, ChangeRow, ChangeSource, Clock, StatusEvent, StatusNow,
+};
+use stonefly_application::status::{EventSettings, StatusEvents, StatusService, StatusSettings};
+use stonefly_domain::identity::{Actor, Role, TenantId, UserId};
+use stonefly_domain::monitoring::{ChannelId, EndpointId};
+use stonefly_domain::probe::Status;
+use stonefly_testkit::{
+    FakeCipher, FakeStatusFeed, InMemoryAgentStore, InMemoryIdentityStore, InMemoryMonitoringStore,
+    InMemoryStatusStore, SequentialIds,
+};
+use tokio::sync::oneshot;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const LIMITS: HttpLimits = HttpLimits {
+    request_timeout: Duration::from_secs(5),
+    body_limit_bytes: 64 * 1024,
+};
+
+const HOME: u128 = 0xaaaa;
+const OTHER: u128 = 0xcccc;
+
+/// How long a test waits for something that should arrive at once.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Lets the hub hear what was committed before a follower subscribes, so the follower's
+/// replay and the hub's live deliveries do not race in a test that counts them.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+struct As(Actor);
+
+#[async_trait]
+impl Authenticator for As {
+    async fn authenticate(&self, _parts: &Parts) -> Result<Actor, AuthError> {
+        Ok(self.0.clone())
+    }
+}
+
+/// The real clock: the hub's listener runs in real time here.
+#[derive(Debug)]
+struct Wall;
+
+impl Clock for Wall {
+    fn now(&self) -> Timestamp {
+        Timestamp::now()
+    }
+}
+
+fn tenant(n: u128) -> TenantId {
+    TenantId::from_uuid(Uuid::from_u128(n))
+}
+
+fn actor(tenant_n: u128) -> Actor {
+    Actor::new(
+        tenant(tenant_n),
+        UserId::from_uuid(Uuid::from_u128(1)),
+        Role::Viewer,
+    )
+}
+
+/// A status change taken now, as production ids are.
+fn event(tenant_n: u128, to: Status) -> StatusEvent {
+    let now = Timestamp::now();
+    StatusEvent {
+        tenant_id: tenant(tenant_n),
+        change: ChangeRow {
+            id: Uuid::now_v7(),
+            endpoint_id: EndpointId::from_uuid(Uuid::from_u128(21)),
+            channel_id: ChannelId::from_uuid(Uuid::from_u128(10)),
+            from: Status::Up,
+            to,
+            at: now,
+            reason: "manifest_unreachable: 503 from the origin".to_owned(),
+            source: ChangeSource::Ingest,
+            recorded_at: now,
+        },
+        endpoint: StatusNow {
+            status: to,
+            since: Some(now),
+        },
+        endpoint_reason: "manifest_unreachable: 503 from the origin".to_owned(),
+        channel: StatusNow {
+            status: to,
+            since: Some(now),
+        },
+    }
+}
+
+struct Events {
+    feed: Arc<FakeStatusFeed>,
+    hub: EventHub,
+    stop: Option<oneshot::Sender<()>>,
+    running: tokio::task::JoinHandle<()>,
+}
+
+impl Events {
+    async fn start(settings: EventStreamSettings, events: EventSettings) -> Self {
+        let feed = Arc::new(FakeStatusFeed::default());
+        let hub = EventHub::new(
+            Arc::new(StatusEvents::new(feed.clone(), Arc::new(Wall), events)),
+            settings,
+        );
+        let (stop, stopped) = oneshot::channel::<()>();
+        let running = tokio::spawn(hub.clone().run(async move {
+            let _ = stopped.await;
+        }));
+        let started = Self {
+            feed,
+            hub,
+            stop: Some(stop),
+            running,
+        };
+        started
+            .wait_until(|events| events.feed.listening() == 1)
+            .await;
+        started
+    }
+
+    async fn default() -> Self {
+        Self::start(
+            EventStreamSettings {
+                retry_min: Duration::from_millis(10),
+                retry_max: Duration::from_millis(50),
+                ..EventStreamSettings::default()
+            },
+            EventSettings::default(),
+        )
+        .await
+    }
+
+    async fn wait_until(&self, done: impl Fn(&Self) -> bool) {
+        tokio::time::timeout(PATIENCE, async {
+            while !done(self) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn app_for(&self, actor: Actor) -> Router {
+        let identity_store = Arc::new(InMemoryIdentityStore::default());
+        let monitoring = Arc::new(InMemoryMonitoringStore::default());
+        let agents = Arc::new(InMemoryAgentStore::default());
+        let clock: Arc<dyn Clock> = Arc::new(Wall);
+        let ids = Arc::new(SequentialIds::default());
+        let state = AppState {
+            identity: Arc::new(IdentityService::new(
+                identity_store.clone(),
+                identity_store,
+                clock.clone(),
+                ids.clone(),
+            )),
+            auth: Arc::new(As(actor)),
+            channels: Arc::new(ChannelService::new(
+                monitoring.clone(),
+                clock.clone(),
+                ids.clone(),
+            )),
+            endpoints: Arc::new(EndpointService::new(
+                monitoring.clone(),
+                clock.clone(),
+                ids.clone(),
+            )),
+            auth_profiles: Arc::new(AuthProfileService::new(
+                monitoring.clone(),
+                Arc::new(FakeCipher::default()),
+                clock.clone(),
+                ids.clone(),
+            )),
+            probe_profiles: Arc::new(ProbeProfileService::new(monitoring)),
+            status: Arc::new(StatusService::new(
+                Arc::new(InMemoryStatusStore::default()),
+                clock.clone(),
+                StatusSettings::default(),
+            )),
+            events: self.hub.clone(),
+            agents: Arc::new(AgentDirectory::new(
+                agents.clone(),
+                clock.clone(),
+                SignedDuration::from_secs(15),
+            )),
+            probe_tests: Arc::new(ProbeTestService::new(
+                agents,
+                clock,
+                ids,
+                ProbeTestService::DEFAULT_TTL,
+            )),
+        };
+        router(state, &LIMITS)
+    }
+
+    async fn follow(&self, tenant_n: u128, last_event_id: Option<&str>) -> Sse {
+        self.follow_at(tenant_n, "/api/v1/events", last_event_id)
+            .await
+    }
+
+    async fn follow_at(&self, tenant_n: u128, path: &str, last_event_id: Option<&str>) -> Sse {
+        let mut request = Request::get(path);
+        if let Some(id) = last_event_id {
+            request = request.header("Last-Event-ID", id);
+        }
+        let response = self
+            .app_for(actor(tenant_n))
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        Sse {
+            body: response.into_body(),
+            buffer: String::new(),
+        }
+    }
+
+    async fn stop(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        tokio::time::timeout(PATIENCE, self.running)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// One block of an event stream.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Block {
+    event: Option<String>,
+    id: Option<String>,
+    data: Option<Value>,
+    comment: Option<String>,
+}
+
+/// A client's end of an event stream.
+struct Sse {
+    body: Body,
+    buffer: String,
+}
+
+impl Sse {
+    /// The next block, or `None` when the stream ended.
+    async fn next(&mut self) -> Option<Block> {
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                if let Some(end) = self.buffer.find("\n\n") {
+                    let raw: String = self.buffer.drain(..end + 2).collect();
+                    return Some(parse(&raw));
+                }
+                match self.body.frame().await {
+                    Some(Ok(frame)) => {
+                        if let Ok(data) = frame.into_data() {
+                            self.buffer.push_str(std::str::from_utf8(&data).unwrap());
+                        }
+                    }
+                    Some(Err(err)) => panic!("{err}"),
+                    None => return None,
+                }
+            }
+        })
+        .await
+        .expect("no event in time")
+    }
+
+    /// The next event that is not a keepalive.
+    async fn next_event(&mut self) -> Block {
+        loop {
+            let block = self.next().await.expect("the stream ended");
+            if block.event.is_some() {
+                return block;
+            }
+        }
+    }
+}
+
+fn parse(raw: &str) -> Block {
+    let mut block = Block::default();
+    for line in raw.lines() {
+        if let Some(comment) = line.strip_prefix(':') {
+            block.comment = Some(comment.trim().to_owned());
+        } else if let Some((field, value)) = line.split_once(':') {
+            let value = value.strip_prefix(' ').unwrap_or(value).to_owned();
+            match field {
+                "event" => block.event = Some(value),
+                "id" => block.id = Some(value),
+                "data" => block.data = Some(serde_json::from_str(&value).unwrap()),
+                other => panic!("unexpected field {other}"),
+            }
+        }
+    }
+    block
+}
+
+fn named(block: &Block) -> &str {
+    block.event.as_deref().unwrap_or("<comment>")
+}
+
+// --- live --------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_follower_hears_its_own_tenants_changes_as_they_commit() {
+    let events = Events::default().await;
+    let mut home = events.follow(HOME, None).await;
+    let ready = home.next_event().await;
+    assert_eq!(named(&ready), "ready");
+    assert_eq!(ready.data.as_ref().unwrap()["replayed"], 0);
+    assert!(ready.id.is_some(), "ready carries a resume cursor");
+
+    events.feed.commit(event(OTHER, Status::Down));
+    let change = event(HOME, Status::Down);
+    events.feed.commit(change.clone());
+
+    let heard = home.next_event().await;
+    assert_eq!(named(&heard), "status");
+    assert_eq!(
+        heard.id.as_deref(),
+        Some(change.change.id.to_string().as_str())
+    );
+    let data = heard.data.unwrap();
+    assert_eq!(data["id"], change.change.id.to_string());
+    assert_eq!(data["to"], "down");
+    assert_eq!(data["endpoint"]["status"], "down");
+    assert_eq!(
+        data["endpoint"]["reason"],
+        "manifest_unreachable: 503 from the origin"
+    );
+    assert_eq!(data["channel"]["status"], "down");
+    let mut shape: Vec<_> = data.as_object().unwrap().keys().cloned().collect();
+    shape.sort();
+    insta::assert_json_snapshot!("status_event_fields", shape);
+    events.stop().await;
+}
+
+// --- resume ------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_follower_resumes_with_last_event_id_and_gets_only_what_it_missed() {
+    let events = Events::default().await;
+    let seen = event(HOME, Status::Down);
+    events.feed.commit(seen.clone());
+    let missed: Vec<_> = (0..3).map(|_| event(HOME, Status::Up)).collect();
+    for change in &missed {
+        events.feed.commit(change.clone());
+    }
+    events.feed.commit(event(OTHER, Status::Down));
+
+    settle().await;
+
+    let last = seen.change.id.to_string();
+    let expected: Vec<_> = missed.iter().map(|e| e.change.id.to_string()).collect();
+    let mut followers = Vec::new();
+    for path in [
+        "/api/v1/events".to_owned(),
+        format!("/api/v1/events?last_event_id={last}"),
+    ] {
+        let header = path.ends_with("events").then_some(last.as_str());
+        let mut follower = events.follow_at(HOME, &path, header).await;
+        let ready = follower.next_event().await;
+        assert_eq!(ready.data.unwrap()["replayed"], 3, "{path}");
+        let mut replayed = Vec::new();
+        for _ in 0..3 {
+            replayed.push(follower.next_event().await.id.unwrap());
+        }
+        assert_eq!(replayed, expected, "{path}");
+        followers.push(follower);
+    }
+    // Live from here: the next change, once.
+    let next = event(HOME, Status::Down);
+    events.feed.commit(next.clone());
+    for follower in &mut followers {
+        assert_eq!(
+            follower.next_event().await.id.unwrap(),
+            next.change.id.to_string()
+        );
+    }
+    events.stop().await;
+}
+
+#[tokio::test]
+async fn a_follower_that_cannot_be_caught_up_is_told_to_reload() {
+    let events = Events::start(
+        EventStreamSettings::default(),
+        EventSettings {
+            max_replay: 1,
+            ..EventSettings::default()
+        },
+    )
+    .await;
+    let seen = event(HOME, Status::Down);
+    events.feed.commit(seen.clone());
+    events.feed.commit(event(HOME, Status::Up));
+    events.feed.commit(event(HOME, Status::Down));
+    settle().await;
+    for (last, reason) in [
+        (seen.change.id.to_string(), "too_many"),
+        ("not-an-event-id".to_owned(), "unknown_event_id"),
+    ] {
+        let mut follower = events.follow(HOME, Some(&last)).await;
+        assert_eq!(named(&follower.next_event().await), "ready");
+        let resync = follower.next_event().await;
+        assert_eq!(named(&resync), "resync");
+        assert_eq!(resync.data.unwrap()["reason"], reason);
+        assert!(resync.id.is_some());
+        // The stream goes on.
+        let next = event(HOME, Status::Up);
+        events.feed.commit(next.clone());
+        assert_eq!(
+            follower.next_event().await.id.unwrap(),
+            next.change.id.to_string()
+        );
+        settle().await;
+    }
+    events.stop().await;
+}
+
+// --- a slow follower ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_slow_follower_is_dropped_with_a_reason_without_holding_up_another() {
+    let events = Events::start(
+        EventStreamSettings {
+            buffer: 2,
+            ..EventStreamSettings::default()
+        },
+        EventSettings::default(),
+    )
+    .await;
+    // The slow one is never read until the end; the quick one reads every change.
+    let mut slow = events.follow(HOME, None).await;
+    let mut quick = events.follow(HOME, None).await;
+    assert_eq!(named(&quick.next_event().await), "ready");
+    assert_eq!(events.hub.followers(), 2);
+
+    let changes: Vec<_> = (0..5).map(|_| event(HOME, Status::Down)).collect();
+    for change in &changes {
+        events.feed.commit(change.clone());
+        let heard = quick.next_event().await;
+        assert_eq!(heard.id.unwrap(), change.change.id.to_string());
+    }
+    assert_eq!(events.hub.followers(), 1, "the slow follower was let go");
+
+    // The slow one learns why as soon as it reads, ahead of what was still buffered for it,
+    // and its stream ends: it reconnects with the last id it has.
+    assert_eq!(named(&slow.next_event().await), "ready");
+    let closed = slow.next_event().await;
+    assert_eq!(named(&closed), "closed");
+    assert_eq!(closed.data.unwrap()["reason"], "slow_consumer");
+    assert_eq!(slow.next().await, None);
+    events.stop().await;
+}
+
+// --- the listener ------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_lost_listening_connection_loses_no_change() {
+    let events = Events::default().await;
+    let mut follower = events.follow(HOME, None).await;
+    assert_eq!(named(&follower.next_event().await), "ready");
+
+    // Committed as the connection died, so nobody was told; then the database refuses new
+    // connections for a while.
+    let during = event(HOME, Status::Down);
+    events.feed.commit_unannounced(during.clone());
+    events.feed.refuse_listening(true);
+    events.feed.cut();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let refused = event(HOME, Status::Up);
+    events.feed.commit_unannounced(refused.clone());
+    events.feed.refuse_listening(false);
+
+    let first = follower.next_event().await;
+    let second = follower.next_event().await;
+    assert_eq!(
+        [first.id.unwrap(), second.id.unwrap()],
+        [during.change.id.to_string(), refused.change.id.to_string()]
+    );
+    assert!(events.feed.listens() >= 2);
+
+    // An announcement that cannot be read: changes may have gone unheard.
+    let unheard = event(HOME, Status::Down);
+    events.feed.commit_unannounced(unheard.clone());
+    events.feed.announce(Announcement::Missed);
+    // Replayed from a minute before the last good moment: what the follower has comes again
+    // (harmless: each event carries the status now), then the change it missed.
+    let mut ids = Vec::new();
+    while ids.last() != Some(&unheard.change.id.to_string()) {
+        ids.push(follower.next_event().await.id.unwrap());
+    }
+    assert!(ids.contains(&unheard.change.id.to_string()));
+    events.stop().await;
+}
+
+#[tokio::test]
+async fn a_gap_too_large_to_replay_tells_every_follower_to_reload() {
+    let events = Events::start(
+        EventStreamSettings::default(),
+        EventSettings {
+            max_gap_replay: 1,
+            ..EventSettings::default()
+        },
+    )
+    .await;
+    let mut home = events.follow(HOME, None).await;
+    let mut other = events.follow(OTHER, None).await;
+    assert_eq!(named(&home.next_event().await), "ready");
+    assert_eq!(named(&other.next_event().await), "ready");
+    events.feed.commit_unannounced(event(HOME, Status::Down));
+    events.feed.commit_unannounced(event(HOME, Status::Up));
+    events.feed.announce(Announcement::Missed);
+    for follower in [&mut home, &mut other] {
+        let resync = follower.next_event().await;
+        assert_eq!(named(&resync), "resync");
+        assert_eq!(resync.data.unwrap()["reason"], "server_gap");
+    }
+    events.stop().await;
+}
+
+// --- keepalive and shutdown --------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_quiet_stream_carries_keepalive_comments_with_a_fresh_cursor() {
+    let events = Events::start(
+        EventStreamSettings {
+            keepalive: Duration::from_millis(50),
+            ..EventStreamSettings::default()
+        },
+        EventSettings::default(),
+    )
+    .await;
+    let mut follower = events.follow(HOME, None).await;
+    let ready = follower.next().await.unwrap();
+    // Heard that the connection is alive: the hub is up to date later than at `ready`.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    events.feed.announce(Announcement::Alive);
+    let keepalive = follower.next().await.unwrap();
+    assert_eq!(keepalive.comment.as_deref(), Some("keepalive"));
+    assert_eq!(keepalive.event, None);
+    assert_eq!(keepalive.data, None);
+    let (Some(ready_id), Some(fresh)) = (ready.id, keepalive.id) else {
+        panic!("no cursor");
+    };
+    assert!(Uuid::parse_str(&fresh).unwrap() > Uuid::parse_str(&ready_id).unwrap());
+    events.stop().await;
+}
+
+#[tokio::test]
+async fn shutdown_ends_every_stream_and_refuses_new_ones() {
+    let events = Events::default().await;
+    let mut follower = events.follow(HOME, None).await;
+    assert_eq!(named(&follower.next_event().await), "ready");
+    let hub = events.hub.clone();
+    let app = events.app_for(actor(HOME));
+    events.stop().await;
+    let closed = follower.next_event().await;
+    assert_eq!(named(&closed), "closed");
+    assert_eq!(closed.data.unwrap()["reason"], "shutting_down");
+    assert_eq!(follower.next().await, None);
+    assert_eq!(hub.followers(), 0);
+
+    let response = app
+        .oneshot(Request::get("/api/v1/events").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn followers_beyond_the_limit_are_refused_and_a_gone_client_frees_its_place() {
+    let events = Events::start(
+        EventStreamSettings {
+            max_followers: 1,
+            ..EventStreamSettings::default()
+        },
+        EventSettings::default(),
+    )
+    .await;
+    let first = events.follow(HOME, None).await;
+    let response = events
+        .app_for(actor(HOME))
+        .oneshot(Request::get("/api/v1/events").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(first);
+    assert_eq!(events.hub.followers(), 0);
+    let _second = events.follow(HOME, None).await;
+    events.stop().await;
+}

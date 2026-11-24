@@ -3,8 +3,11 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::error::{FieldError, Problem};
+use crate::events::{StatusChangeEvent, StreamClosedEvent, StreamReadyEvent, StreamResyncEvent};
 use crate::state::AppState;
-use crate::{auth_profiles, channels, endpoints, me, probe_profiles};
+use crate::{
+    agents, auth_profiles, channels, endpoints, events, me, probe_profiles, probe_tests, status,
+};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -19,13 +22,24 @@ use crate::{auth_profiles, channels, endpoints, me, probe_profiles};
                        one is 409 `version_conflict`.",
         license(name = "Proprietary")
     ),
-    components(schemas(Problem, FieldError)),
+    components(schemas(
+        Problem,
+        FieldError,
+        StatusChangeEvent,
+        StreamReadyEvent,
+        StreamResyncEvent,
+        StreamClosedEvent
+    )),
     tags(
         (name = "identity", description = "Who is signed in and what they may do"),
         (name = "channels", description = "Logical streams, as operators name them"),
         (name = "endpoints", description = "The places a channel is watched from"),
         (name = "auth_profiles", description = "Credentials for protected streams; secrets are write-only"),
-        (name = "probe_profiles", description = "How much of a stream is fetched")
+        (name = "probe_profiles", description = "How much of a stream is fetched"),
+        (name = "status", description = "What the probes found: status, history and the request log"),
+        (name = "events", description = "Status changes as they happen, as Server-Sent Events"),
+        (name = "agents", description = "The probe agents"),
+        (name = "probe_tests", description = "Test a stream before saving it")
     )
 )]
 struct ApiDoc;
@@ -59,7 +73,18 @@ pub(crate) fn api_router() -> (axum::Router<AppState>, utoipa::openapi::OpenApi)
             auth_profiles::delete_auth_profile
         ))
         .routes(routes!(probe_profiles::list_probe_profiles))
-        .routes(routes!(probe_profiles::get_probe_profile));
+        .routes(routes!(probe_profiles::get_probe_profile))
+        .routes(routes!(status::overview))
+        .routes(routes!(status::channel_status))
+        .routes(routes!(status::endpoint_status))
+        .routes(routes!(status::timeline))
+        .routes(routes!(status::status_changes))
+        .routes(routes!(status::polls))
+        .routes(routes!(status::samples))
+        .routes(routes!(events::stream_events))
+        .routes(routes!(agents::list_agents))
+        .routes(routes!(probe_tests::create_probe_test))
+        .routes(routes!(probe_tests::get_probe_test));
     OpenApiRouter::with_openapi(ApiDoc::openapi())
         .nest("/api/v1", v1)
         .split_for_parts()

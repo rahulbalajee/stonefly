@@ -1,0 +1,24 @@
+---
+source: crates/api/tests/status.rs
+expression: "seen[0]"
+---
+{
+  "agent_id": "00000000-0000-0000-0000-0000000000a1",
+  "bytes": 1100,
+  "failed_reads": 0,
+  "generation": 3,
+  "ladder": null,
+  "max_lag_ms": 31200,
+  "observed_at": "2027-01-15T07:59:58Z",
+  "renditions": [
+    {
+      "rendition": "video/720p.m3u8",
+      "request": {
+        "cache": "HIT",
+        "server_ip": "192.0.2.10",
+        "status": 200
+      }
+    }
+  ],
+  "status": "down"
+}

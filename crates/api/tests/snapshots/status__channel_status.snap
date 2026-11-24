@@ -1,0 +1,86 @@
+---
+source: crates/api/tests/status.rs
+expression: channel
+---
+{
+  "endpoints": [
+    {
+      "assignment": {
+        "agent_id": "00000000-0000-0000-0000-0000000000a1",
+        "generation": 3,
+        "since": "2027-01-15T06:00:00Z",
+        "unassigned_reason": null
+      },
+      "channel_id": "00000000-0000-0000-0000-00000000000a",
+      "checks": [
+        {
+          "kind": "manifest_unreachable",
+          "level": "ok",
+          "rendition": null,
+          "since": "2027-01-15T07:00:00Z",
+          "summary": "every playlist answered"
+        },
+        {
+          "kind": "playlist_stalled",
+          "level": "ok",
+          "rendition": "video/720p.m3u8",
+          "since": "2027-01-15T07:58:30Z",
+          "summary": "newest segment 4 s old, target duration 6 s"
+        }
+      ],
+      "enabled": true,
+      "id": "00000000-0000-0000-0000-000000000014",
+      "last_observation_at": "2027-01-15T07:59:58Z",
+      "live_edge_lag_ms": 9400,
+      "name": "primary",
+      "reason": "all checks pass",
+      "since": "2027-01-15T07:58:30Z",
+      "speed_ratio": 0.18,
+      "stale_after": "2027-01-15T08:00:13Z",
+      "status": "up"
+    },
+    {
+      "assignment": {
+        "agent_id": "00000000-0000-0000-0000-0000000000a1",
+        "generation": 3,
+        "since": "2027-01-15T06:00:00Z",
+        "unassigned_reason": null
+      },
+      "channel_id": "00000000-0000-0000-0000-00000000000a",
+      "checks": [
+        {
+          "kind": "manifest_unreachable",
+          "level": "ok",
+          "rendition": null,
+          "since": "2027-01-15T07:00:00Z",
+          "summary": "every playlist answered"
+        },
+        {
+          "kind": "playlist_stalled",
+          "level": "fail",
+          "rendition": "video/720p.m3u8",
+          "since": "2027-01-15T07:58:30Z",
+          "summary": "newest segment 31 s old, target duration 6 s"
+        }
+      ],
+      "enabled": true,
+      "id": "00000000-0000-0000-0000-000000000015",
+      "last_observation_at": "2027-01-15T07:59:58Z",
+      "live_edge_lag_ms": null,
+      "name": "backup",
+      "reason": "playlist_stalled: no new segment for 31 s",
+      "since": "2027-01-15T07:58:30Z",
+      "speed_ratio": null,
+      "stale_after": "2027-01-15T08:00:13Z",
+      "status": "down"
+    }
+  ],
+  "id": "00000000-0000-0000-0000-00000000000a",
+  "labels": {
+    "customer": "Example Sports"
+  },
+  "name": "Sports 1",
+  "reason": "backup: playlist_stalled: no new segment for 31 s",
+  "since": "2027-01-15T07:58:30Z",
+  "status": "down"
+}

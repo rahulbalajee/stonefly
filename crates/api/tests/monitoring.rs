@@ -14,17 +14,23 @@ use axum::http::request::Parts;
 use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use http_body_util::BodyExt;
+use jiff::SignedDuration;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use serde_json::{Value, json};
-use stonefly_api::{AppState, AuthError, Authenticator, HttpLimits, router};
+use stonefly_api::{
+    AppState, AuthError, Authenticator, EventHub, EventStreamSettings, HttpLimits, router,
+};
+use stonefly_application::agents::{AgentDirectory, ProbeTestService};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::monitoring::{
     AuthProfileService, ChannelService, EndpointService, ProbeProfileService,
 };
+use stonefly_application::status::{EventSettings, StatusEvents, StatusService, StatusSettings};
 use stonefly_domain::identity::{Actor, Role, TenantId, UserId};
 use stonefly_domain::monitoring::EndpointId;
 use stonefly_testkit::{
-    FakeCipher, FixedClock, InMemoryIdentityStore, InMemoryMonitoringStore, SequentialIds,
+    FakeCipher, FakeStatusFeed, FixedClock, InMemoryAgentStore, InMemoryIdentityStore,
+    InMemoryMonitoringStore, InMemoryStatusStore, SequentialIds,
 };
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -73,6 +79,7 @@ impl Api {
 
     fn app_for(&self, actor: Actor) -> Router {
         let identity_store = Arc::new(InMemoryIdentityStore::default());
+        let agents = Arc::new(InMemoryAgentStore::default());
         let state = AppState {
             identity: Arc::new(IdentityService::new(
                 identity_store.clone(),
@@ -98,6 +105,30 @@ impl Api {
                 self.ids.clone(),
             )),
             probe_profiles: Arc::new(ProbeProfileService::new(self.store.clone())),
+            status: Arc::new(StatusService::new(
+                Arc::new(InMemoryStatusStore::default()),
+                self.clock.clone(),
+                StatusSettings::default(),
+            )),
+            events: EventHub::new(
+                Arc::new(StatusEvents::new(
+                    Arc::new(FakeStatusFeed::default()),
+                    self.clock.clone(),
+                    EventSettings::default(),
+                )),
+                EventStreamSettings::default(),
+            ),
+            agents: Arc::new(AgentDirectory::new(
+                agents.clone(),
+                self.clock.clone(),
+                SignedDuration::from_secs(15),
+            )),
+            probe_tests: Arc::new(ProbeTestService::new(
+                agents,
+                self.clock.clone(),
+                self.ids.clone(),
+                ProbeTestService::DEFAULT_TTL,
+            )),
         };
         router(state, &LIMITS)
     }

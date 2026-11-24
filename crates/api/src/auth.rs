@@ -79,6 +79,30 @@ impl RoutePermission for ChannelsWrite {
     const PERMISSION: Permission = Permission::ChannelsWrite;
 }
 
+/// `channels:read`: the status of channels and endpoints, their history and live events.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChannelsRead;
+
+impl RoutePermission for ChannelsRead {
+    const PERMISSION: Permission = Permission::ChannelsRead;
+}
+
+/// `agents:read`: the registered probe agents.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AgentsRead;
+
+impl RoutePermission for AgentsRead {
+    const PERMISSION: Permission = Permission::AgentsRead;
+}
+
+/// `probe_tests:run`: test a stream before saving it, and read the result.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProbeTestsRun;
+
+impl RoutePermission for ProbeTestsRun {
+    const PERMISSION: Permission = Permission::ProbeTestsRun;
+}
+
 /// `auth_profiles:write`: create, change and delete auth profiles.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AuthProfilesWrite;
@@ -87,7 +111,7 @@ impl RoutePermission for AuthProfilesWrite {
     const PERMISSION: Permission = Permission::AuthProfilesWrite;
 }
 
-/// Extractor for handlers that change something: a signed-in caller who holds `P`.
+/// Extractor for handlers that need a permission: a signed-in caller who holds `P`.
 ///
 /// Placed before the path, query and body extractors, it refuses a caller without the
 /// permission before anything they sent is read, so they get 403 and never the 422 field list

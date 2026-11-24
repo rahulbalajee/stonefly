@@ -1,0 +1,712 @@
+//! `GET /api/v1/events`: the tenant's status changes as Server-Sent Events (ADR 0017).
+//!
+//! One [`EventHub`] per process holds the only listening connection and fans each change out
+//! to the followers of its tenant, each through a bounded buffer: a follower that falls a
+//! whole buffer behind is dropped with a reason and never holds the others up. A follower that
+//! reconnects with `Last-Event-ID` is replayed what it missed (the rules are
+//! [`StatusEvents`]'). When the listening connection is lost, the hub listens again and then
+//! replays every change committed since it last knew itself up to date, so a lost connection
+//! loses no event; when that gap is too large, every follower is told to reload instead.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::response::sse::{Event, Sse};
+use axum::response::{IntoResponse, Response};
+use futures_util::stream::{self, Stream};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use stonefly_application::ports::{Announcement, StatusEvent, StatusListener};
+use stonefly_application::status::{GapReplay, Resume, ResyncReason, StatusEvents, cursor_floor};
+use stonefly_domain::identity::TenantId;
+use tokio::sync::{mpsc, oneshot};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use crate::auth::{Authorized, ChannelsRead};
+use crate::error::ApiError;
+use crate::extract::ApiQuery;
+use crate::problems::EventProblems;
+use crate::state::AppState;
+use crate::status::{ChangeSourceDto, StatusDto};
+
+/// Sizes and intervals of the event stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventStreamSettings {
+    /// A comment after this long without an event, so proxies and clients see the stream is
+    /// alive. It carries a fresh resume cursor too.
+    pub keepalive: Duration,
+    /// Events held for a follower that has not read them yet; one more and it is dropped.
+    pub buffer: usize,
+    /// Followers one process serves at once; more are refused with 503.
+    pub max_followers: usize,
+    /// The first and the longest wait before listening again after the connection failed.
+    pub retry_min: Duration,
+    pub retry_max: Duration,
+}
+
+impl Default for EventStreamSettings {
+    fn default() -> Self {
+        Self {
+            keepalive: Duration::from_secs(15),
+            buffer: 256,
+            max_followers: 2_000,
+            retry_min: Duration::from_millis(500),
+            retry_max: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Why a stream was ended by the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = StreamClosedReason)]
+pub(crate) enum Closed {
+    /// The client read too slowly and fell a whole buffer behind. Reconnect with
+    /// `Last-Event-ID` to catch up.
+    SlowConsumer,
+    /// The server is shutting down. Reconnect with `Last-Event-ID`; another replica answers.
+    ShuttingDown,
+}
+
+impl Closed {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SlowConsumer => "slow_consumer",
+            Self::ShuttingDown => "shutting_down",
+        }
+    }
+}
+
+/// What the hub hands a follower.
+#[derive(Debug, Clone)]
+enum Delivery {
+    Event(Arc<StatusEvent>),
+    Resync(ResyncReason),
+}
+
+struct Follower {
+    tenant: TenantId,
+    deliveries: mpsc::Sender<Delivery>,
+    closed: Option<oneshot::Sender<Closed>>,
+}
+
+#[derive(Default)]
+struct Followers {
+    next: u64,
+    by_id: HashMap<u64, Follower>,
+}
+
+struct Hub {
+    events: Arc<StatusEvents>,
+    settings: EventStreamSettings,
+    followers: Mutex<Followers>,
+    /// The last moment the hub knew it had heard of every change committed before it.
+    up_to_date: Mutex<Timestamp>,
+    shut: AtomicBool,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The fan-out of status changes to the event streams of one process. Cheap to clone.
+#[derive(Clone)]
+pub struct EventHub {
+    hub: Arc<Hub>,
+}
+
+impl std::fmt::Debug for EventHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventHub")
+            .field("settings", &self.hub.settings)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a follower could not subscribe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    Full,
+    ShuttingDown,
+}
+
+/// A follower's end: its deliveries, and the reason if the hub drops it. Dropping it (the
+/// client went away) leaves the hub.
+struct Subscription {
+    hub: Arc<Hub>,
+    id: u64,
+    deliveries: mpsc::Receiver<Delivery>,
+    closed: oneshot::Receiver<Closed>,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        if lock(&self.hub.followers).by_id.remove(&self.id).is_some() {
+            metrics::gauge!("stonefly_event_followers").decrement(1.0);
+        }
+    }
+}
+
+impl EventHub {
+    pub fn new(events: Arc<StatusEvents>, settings: EventStreamSettings) -> Self {
+        let now = events.now();
+        Self {
+            hub: Arc::new(Hub {
+                events,
+                settings,
+                followers: Mutex::new(Followers::default()),
+                up_to_date: Mutex::new(now),
+                shut: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    pub fn settings(&self) -> EventStreamSettings {
+        self.hub.settings
+    }
+
+    /// How many followers are connected.
+    pub fn followers(&self) -> usize {
+        lock(&self.hub.followers).by_id.len()
+    }
+
+    /// Listens for status changes and fans them out until `shutdown` completes, then ends
+    /// every stream. Run it once per process.
+    pub async fn run(self, shutdown: impl Future<Output = ()>) {
+        tokio::select! {
+            () = shutdown => {}
+            () = self.follow() => {}
+        }
+        self.close();
+    }
+
+    /// Ends every stream with `shutting_down` and refuses new ones.
+    pub fn close(&self) {
+        self.hub.shut.store(true, Ordering::SeqCst);
+        let followers = std::mem::take(&mut lock(&self.hub.followers).by_id);
+        metrics::gauge!("stonefly_event_followers").decrement(followers.len() as f64);
+        for (_, follower) in followers {
+            Self::drop_follower(follower, Closed::ShuttingDown);
+        }
+    }
+
+    fn drop_follower(mut follower: Follower, why: Closed) {
+        if let Some(closed) = follower.closed.take() {
+            // The stream may already be gone; then nobody is left to tell.
+            let _ = closed.send(why);
+        }
+        metrics::counter!("stonefly_event_followers_dropped_total", "reason" => why.as_str())
+            .increment(1);
+    }
+
+    fn subscribe(&self, tenant: TenantId) -> Result<Subscription, Refused> {
+        if self.hub.shut.load(Ordering::SeqCst) {
+            return Err(Refused::ShuttingDown);
+        }
+        let mut followers = lock(&self.hub.followers);
+        if followers.by_id.len() >= self.hub.settings.max_followers {
+            return Err(Refused::Full);
+        }
+        let (deliver, deliveries) = mpsc::channel(self.hub.settings.buffer.max(1));
+        let (close, closed) = oneshot::channel();
+        followers.next += 1;
+        let id = followers.next;
+        followers.by_id.insert(
+            id,
+            Follower {
+                tenant,
+                deliveries: deliver,
+                closed: Some(close),
+            },
+        );
+        metrics::gauge!("stonefly_event_followers").increment(1.0);
+        Ok(Subscription {
+            hub: self.hub.clone(),
+            id,
+            deliveries,
+            closed,
+        })
+    }
+
+    /// A resume cursor for now: resuming from it replays everything the hub may not have
+    /// handed out yet.
+    fn cursor(&self) -> Uuid {
+        cursor_floor(*lock(&self.hub.up_to_date))
+    }
+
+    fn up_to_date(&self) -> Timestamp {
+        *lock(&self.hub.up_to_date)
+    }
+
+    fn mark_up_to_date(&self, at: Timestamp) {
+        let mut up_to_date = lock(&self.hub.up_to_date);
+        *up_to_date = (*up_to_date).max(at);
+    }
+
+    fn has_followers(&self, tenant: TenantId) -> bool {
+        lock(&self.hub.followers)
+            .by_id
+            .values()
+            .any(|follower| follower.tenant == tenant)
+    }
+
+    /// Hands `delivery` to every follower `to` selects. A follower whose buffer is full is
+    /// dropped as a slow consumer; one whose stream is gone, forgotten.
+    fn deliver(&self, delivery: &Delivery, to: impl Fn(TenantId) -> bool) {
+        let mut followers = lock(&self.hub.followers);
+        let mut slow = Vec::new();
+        let mut gone = Vec::new();
+        for (id, follower) in &followers.by_id {
+            if !to(follower.tenant) {
+                continue;
+            }
+            match follower.deliveries.try_send(delivery.clone()) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => slow.push(*id),
+                Err(mpsc::error::TrySendError::Closed(_)) => gone.push(*id),
+            }
+        }
+        for id in gone {
+            followers.by_id.remove(&id);
+            metrics::gauge!("stonefly_event_followers").decrement(1.0);
+        }
+        for id in slow {
+            if let Some(follower) = followers.by_id.remove(&id) {
+                metrics::gauge!("stonefly_event_followers").decrement(1.0);
+                tracing::info!(follower = id, "event follower dropped: too slow");
+                Self::drop_follower(follower, Closed::SlowConsumer);
+            }
+        }
+    }
+
+    fn deliver_events(&self, events: Vec<StatusEvent>) {
+        for event in events {
+            let tenant = event.tenant_id;
+            self.deliver(&Delivery::Event(Arc::new(event)), |of| of == tenant);
+        }
+    }
+
+    /// Listens, and listens again after every failure, backing off while it keeps failing.
+    async fn follow(&self) {
+        let settings = self.hub.settings;
+        let mut wait = settings.retry_min;
+        let mut first = true;
+        loop {
+            let listener = match self.hub.events.listen().await {
+                Ok(listener) => listener,
+                Err(err) => {
+                    tracing::warn!(error = %err, retry_in = ?wait, "cannot listen for status changes");
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(settings.retry_max);
+                    continue;
+                }
+            };
+            wait = settings.retry_min;
+            if first {
+                // Nobody followed before the first listener; streams opened since resume from
+                // their own last event.
+                self.mark_up_to_date(self.hub.events.now());
+                first = false;
+            } else {
+                // Listening again: changes committed from now on are announced. Those of the
+                // time without a listener are read back.
+                self.catch_up().await;
+            }
+            self.hear(listener).await;
+            metrics::counter!("stonefly_event_listener_reconnects_total").increment(1);
+        }
+    }
+
+    /// Fans out what the listener hears until its connection fails.
+    async fn hear(&self, mut listener: Box<dyn StatusListener>) {
+        loop {
+            let heard = match listener.next().await {
+                Ok(heard) => heard,
+                Err(err) => {
+                    tracing::warn!(error = %err, "lost the status change listener; listening again");
+                    return;
+                }
+            };
+            let received = self.hub.events.now();
+            let mut missed = false;
+            let mut ids = Vec::new();
+            for announcement in heard {
+                match announcement {
+                    Announcement::Change { id, tenant } => {
+                        if self.has_followers(tenant) {
+                            ids.push(id);
+                        }
+                    }
+                    Announcement::Alive => {}
+                    Announcement::Missed => missed = true,
+                }
+            }
+            if !ids.is_empty() {
+                match self.hub.events.fetch(&ids).await {
+                    Ok(events) => self.deliver_events(events),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "cannot read announced status changes");
+                        missed = true;
+                    }
+                }
+            }
+            if missed {
+                self.catch_up().await;
+            } else {
+                self.mark_up_to_date(received);
+            }
+        }
+    }
+
+    /// Replays every tenant's changes since the hub was last up to date, or, when that is too
+    /// many or cannot be read, tells every follower to reload.
+    async fn catch_up(&self) {
+        let now = self.hub.events.now();
+        let since = self.up_to_date();
+        match self.hub.events.missed_since(since).await {
+            Ok(GapReplay::Replay(events)) => {
+                let events = events
+                    .into_iter()
+                    .filter(|event| self.has_followers(event.tenant_id))
+                    .collect();
+                self.deliver_events(events);
+            }
+            Ok(GapReplay::Resync) => {
+                tracing::warn!(%since, "too many status changes missed; every follower reloads");
+                self.resync_all();
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, %since, "cannot read missed status changes; every follower reloads");
+                self.resync_all();
+            }
+        }
+        self.mark_up_to_date(now);
+    }
+
+    fn resync_all(&self) {
+        metrics::counter!("stonefly_event_resyncs_total", "reason" => ResyncReason::ServerGap.as_str())
+            .increment(1);
+        self.deliver(&Delivery::Resync(ResyncReason::ServerGap), |_| true);
+    }
+}
+
+// --- the HTTP side ------------------------------------------------------------------------------
+
+/// The endpoint's or channel's status now, which may already be past the change.
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct StatusNowDto {
+    status: StatusDto,
+    /// RFC 3339, UTC; null before the first judgement.
+    #[schema(value_type = Option<String>, format = DateTime)]
+    since: Option<Timestamp>,
+}
+
+/// The endpoint's status now, with its reason.
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct EndpointNowDto {
+    status: StatusDto,
+    /// RFC 3339, UTC; null before the first judgement.
+    #[schema(value_type = Option<String>, format = DateTime)]
+    since: Option<Timestamp>,
+    reason: String,
+}
+
+/// The data of a `status` event: one recorded status change, and the status of its endpoint
+/// and channel as they are now. Its event id is the change's id.
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct StatusChangeEvent {
+    id: Uuid,
+    endpoint_id: Uuid,
+    channel_id: Uuid,
+    from: StatusDto,
+    to: StatusDto,
+    /// When the change happened, RFC 3339, UTC.
+    #[schema(value_type = String, format = DateTime)]
+    at: Timestamp,
+    reason: String,
+    source: ChangeSourceDto,
+    /// RFC 3339, UTC.
+    #[schema(value_type = String, format = DateTime)]
+    recorded_at: Timestamp,
+    endpoint: EndpointNowDto,
+    channel: StatusNowDto,
+}
+
+impl From<&StatusEvent> for StatusChangeEvent {
+    fn from(event: &StatusEvent) -> Self {
+        let change = &event.change;
+        Self {
+            id: change.id,
+            endpoint_id: change.endpoint_id.as_uuid(),
+            channel_id: change.channel_id.as_uuid(),
+            from: change.from.into(),
+            to: change.to.into(),
+            at: change.at,
+            reason: change.reason.clone(),
+            source: change.source.into(),
+            recorded_at: change.recorded_at,
+            endpoint: EndpointNowDto {
+                status: event.endpoint.status.into(),
+                since: event.endpoint.since,
+                reason: event.endpoint_reason.clone(),
+            },
+            channel: StatusNowDto {
+                status: event.channel.status.into(),
+                since: event.channel.since,
+            },
+        }
+    }
+}
+
+/// The data of the `ready` event, the first of every stream.
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct StreamReadyEvent {
+    /// Every change after this moment arrives on the stream (RFC 3339, UTC). Load what you
+    /// show after this event, not before it.
+    #[schema(value_type = String, format = DateTime)]
+    live_from: Timestamp,
+    /// Changes replayed after this event because the request named a last event.
+    replayed: usize,
+}
+
+/// Why the client must reload what it shows.
+#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = ResyncReason)]
+pub(crate) enum ResyncReasonDto {
+    /// `Last-Event-ID` is not an id this API issued.
+    UnknownEventId,
+    /// The last event is older than a resume reaches (15 minutes).
+    TooOld,
+    /// More changes happened since than a resume replays (500).
+    TooMany,
+    /// The server lost its own view of the changes and cannot replay them all.
+    ServerGap,
+}
+
+impl From<ResyncReason> for ResyncReasonDto {
+    fn from(reason: ResyncReason) -> Self {
+        match reason {
+            ResyncReason::UnknownEventId => Self::UnknownEventId,
+            ResyncReason::TooOld => Self::TooOld,
+            ResyncReason::TooMany => Self::TooMany,
+            ResyncReason::ServerGap => Self::ServerGap,
+        }
+    }
+}
+
+/// The data of a `resync` event: changes were missed that cannot be replayed. Reload the
+/// overview and anything else shown; the stream goes on.
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct StreamResyncEvent {
+    reason: ResyncReasonDto,
+}
+
+/// The data of a `closed` event, the last of a stream the server ends.
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct StreamClosedEvent {
+    reason: Closed,
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct EventParams {
+    /// The id of the last event received, for clients that cannot send the `Last-Event-ID`
+    /// header. The header wins when both are sent.
+    last_event_id: Option<String>,
+}
+
+fn sse(name: &'static str, id: Option<Uuid>, data: &impl Serialize) -> Event {
+    let event = Event::default().event(name);
+    let event = match id {
+        Some(id) => event.id(id.to_string()),
+        None => event,
+    };
+    // Serializing these types cannot fail: plain fields, string keys.
+    event
+        .json_data(data)
+        .unwrap_or_else(|_| Event::default().event(name))
+}
+
+fn status_event(event: &StatusEvent) -> Event {
+    sse(
+        "status",
+        Some(event.change.id),
+        &StatusChangeEvent::from(event),
+    )
+}
+
+/// One follower's stream: what is queued first (`ready`, then a replay or `resync`), then
+/// what the hub delivers, a keepalive after every quiet interval, and `closed` when the hub
+/// drops it.
+struct Following {
+    hub: EventHub,
+    subscription: Subscription,
+    queued: VecDeque<Event>,
+    /// Changes the client has or was replayed at the start, so the same change delivered
+    /// live (its announcement was on its way as the client subscribed) is not sent twice.
+    replayed: HashSet<Uuid>,
+    done: bool,
+}
+
+impl Following {
+    async fn next(&mut self) -> Option<Event> {
+        if let Some(event) = self.queued.pop_front() {
+            return Some(event);
+        }
+        if self.done {
+            return None;
+        }
+        let keepalive = self.hub.hub.settings.keepalive;
+        loop {
+            tokio::select! {
+                biased;
+                why = &mut self.subscription.closed => {
+                    self.done = true;
+                    // A sender dropped without a word: the hub itself is gone.
+                    let reason = why.unwrap_or(Closed::ShuttingDown);
+                    return Some(sse("closed", None, &StreamClosedEvent { reason }));
+                }
+                delivery = self.subscription.deliveries.recv() => match delivery {
+                    Some(Delivery::Event(event)) => {
+                        if self.replayed.remove(&event.change.id) {
+                            continue;
+                        }
+                        return Some(status_event(&event));
+                    }
+                    Some(Delivery::Resync(reason)) => {
+                        return Some(sse(
+                            "resync",
+                            Some(self.hub.cursor()),
+                            &StreamResyncEvent { reason: reason.into() },
+                        ));
+                    }
+                    // Removed by the hub, which sends the reason right after: wait for it.
+                    None => {
+                        self.done = true;
+                        let reason = (&mut self.subscription.closed)
+                            .await
+                            .unwrap_or(Closed::ShuttingDown);
+                        return Some(sse("closed", None, &StreamClosedEvent { reason }));
+                    }
+                },
+                () = tokio::time::sleep(keepalive) => {
+                    // No data: the client dispatches nothing, but remembers the id, so a
+                    // reconnect after a quiet hour still resumes instead of reloading.
+                    return Some(Event::default().comment("keepalive").id(self.hub.cursor().to_string()));
+                }
+            }
+        }
+    }
+}
+
+fn last_event_id<'a>(headers: &'a HeaderMap, params: &'a EventParams) -> Option<&'a str> {
+    headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .or(params.last_event_id.as_deref())
+}
+
+/// Follow the tenant's status changes as Server-Sent Events.
+///
+/// The first event is `ready`; load what you show after it. Then `status` events, one per
+/// recorded status change, each with the change's id as its event id. To resume after a
+/// disconnection send the last id received as `Last-Event-ID` (browsers do this by
+/// themselves): the changes since are replayed, possibly with a few you already have (they
+/// carry the current status, so applying one twice is harmless). When they cannot all be
+/// replayed you get `resync` instead: reload. A comment comes every 15 seconds when nothing
+/// else does. The server ends a stream with `closed`: when the client reads too slowly, and
+/// at shutdown; reconnect with `Last-Event-ID`.
+#[utoipa::path(
+    get,
+    path = "/events",
+    tag = "events",
+    operation_id = "streamEvents",
+    params(
+        EventParams,
+        ("Last-Event-ID" = Option<String>, Header, description = "The id of the last event received")
+    ),
+    responses(
+        (status = 200, description = "An endless `text/event-stream`. Events: `ready` \
+            (`StreamReadyEvent`), `status` (`StatusChangeEvent`), `resync` (`StreamResyncEvent`), \
+            `closed` (`StreamClosedEvent`)", content_type = "text/event-stream", body = String),
+        EventProblems
+    )
+)]
+pub(crate) async fn stream_events(
+    State(state): State<AppState>,
+    Authorized(actor, _): Authorized<ChannelsRead>,
+    headers: HeaderMap,
+    ApiQuery(params): ApiQuery<EventParams>,
+) -> Result<Response, ApiError> {
+    let hub = state.events.clone();
+    let tenant = hub.hub.events.follower(&actor)?;
+    // Subscribed before the replay is read, so no change falls between the two.
+    let subscription = hub.subscribe(tenant).map_err(|refused| match refused {
+        Refused::Full => {
+            tracing::warn!("event followers at the limit; refusing another");
+            ApiError::Unavailable
+        }
+        Refused::ShuttingDown => ApiError::Unavailable,
+    })?;
+    let live_from = hub.up_to_date();
+    let cursor = hub.cursor();
+    let last = last_event_id(&headers, &params);
+    let resume = hub.hub.events.resume(tenant, last).await?;
+    let mut queued = VecDeque::new();
+    let mut replayed = HashSet::new();
+    // The client has its last event; an announcement of it still on its way is not resent.
+    if let Some(id) = last.and_then(|raw| Uuid::try_parse(raw.trim()).ok()) {
+        replayed.insert(id);
+    }
+    let (replay, resync) = match resume {
+        Resume::Fresh => (Vec::new(), None),
+        Resume::Replay(events) => (events, None),
+        Resume::Resync(reason) => {
+            metrics::counter!("stonefly_event_resyncs_total", "reason" => reason.as_str())
+                .increment(1);
+            (Vec::new(), Some(reason))
+        }
+    };
+    queued.push_back(sse(
+        "ready",
+        Some(cursor),
+        &StreamReadyEvent {
+            live_from,
+            replayed: replay.len(),
+        },
+    ));
+    if let Some(reason) = resync {
+        queued.push_back(sse(
+            "resync",
+            Some(cursor),
+            &StreamResyncEvent {
+                reason: reason.into(),
+            },
+        ));
+    }
+    for event in &replay {
+        replayed.insert(event.change.id);
+        queued.push_back(status_event(event));
+    }
+    let following = Following {
+        hub,
+        subscription,
+        queued,
+        replayed,
+        done: false,
+    };
+    Ok(Sse::new(events_of(following)).into_response())
+}
+
+fn events_of(following: Following) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
+    stream::unfold(following, |mut following| async move {
+        let event = following.next().await?;
+        Some((Ok(event), following))
+    })
+}
