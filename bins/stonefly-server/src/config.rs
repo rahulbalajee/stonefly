@@ -97,6 +97,12 @@ fn parse_duration(raw: &str) -> Result<Duration, String> {
     Ok(duration)
 }
 
+/// A path that may be empty. clap's own path parser refuses an empty value; for a list, an
+/// empty entry means "nothing here" and is dropped after parsing.
+fn parse_path_or_empty(raw: &str) -> Result<PathBuf, String> {
+    Ok(PathBuf::from(raw.trim()))
+}
+
 fn parse_secret(raw: &str) -> Result<SecretString, String> {
     if raw.trim().is_empty() {
         return Err("must not be empty".to_owned());
@@ -199,16 +205,27 @@ pub(crate) struct SecretsArgs {
     pub(crate) secrets_key_file: Option<PathBuf>,
 
     /// Earlier key files, which still open the values they sealed while a rotation re-seals
-    /// them. Comma-separated in the environment variable.
+    /// them. Comma-separated in the environment variable; empty entries, and an empty variable,
+    /// mean none (deployment templates often render an unused list that way).
     #[arg(
         long,
         env = "STONEFLY_SECRETS_RETIRED_KEY_FILES",
-        value_delimiter = ','
+        value_delimiter = ',',
+        value_parser = parse_path_or_empty
     )]
-    pub(crate) secrets_retired_key_files: Vec<PathBuf>,
+    secrets_retired_key_files: Vec<PathBuf>,
 }
 
 impl SecretsArgs {
+    /// The retired key files named, without the empty entries.
+    fn retired_key_files(&self) -> Vec<&Path> {
+        self.secrets_retired_key_files
+            .iter()
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(PathBuf::as_path)
+            .collect()
+    }
+
     fn problems(&self, environment: EnvironmentArg) -> Vec<String> {
         let mut problems = Vec::new();
         if self.secrets_key_file.is_none() {
@@ -220,7 +237,7 @@ impl SecretsArgs {
                 ),
                 EnvironmentArg::Local => {}
             }
-            if !self.secrets_retired_key_files.is_empty() {
+            if !self.retired_key_files().is_empty() {
                 problems.push(
                     "STONEFLY_SECRETS_RETIRED_KEY_FILES needs STONEFLY_SECRETS_KEY_FILE: retired \
                      keys only open old values while an active key seals new ones"
@@ -241,14 +258,15 @@ impl SecretsArgs {
             );
             return Ok(Arc::new(UnconfiguredCipher));
         };
+        let retired = self.retired_key_files();
         let mut cipher = AesGcmCipher::new(load_key(path)?);
-        for retired in &self.secrets_retired_key_files {
-            cipher = cipher.with_retired(load_key(retired)?);
+        for path in &retired {
+            cipher = cipher.with_retired(load_key(path)?);
         }
         // Key ids are derived one-way from the key and name it without revealing it.
         tracing::info!(
             key_id = cipher.active_key_id(),
-            retired_keys = self.secrets_retired_key_files.len(),
+            retired_keys = retired.len(),
             "secrets key loaded"
         );
         Ok(Arc::new(cipher))
