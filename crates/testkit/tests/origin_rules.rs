@@ -519,13 +519,32 @@ async fn sequence_jumps_read_as_a_burst_forwards_and_a_restart_backwards() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_clock_step_back_warns_a_steady_lag_and_one_ahead_warns_too() {
-    // A step looks like growth until the two-minute window has slid past it.
-    let behind = with_fault(json!({"kind": "pdt_skew", "by": "-60s"}), secs(200)).await;
-    let edge = behind.result(CheckKind::LiveEdge);
+async fn a_clock_step_back_reads_as_falling_behind_until_the_growth_window_passes() {
+    // A step back is a lag that jumps up and holds without a sequence restart. ADR 0012 judges
+    // growth from the lowest lag of the last 150 TD (600 s at the built-in 4 s segments), so
+    // the live edge stays down until the lag from before the step leaves that window, then
+    // settles to a steady-lag warning. The owner accepted that longer red on 2026-11-24.
+    let mut probe = Probe::warmed_up().await;
+    probe.fault(json!({"kind": "pdt_skew", "by": "-60s"}));
+
+    probe.run(secs(60)).await;
+    let edge = probe.result(CheckKind::LiveEdge);
+    assert_eq!(edge.verdict.level, Level::Fail, "{edge:?}");
+    assert!(edge.verdict.summary.contains("falling behind"), "{edge:?}");
+
+    // Still inside the growth window, well past the old two-minute trend.
+    probe.run(secs(440)).await;
+    assert_eq!(probe.level(CheckKind::LiveEdge), Level::Fail);
+
+    // 700 s after the step: the floor from before it has left the window.
+    probe.run(secs(200)).await;
+    let edge = probe.result(CheckKind::LiveEdge);
     assert_eq!(edge.verdict.level, Level::Warn, "{edge:?}");
     assert!(edge.verdict.summary.contains("steady"), "{edge:?}");
+}
 
+#[tokio::test(start_paused = true)]
+async fn a_clock_step_ahead_warns() {
     let ahead = with_fault(json!({"kind": "pdt_skew", "by": "30s"}), secs(20)).await;
     let edge = ahead.result(CheckKind::LiveEdge);
     assert_eq!(edge.verdict.level, Level::Warn, "{edge:?}");
