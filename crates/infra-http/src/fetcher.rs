@@ -327,16 +327,20 @@ impl Attempt<'_> {
         if !matches!(status, 301 | 302 | 303 | 307 | 308) {
             return Ok(None);
         }
-        let Some(location) = response.headers().get(LOCATION) else {
-            return Ok(None);
-        };
-        let mut next = std::str::from_utf8(location.as_bytes())
-            .ok()
+        // A missing, empty or unparsable Location is the server's fault, said as its status.
+        // An empty one must be caught before joining: it resolves to the URL itself and would
+        // read as a redirect loop.
+        let mut next = response
+            .headers()
+            .get(LOCATION)
+            .and_then(|location| std::str::from_utf8(location.as_bytes()).ok())
+            .map(str::trim)
+            .filter(|location| !location.is_empty())
             .and_then(|location| current.join(location).ok())
             .ok_or_else(|| {
                 FetchFailure::new(
                     FailureKind::HttpStatus(status),
-                    "redirect with a Location that is not a usable URL",
+                    "redirect without a usable Location",
                 )
             })?;
         next.set_fragment(None);

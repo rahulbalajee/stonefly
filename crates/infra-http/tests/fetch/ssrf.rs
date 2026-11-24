@@ -270,13 +270,14 @@ async fn at_most_five_redirects_are_followed() {
 }
 
 #[tokio::test]
-async fn a_redirect_without_a_usable_location_is_the_final_answer() {
+async fn a_redirect_without_a_usable_location_is_an_http_status() {
     let server = serve(
         Router::new()
             .route(
                 "/bad",
                 get(|| async { redirect("http://[not-an-address/") }),
             )
+            .route("/empty", get(|| async { redirect("") }))
             .route(
                 "/none",
                 get(|| async { StatusCode::TEMPORARY_REDIRECT.into_response() }),
@@ -288,11 +289,18 @@ async fn a_redirect_without_a_usable_location_is_the_final_answer() {
     )
     .await;
     let fetcher = fetcher(&no_dns());
-    let bad = fetcher.fetch(&playlist(url(server, "/bad"))).await;
-    assert_eq!(kind(&bad), FailureKind::HttpStatus(302), "{bad:?}");
-    assert!(failure(&bad).detail.contains("Location"), "{bad:?}");
-    let none = fetcher.fetch(&playlist(url(server, "/none"))).await;
-    assert_eq!(kind(&none), FailureKind::HttpStatus(307), "{none:?}");
+    // An empty Location resolves to the URL itself; it is not a loop the server asked for.
+    for (path, status) in [("/bad", 302), ("/empty", 302), ("/none", 307)] {
+        let fetch = fetcher.fetch(&playlist(url(server, path))).await;
+        assert_eq!(kind(&fetch), FailureKind::HttpStatus(status), "{fetch:?}");
+        assert_eq!(
+            failure(&fetch).detail,
+            "redirect without a usable Location",
+            "{path}"
+        );
+        assert!(fetch.record.redirects.is_empty(), "{path}");
+        assert_eq!(fetch.record.status(), Some(status), "{path}");
+    }
     let not_modified = fetcher.fetch(&playlist(url(server, "/not-modified"))).await;
     assert_eq!(kind(&not_modified), FailureKind::HttpStatus(304));
 }
