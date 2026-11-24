@@ -19,7 +19,7 @@ use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
 use url::{Url, form_urlencoded};
 
-use crate::redact::Redaction;
+use crate::redact::{QUERY_SEPARATORS, Redaction, query_parts};
 
 /// The credential kinds this fetcher can apply. The names are stable: endpoints store them, and
 /// agents advertise the kinds they support.
@@ -132,30 +132,33 @@ impl OutgoingRequest {
         Ok(())
     }
 
-    /// Sets a query parameter, replacing any of the same name. The other parameters keep
-    /// their exact spelling: re-encoding them could break a signature computed over them.
+    /// Sets a query parameter, replacing any of the same name, whichever separator, `&` or
+    /// `;`, comes before it: the query is cut where redaction cuts it. Every other part keeps
+    /// its exact spelling and the separator written after it, because re-encoding could break
+    /// a signature computed over them; empty parts are dropped. The new parameter goes last.
     pub fn set_query_param(&mut self, name: &str, value: &str) -> Result<(), CredentialError> {
         if name.is_empty() {
             return Err(self.refuse(CredentialError::EmptyQueryName));
         }
-        let kept = self
-            .url
-            .query()
-            .unwrap_or_default()
-            .split('&')
-            .filter(|pair| {
-                !pair.is_empty()
-                    && form_urlencoded::parse(pair.as_bytes())
-                        .next()
-                        .is_none_or(|(existing, _)| existing != name)
-            });
-        let added = form_urlencoded::Serializer::new(String::new())
-            .append_pair(name, value)
-            .finish();
-        let query = kept
-            .chain(std::iter::once(added.as_str()))
-            .collect::<Vec<_>>()
-            .join("&");
+        let mut query = String::new();
+        for (part, separator) in query_parts(self.url.query().unwrap_or_default()) {
+            let replaced = form_urlencoded::parse(part.as_bytes())
+                .next()
+                .is_some_and(|(existing, _)| existing == name);
+            if !part.is_empty() && !replaced {
+                query.push_str(part);
+                query.push_str(separator);
+            }
+        }
+        // After the separator a replaced parameter left behind, so a `;` query stays one.
+        if !query.is_empty() && !query.ends_with(QUERY_SEPARATORS) {
+            query.push('&');
+        }
+        query.push_str(
+            &form_urlencoded::Serializer::new(String::new())
+                .append_pair(name, value)
+                .finish(),
+        );
         self.url.set_query(Some(&query));
         if !self.query_names.iter().any(|set| set == name) {
             self.query_names.push(name.to_owned());
@@ -534,6 +537,29 @@ mod tests {
         let mut bare = request("https://cdn.example.com/a.m3u8");
         bare.set_query_param("token", "x").unwrap();
         assert_eq!(bare.url().query(), Some("token=x"));
+    }
+
+    #[test]
+    fn a_query_credential_replaces_its_namesake_after_either_separator() {
+        // `;` separates parameters for some servers, as it does for redaction: a stale token
+        // after one must go too. Everything else keeps its bytes and its separators.
+        for (query, expected) in [
+            ("rendition=720p;token=old", "rendition=720p;token=new"),
+            ("token=old;rendition=720p", "rendition=720p&token=new"),
+            ("a=1;token=old&b=%7E;tok%65n=x", "a=1;b=%7E;token=new"),
+            (
+                "hdnts=exp=1~acl=/*~hmac=ff;token=old",
+                "hdnts=exp=1~acl=/*~hmac=ff;token=new",
+            ),
+            ("a=1;;b=2&&token=old", "a=1;b=2&token=new"),
+            ("range=0;100", "range=0;100&token=new"),
+            ("a=1;", "a=1;token=new"),
+            ("", "token=new"),
+        ] {
+            let mut outgoing = request(&format!("https://cdn.example.com/a.m3u8?{query}"));
+            outgoing.set_query_param("token", "new").unwrap();
+            assert_eq!(outgoing.url().query(), Some(expected), "{query}");
+        }
     }
 
     #[test]

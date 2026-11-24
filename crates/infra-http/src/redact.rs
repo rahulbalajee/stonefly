@@ -39,6 +39,19 @@ pub const REDACTED: &str = "REDACTED";
 /// values are often written with `%2F` and their tail would otherwise show.
 const PIECE_DELIMITERS: [u8; 5] = *b":=;~,";
 
+/// Where a query is cut into parameters: at `&`, and at `;`, which some servers read as a
+/// separator too. Redaction and [`crate::OutgoingRequest::set_query_param`] both cut here, so
+/// a parameter one of them sees is a parameter the other sees.
+pub(crate) const QUERY_SEPARATORS: [char; 2] = ['&', ';'];
+
+/// The query's parts as written, each with the separator after it (empty for the last).
+pub(crate) fn query_parts(query: &str) -> impl Iterator<Item = (&str, &str)> {
+    query.split_inclusive(QUERY_SEPARATORS).map(|chunk| {
+        let part = chunk.strip_suffix(QUERY_SEPARATORS).unwrap_or(chunk);
+        (part, chunk.get(part.len()..).unwrap_or_default())
+    })
+}
+
 /// The longest file extension kept after a JWT (`m3u8`, `ts`, `mp4`, `vtt`, `m4s`).
 const MAX_EXTENSION: usize = 5;
 
@@ -93,17 +106,9 @@ impl Redaction {
 
     /// The query with each part redacted, separators kept as written.
     fn redact_query(&self, query: &str) -> String {
-        let mut shown = String::with_capacity(query.len());
-        let mut start = 0;
-        for (at, byte) in query.bytes().enumerate() {
-            if byte == b'&' || byte == b';' {
-                shown.push_str(&self.redact_part(&query[start..at]));
-                shown.push(char::from(byte));
-                start = at + 1;
-            }
-        }
-        shown.push_str(&self.redact_part(&query[start..]));
-        shown
+        query_parts(query)
+            .map(|(part, separator)| self.redact_part(part) + separator)
+            .collect()
     }
 
     /// One part of a query, as written in the URL: `name=value`, or a bare value. The name is

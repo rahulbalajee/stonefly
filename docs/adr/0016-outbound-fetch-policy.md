@@ -186,7 +186,11 @@ A refused setter hands the error to the scheme, which passes it on from `apply`,
 request remembers it too, so a scheme that ignores the error still has its request refused.
 Either way nothing is sent and the fetch fails as `Blocked`, with a detail that names the
 scheme's kind and the refused field, never a value: a request the scheme did not mean to make
-would otherwise read as a stream fault, such as a 403 for a missing header. Values are marked
+would otherwise read as a stream fault, such as a 403 for a missing header. A query credential
+replaces every parameter of its name, after an `&` or a `;`: the setter and redaction cut the
+query with one splitter, so a stale token after a `;` cannot be sent beside the new one. Every
+other part keeps its bytes and the separator written after it, so a CDN signature over them
+survives; empty parts are dropped, and the new parameter goes last. Values are marked
 sensitive on the wire, and `Debug` shows names only. Credentials are sent while the redirect
 chain stays on the endpoint's origin; once it leaves, they are not sent again for the rest of
 the chain, even if it comes back.

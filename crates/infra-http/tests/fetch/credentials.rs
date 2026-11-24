@@ -213,6 +213,21 @@ async fn credentials_are_dropped_on_a_cross_origin_redirect() {
     assert_no_secret(&fetch, &request);
 }
 
+#[tokio::test]
+async fn a_query_credential_replaces_a_stale_one_after_a_semicolon() {
+    let (server, log) = logging_server().await;
+    let request =
+        playlist(url(server, "/live.m3u8?rendition=720p;token=stale")).credentials(credentials());
+    let fetch = fetcher(&no_dns()).fetch(&request).await;
+    assert!(fetch.outcome.is_ok(), "{fetch:?}");
+    let seen = log.lock().unwrap().clone();
+    assert_eq!(
+        seen[0].query,
+        format!("rendition=720p;token={}", SECRETS[1]),
+        "one token, the scheme's, in the stale one's place"
+    );
+}
+
 /// A scheme written without care: it sets one header, which may be one the fetcher owns, and
 /// either passes the setter's refusal on or ignores it.
 #[derive(Debug)]
