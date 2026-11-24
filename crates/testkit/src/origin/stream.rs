@@ -10,7 +10,8 @@
 //! - the media clock keeps the rate each moment had (`MediaClock`), so a drift replaced or
 //!   cleared after a playlist froze or a cache filled leaves that playlist as it was;
 //! - a view is a moment, an instant and the fault changes made before it, so a change made
-//!   later at the same instant does not reach back into it either.
+//!   later at the same instant does not reach back into it either;
+//! - a playlist two freezes hold stays where the first stopped it until neither holds it.
 //!
 //! Sequence jumps and PDT skews do not move a view: they label the segments every view lists,
 //! frozen and cached ones included, at once. That is the fault, and it keeps one numbering at
@@ -45,7 +46,9 @@ pub struct StreamStatus {
     pub newest_sequence: Option<u64>,
     /// When a stall or an end of stream froze every rendition's playlist.
     pub frozen_since: Option<Timestamp>,
-    /// Renditions a stall holds on their own, with when it began.
+    /// Renditions whose playlist froze apart from the whole stream, with when each stopped:
+    /// the ones a stall holds on their own, and the ones that stopped before the whole stream
+    /// froze, which stay where they stopped while that freeze holds them.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub frozen_renditions: BTreeMap<String, Timestamp>,
     /// The faults in force, in the order they were applied.
@@ -108,7 +111,8 @@ pub(crate) struct StreamRuntime {
 struct FaultState {
     faults: Vec<ActiveFault>,
     /// When freezing faults (a stall, an end of stream) began holding playlists still: under
-    /// `None` for every rendition, under a name for that rendition alone.
+    /// `None` for every rendition, under a name for that rendition alone. A rendition's entry
+    /// stays while the whole stream's freeze holds it from an earlier instant than its own.
     frozen: Frozen,
     /// Playlists a freeze held, whose segments stay available after it ends.
     released: Vec<Released>,
@@ -335,10 +339,15 @@ impl StreamRuntime {
             applied_at: now,
             anchor,
         });
-        // A freeze already in force keeps its start; a new one starts now.
+        // A freeze already in force keeps its start; a new one starts now, unless the playlist
+        // it names is held already, and then it holds it where it stands.
         let mut frozen = state.frozen.clone();
         for key in frozen_keys(&faults) {
-            frozen.entry(key).or_insert(moment);
+            if !frozen.contains_key(&key) {
+                let rendition = key.as_ref().map_or("", Name::as_str);
+                let since = frozen_for(&frozen, rendition).unwrap_or(moment);
+                frozen.insert(key, since);
+            }
         }
         self.check_numbering(&faults, &frozen, &clock, now)?;
 
@@ -393,8 +402,17 @@ impl StreamRuntime {
             state.clock.resume(moment);
         }
         let still = frozen_keys(&state.faults);
+        // The whole stream's freeze, if it goes on: a rendition that stopped before it stays
+        // where it stopped, even once its own stall ends.
+        let whole = still
+            .contains(&None)
+            .then(|| state.frozen.get(&None).copied())
+            .flatten();
         for (key, window) in held {
-            if still.contains(&key) {
+            let earlier = whole.is_some_and(|whole| {
+                key.is_some() && state.frozen.get(&key).is_some_and(|since| *since < whole)
+            });
+            if still.contains(&key) || earlier {
                 continue;
             }
             state.frozen.remove(&key);

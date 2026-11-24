@@ -1185,6 +1185,58 @@ async fn a_jump_or_a_skew_relabels_a_held_playlist_without_moving_it() {
 }
 
 #[tokio::test]
+async fn a_playlist_two_freezes_hold_stays_put_when_one_of_them_ends() {
+    // A playlist stays where it stopped first for as long as any freeze holds it, so the end
+    // of one freeze never moves it on to the later start of another.
+    let harness = Harness::new();
+    let rendition = "/live/demo/540p/index.m3u8";
+    harness
+        .fault(json!({"kind": "stall", "rendition": "540p"}))
+        .await;
+    harness.advance(seconds(8));
+    harness.fault(json!({"kind": "end_list"})).await;
+    harness.advance(seconds(8));
+    let reply = harness
+        .control(Method::DELETE, "/control/streams/demo/faults/stall", None)
+        .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    // Frozen at 4,001 s by its stall, then held by the end of the stream from 4,009 s.
+    assert_eq!(
+        reply.json()["frozen_renditions"]["540p"],
+        json!("2026-01-01T01:06:41Z")
+    );
+    let ended = as_media(parse_clean(&harness.get(rendition).await.body));
+    assert!(ended.end_list);
+    assert_eq!(ended.media_sequence, 994);
+    assert_eq!(harness.media("720p").await.media_sequence, 996);
+
+    // The other way round: the stream ends at 4,017 s, then a stall on 540p at 4,025 s.
+    harness.clear().await;
+    harness.fault(json!({"kind": "end_list"})).await;
+    harness.advance(seconds(8));
+    harness
+        .fault(json!({"kind": "stall", "rendition": "540p"}))
+        .await;
+    harness.advance(seconds(8));
+    let reply = harness
+        .control(
+            Method::DELETE,
+            "/control/streams/demo/faults/end_list",
+            None,
+        )
+        .await;
+    assert_eq!(
+        reply.json()["frozen_renditions"]["540p"],
+        json!("2026-01-01T01:06:57Z")
+    );
+    let stalled = as_media(parse_clean(&harness.get(rendition).await.body));
+    assert!(!stalled.end_list);
+    assert_eq!(stalled.media_sequence, 998);
+    // 4,033 s on the wall clock for the others: 1,008 complete.
+    assert_eq!(harness.media("720p").await.media_sequence, 1_002);
+}
+
+#[tokio::test]
 async fn a_gap_marks_the_segments_produced_while_it_is_in_force() {
     let harness = Harness::new();
     harness
