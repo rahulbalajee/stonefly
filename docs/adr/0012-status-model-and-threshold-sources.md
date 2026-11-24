@@ -3,7 +3,8 @@
 - Status: accepted
 - Date: 2026-11-23
 - Amended: 2026-11-24 (live edge growth measured against the playlist's staleness; a timeline
-  break the playlist signals, with a timestamp jump, starts the live edge afresh)
+  break the playlist signals, with a timestamp jump, starts the live edge afresh, and so does a
+  read that cannot show whether the timestamps jump before segments it lists first)
 
 ## Context
 
@@ -58,7 +59,7 @@ duration.
 | Production rate | warn outside 0.4x to 2x of real time, judged once reads span 2 TD, over the last 2 min (4 TD when longer) | egress.go |
 | Live edge behind | fail above 3 segdur when it has grown more than staleness explains (next row); warn when steady above 6 segdur | egress.go, live-stream-health.py |
 | Live edge growth | at two reads in a row that each list a new segment, the lag less the time since the previous successful read exceeds the lowest lag of the last 150 TD (never less than the 2 min trend window) by more than 1 segdur plus 0.25 TD. Reads that list no new segment never count as growth, and a sequence restart starts the measurement afresh | ours (below) |
-| Live edge timeline break | a break the playlist signals (HLS `EXT-X-DISCONTINUITY`) across which the timestamps jump by more than 0.25 TD either way starts the measurement afresh, as a restart does, at the read that first lists the segment after it. A smaller or unknown jump, a break already listed, and a jump the playlist does not signal change nothing: the last is still growth | ours, owner decision 2026-11-24 (below) |
+| Live edge timeline break | a break the playlist signals (HLS `EXT-X-DISCONTINUITY`) across which the timestamps jump by more than 0.25 TD either way starts the measurement afresh, as a restart does, at the read that first lists the segment after it. A smaller or unknown jump, a break already listed, and a jump the playlist does not signal change nothing: the last is still growth. A read that lists new segments without showing whether the timestamps jump before them (missed reads moved the window past them, or an HLS delta update skipped them) starts it afresh too | ours, owner decision 2026-11-24 (below) |
 | Live edge trend | judged at all (rather than "measuring") once the 2 min window holds 3 earlier samples spanning the larger of 30 s and 8 segdur | ours |
 | Timestamps ahead | warn more than 1 segdur ahead of the clock | egress.go |
 | Agent clock | the live edge is not judged while the agent's clock is more than 1 s off the server's | ours |
@@ -184,14 +185,36 @@ known when both sides are timestamped), and the live edge reads it:
   cannot pass for growth on its own: a sighting exceeds the floor by at most a segdur plus the
   step, and the test allows a segdur plus the margin. Breaks whose timestamps run on (a loop of
   the same media, as the fake origin's rendered media does at every wrap, or a well-made splice)
-  measure zero to within rounding and are measured through. A break whose jump is unknown is
-  no evidence of a new timeline either.
+  measure zero to within rounding and are measured through. A break whose jump is unknown
+  because the playlist does not timestamp both sides is no evidence of a new timeline either;
+  one whose earlier side the read no longer lists is unseen, below.
 - **A break acts once**, at the read that first lists the segment after it (the break is named
   by that segment's sequence number). A playlist keeps listing the break for as long as its
   window holds the segment, and a reset on every such read would never let the new timeline be
   judged.
 - **A jump the playlist does not signal is still growth.** Nothing tells it from a starve, and
   the existing test stays as it is.
+- **A break a read cannot see is unknown, not absent.** The read that first lists the segments
+  after the previous read's newest must show their breaks, and it cannot when some of them
+  are no longer listed: reads refused or late for longer than the playlist's window, or an
+  HLS delta update (`EXT-X-SKIP`, RFC 8216bis 4.4.5.2 and 6.2.5.1), which replaces the
+  segments further than the Skip Boundary (at least 6 TD) from the end, `EXT-X-DISCONTINUITY`
+  tags included, with a count. Nor can it show the jump into the oldest segment it lists when
+  a break precedes it, since the segment before is gone. So the snapshot says from which
+  segment its breaks are complete (`timeline_breaks_known_from`), and when a segment newer
+  than the previous read's newest is older than that, a clock step there cannot be ruled out:
+  the lags are dropped as after a signalled step, and the verdict says why. Reads that keep
+  up never meet this, because the previous read's newest segment is still listed in full;
+  our agent never asks for delta updates (`_HLS_skip`), but a stored URL can. Without it, a
+  clock step back of 60 s during a minute of refused reads, skipped by the delta update or
+  gone from a six-segment window by the first read after, kept the live edge down once the
+  stream recovered (`crates/infra-media/tests/rules.rs`).
+- **The other checks only judge what a read lists.** Declared gaps (`EXT-X-GAP`) and the
+  cadence warn on segments the read shows and say nothing of the others, so unseen segments
+  can hide or shorten an amber warning, never raise one or turn anything red. The live edge
+  is placed by the latest `EXT-X-PROGRAM-DATE-TIME` the read lists and the durations after
+  it, never across a skipped range; a delta update that lists no timestamp reads as having
+  none, unknown.
 - **Growth after a reset is measured from the new timeline's floor**, so a starve after a
   failover is still caught. In `origin_rules.rs` a half-speed starve 60 s after a signalled step
   back of 60 s fails the live edge 28 s after it begins, as the same starve does without the
@@ -228,6 +251,7 @@ failed read no longer pages. A frozen playlist is judged by the stall rule alone
 edge only counts growth that new segments show, so a freeze shorter than 4 TD no longer turns
 red through the live edge either. A stream that fell behind stays down for up to the growth
 window after its lag stops rising. A clock step or failover the playlist signals reads
-"measuring" for about 8 segdur instead, as a restart does; one it does not signal reads as
-falling behind for up to the growth window. Revisit a threshold when an incident shows it too
-slow or too eager, and record the incident here.
+"measuring" for about 8 segdur instead, as a restart does, and so does the first read after
+missed reads or a delta update that cannot show whether one happened; one it does not signal
+reads as falling behind for up to the growth window. Revisit a threshold when an incident
+shows it too slow or too eager, and record the incident here.
