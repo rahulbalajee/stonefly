@@ -31,6 +31,7 @@ stonefly-application = { path = "crates/application" }
 stonefly-infra-postgres = { path = "crates/infra-postgres" }
 stonefly-infra-crypto = { path = "crates/infra-crypto" }
 stonefly-infra-media = { path = "crates/infra-media" }
+stonefly-infra-http = { path = "crates/infra-http" }
 stonefly-protocol = { path = "crates/protocol" }
 stonefly-api = { path = "crates/api" }
 stonefly-telemetry = { path = "crates/telemetry" }

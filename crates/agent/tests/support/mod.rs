@@ -1,0 +1,225 @@
+//! Shared by the agent's integration tests: a wall clock that follows paused tokio time, the
+//! fake origin served in process through the session's HTTP port (no sockets, so paused time
+//! is safe), and assignments.
+
+#![allow(dead_code, reason = "each test binary uses part of the support")]
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::Body;
+use axum::http::Request;
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use jiff::{SignedDuration, Timestamp};
+use stonefly_agent_core::http::Http;
+use stonefly_agent_core::sink::{Item, Observed};
+use stonefly_application::ports::Clock;
+use stonefly_domain::probe::{FailureKind, FetchFailure};
+use stonefly_infra_http::{
+    Fetch, FetchRecord, FetchRequest, Limits, Redaction, RequestKind, ResponseRecord,
+};
+use stonefly_protocol::{
+    Assignment, Credential, ProbeSettings, RenditionSelection, Sampling, Source,
+};
+use stonefly_testkit::origin::{Origin, OriginConfig, SyntheticSegments};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+/// 2027-01-15T08:00:00Z: a whole number of 1 s and 4 s segments after the origin's epoch, so
+/// segment boundaries fall on whole seconds of the test.
+pub(crate) const START: Timestamp = Timestamp::constant(1_800_000_000, 0);
+
+/// The wall clock of paused tokio time: [`START`] plus the time the test has slept.
+#[derive(Debug, Clone)]
+pub(crate) struct PausedClock {
+    start: tokio::time::Instant,
+}
+
+impl PausedClock {
+    pub(crate) fn new() -> Self {
+        Self {
+            start: tokio::time::Instant::now(),
+        }
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.start.elapsed()
+    }
+}
+
+impl Clock for PausedClock {
+    fn now(&self) -> Timestamp {
+        START
+            .checked_add(SignedDuration::try_from(self.start.elapsed()).unwrap())
+            .unwrap()
+    }
+}
+
+/// One request the fake HTTP served: when (since the test started), the path and query, and
+/// the body it answered.
+#[derive(Debug, Clone)]
+pub(crate) struct Served {
+    pub(crate) at: Duration,
+    pub(crate) path: String,
+    pub(crate) status: u16,
+    pub(crate) body: Bytes,
+}
+
+/// The origin's media routes behind the session's HTTP port. Credentials are not applied:
+/// tests of credentials use the real fetcher.
+pub(crate) struct OriginHttp {
+    router: Router,
+    clock: PausedClock,
+    pub(crate) served: Mutex<Vec<Served>>,
+}
+
+impl OriginHttp {
+    pub(crate) fn new(origin: &Origin, clock: PausedClock) -> Self {
+        Self {
+            router: origin.router(),
+            clock,
+            served: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn served(&self) -> Vec<Served> {
+        self.served.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Http for OriginHttp {
+    async fn fetch(&self, request: &FetchRequest) -> Fetch {
+        let started_at = self.clock.now();
+        let start = tokio::time::Instant::now();
+        let url = request.url();
+        let path = match url.query() {
+            Some(query) => format!("{}?{query}", url.path()),
+            None => url.path().to_owned(),
+        };
+        let response = self
+            .router
+            .clone()
+            .oneshot(Request::get(&path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let elapsed = SignedDuration::try_from(start.elapsed()).unwrap();
+        self.served.lock().unwrap().push(Served {
+            at: self.clock.elapsed(),
+            path,
+            status: status.as_u16(),
+            body: body.clone(),
+        });
+        let record = FetchRecord {
+            started_at,
+            kind: request.kind(),
+            url: Redaction::new().url(url),
+            redirects: Vec::new(),
+            elapsed,
+            response: Some(ResponseRecord {
+                status: status.as_u16(),
+                server_ip: None,
+                headers: Vec::new(),
+                time_to_first_byte: elapsed,
+                bytes: u64::try_from(body.len()).unwrap(),
+            }),
+        };
+        let outcome = if !status.is_success() {
+            Err(FetchFailure::new(
+                FailureKind::HttpStatus(status.as_u16()),
+                "",
+            ))
+        } else if request.kind() == RequestKind::Segment {
+            Ok(Bytes::new())
+        } else {
+            Ok(body)
+        };
+        Fetch { record, outcome }
+    }
+
+    fn limits(&self) -> Limits {
+        Limits::default()
+    }
+}
+
+/// An origin with one stream, `demo`, of three renditions (720p, 540p, 360p) and segments of
+/// `segment` seconds, on `clock`, serving synthetic segments.
+pub(crate) fn origin(segment: u64, clock: &PausedClock) -> Origin {
+    let config = OriginConfig::from_json(&format!(
+        r#"{{"streams": [{{
+            "name": "demo", "segment_duration": "{segment}s", "window": 6,
+            "renditions": [
+                {{"name": "720p", "bandwidth": 2800000, "resolution": "1280x720", "codecs": "avc1.64001f,mp4a.40.2"}},
+                {{"name": "540p", "bandwidth": 1500000, "resolution": "960x540", "codecs": "avc1.64001f,mp4a.40.2"}},
+                {{"name": "360p", "bandwidth": 800000, "resolution": "640x360", "codecs": "avc1.4d401e,mp4a.40.2"}}
+            ]
+        }}]}}"#
+    ))
+    .unwrap();
+    Origin::new(config, Arc::new(clock.clone()), Arc::new(SyntheticSegments)).unwrap()
+}
+
+pub(crate) fn profile(kind: &str) -> ProbeSettings {
+    let minute = SignedDuration::from_mins(1);
+    match kind {
+        "light" => ProbeSettings {
+            profile: "light".to_owned(),
+            renditions: RenditionSelection::TopAndBottom,
+            sampling: Sampling::LowestEvery { every: minute },
+        },
+        "standard" => ProbeSettings {
+            profile: "standard".to_owned(),
+            renditions: RenditionSelection::All,
+            sampling: Sampling::EachRenditionEvery { every: minute },
+        },
+        "full" => ProbeSettings {
+            profile: "full".to_owned(),
+            renditions: RenditionSelection::All,
+            sampling: Sampling::EveryNewSegment {},
+        },
+        other => panic!("no profile {other}"),
+    }
+}
+
+pub(crate) fn assignment(
+    url: &str,
+    probe: ProbeSettings,
+    credential: Option<Credential>,
+    hosts: &[&str],
+) -> Assignment {
+    Assignment {
+        endpoint_id: Uuid::from_u128(0xe1),
+        channel_id: Uuid::from_u128(0xc1),
+        generation: 3,
+        config_version: "1.0.standard".to_owned(),
+        format: "hls".to_owned(),
+        source: Source::Static {
+            url: url.to_owned(),
+        },
+        credential,
+        allowed_hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
+        probe,
+    }
+}
+
+/// The polls and samples among what a session emitted.
+pub(crate) fn split(
+    observed: &[Observed],
+) -> (Vec<stonefly_protocol::Poll>, Vec<stonefly_protocol::Sample>) {
+    let mut polls = Vec::new();
+    let mut samples = Vec::new();
+    for observed in observed {
+        assert_eq!(observed.endpoint_id, Uuid::from_u128(0xe1));
+        assert_eq!(observed.generation, 3);
+        match &observed.item {
+            Item::Poll(poll) => polls.push(poll.clone()),
+            Item::Sample(sample) => samples.push(sample.clone()),
+        }
+    }
+    (polls, samples)
+}

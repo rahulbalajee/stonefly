@@ -9,6 +9,10 @@
 //! - [`supervisor`]: one session per assignment; sessions start, stop and restart as the
 //!   assignments long poll ([`assignments`]) changes the set, and stop when ingestion fences
 //!   them (409 `stale_generation`).
+//! - [`session`]: a probe session reads one endpoint like a careful player, through the
+//!   [`http::Http`] port (the hardened fetcher in production) with the kinds of [`registry`]:
+//!   source resolvers, credential schemes and manifest readers. What it sees goes to the
+//!   [`sink`].
 //!
 //! Nothing here logs a credential or the agent token: secrets travel as [`secrecy`] types and
 //! [`stonefly_protocol::SecretValue`], which never print.
@@ -17,7 +21,12 @@ pub mod assignments;
 pub mod clock;
 pub mod control;
 pub mod health;
+pub mod http;
 pub mod link;
+pub mod registry;
+pub mod session;
+pub mod sink;
 pub mod supervisor;
 
 mod backoff;
+mod records;
