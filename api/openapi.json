@@ -999,13 +999,23 @@
         "tags": [
           "endpoints"
         ],
-        "summary": "List endpoints, oldest first, optionally of one channel and filtered by labels.",
+        "summary": "List endpoints, oldest first, filtered by channel, auth profile or labels.",
         "operationId": "listEndpoints",
         "parameters": [
           {
             "name": "channel_id",
             "in": "query",
             "description": "Only the endpoints of this channel.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "auth_profile_id",
+            "in": "query",
+            "description": "Only the endpoints that use this auth profile: the ones to point elsewhere before the\nprofile can be deleted.",
             "required": false,
             "schema": {
               "type": "string",
@@ -2152,7 +2162,7 @@
         "properties": {
           "field": {
             "type": "string",
-            "description": "The input, as a dotted path into the request (`name`, `source.url`,\n`credential.headers`)."
+            "description": "The input, as a dotted path into the request (`name`, `source.url`,\n`credential.headers`). A path never contains a key the caller chose, such as a header\nname: it stops at the object that holds it."
           },
           "reason": {
             "type": "string",

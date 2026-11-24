@@ -231,6 +231,7 @@ async fn a_channel_and_its_endpoints_round_trip_within_their_tenant(pool: PgPool
             tenant(HOME),
             &EndpointFilter {
                 channel: Some(sports.id()),
+                auth_profile: None,
                 labels: LabelSelector::parse("cdn=a").unwrap(),
             },
             first_page(),
@@ -841,6 +842,56 @@ async fn another_tenant_can_neither_change_nor_delete_a_row(pool: PgPool) {
             .unwrap(),
         Some(stored_secret(1, 1))
     );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn endpoints_are_listed_by_the_auth_profile_they_use(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let channels = PgChannelRepository::new(pool.clone());
+    let endpoints = PgEndpointRepository::new(pool.clone());
+    let profiles = PgAuthProfileRepository::new(pool.clone());
+    let token = profile(30, HOME, "Token");
+    profiles
+        .insert(&token, &sealed(1), &audit(100, tenant(HOME), "a"))
+        .await
+        .unwrap();
+    let sports = channel(10, HOME, "Sports 1", "premium");
+    let with = endpoint(20, &sports, "with", Some(token.id()));
+    let without = endpoint(21, &sports, "without", None);
+    channels
+        .insert(
+            &sports,
+            &[with.clone(), without],
+            &[audit(101, tenant(HOME), "c")],
+        )
+        .await
+        .unwrap();
+
+    let listed = endpoints
+        .list(
+            tenant(HOME),
+            &EndpointFilter {
+                auth_profile: Some(token.id()),
+                ..EndpointFilter::default()
+            },
+            first_page(),
+        )
+        .await
+        .unwrap();
+    let foreign = endpoints
+        .list(
+            tenant(OTHER),
+            &EndpointFilter {
+                auth_profile: Some(token.id()),
+                ..EndpointFilter::default()
+            },
+            first_page(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(listed.items, [with]);
+    assert!(foreign.items.is_empty());
 }
 
 #[sqlx::test(migrations = "../../migrations")]

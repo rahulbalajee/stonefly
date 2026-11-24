@@ -932,6 +932,39 @@ async fn without_a_secrets_key_auth_profiles_answer_503() {
 }
 
 #[tokio::test]
+async fn endpoints_can_be_listed_by_the_auth_profile_they_use() {
+    // What a 409 "the profile is used by 2 endpoints" needs to be actionable.
+    let api = Api::new();
+    let (_, profile) = api
+        .send("POST", "/api/v1/auth-profiles", Some(profile_body("Token")))
+        .await;
+    for (name, with_profile) in [("Sports 1", true), ("Sports 2", false), ("Sports 3", true)] {
+        let mut channel = channel_body(name);
+        if with_profile {
+            channel["endpoints"][0]["auth_profile_id"] = profile["id"].clone();
+        }
+        let (created, body) = api.send("POST", "/api/v1/channels", Some(channel)).await;
+        assert_eq!(created.status(), StatusCode::CREATED, "{body}");
+    }
+
+    let (response, page) = api
+        .send(
+            "GET",
+            &format!(
+                "/api/v1/endpoints?auth_profile_id={}",
+                profile["id"].as_str().unwrap()
+            ),
+            None,
+        )
+        .await;
+
+    assert_eq!(response.status(), StatusCode::OK, "{page}");
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{page}");
+    assert!(items.iter().all(|e| e["auth_profile_id"] == profile["id"]));
+}
+
+#[tokio::test]
 async fn deleting_a_profile_in_use_is_409() {
     let api = Api::new();
     let (_, profile) = api

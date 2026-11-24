@@ -171,12 +171,14 @@ impl EndpointRepository for PgEndpointRepository {
               where tenant_id = $1 and deleted_at is null
                 and ($2::uuid is null or id > $2)
                 and ($3::uuid is null or channel_id = $3)
-                and labels @> $4
+                and ($4::uuid is null or auth_profile_id = $4)
+                and labels @> $5
               order by id
-              limit $5",
+              limit $6",
             tenant.as_uuid(),
             request.after,
             filter.channel.map(|id| id.as_uuid()),
+            filter.auth_profile.map(|id| id.as_uuid()),
             selector_to_json(&filter.labels),
             fetch_limit(request.limit),
         )

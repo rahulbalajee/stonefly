@@ -383,6 +383,7 @@ async fn creating_a_channel_stores_it_with_its_endpoints_and_an_audit_entry_each
             &operator(),
             &EndpointFilter {
                 channel: Some(channel.id()),
+                auth_profile: None,
                 labels: LabelSelector::default(),
             },
             first_page(),

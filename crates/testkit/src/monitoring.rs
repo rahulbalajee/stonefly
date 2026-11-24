@@ -335,6 +335,9 @@ impl EndpointRepository for InMemoryMonitoringStore {
                 !row.deleted
                     && row.value.tenant_id() == tenant
                     && filter.channel.is_none_or(|c| row.value.channel_id() == c)
+                    && filter
+                        .auth_profile
+                        .is_none_or(|p| row.value.auth_profile_id() == Some(p))
                     && row.value.labels().matches(&filter.labels)
             })
             .map(|(id, row)| (*id, row.value.clone()));

@@ -142,10 +142,13 @@ pub enum WriteOutcome {
     },
 }
 
-/// Which endpoints a list returns.
+/// Which endpoints a list returns. Every part given must match.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EndpointFilter {
     pub channel: Option<ChannelId>,
+    /// The endpoints that use this auth profile: the ones to point elsewhere before the profile
+    /// can be deleted.
+    pub auth_profile: Option<AuthProfileId>,
     pub labels: LabelSelector,
 }
 

@@ -85,7 +85,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List endpoints, oldest first, optionally of one channel and filtered by labels. */
+        /** List endpoints, oldest first, filtered by channel, auth profile or labels. */
         get: operations["listEndpoints"];
         put?: never;
         /** Add an endpoint to a channel. */
@@ -362,7 +362,8 @@ export interface components {
         FieldError: {
             /**
              * @description The input, as a dotted path into the request (`name`, `source.url`,
-             *     `credential.headers`).
+             *     `credential.headers`). A path never contains a key the caller chose, such as a header
+             *     name: it stops at the object that holds it.
              */
             field: string;
             /** @description The rule it broke, in words an operator can act on. Never echoes a secret. */
@@ -1349,6 +1350,11 @@ export interface operations {
             query?: {
                 /** @description Only the endpoints of this channel. */
                 channel_id?: string;
+                /**
+                 * @description Only the endpoints that use this auth profile: the ones to point elsewhere before the
+                 *     profile can be deleted.
+                 */
+                auth_profile_id?: string;
                 /**
                  * @description Label selector on the endpoints' own labels: comma-separated `key=value` terms that must
                  *     all match.

@@ -298,6 +298,9 @@ impl From<Page<Endpoint>> for EndpointPage {
 pub(crate) struct EndpointListParams {
     /// Only the endpoints of this channel.
     channel_id: Option<Uuid>,
+    /// Only the endpoints that use this auth profile: the ones to point elsewhere before the
+    /// profile can be deleted.
+    auth_profile_id: Option<Uuid>,
     /// Label selector on the endpoints' own labels: comma-separated `key=value` terms that must
     /// all match.
     labels: Option<String>,
@@ -307,7 +310,7 @@ pub(crate) struct EndpointListParams {
     cursor: Option<String>,
 }
 
-/// List endpoints, oldest first, optionally of one channel and filtered by labels.
+/// List endpoints, oldest first, filtered by channel, auth profile or labels.
 #[utoipa::path(
     get,
     path = "/endpoints",
@@ -328,6 +331,7 @@ pub(crate) async fn list_endpoints(
     )?;
     let filter = EndpointFilter {
         channel: params.channel_id.map(ChannelId::from_uuid),
+        auth_profile: params.auth_profile_id.map(AuthProfileId::from_uuid),
         labels,
     };
     let page = state.endpoints.list(&actor, &filter, page).await?;
