@@ -159,7 +159,9 @@ rules are few so they can be stated and checked:
   once, and the text must be judged as the last of them reads it. Nested escapes are undone
   from the tail as each byte is read, so the work stays linear however deep they go.
 - Query: the query is cut into parts at `&` and `;`. A `name=value` part keeps its name and
-  its value becomes `REDACTED`; a part without `=` is a value as a whole (`?<token>`). An
+  its value becomes `REDACTED`; a part without `=` is a value as a whole (`?<token>`). A name
+  that holds a JWT is replaced too (`?<jwt>=1` shows as `?REDACTED=1`), because a stored
+  stream URL can carry a token anywhere in its query. An
   endpoint may opt in to keeping query values; even then a value is redacted when its name is
   one the credential scheme sets, or when a JWT (three base64url parts, the first starting
   with `eyJ`) appears anywhere in it. Which names are secret is decided in one place, the

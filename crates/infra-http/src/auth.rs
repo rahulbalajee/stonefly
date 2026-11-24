@@ -382,11 +382,14 @@ impl StaticCredentials {
 
     /// Sent as `Authorization: Bearer <token>`. The token must follow RFC 6750's grammar.
     pub fn bearer(mut self, token: SecretString) -> Result<Self, CredentialError> {
-        if self
-            .headers
-            .iter()
-            .any(|(existing, _)| *existing == header::AUTHORIZATION)
-        {
+        // A second token would silently replace the first, so it is refused like any other
+        // second Authorization.
+        let taken = self.bearer.is_some()
+            || self
+                .headers
+                .iter()
+                .any(|(existing, _)| *existing == header::AUTHORIZATION);
+        if taken {
             return Err(CredentialError::Duplicate(
                 "header authorization".to_owned(),
             ));
@@ -977,6 +980,16 @@ mod tests {
         assert_eq!(
             duplicate_cookie.err(),
             Some(CredentialError::Duplicate("cookie s".to_owned()))
+        );
+        // A second bearer token would silently replace the first.
+        let two_bearers = StaticCredentials::new()
+            .bearer(secret("a"))
+            .and_then(|c| c.bearer(secret("b")));
+        assert_eq!(
+            two_bearers.err(),
+            Some(CredentialError::Duplicate(
+                "header authorization".to_owned()
+            ))
         );
         let duplicate_query = StaticCredentials::new()
             .query("t", secret("a"))

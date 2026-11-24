@@ -131,15 +131,28 @@ impl Redaction {
             .collect()
     }
 
-    /// One part of a query, as written in the URL: `name=value`, or a bare value. The name is
-    /// kept as written; the decision looks at the decoded name and value.
+    /// One part of a query, as written in the URL: `name=value`, or a bare value. The decision
+    /// looks at the decoded name and value. A name that holds a JWT is replaced as a value
+    /// would be (`?<jwt>=1`); any other name is kept as written.
     fn redact_part(&self, part: &str, hidden: &mut Vec<SecretString>) -> String {
         let (raw_name, raw_value) = match part.split_once('=') {
             Some((name, value)) => (Some(name), value),
             None => (None, part),
         };
+        let name = raw_name.map(|raw| {
+            let decoded = decode_form(raw);
+            if holds_jwt(&decoded) {
+                hidden.push(SecretString::from(decoded));
+                REDACTED.to_owned()
+            } else {
+                raw.to_owned()
+            }
+        });
         if raw_value.is_empty() {
-            return part.to_owned();
+            return match name {
+                Some(name) => format!("{name}="),
+                None => part.to_owned(),
+            };
         }
         let value = decode_form(raw_value);
         let secret = !self.keep_query_values
@@ -148,8 +161,9 @@ impl Redaction {
         if secret {
             hidden.push(SecretString::from(value));
         }
-        match (secret, raw_name) {
-            (false, _) => part.to_owned(),
+        match (secret, name) {
+            (false, Some(name)) => format!("{name}={raw_value}"),
+            (false, None) => part.to_owned(),
             (true, Some(name)) => format!("{name}={REDACTED}"),
             (true, None) => REDACTED.to_owned(),
         }
@@ -418,6 +432,38 @@ mod tests {
             ),
             "https://cdn.example.com/live/index.m3u8?token=REDACTED&rendition=REDACTED&REDACTED&empty=&&"
         );
+    }
+
+    #[test]
+    fn a_jwt_in_a_query_name_is_redacted_like_one_in_a_value() {
+        // A name can carry a token as well as a value can: `?<jwt>=1`, with text around it,
+        // percent-encoded, or with no value at all. Kept values stay kept.
+        let keep = Redaction::new().keep_query_values();
+        let encoded = format!("%65{}", &JWT[1..]);
+        for (raw, kept, default) in [
+            (
+                format!("?{JWT}=1&r=1"),
+                "?REDACTED=1&r=1",
+                "?REDACTED=REDACTED&r=REDACTED",
+            ),
+            (format!("?x_{JWT}=1"), "?REDACTED=1", "?REDACTED=REDACTED"),
+            (format!("?{encoded}=1"), "?REDACTED=1", "?REDACTED=REDACTED"),
+            (format!("?{JWT}="), "?REDACTED=", "?REDACTED="),
+        ] {
+            let url = format!("https://cdn.example.com/a.m3u8{raw}");
+            assert_eq!(
+                redact(&url, &keep),
+                format!("https://cdn.example.com/a.m3u8{kept}")
+            );
+            assert_eq!(
+                redact(&url, &Redaction::new()),
+                format!("https://cdn.example.com/a.m3u8{default}")
+            );
+        }
+        // The hidden name joins the scrub list, so a server echoing it is scrubbed too.
+        let url = Url::parse(&format!("https://cdn.example.com/a.m3u8?{JWT}=1")).unwrap();
+        let (_, hidden) = keep.url_and_hidden(&url);
+        assert!(hidden.iter().any(|secret| secret.expose_secret() == JWT));
     }
 
     #[test]
