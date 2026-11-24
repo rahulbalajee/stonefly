@@ -153,6 +153,8 @@ fn it_serves_the_builtin_stream_and_logs_where_it_listens() {
     assert!(starting["revision"].is_string());
     let serving = process.wait_for("serving");
     assert_eq!(serving["segments"], "synthetic");
+    assert_eq!(serving["streams"], "demo");
+    assert_eq!(serving["media_dir"], "none");
     let media = process.address(&serving, "listen");
     let control = process.address(&serving, "control_listen");
 

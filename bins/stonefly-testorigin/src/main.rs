@@ -89,12 +89,16 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let control = TcpListener::bind(cli.control_listen)
         .await
         .with_context(|| format!("cannot listen on {}", cli.control_listen))?;
+    let media_dir = cli
+        .media_dir
+        .as_ref()
+        .map_or_else(|| "none".to_owned(), |path| path.display().to_string());
     tracing::info!(
         listen = %media.local_addr()?,
         control_listen = %control.local_addr()?,
-        streams = ?origin.stream_names(),
+        streams = origin.stream_names().join(","),
         segments = origin.segment_source(),
-        media_dir = ?cli.media_dir,
+        media_dir,
         "serving"
     );
 
