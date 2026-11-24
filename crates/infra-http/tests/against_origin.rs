@@ -1,0 +1,796 @@
+#![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
+//! The probe rules against the fake origin over HTTP, through the real hardened fetcher (plan
+//! task 1.2.5).
+//!
+//! A probe reads the origin the way an agent does (the ladder every target duration, each
+//! rendition at the reload cadence of RFC 8216 section 6.3.4, the newest segment of every
+//! rendition whenever one appears), but every request leaves through the fetcher: its address
+//! policy, its limits and its records, over a real loopback socket to the origin's media port.
+//! What comes back goes through the real HLS reader of `stonefly-infra-media` into the real
+//! `EndpointState` of `stonefly-domain`. testkit's `origin_rules` is the network-free
+//! precursor; these tests answer whether anything between the socket and the rules changes a
+//! verdict.
+//!
+//! Stream time is a `FixedClock` shared by the origin and the fetcher (its `Clock` port), so the
+//! records carry stream time and minutes of it take a second or two of wall time. The probe
+//! moves it in fixed ticks and never while a request is in flight, so what each read lists is
+//! the same on every run. Durations are the one thing still measured on the wall clock: the
+//! fetcher times requests on a monotonic clock whatever its `Clock` says, which is what lets
+//! a throttled body reach `segment_slow` with its real timing. Its own timeouts stay real and
+//! short.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ipnet::IpNet;
+use jiff::{SignedDuration, Timestamp};
+use secrecy::SecretString;
+use stonefly_application::ports::Clock;
+use stonefly_domain::probe::{
+    CheckKind, CheckResult, CheckSet, EndpointState, FailureKind, FetchFailure, LadderOutcome,
+    LadderRead, Level, Observations, ReadOutcome, RenditionKey, RenditionRead, SampleOutcome,
+    SegmentSample, Status, Thresholds,
+};
+use stonefly_infra_http::{
+    AddressPolicy, CredentialScheme, CredentialSpec, Fetch, FetchRecord, FetchRequest, Fetcher,
+    Limits, RequestKind, StaticCredentials,
+};
+use stonefly_infra_media::hls::{self, Playlist};
+use stonefly_infra_media::{Manifest, ManifestFormat, reader_for};
+use stonefly_testkit::FixedClock;
+use stonefly_testkit::origin::{
+    Fault, Name, Origin, OriginConfig, RenditionConfig, RunningOrigin, SlowMode, StreamConfig,
+    SyntheticSegments, Target, Token,
+};
+use url::Url;
+
+const STREAM: &str = "demo";
+/// How far the probe moves stream time between looks at its schedule.
+const TICK: SignedDuration = SignedDuration::from_millis(250);
+/// The budget of one playlist request. Short, like every limit here: the origin is local.
+const PLAYLIST_TOTAL: Duration = Duration::from_secs(3);
+/// Where the origin listens, and so the one address the fetch policy lets through.
+const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+/// Synthetic, and only ever shown to the origin.
+const TOKEN: &str = "synthetic-bearer-t0ken-5f3a";
+
+fn secs(n: i64) -> SignedDuration {
+    SignedDuration::from_secs(n)
+}
+
+fn millis(n: i64) -> SignedDuration {
+    SignedDuration::from_millis(n)
+}
+
+/// 0.3 s past a segment boundary of every stream here, so no read lands on the instant a
+/// segment completes and nothing depends on which side of that instant it falls.
+fn default_start() -> Timestamp {
+    "2026-06-01T00:00:00.3Z".parse().unwrap()
+}
+
+/// One stream, `demo`, on the origin's default epoch, with renditions given as name and
+/// bandwidth. Low bandwidths keep the long runs cheap: segment bytes are synthetic.
+fn stream(segment: SignedDuration, window: u32, renditions: &[(&str, u64)]) -> OriginConfig {
+    let renditions = renditions
+        .iter()
+        .map(|(name, bandwidth)| RenditionConfig {
+            name: Name::parse(name).unwrap(),
+            bandwidth: *bandwidth,
+            resolution: None,
+            codecs: "avc1.64001f,mp4a.40.2".to_owned(),
+        })
+        .collect();
+    OriginConfig {
+        streams: vec![StreamConfig {
+            name: Name::parse(STREAM).unwrap(),
+            renditions,
+            segment_duration: segment,
+            window,
+            epoch: "2026-01-01T00:00:00Z".parse().unwrap(),
+        }],
+    }
+}
+
+/// The fetcher's limits, short so a broken request fails within a second or two of wall time.
+fn limits() -> Limits {
+    Limits {
+        dns: Duration::from_secs(1),
+        connect: Duration::from_secs(1),
+        first_byte: Duration::from_secs(2),
+        max_total: Duration::from_secs(5),
+        ..Limits::default()
+    }
+}
+
+fn bearer(token: &str) -> Arc<dyn CredentialScheme> {
+    let credentials = StaticCredentials::new()
+        .bearer(SecretString::from(token))
+        .unwrap();
+    CredentialSpec::Static(credentials).into_scheme()
+}
+
+struct Setup {
+    config: OriginConfig,
+    credentials: Option<Arc<dyn CredentialScheme>>,
+}
+
+impl Setup {
+    fn new(config: OriginConfig) -> Self {
+        Self {
+            config,
+            credentials: None,
+        }
+    }
+
+    fn builtin() -> Self {
+        Self::new(OriginConfig::builtin().unwrap())
+    }
+}
+
+struct RenditionProbe {
+    key: RenditionKey,
+    path: String,
+    next_reload: Timestamp,
+    newest: Option<u64>,
+    sampled: Option<u64>,
+}
+
+/// When a check first reached a level, in stream time (the start of the read that took it
+/// there), and for how long the rendition its verdict names had then listed the same newest
+/// segment, from the read that first listed it to the latest successful read (the span
+/// `playlist_stalled` judges).
+#[derive(Debug, Clone, Copy)]
+struct Reached {
+    at: Timestamp,
+    unchanged_for: Option<SignedDuration>,
+}
+
+struct Probe {
+    fetcher: Fetcher,
+    clock: Arc<FixedClock>,
+    /// The origin handle injects faults directly: the control API's handler makes the same
+    /// call, and the stream time it stamps them with is the probe's.
+    origin: Origin,
+    /// The origin on its own loopback port.
+    server: RunningOrigin,
+    credentials: Option<Arc<dyn CredentialScheme>>,
+    target: SignedDuration,
+    renditions: Vec<RenditionProbe>,
+    next_ladder: Timestamp,
+    state: EndpointState,
+    checks: CheckSet,
+    thresholds: Thresholds,
+    /// Every fetch's record, in order.
+    records: Vec<FetchRecord>,
+    /// Every segment sample, in order.
+    samples: Vec<SegmentSample>,
+    /// The worst result each check reached since the last `forget`.
+    worst: BTreeMap<CheckKind, CheckResult>,
+    /// When each check first reached each level since the last `forget`.
+    reached: BTreeMap<(CheckKind, &'static str), Reached>,
+    /// The first time the endpoint went down, with the reason, since the last `forget`.
+    down: Option<(Timestamp, String)>,
+}
+
+impl Probe {
+    async fn start(setup: Setup) -> Self {
+        let start = default_start();
+        let clock = Arc::new(FixedClock::at(start));
+        let origin = Origin::new(
+            setup.config.clone(),
+            clock.clone(),
+            Arc::new(SyntheticSegments),
+        )
+        .unwrap();
+        let server = RunningOrigin::start(origin.clone()).await.unwrap();
+        // The origin's loopback address stands in for the public internet, as in kind and CI;
+        // every other internal address stays refused.
+        let policy = AddressPolicy::new().allow(["127.0.0.1/32".parse::<IpNet>().unwrap()]);
+        let fetcher = Fetcher::builder(policy)
+            .clock(clock.clone())
+            .limits(limits())
+            .build()
+            .unwrap();
+        let config = &setup.config.streams[0];
+        let target = config.timeline().unwrap().target_duration();
+        let renditions = config
+            .renditions
+            .iter()
+            .map(|rendition| RenditionProbe {
+                key: RenditionKey::parse(&format!("{}/index.m3u8", rendition.name)).unwrap(),
+                path: format!("/live/{STREAM}/{}/index.m3u8", rendition.name),
+                next_reload: start,
+                newest: None,
+                sampled: None,
+            })
+            .collect();
+        Self {
+            fetcher,
+            clock,
+            origin,
+            server,
+            credentials: setup.credentials,
+            target: secs(i64::try_from(target).unwrap()),
+            renditions,
+            next_ladder: start,
+            state: EndpointState::new(),
+            checks: CheckSet::transport(),
+            thresholds: Thresholds::default(),
+            records: Vec::new(),
+            samples: Vec::new(),
+            worst: BTreeMap::new(),
+            reached: BTreeMap::new(),
+            down: None,
+        }
+    }
+
+    fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
+    fn fault(&self, fault: &Fault) {
+        self.origin.apply_fault(STREAM, fault.clone()).unwrap();
+    }
+
+    fn clear(&self) {
+        self.origin.clear_faults(STREAM).unwrap();
+    }
+
+    fn forget(&mut self) {
+        self.worst.clear();
+        self.reached.clear();
+        self.down = None;
+    }
+
+    fn result(&self, kind: CheckKind) -> &CheckResult {
+        self.state.result(kind).unwrap()
+    }
+
+    fn level(&self, kind: CheckKind) -> Level {
+        self.result(kind).verdict.level
+    }
+
+    /// The worst level `kind` reached since the last `forget`.
+    fn worst(&self, kind: CheckKind) -> Level {
+        self.worst
+            .get(&kind)
+            .map_or(Level::Unknown, |result| result.verdict.level)
+    }
+
+    fn reached(&self, kind: CheckKind, level: Level) -> Option<Reached> {
+        self.reached.get(&(kind, level.as_str())).copied()
+    }
+
+    /// Every check's worst level since the last `forget`, for failure messages.
+    fn worst_levels(&self) -> String {
+        self.worst
+            .values()
+            .map(|result| format!("{}: {:?}", result.kind, result.verdict))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    async fn run(&mut self, duration: SignedDuration) {
+        let end = self.now().checked_add(duration).unwrap();
+        while self.now() < end {
+            self.tick().await;
+            self.clock.advance(TICK);
+        }
+    }
+
+    async fn tick(&mut self) {
+        let now = self.now();
+        if now >= self.next_ladder {
+            self.next_ladder = now.checked_add(self.target).unwrap();
+            self.read_ladder().await;
+        }
+        for index in 0..self.renditions.len() {
+            if now >= self.renditions[index].next_reload {
+                self.read_rendition(index).await;
+            }
+        }
+    }
+
+    fn url(&self, path: &str) -> Url {
+        Url::parse(&self.server.media_url(path)).unwrap()
+    }
+
+    async fn fetch(&mut self, url: Url, kind: RequestKind, total: Duration) -> Fetch {
+        let mut request = FetchRequest::new(url, kind, total).unwrap();
+        if let Some(credentials) = &self.credentials {
+            request = request.credentials(Arc::clone(credentials));
+        }
+        let fetch = self.fetcher.fetch(&request).await;
+        self.records.push(fetch.record.clone());
+        fetch
+    }
+
+    async fn read_ladder(&mut self) {
+        let url = self.url(&format!("/live/{STREAM}/master.m3u8"));
+        let fetch = self.fetch(url, RequestKind::Playlist, PLAYLIST_TOTAL).await;
+        let outcome = match fetch.outcome {
+            Err(failure) => LadderOutcome::Failed(failure),
+            Ok(body) => match reader_for(ManifestFormat::Hls).read(&body) {
+                Ok(Manifest::Ladder(snapshot)) => LadderOutcome::Ok(snapshot),
+                Ok(Manifest::Rendition(_)) => LadderOutcome::Failed(FetchFailure::new(
+                    FailureKind::Invalid,
+                    "a media playlist where the ladder was expected",
+                )),
+                Err(unreadable) => LadderOutcome::Failed(unreadable.into()),
+            },
+        };
+        self.observe(Observations {
+            ladder_reads: vec![LadderRead {
+                started_at: fetch.record.started_at,
+                outcome,
+            }],
+            ..Observations::default()
+        });
+    }
+
+    async fn read_rendition(&mut self, index: usize) {
+        let url = self.url(&self.renditions[index].path);
+        let fetch = self
+            .fetch(url.clone(), RequestKind::Playlist, PLAYLIST_TOTAL)
+            .await;
+        // Both from the fetcher's record: the start in stream time, the length on the wall.
+        let started_at = fetch.record.started_at;
+        let elapsed = fetch.record.elapsed;
+        let mut sample = None;
+        let outcome = match fetch.outcome {
+            Err(failure) => ReadOutcome::Failed(failure),
+            Ok(body) => match reader_for(ManifestFormat::Hls).read(&body) {
+                Ok(Manifest::Rendition(snapshot)) => {
+                    sample = self.newest_playable(index, &body);
+                    ReadOutcome::Ok(snapshot)
+                }
+                Ok(Manifest::Ladder(_)) => ReadOutcome::Failed(FetchFailure::new(
+                    FailureKind::Invalid,
+                    "a ladder where a media playlist was expected",
+                )),
+                Err(unreadable) => ReadOutcome::Failed(unreadable.into()),
+            },
+        };
+        // RFC 8216 section 6.3.4: reload after a target duration when the playlist changed,
+        // after half of one when it did not (or the read failed).
+        let (changed, target) = match &outcome {
+            ReadOutcome::Ok(snapshot) => {
+                let previous = self.renditions[index]
+                    .newest
+                    .replace(snapshot.newest_sequence);
+                (
+                    previous != Some(snapshot.newest_sequence),
+                    snapshot.target_duration,
+                )
+            }
+            ReadOutcome::Failed(_) => (false, self.target),
+        };
+        let wait = if changed { target } else { target / 2 };
+        self.renditions[index].next_reload = started_at.checked_add(wait).unwrap();
+        let key = self.renditions[index].key.clone();
+        self.observe(Observations {
+            rendition_reads: vec![RenditionRead {
+                rendition: key.clone(),
+                started_at,
+                elapsed,
+                outcome,
+            }],
+            ..Observations::default()
+        });
+
+        // Time every new segment, as the full profile does, with the budget the fetcher gives
+        // a stream of its segment duration.
+        if let Some((sequence, uri, duration)) = sample {
+            let budget = self
+                .fetcher
+                .limits()
+                .total_budget(Duration::try_from(duration).unwrap());
+            let fetch = self
+                .fetch(url.join(&uri).unwrap(), RequestKind::Segment, budget)
+                .await;
+            let outcome = match (&fetch.outcome, &fetch.record.response) {
+                (Ok(_), Some(response)) => SampleOutcome::Downloaded {
+                    time_to_first_byte: response.time_to_first_byte,
+                    total: fetch.record.elapsed,
+                    bytes: response.bytes,
+                },
+                (Ok(_), None) => panic!("a segment fetched without a response: {fetch:?}"),
+                (Err(failure), _) => SampleOutcome::Failed(failure.clone()),
+            };
+            let sample = SegmentSample {
+                rendition: key,
+                sequence,
+                started_at: fetch.record.started_at,
+                segment_duration: duration,
+                outcome,
+            };
+            self.samples.push(sample.clone());
+            self.observe(Observations {
+                segment_samples: vec![sample],
+                ..Observations::default()
+            });
+        }
+    }
+
+    /// The newest segment a player would play (gaps are skipped) when it is new to this
+    /// probe: its sequence number, URI and declared duration.
+    fn newest_playable(
+        &mut self,
+        index: usize,
+        body: &[u8],
+    ) -> Option<(u64, String, SignedDuration)> {
+        let Ok(parsed) = hls::parse(body) else {
+            return None;
+        };
+        let Playlist::Media(media) = parsed.playlist else {
+            return None;
+        };
+        let (position, segment) = media
+            .segments
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, segment)| !segment.gap)?;
+        let sequence = media.sequence_of(position);
+        let rendition = &mut self.renditions[index];
+        if rendition.sampled.is_some_and(|sampled| sampled >= sequence) {
+            return None;
+        }
+        rendition.sampled = Some(sequence);
+        let duration = SignedDuration::try_from_secs_f64(segment.duration).unwrap();
+        Some((sequence, segment.uri.clone(), duration))
+    }
+
+    fn observe(&mut self, mut observations: Observations) {
+        // The agent's clock is the origin's: the offset is measured as zero.
+        observations.clock_offset = Some(SignedDuration::ZERO);
+        // Stream time stands still while a request is in flight, so this is when the read or
+        // sample that brought these observations started.
+        let at = self.now();
+        let changes = self
+            .state
+            .apply(&observations, &self.checks, &self.thresholds);
+        if self.down.is_none()
+            && let Some(change) = changes.iter().find(|change| change.to == Status::Down)
+        {
+            self.down = Some((change.at, change.reason.clone()));
+        }
+        let results: Vec<CheckResult> = self.state.results().cloned().collect();
+        for result in results {
+            let level = result.verdict.level;
+            if !self.reached.contains_key(&(result.kind, level.as_str())) {
+                let unchanged_for = self.unchanged_for(result.verdict.rendition.as_ref());
+                self.reached
+                    .insert((result.kind, level.as_str()), Reached { at, unchanged_for });
+            }
+            let worse = self
+                .worst
+                .get(&result.kind)
+                .is_none_or(|worst| level.severity() > worst.verdict.level.severity());
+            if worse {
+                self.worst.insert(result.kind, result);
+            }
+        }
+    }
+
+    fn unchanged_for(&self, key: Option<&RenditionKey>) -> Option<SignedDuration> {
+        let rendition = self.state.history().rendition(key?)?;
+        Some(
+            rendition
+                .last_ok_at()?
+                .duration_since(rendition.newest_first_seen_at()?),
+        )
+    }
+}
+
+fn in_target_durations(duration: SignedDuration, target: SignedDuration) -> f64 {
+    duration.as_secs_f64() / target.as_secs_f64()
+}
+
+// --- a healthy stream ----------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_healthy_stream_read_for_30_s_through_the_fetcher_passes_every_check() {
+    let mut probe = Probe::start(Setup::builtin()).await;
+    let started = probe.now();
+    probe.run(secs(30)).await;
+    for kind in CheckKind::ALL {
+        assert_eq!(
+            probe.level(kind),
+            Level::Ok,
+            "{kind}: {:?}",
+            probe.result(kind)
+        );
+        assert!(
+            probe.worst(kind).severity() <= Level::Ok.severity(),
+            "{kind}: {:?}",
+            probe.worst.get(&kind)
+        );
+    }
+    assert_eq!(probe.state.status(), Status::Up);
+
+    // Every request crossed the socket to the origin and succeeded, and the fetcher stamped
+    // each with stream time from the clock it was given, not with the wall clock.
+    let kinds = |kind| probe.records.iter().filter(|r| r.kind == kind).count();
+    assert!(
+        kinds(RequestKind::Playlist) > 30 && kinds(RequestKind::Segment) > 15,
+        "{} records",
+        probe.records.len()
+    );
+    for record in &probe.records {
+        let response = record.response.as_ref().unwrap();
+        assert_eq!(response.status, 200, "{record:?}");
+        assert_eq!(response.server_ip, Some(LOOPBACK), "{record:?}");
+        assert!(
+            (started..probe.now()).contains(&record.started_at),
+            "{record:?}"
+        );
+    }
+    // Segment bodies were read to the end and counted, then dropped.
+    for sample in &probe.samples {
+        let SampleOutcome::Downloaded { bytes, .. } = sample.outcome else {
+            panic!("{sample:?}");
+        };
+        assert!(bytes > 100_000, "{sample:?}");
+    }
+}
+
+// --- playlist_stalled ----------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_stall_fails_playlist_stalled_once_the_playlist_stood_still_past_4_target_durations() {
+    let mut probe = Probe::start(Setup::builtin()).await;
+    probe.run(secs(40)).await;
+    assert_eq!(probe.level(CheckKind::PlaylistStalled), Level::Ok);
+    probe.forget();
+
+    let applied = probe.now();
+    probe.fault(&Fault::Stall { rendition: None });
+    probe.run(secs(30)).await;
+    let stalled = CheckKind::PlaylistStalled;
+    assert_eq!(probe.state.status(), Status::Down);
+    // The stall's own result and timing, not the endpoint's reason, which names whichever
+    // failing check comes first: the live edge could fail first under another rule.
+    let result = probe.result(stalled);
+    assert_eq!(result.verdict.level, Level::Fail, "{result:?}");
+    assert!(
+        result.verdict.summary.contains("no new segment"),
+        "{result:?}"
+    );
+
+    // Each level lands on the first read past its factor. A playlist that stands still is
+    // reloaded every half target duration, so that read comes at most half of one later.
+    let target = probe.target;
+    let warned = probe.reached(stalled, Level::Warn).unwrap();
+    let failed = probe.reached(stalled, Level::Fail).unwrap();
+    let warned_after = in_target_durations(warned.unchanged_for.unwrap(), target);
+    let failed_after = in_target_durations(failed.unchanged_for.unwrap(), target);
+    assert!(
+        warned_after > 2.5 && warned_after <= 3.0,
+        "warned after {warned_after} target durations"
+    );
+    assert!(
+        failed_after > 4.0 && failed_after <= 4.5,
+        "failed after {failed_after} target durations"
+    );
+    // The newest segment was first listed at most a target duration before the stall.
+    let since_applied = in_target_durations(failed.at.duration_since(applied), target);
+    assert!(
+        (3.0..=4.5).contains(&since_applied),
+        "failed {since_applied} target durations after the stall"
+    );
+
+    let cleared = probe.now();
+    probe.clear();
+    probe.run(secs(10)).await;
+    let ok = probe.reached(stalled, Level::Ok).unwrap();
+    let ok_after = in_target_durations(ok.at.duration_since(cleared), target);
+    assert!(
+        ok_after <= 2.0,
+        "ok {ok_after} target durations after the clear"
+    );
+    assert_eq!(probe.level(stalled), Level::Ok);
+}
+
+// --- manifest_unreachable and rendition_missing ----------------------------------------------
+
+#[tokio::test]
+async fn a_404_on_every_media_playlist_warns_then_fails_manifest_unreachable() {
+    let mut probe = Probe::start(Setup::builtin()).await;
+    probe.run(secs(30)).await;
+    probe.forget();
+
+    let applied = probe.now();
+    probe.fault(&Fault::HttpStatus {
+        target: Target::Media,
+        status: 404,
+        rendition: None,
+    });
+    probe.run(secs(30)).await;
+    let unreachable = CheckKind::ManifestUnreachable;
+    let result = probe.result(unreachable);
+    assert_eq!(result.verdict.level, Level::Fail, "{result:?}");
+    assert!(result.verdict.summary.contains("HTTP 404"), "{result:?}");
+
+    // ADR 0012: a warning after two failed reads in a row of every rendition, a failure once
+    // the failures span more than 15 s. Each rendition fails first at its next reload, within
+    // a target duration, and is then reloaded every half target duration.
+    let target = probe.target.as_secs_f64();
+    let after = |reached: Reached| reached.at.duration_since(applied).as_secs_f64();
+    let warned = after(probe.reached(unreachable, Level::Warn).unwrap());
+    let failed = after(probe.reached(unreachable, Level::Fail).unwrap());
+    assert!(warned <= 1.5 * target, "warned {warned} s after");
+    assert!(
+        failed > 15.0 && failed <= 15.0 + 1.5 * target,
+        "failed {failed} s after"
+    );
+
+    // The record of a failed read keeps the status and the address that answered it.
+    let refused = probe
+        .records
+        .iter()
+        .find(|record| record.started_at >= applied && record.url.as_str().contains("index"))
+        .unwrap();
+    let response = refused.response.as_ref().unwrap();
+    assert_eq!(
+        (response.status, response.server_ip),
+        (404, Some(LOOPBACK)),
+        "{refused:?}"
+    );
+
+    probe.clear();
+    probe.run(probe.target).await;
+    assert_eq!(probe.level(unreachable), Level::Ok);
+}
+
+#[tokio::test]
+async fn a_404_on_one_media_playlist_warns_rendition_missing_and_leaves_the_stream_reachable() {
+    let mut probe = Probe::start(Setup::builtin()).await;
+    probe.run(secs(30)).await;
+    probe.forget();
+
+    probe.fault(&Fault::HttpStatus {
+        target: Target::Media,
+        status: 404,
+        rendition: Some(Name::parse("720p").unwrap()),
+    });
+    probe.run(secs(30)).await;
+    let missing = probe.result(CheckKind::RenditionMissing);
+    assert_eq!(missing.verdict.level, Level::Warn, "{missing:?}");
+    assert_eq!(
+        missing.verdict.rendition.as_ref().map(RenditionKey::as_str),
+        Some("720p/index.m3u8")
+    );
+    assert!(missing.verdict.summary.contains("HTTP 404"), "{missing:?}");
+    // The other renditions still play, so the stream is degraded, never down.
+    assert!(
+        probe.worst(CheckKind::ManifestUnreachable).severity() <= Level::Ok.severity(),
+        "{}",
+        probe.worst_levels()
+    );
+    assert_eq!(probe.down, None);
+}
+
+// --- segment_slow --------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_throttled_segment_body_fails_segment_slow_through_its_real_download_time() {
+    // Half-second segments, so a download slower than real time costs little wall time. The
+    // origin sends the headers and a first piece at once and trickles the rest over the
+    // delay: a slow body, not a slow first byte.
+    let segment = millis(500);
+    let delay = millis(650);
+    let config = stream(segment, 8, &[("hi", 2_000_000), ("lo", 400_000)]);
+    let mut probe = Probe::start(Setup::new(config)).await;
+    probe.run(secs(5)).await;
+    assert_eq!(probe.level(CheckKind::SegmentSlow), Level::Ok);
+    probe.forget();
+
+    let throttled_from = probe.samples.len();
+    probe.fault(&Fault::SlowSegments {
+        delay,
+        mode: SlowMode::Throttle,
+        rendition: Some(Name::parse("hi").unwrap()),
+    });
+    // Two samples in a row at or above real time fail the check; the throttled rendition is
+    // sampled about once a second of stream time.
+    probe.run(millis(2_500)).await;
+    let result = probe.result(CheckKind::SegmentSlow);
+    assert_eq!(result.verdict.level, Level::Fail, "{result:?}");
+    assert_eq!(
+        result.verdict.rendition.as_ref().map(RenditionKey::as_str),
+        Some("hi/index.m3u8")
+    );
+
+    // The verdict rests on the fetcher's wall-clock timing of the body: the first byte came
+    // at once and the body took at least the delay, a speed ratio of 1.3 or more.
+    let throttled: Vec<&SegmentSample> = probe.samples[throttled_from..]
+        .iter()
+        .filter(|sample| sample.rendition.as_str() == "hi/index.m3u8")
+        .collect();
+    assert!(throttled.len() >= 2, "{throttled:?}");
+    for sample in throttled {
+        let SampleOutcome::Downloaded {
+            time_to_first_byte,
+            total,
+            bytes,
+        } = sample.outcome
+        else {
+            panic!("{sample:?}");
+        };
+        assert!(time_to_first_byte < delay && total >= delay, "{sample:?}");
+        // 2 Mbit/s for half a second, give or take the last transport stream packet.
+        assert!((124_000..=126_000).contains(&bytes), "{sample:?}");
+        assert!(sample.speed_ratio().unwrap() >= 1.3, "{sample:?}");
+    }
+}
+
+// --- require_token -------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_stream_that_requires_a_token_is_ok_with_a_static_bearer_credential() {
+    let mut setup = Setup::builtin();
+    setup.credentials = Some(bearer(TOKEN));
+    let mut probe = Probe::start(setup).await;
+    probe.fault(&Fault::RequireToken {
+        token: Token::new(TOKEN).unwrap(),
+    });
+    probe.run(secs(30)).await;
+    for kind in CheckKind::ALL {
+        assert_eq!(
+            probe.level(kind),
+            Level::Ok,
+            "{kind}: {:?}",
+            probe.result(kind)
+        );
+    }
+    // Segments too: the credential goes with every request to the endpoint's origin.
+    assert!(probe.samples.len() > 15, "{} samples", probe.samples.len());
+    for record in &probe.records {
+        assert_eq!(record.status(), Some(200), "{record:?}");
+        assert!(!format!("{record:?}").contains(TOKEN), "{record:?}");
+    }
+}
+
+#[tokio::test]
+async fn without_the_token_every_read_fails_403_and_the_record_shows_who_refused_but_no_token() {
+    let mut probe = Probe::start(Setup::builtin()).await;
+    probe.fault(&Fault::RequireToken {
+        token: Token::new(TOKEN).unwrap(),
+    });
+    probe.run(secs(30)).await;
+    let result = probe.result(CheckKind::ManifestUnreachable);
+    assert_eq!(result.verdict.level, Level::Fail, "{result:?}");
+    assert!(result.verdict.summary.contains("HTTP 403"), "{result:?}");
+    assert!(probe.samples.is_empty(), "{:?}", probe.samples);
+
+    // A wrong token is refused the same way, and neither the record nor the failure repeats
+    // it: the status and the server's address are what the NOC needs.
+    let wrong = "synthetic-wrong-t0ken-9c1e";
+    let url = probe.url(&format!("/live/{STREAM}/master.m3u8"));
+    let request = FetchRequest::new(url, RequestKind::Playlist, PLAYLIST_TOTAL)
+        .unwrap()
+        .credentials(bearer(wrong));
+    let fetch = probe.fetcher.fetch(&request).await;
+    let failure = fetch.outcome.as_ref().unwrap_err();
+    assert_eq!(failure.kind, FailureKind::HttpStatus(403), "{fetch:?}");
+    let response = fetch.record.response.as_ref().unwrap();
+    assert_eq!(
+        (response.status, response.server_ip),
+        (403, Some(LOOPBACK)),
+        "{fetch:?}"
+    );
+    for shown in [format!("{fetch:?}"), failure.to_string()] {
+        assert!(!shown.contains(wrong) && !shown.contains(TOKEN), "{shown}");
+    }
+    for record in &probe.records {
+        assert_eq!(record.status(), Some(403), "{record:?}");
+        assert_eq!(
+            record.response.as_ref().unwrap().server_ip,
+            Some(LOOPBACK),
+            "{record:?}"
+        );
+    }
+}

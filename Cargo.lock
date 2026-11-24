@@ -2863,6 +2863,7 @@ dependencies = [
  "stonefly-application",
  "stonefly-domain",
  "stonefly-infra-http",
+ "stonefly-infra-media",
  "stonefly-testkit",
  "thiserror",
  "tokio",

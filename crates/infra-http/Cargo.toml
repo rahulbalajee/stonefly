@@ -31,7 +31,10 @@ test-tls-root = []
 [dev-dependencies]
 # This crate again, with the test-only TLS hook, for the integration tests.
 stonefly-infra-http = { path = ".", features = ["test-tls-root"] }
-stonefly-testkit.workspace = true
+# The probe rules against the fake origin (`tests/against_origin.rs`): the origin itself, and the
+# HLS reader that turns what the fetcher brings back into the domain's observations.
+stonefly-infra-media.workspace = true
+stonefly-testkit = { workspace = true, features = ["origin"] }
 axum.workspace = true
 flate2.workspace = true
 h2.workspace = true
