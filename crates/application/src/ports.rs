@@ -88,8 +88,11 @@ pub trait DependencyCheck: Send + Sync {
 
 // --- monitoring configuration -----------------------------------------------------------------
 
-/// Which page of a list to read. Lists are in id order, and ids are UUIDv7, so that is creation
-/// order and stays stable while rows are added: a cursor never skips or repeats an item.
+/// Which page of a list to read. Lists are in id order (keyset paging on the id), and ids are
+/// UUIDv7, so that is roughly creation order. A cursor never repeats an item, but it can skip
+/// one: an id is taken before its transaction commits, so a row that commits late with an id
+/// below a cursor already handed out is not on any later page of that walk. It shows up in the
+/// next walk from the start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageRequest {
     /// Start after this id; `None` for the first page.

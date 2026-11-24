@@ -62,9 +62,13 @@ to it for the API and the console.
 - **Key.** 32 random bytes written as 64 hexadecimal characters in a file
   (`--secrets-key-file`, `STONEFLY_SECRETS_KEY_FILE`; create one with `openssl rand -hex 32`).
   Surrounding whitespace is ignored; any other size or encoding refuses to start, without
-  echoing the file. The server refuses to start in production without a key. A local server
-  without one runs with `UnconfiguredCipher`: auth profiles answer 503 "not configured" and
-  everything else works. `just deps-up` creates a git-ignored development key in `.secrets/`.
+  echoing the file, and a file over 4 KiB is refused unread. A key file that group or others
+  can read loads with a warning in the log. The server refuses to start in production without
+  a key. A local server without one runs with `UnconfiguredCipher`: creating an auth profile
+  and replacing a profile's credential answer 503 `secrets_unavailable`, because both seal;
+  listing, reading, renaming and deleting profiles work, because none of them opens or seals a
+  secret, and so does everything else. `just deps-up` creates a git-ignored development key in
+  `.secrets/`.
 - **Key id.** `local:` plus the first 8 bytes, in hex, of SHA-256 over a domain prefix and the
   key. It is derived, so no setting can pair a key with the wrong id; every replica computes the
   same one; and it reveals nothing useful about the key. The prefix names the key source, so a
@@ -81,7 +85,12 @@ to it for the API and the console.
   writing it are best effort, which is the honest limit of a managed-memory serialiser.
 - The API accepts secrets on create and update and never returns them; responses say which
   names are set. Audit rows record names and that a credential was replaced, never values.
-  Validation errors name the rule and the header or parameter, never the value.
+  Validation errors name the rule and the entry by its position (`header 2`), never its name
+  or value: a rejected name is often a pasted `name: value`. A body of the wrong shape is
+  reported by its JSON path and the kind of problem only, because serde's own message quotes
+  the offending value.
+- Only `ProbeSecrets`, a service for the agent assignment path, opens a credential. It takes no
+  actor, so the public API's state never holds one and no public handler can reach it.
 - Deleting an auth profile clears its ciphertext, so a deleted profile's secret is gone, not
   hidden behind a flag.
 
