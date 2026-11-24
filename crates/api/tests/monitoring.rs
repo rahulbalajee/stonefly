@@ -238,6 +238,65 @@ async fn a_viewer_reads_but_cannot_write() {
 }
 
 #[tokio::test]
+async fn a_caller_without_the_write_permission_learns_nothing_from_the_body() {
+    // The permission is checked before the body or the query is read: a viewer gets 403 for
+    // every write, never the 422 field list or a 400 that would describe what it sent.
+    let api = Api::new();
+    let id = Uuid::from_u128(77);
+    let invalid = json!({ "name": " ", "labels": { "Tier": 5 }, "version": "x" });
+    let cases = [
+        ("POST", "/api/v1/channels".to_owned(), Some(invalid.clone())),
+        (
+            "PATCH",
+            format!("/api/v1/channels/{id}"),
+            Some(invalid.clone()),
+        ),
+        ("DELETE", format!("/api/v1/channels/{id}"), None),
+        (
+            "POST",
+            "/api/v1/endpoints".to_owned(),
+            Some(invalid.clone()),
+        ),
+        (
+            "PATCH",
+            format!("/api/v1/endpoints/{id}"),
+            Some(invalid.clone()),
+        ),
+        ("DELETE", format!("/api/v1/endpoints/{id}?version=x"), None),
+        (
+            "POST",
+            "/api/v1/auth-profiles".to_owned(),
+            Some(invalid.clone()),
+        ),
+        (
+            "PATCH",
+            format!("/api/v1/auth-profiles/{id}"),
+            Some(invalid),
+        ),
+        ("DELETE", format!("/api/v1/auth-profiles/{id}"), None),
+    ];
+    for (method, path, body) in cases {
+        let (response, json, text) = api.call(Role::Viewer, request(method, &path, body)).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "{method} {path}: {text}"
+        );
+        assert_eq!(json["errors"], Value::Null, "{method} {path}: {text}");
+    }
+    let (response, _, text) = api
+        .call(
+            Role::Viewer,
+            Request::post("/api/v1/channels")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{ not json"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN, "{text}");
+}
+
+#[tokio::test]
 async fn a_stale_version_is_409_version_conflict() {
     let api = Api::new();
     let (_, created) = api

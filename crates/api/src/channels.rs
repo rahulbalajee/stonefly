@@ -15,7 +15,7 @@ use stonefly_domain::{ValidationError, ValidationErrors, Validator};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::auth::Authenticated;
+use crate::auth::{Authenticated, Authorized, ChannelsWrite};
 use crate::endpoints::EndpointInput;
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiPath, ApiQuery};
@@ -231,7 +231,7 @@ pub(crate) async fn list_channels(
 )]
 pub(crate) async fn create_channel(
     State(state): State<AppState>,
-    Authenticated(actor): Authenticated,
+    Authorized(actor, _): Authorized<ChannelsWrite>,
     ApiJson(body): ApiJson<CreateChannelRequest>,
 ) -> Result<Response, ApiError> {
     let channel = state.channels.create(&actor, body.into_command()?).await?;
@@ -269,7 +269,7 @@ pub(crate) async fn get_channel(
 )]
 pub(crate) async fn update_channel(
     State(state): State<AppState>,
-    Authenticated(actor): Authenticated,
+    Authorized(actor, _): Authorized<ChannelsWrite>,
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<UpdateChannelRequest>,
 ) -> Result<Json<ChannelResponse>, ApiError> {
@@ -291,7 +291,7 @@ pub(crate) async fn update_channel(
 )]
 pub(crate) async fn delete_channel(
     State(state): State<AppState>,
-    Authenticated(actor): Authenticated,
+    Authorized(actor, _): Authorized<ChannelsWrite>,
     ApiPath(id): ApiPath<Uuid>,
     ApiQuery(params): ApiQuery<VersionParam>,
 ) -> Result<StatusCode, ApiError> {

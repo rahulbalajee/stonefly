@@ -1,3 +1,4 @@
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -6,7 +7,7 @@ use axum::http::request::Parts;
 use stonefly_application::AppError;
 use stonefly_application::audit::AuditActor;
 use stonefly_application::identity::{IdentityService, ProvisionUser};
-use stonefly_domain::identity::Actor;
+use stonefly_domain::identity::{Actor, Permission};
 use tokio::sync::OnceCell;
 
 use crate::error::ApiError;
@@ -61,6 +62,52 @@ impl FromRequestParts<AppState> for Authenticated {
             .await
             .map(Self)
             .map_err(ApiError::from)
+    }
+}
+
+/// A permission a route needs, as a type, so the extractor that checks it is chosen in the
+/// handler's signature.
+pub(crate) trait RoutePermission {
+    const PERMISSION: Permission;
+}
+
+/// `channels:write`: create, change and delete channels and endpoints.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChannelsWrite;
+
+impl RoutePermission for ChannelsWrite {
+    const PERMISSION: Permission = Permission::ChannelsWrite;
+}
+
+/// `auth_profiles:write`: create, change and delete auth profiles.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AuthProfilesWrite;
+
+impl RoutePermission for AuthProfilesWrite {
+    const PERMISSION: Permission = Permission::AuthProfilesWrite;
+}
+
+/// Extractor for handlers that change something: a signed-in caller who holds `P`.
+///
+/// Placed before the path, query and body extractors, it refuses a caller without the
+/// permission before anything they sent is read, so they get 403 and never the 422 field list
+/// or a 400 describing their body. The services check the permission again; this only decides
+/// which answer comes first.
+#[derive(Debug, Clone)]
+pub(crate) struct Authorized<P>(pub(crate) Actor, pub(crate) PhantomData<P>);
+
+impl<P: RoutePermission + Send> FromRequestParts<AppState> for Authorized<P> {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let Authenticated(actor) = Authenticated::from_request_parts(parts, state).await?;
+        actor
+            .require(P::PERMISSION)
+            .map_err(|forbidden| ApiError::Forbidden(forbidden.0))?;
+        Ok(Self(actor, PhantomData))
     }
 }
 

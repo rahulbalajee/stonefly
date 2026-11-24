@@ -17,7 +17,7 @@ use stonefly_domain::{ValidationErrors, Validator};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::auth::Authenticated;
+use crate::auth::{AuthProfilesWrite, Authenticated, Authorized};
 use crate::channels::created;
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiPath, ApiQuery};
@@ -285,7 +285,7 @@ pub(crate) async fn list_auth_profiles(
 )]
 pub(crate) async fn create_auth_profile(
     State(state): State<AppState>,
-    Authenticated(actor): Authenticated,
+    Authorized(actor, _): Authorized<AuthProfilesWrite>,
     ApiJson(body): ApiJson<CreateAuthProfileRequest>,
 ) -> Result<Response, ApiError> {
     let profile = state
@@ -329,7 +329,7 @@ pub(crate) async fn get_auth_profile(
 )]
 pub(crate) async fn update_auth_profile(
     State(state): State<AppState>,
-    Authenticated(actor): Authenticated,
+    Authorized(actor, _): Authorized<AuthProfilesWrite>,
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<UpdateAuthProfileRequest>,
 ) -> Result<Json<AuthProfileResponse>, ApiError> {
@@ -351,7 +351,7 @@ pub(crate) async fn update_auth_profile(
 )]
 pub(crate) async fn delete_auth_profile(
     State(state): State<AppState>,
-    Authenticated(actor): Authenticated,
+    Authorized(actor, _): Authorized<AuthProfilesWrite>,
     ApiPath(id): ApiPath<Uuid>,
     ApiQuery(params): ApiQuery<VersionParam>,
 ) -> Result<StatusCode, ApiError> {

@@ -18,7 +18,7 @@ use stonefly_domain::{ValidationError, ValidationErrors, Validator};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::auth::Authenticated;
+use crate::auth::{Authenticated, Authorized, ChannelsWrite};
 use crate::channels::created;
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiPath, ApiQuery};
@@ -349,7 +349,7 @@ pub(crate) async fn list_endpoints(
 )]
 pub(crate) async fn create_endpoint(
     State(state): State<AppState>,
-    Authenticated(actor): Authenticated,
+    Authorized(actor, _): Authorized<ChannelsWrite>,
     ApiJson(body): ApiJson<CreateEndpointRequest>,
 ) -> Result<Response, ApiError> {
     let channel = ChannelId::from_uuid(body.channel_id);
@@ -400,7 +400,7 @@ pub(crate) async fn get_endpoint(
 )]
 pub(crate) async fn update_endpoint(
     State(state): State<AppState>,
-    Authenticated(actor): Authenticated,
+    Authorized(actor, _): Authorized<ChannelsWrite>,
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<UpdateEndpointRequest>,
 ) -> Result<Json<EndpointResponse>, ApiError> {
@@ -422,7 +422,7 @@ pub(crate) async fn update_endpoint(
 )]
 pub(crate) async fn delete_endpoint(
     State(state): State<AppState>,
-    Authenticated(actor): Authenticated,
+    Authorized(actor, _): Authorized<ChannelsWrite>,
     ApiPath(id): ApiPath<Uuid>,
     ApiQuery(params): ApiQuery<VersionParam>,
 ) -> Result<StatusCode, ApiError> {
