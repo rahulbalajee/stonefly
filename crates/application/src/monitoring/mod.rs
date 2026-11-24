@@ -12,11 +12,13 @@ mod credential_codec;
 mod details;
 mod endpoints;
 mod probe_profiles;
+mod probe_secrets;
 
 pub use auth_profiles::{AuthProfileService, CreateAuthProfile, UpdateAuthProfile};
 pub use channels::{ChannelService, CreateChannel, UpdateChannel};
 pub use endpoints::{EndpointService, EndpointSpec, UpdateEndpoint};
 pub use probe_profiles::ProbeProfileService;
+pub use probe_secrets::ProbeSecrets;
 
 use stonefly_domain::ValidationError;
 

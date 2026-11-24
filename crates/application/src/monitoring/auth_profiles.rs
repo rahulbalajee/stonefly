@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use stonefly_domain::identity::{Actor, Permission, TenantId};
+use stonefly_domain::identity::{Actor, Permission};
 use stonefly_domain::monitoring::{
     AuthProfile, AuthProfileChanges, AuthProfileId, AuthProfileName, Credential, NewAuthProfile,
 };
@@ -29,6 +29,8 @@ pub struct UpdateAuthProfile {
     pub credential: Option<Credential>,
 }
 
+/// Auth profiles for the public API. It seals credentials and never opens one: secrets are
+/// write-only there, and opening is [`super::ProbeSecrets`]'s job, on the agent path only.
 pub struct AuthProfileService {
     profiles: Arc<dyn AuthProfileRepository>,
     cipher: Arc<dyn Cipher>,
@@ -189,26 +191,6 @@ impl AuthProfileService {
             .await?;
         written(ENTITY, current.name().as_str(), outcome, Fields::Endpoint)?;
         Ok(())
-    }
-
-    /// The opened credential of a profile, for the agent assignment path (PR 1.4). Not exposed
-    /// on the public API: secrets are write-only there. `None` when the profile does not exist.
-    pub async fn credential(
-        &self,
-        tenant: TenantId,
-        id: AuthProfileId,
-    ) -> Result<Option<Credential>, AppError> {
-        let Some(stored) = self.profiles.sealed_credential(tenant, id).await? else {
-            return Ok(None);
-        };
-        let plaintext = self
-            .cipher
-            .open(
-                &stored.sealed,
-                &SecretContext::auth_profile(tenant, id, stored.generation),
-            )
-            .await?;
-        credential_codec::decode(&plaintext).map(Some)
     }
 
     /// Seals `credential` for `profile`: its tenant, its id and its credential generation.

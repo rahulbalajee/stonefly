@@ -15,6 +15,7 @@ use stonefly_application::AppError;
 use stonefly_application::audit::{AuditActor, AuditEntry};
 use stonefly_application::monitoring::{
     AuthProfileService, ChannelService, CreateAuthProfile, CreateChannel, EndpointSpec,
+    ProbeSecrets,
 };
 use stonefly_application::ports::{
     AuthProfileRepository, ChannelRepository, EndpointFilter, EndpointRepository, PageRequest,
@@ -1224,6 +1225,13 @@ fn auth_service(pool: &PgPool) -> AuthProfileService {
     )
 }
 
+fn secrets_service(pool: &PgPool) -> ProbeSecrets {
+    ProbeSecrets::new(
+        Arc::new(PgAuthProfileRepository::new(pool.clone())),
+        Arc::new(AesGcmCipher::new(LocalKey::from_hex(KEY).unwrap())),
+    )
+}
+
 fn create_profile(name: &str) -> CreateAuthProfile {
     CreateAuthProfile {
         name: AuthProfileName::parse(name).unwrap(),
@@ -1291,7 +1299,7 @@ async fn secrets_never_reach_an_audit_row_or_the_clear_columns(pool: PgPool) {
             "{row}"
         );
     }
-    let opened = service
+    let opened = secrets_service(&pool)
         .credential(tenant(HOME), profile.id())
         .await
         .unwrap()
@@ -1337,7 +1345,7 @@ async fn a_ciphertext_copied_onto_another_profile_does_not_open(pool: PgPool) {
     .await
     .unwrap();
 
-    let err = service
+    let err = secrets_service(&pool)
         .credential(tenant(HOME), target.id())
         .await
         .unwrap_err();
@@ -1348,7 +1356,7 @@ async fn a_ciphertext_copied_onto_another_profile_does_not_open(pool: PgPool) {
         ),
         "{err:?}"
     );
-    service
+    secrets_service(&pool)
         .credential(tenant(HOME), source.id())
         .await
         .unwrap()
@@ -1396,7 +1404,7 @@ async fn a_replaced_credential_cannot_be_put_back_by_copying_its_old_ciphertext(
         )
         .await
         .unwrap();
-    service
+    secrets_service(&pool)
         .credential(tenant(HOME), profile.id())
         .await
         .unwrap()
@@ -1421,7 +1429,7 @@ async fn a_replaced_credential_cannot_be_put_back_by_copying_its_old_ciphertext(
         .await
         .unwrap();
 
-    let err = service
+    let err = secrets_service(&pool)
         .credential(tenant(HOME), profile.id())
         .await
         .unwrap_err();

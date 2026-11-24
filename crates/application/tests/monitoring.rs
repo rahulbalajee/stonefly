@@ -10,7 +10,8 @@ use secrecy::{ExposeSecret, SecretString};
 use stonefly_application::AppError;
 use stonefly_application::monitoring::{
     AuthProfileService, ChannelService, CreateAuthProfile, CreateChannel, EndpointService,
-    EndpointSpec, ProbeProfileService, UpdateAuthProfile, UpdateChannel, UpdateEndpoint,
+    EndpointSpec, ProbeProfileService, ProbeSecrets, UpdateAuthProfile, UpdateChannel,
+    UpdateEndpoint,
 };
 use stonefly_application::ports::{
     AuthProfileRepository, CipherError, EndpointFilter, PageRequest, SecretContext,
@@ -32,6 +33,7 @@ struct Harness {
     endpoints: EndpointService,
     auth: AuthProfileService,
     probes: ProbeProfileService,
+    secrets: ProbeSecrets,
 }
 
 fn harness() -> Harness {
@@ -44,6 +46,7 @@ fn harness() -> Harness {
         endpoints: EndpointService::new(store.clone(), clock.clone(), ids.clone()),
         auth: AuthProfileService::new(store.clone(), cipher.clone(), clock.clone(), ids),
         probes: ProbeProfileService::new(store.clone()),
+        secrets: ProbeSecrets::new(store.clone(), cipher.clone()),
         store,
         cipher,
         clock,
@@ -1023,7 +1026,7 @@ async fn an_auth_profile_is_sealed_for_its_own_context_and_never_audited_with_va
     assert_eq!(audit[0].details["credential"]["header_names"][0], "x-token");
 
     let opened = h
-        .auth
+        .secrets
         .credential(profile.tenant_id(), profile.id())
         .await
         .unwrap()
@@ -1200,14 +1203,14 @@ async fn a_ciphertext_that_will_not_open_is_an_error_not_an_empty_credential() {
     h.cipher.set_configured(false);
 
     let err = h
-        .auth
+        .secrets
         .credential(profile.tenant_id(), profile.id())
         .await
         .unwrap_err();
 
     assert!(matches!(err, AppError::Secrets(_)), "{err:?}");
     assert!(
-        h.auth
+        h.secrets
             .credential(
                 profile.tenant_id(),
                 AuthProfileId::from_uuid(Uuid::from_u128(9999))
