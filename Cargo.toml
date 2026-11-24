@@ -9,6 +9,7 @@ members = [
     "crates/infra-http",
     "crates/protocol",
     "crates/api",
+    "crates/agent",
     "crates/telemetry",
     "crates/testkit",
     "bins/stonefly-server",
