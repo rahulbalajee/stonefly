@@ -127,13 +127,14 @@ test:
 coverage: && coverage-floor
     cargo llvm-cov nextest --workspace --locked --summary-only
 
-# The line-coverage floor on each rule crate, the secrets cipher and the fetcher (the same
-# floors as CI).
+# The line-coverage floor on each rule crate, the secrets cipher, the fetcher and the agent
+# (the same floors as CI).
 coverage-floor:
     cargo llvm-cov nextest -p stonefly-domain --locked --fail-under-lines 90 --summary-only
     cargo llvm-cov nextest -p stonefly-infra-media --locked --fail-under-lines 90 --summary-only
     cargo llvm-cov nextest -p stonefly-infra-crypto --locked --fail-under-lines 90 --summary-only
     cargo llvm-cov nextest -p stonefly-infra-http --locked --fail-under-lines 90 --summary-only
+    cargo llvm-cov nextest -p stonefly-agent-core --locked --fail-under-lines 90 --summary-only
 
 # Advisories, licences, banned crates and sources.
 deny:
