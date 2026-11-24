@@ -1,0 +1,189 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select id, tenant_id, channel_id, name, labels, format, source_kind, source_config,\n                    auth_profile_id, probe_profile_id, enabled,\n                    created_at as \"created_at: Timestamp\",\n                    updated_at as \"updated_at: Timestamp\", version\n               from endpoints\n              where tenant_id = $1 and deleted_at is null\n                and ($2::uuid is null or id > $2)\n                and ($3::uuid is null or channel_id = $3)\n                and ($4::uuid is null or auth_profile_id = $4)\n                and labels @> $5\n              order by id\n              limit $6",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "channel_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "channel_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "labels",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "labels"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "format",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "format"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "source_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "source_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "source_config",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "source_config"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "auth_profile_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "auth_profile_id"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "probe_profile_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "probe_profile_id"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "enabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "enabled"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "created_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "updated_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Jsonb",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "7611bc11eb919b8093f5a148603dea9c9ad81ff1e036eea919e1fa09367bc648"
+}

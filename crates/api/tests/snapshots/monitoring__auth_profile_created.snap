@@ -1,0 +1,25 @@
+---
+source: crates/api/tests/monitoring.rs
+expression: body
+---
+{
+  "allowed_hosts": [
+    "cdn.example.com"
+  ],
+  "created_at": "2027-01-15T08:00:00Z",
+  "credential": {
+    "bearer_token_set": true,
+    "cookie_names": [],
+    "header_names": [
+      "x-token"
+    ],
+    "kind": "static",
+    "query_parameter_names": [
+      "t"
+    ]
+  },
+  "id": "00000000-0000-0000-0000-000000000001",
+  "name": "CDN token",
+  "updated_at": "2027-01-15T08:00:00Z",
+  "version": 1
+}

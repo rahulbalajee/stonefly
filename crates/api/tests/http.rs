@@ -17,8 +17,14 @@ use stonefly_api::{
     AppState, DevAuthenticator, Environment, HttpLimits, OpsState, apply_layers, ops_router, router,
 };
 use stonefly_application::identity::{IdentityService, ProvisionUser};
+use stonefly_application::monitoring::{
+    AuthProfileService, ChannelService, EndpointService, ProbeProfileService,
+};
 use stonefly_domain::identity::{DisplayName, Email, Role, TenantName, TenantSlug};
-use stonefly_testkit::{FixedClock, InMemoryIdentityStore, SequentialIds, SwitchableCheck};
+use stonefly_testkit::{
+    FakeCipher, FixedClock, InMemoryIdentityStore, InMemoryMonitoringStore, SequentialIds,
+    SwitchableCheck,
+};
 use tower::ServiceExt;
 
 const LIMITS: HttpLimits = HttpLimits {
@@ -49,9 +55,29 @@ fn api() -> (Router, Arc<InMemoryIdentityStore>) {
     let store = Arc::new(InMemoryIdentityStore::default());
     let identity = identity(&store);
     let auth = DevAuthenticator::new(Environment::Local, identity.clone(), dev_profile()).unwrap();
+    let monitoring = Arc::new(InMemoryMonitoringStore::default());
+    let clock = Arc::new(FixedClock::default_start());
+    let ids = Arc::new(SequentialIds::default());
     let state = AppState {
         identity,
         auth: Arc::new(auth),
+        channels: Arc::new(ChannelService::new(
+            monitoring.clone(),
+            clock.clone(),
+            ids.clone(),
+        )),
+        endpoints: Arc::new(EndpointService::new(
+            monitoring.clone(),
+            clock.clone(),
+            ids.clone(),
+        )),
+        auth_profiles: Arc::new(AuthProfileService::new(
+            monitoring.clone(),
+            Arc::new(FakeCipher::default()),
+            clock,
+            ids,
+        )),
+        probe_profiles: Arc::new(ProbeProfileService::new(monitoring)),
     };
     (router(state, &LIMITS), store)
 }
@@ -88,7 +114,11 @@ async fn me_returns_the_dev_user_with_role_and_permissions() {
             "view_monitoring",
             "manage_monitoring",
             "manage_alerting",
-            "administer"
+            "administer",
+            "channels:read",
+            "channels:write",
+            "auth_profiles:read",
+            "auth_profiles:write"
         ])
     );
     assert!(response.headers().contains_key("x-request-id"));

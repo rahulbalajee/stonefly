@@ -4,6 +4,117 @@
  */
 
 export interface paths {
+    "/api/v1/auth-profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List auth profiles, oldest first. */
+        get: operations["listAuthProfiles"];
+        put?: never;
+        /** Store a credential. Its values are encrypted at rest and never returned. */
+        post: operations["createAuthProfile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth-profiles/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One auth profile, without its secret values. */
+        get: operations["getAuthProfile"];
+        put?: never;
+        post?: never;
+        /** Delete an auth profile and erase its secret. Refused while an endpoint uses it. */
+        delete: operations["deleteAuthProfile"];
+        options?: never;
+        head?: never;
+        /** Change an auth profile's name, allowed hosts or credential. Send the version you read. */
+        patch: operations["updateAuthProfile"];
+        trace?: never;
+    };
+    "/api/v1/channels": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List channels, oldest first, optionally filtered by labels. */
+        get: operations["listChannels"];
+        put?: never;
+        /** Create a channel, optionally with its first endpoints in the same request. */
+        post: operations["createChannel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/channels/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One channel. */
+        get: operations["getChannel"];
+        put?: never;
+        post?: never;
+        /** Delete a channel and every endpoint in it. Their history is kept. */
+        delete: operations["deleteChannel"];
+        options?: never;
+        head?: never;
+        /** Change a channel's name or labels. Send the version you read. */
+        patch: operations["updateChannel"];
+        trace?: never;
+    };
+    "/api/v1/endpoints": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List endpoints, oldest first, filtered by channel, auth profile or labels. */
+        get: operations["listEndpoints"];
+        put?: never;
+        /** Add an endpoint to a channel. */
+        post: operations["createEndpoint"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/endpoints/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One endpoint. */
+        get: operations["getEndpoint"];
+        put?: never;
+        post?: never;
+        /** Delete an endpoint. Its history is kept. */
+        delete: operations["deleteEndpoint"];
+        options?: never;
+        head?: never;
+        /** Change an endpoint. Send the version you read. */
+        patch: operations["updateEndpoint"];
+        trace?: never;
+    };
     "/api/v1/me": {
         parameters: {
             query?: never;
@@ -21,10 +132,254 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/probe-profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The probe profiles an endpoint can select: the three built-ins, lightest first. */
+        get: operations["listProbeProfiles"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/probe-profiles/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One probe profile. */
+        get: operations["getProbeProfile"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description A named credential that endpoints refer to, shown without its secret values. */
+        AuthProfile: {
+            /**
+             * @description The hosts the credential may be sent to: exact host names, or `*.` and a domain for
+             *     every host below it. Not secret.
+             */
+            allowed_hosts: string[];
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC.
+             */
+            created_at: string;
+            credential: components["schemas"]["CredentialSummary"];
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC.
+             */
+            updated_at: string;
+            /**
+             * Format: int64
+             * @description Send it back with an update or delete; it moves on every change.
+             */
+            version: number;
+        };
+        /** @description One page of auth profiles, oldest first. */
+        AuthProfilePage: {
+            items: components["schemas"]["AuthProfile"][];
+            /** @description Pass as `cursor` for the next page; null on the last page. */
+            next_cursor?: string | null;
+        };
+        /**
+         * @description A logical stream, as operators name it. Its endpoints are listed by
+         *     `GET /api/v1/endpoints?channel_id=...`.
+         */
+        Channel: {
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC.
+             */
+            created_at: string;
+            /** Format: uuid */
+            id: string;
+            labels: {
+                [key: string]: string;
+            };
+            name: string;
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC.
+             */
+            updated_at: string;
+            /**
+             * Format: int64
+             * @description Send it back with an update or delete; it moves on every change.
+             */
+            version: number;
+        };
+        /** @description One page of channels, oldest first. */
+        ChannelPage: {
+            items: components["schemas"]["Channel"][];
+            /** @description Pass as `cursor` for the next page; null on the last page. */
+            next_cursor?: string | null;
+        };
+        CreateAuthProfile: {
+            /**
+             * @description The hosts the credential may be sent to, 1 to 50: exact host names (`cdn.example.com`)
+             *     or `*.` and a domain of at least two labels for every host below it
+             *     (`*.example.com`). An endpoint can use the profile only with a URL on one of them.
+             */
+            allowed_hosts: string[];
+            credential: components["schemas"]["CredentialInput"];
+            /** @description 1 to 100 characters, unique in the tenant ignoring case. */
+            name: string;
+        };
+        /**
+         * @description A new channel, with its first endpoints if any. All or nothing: one invalid endpoint
+         *     refuses the whole request.
+         */
+        CreateChannel: {
+            /** @description Up to 20 endpoints to create with the channel. */
+            endpoints?: components["schemas"]["NewEndpoint"][];
+            /**
+             * @description Keys: 1 to 63 of lowercase a-z, 0-9, `.`, `_`, `-`, `/`. Values: up to 128 characters,
+             *     no `,` or `=`. At most 32.
+             */
+            labels?: {
+                [key: string]: string;
+            };
+            /** @description 1 to 200 characters, unique in the tenant ignoring case. */
+            name: string;
+        };
+        /** @description A new endpoint in an existing channel. */
+        CreateEndpoint: {
+            /** Format: uuid */
+            auth_profile_id?: string | null;
+            /** Format: uuid */
+            channel_id: string;
+            /** @description Default true. */
+            enabled?: boolean;
+            format?: components["schemas"]["StreamFormat"];
+            labels?: {
+                [key: string]: string;
+            };
+            /** @description 1 to 100 characters, unique in the channel ignoring case. */
+            name: string;
+            /**
+             * Format: uuid
+             * @description Default: the standard built-in profile.
+             */
+            probe_profile_id?: string | null;
+            source: components["schemas"]["EndpointSource"];
+        };
+        /**
+         * @description A credential to store. `kind` picks what it adds to each request. Every value is write-only:
+         *     no response ever contains one.
+         */
+        CredentialInput: {
+            /** @description Sent as `Authorization: Bearer <token>`. */
+            bearer_token?: string | null;
+            /** @description Cookie name to value. */
+            cookies?: {
+                [key: string]: string;
+            };
+            /**
+             * @description Header name to value. Names are case-insensitive; `Host`, `Cookie` and hop-by-hop
+             *     headers are refused.
+             */
+            headers?: {
+                [key: string]: string;
+            };
+            /** @enum {string} */
+            kind: "static";
+            /** @description Query parameter name to value, added to every request URL. */
+            query_parameters?: {
+                [key: string]: string;
+            };
+        };
+        /** @description What a stored credential sets, without any value. */
+        CredentialSummary: {
+            bearer_token_set: boolean;
+            cookie_names: string[];
+            /** @description Lowercase. */
+            header_names: string[];
+            /** @enum {string} */
+            kind: "static";
+            query_parameter_names: string[];
+        };
+        /** @description One place a channel is watched from. */
+        Endpoint: {
+            /** Format: uuid */
+            auth_profile_id?: string | null;
+            /** Format: uuid */
+            channel_id: string;
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC.
+             */
+            created_at: string;
+            enabled: boolean;
+            format: components["schemas"]["StreamFormat"];
+            /** Format: uuid */
+            id: string;
+            labels: {
+                [key: string]: string;
+            };
+            name: string;
+            /** Format: uuid */
+            probe_profile_id: string;
+            source: components["schemas"]["EndpointSource"];
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC.
+             */
+            updated_at: string;
+            /**
+             * Format: int64
+             * @description Send it back with an update or delete; it moves on every change.
+             */
+            version: number;
+        };
+        /** @description One page of endpoints, oldest first. */
+        EndpointPage: {
+            items: components["schemas"]["Endpoint"][];
+            /** @description Pass as `cursor` for the next page; null on the last page. */
+            next_cursor?: string | null;
+        };
+        /** @description Where the playback URL comes from. `kind` picks the source; each kind has its own fields. */
+        EndpointSource: {
+            /** @enum {string} */
+            kind: "static";
+            /**
+             * @description The playlist URL: `http` or `https`, no user name or password (credentials belong
+             *     in an auth profile), no fragment, at most 4096 characters.
+             */
+            url: string;
+        };
+        /** @description One rejected input of a `validation_failed` problem. */
+        FieldError: {
+            /**
+             * @description The input, as a dotted path into the request (`name`, `source.url`,
+             *     `credential.headers`). A path never contains a key the caller chose, such as a header
+             *     name: it stops at the object that holds it.
+             */
+            field: string;
+            /** @description The rule it broke, in words an operator can act on. Never echoes a secret. */
+            reason: string;
+        };
         /** @description The signed-in user. */
         Me: {
             /**
@@ -45,17 +400,65 @@ export interface components {
             /** Format: uuid */
             tenant_id: string;
         };
+        /** @description An endpoint created inside a new channel. */
+        NewEndpoint: {
+            /**
+             * Format: uuid
+             * @description The auth profile whose credential every request carries. The URL's host must be one of
+             *     the profile's allowed hosts.
+             */
+            auth_profile_id?: string | null;
+            /** @description Default true. A disabled endpoint keeps its configuration but is not probed. */
+            enabled?: boolean;
+            format?: components["schemas"]["StreamFormat"];
+            labels?: {
+                [key: string]: string;
+            };
+            /** @description 1 to 100 characters, unique in the channel ignoring case (`primary`, `cdn-b`). */
+            name: string;
+            /**
+             * Format: uuid
+             * @description Default: the standard built-in profile.
+             */
+            probe_profile_id?: string | null;
+            source: components["schemas"]["EndpointSource"];
+        };
         /**
          * @description One thing a user may do. Checks are always made on permissions, never on role names.
          * @enum {string}
          */
-        Permission: "view_monitoring" | "manage_monitoring" | "manage_alerting" | "administer";
+        Permission: "view_monitoring" | "manage_monitoring" | "manage_alerting" | "administer" | "channels:read" | "channels:write" | "auth_profiles:read" | "auth_profiles:write";
+        /** @description A probe profile an endpoint can select. */
+        ProbeProfile: {
+            /** @description Built-ins are shared by every tenant and cannot be changed. */
+            builtin: boolean;
+            description: string;
+            /** Format: uuid */
+            id: string;
+            kind: components["schemas"]["ProbeProfileKind"];
+            name: string;
+            renditions: components["schemas"]["RenditionSelection"];
+            segment_sampling: components["schemas"]["SegmentSampling"];
+        };
+        /**
+         * @description The rule profile a probe profile is built on.
+         * @enum {string}
+         */
+        ProbeProfileKind: "light" | "standard" | "full";
         /** @description An RFC 9457 problem document, the body of every error response. */
         Problem: {
-            /** @description Stable machine-readable error kind, for example `not_found` or `validation_failed`. */
+            /**
+             * @description Stable machine-readable error kind, for example `not_found`, `validation_failed` or
+             *     `version_conflict`.
+             */
             code: string;
             /** @description What went wrong in this occurrence, safe to show to the caller. */
             detail?: string | null;
+            /**
+             * @description Every rejected input of a `validation_failed` problem, so a form can mark each field at
+             *     once. Absent on other problems.
+             */
+            errors?: components["schemas"]["FieldError"][];
             /** Format: int32 */
             status: number;
             /** @description Short summary of the status, the same for every occurrence. */
@@ -64,10 +467,91 @@ export interface components {
             type: string;
         };
         /**
+         * @description Which renditions an agent reloads.
+         * @enum {string}
+         */
+        RenditionSelection: "top_and_bottom" | "all";
+        /**
          * @description A named set of permissions.
          * @enum {string}
          */
         Role: "viewer" | "operator" | "admin";
+        /** @description Which segments an agent downloads and times. */
+        SegmentSampling: {
+            /** Format: int64 */
+            interval_seconds: number;
+            /** @enum {string} */
+            mode: "lowest_every";
+        } | {
+            /** Format: int64 */
+            interval_seconds: number;
+            /** @enum {string} */
+            mode: "each_rendition_every";
+        } | {
+            /** @enum {string} */
+            mode: "every_new_segment";
+        };
+        /**
+         * @description The streaming format an endpoint serves.
+         * @enum {string}
+         */
+        StreamFormat: "hls";
+        /**
+         * @description The fields to change; a field left out stays as it is. Leaving out `credential` keeps the
+         *     stored secret; sending one replaces all of it.
+         */
+        UpdateAuthProfile: {
+            /**
+             * @description Replaces the list. Refused with 409 while an endpoint using the profile has a URL host
+             *     the new list leaves out.
+             */
+            allowed_hosts?: string[] | null;
+            credential?: components["schemas"]["CredentialInput"] | null;
+            name?: string | null;
+            /**
+             * Format: int64
+             * @description The version you read.
+             */
+            version: number;
+        };
+        /** @description The fields to change; a field left out stays as it is. */
+        UpdateChannel: {
+            /** @description Replaces every label. */
+            labels?: {
+                [key: string]: string;
+            } | null;
+            name?: string | null;
+            /**
+             * Format: int64
+             * @description The version you read.
+             */
+            version: number;
+        };
+        /**
+         * @description The fields to change; a field left out stays as it is. An endpoint never moves to another
+         *     channel.
+         */
+        UpdateEndpoint: {
+            /**
+             * Format: uuid
+             * @description Left out: unchanged. `null`: no auth profile.
+             */
+            auth_profile_id?: string | null;
+            enabled?: boolean | null;
+            /** @description Replaces every label. */
+            labels?: {
+                [key: string]: string;
+            } | null;
+            name?: string | null;
+            /** Format: uuid */
+            probe_profile_id?: string | null;
+            source?: components["schemas"]["EndpointSource"] | null;
+            /**
+             * Format: int64
+             * @description The version you read.
+             */
+            version: number;
+        };
     };
     responses: never;
     parameters: never;
@@ -77,6 +561,1217 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    listAuthProfiles: {
+        parameters: {
+            query?: {
+                /** @description Page size, 1 to 200. Default 50. */
+                limit?: number;
+                /** @description The `next_cursor` of the previous page. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of auth profiles */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthProfilePage"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createAuthProfile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateAuthProfile"];
+            };
+        };
+        responses: {
+            /** @description Created; `Location` names it */
+            201: {
+                headers: {
+                    /** @description The auth profile's URL */
+                    Location?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthProfile"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name is taken (`conflict`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The body is not `application/json` */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getAuthProfile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Auth profile id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The auth profile */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthProfile"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteAuthProfile: {
+        parameters: {
+            query: {
+                /**
+                 * @description The version you read. The delete happens only while it is still current; otherwise the
+                 *     answer is 409 `version_conflict`.
+                 */
+                version: number;
+            };
+            header?: never;
+            path: {
+                /** @description Auth profile id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The `version` query parameter is missing or not a number */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The version sent is not current (`version_conflict`), or the resource is still in use (`conflict`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateAuthProfile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Auth profile id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateAuthProfile"];
+            };
+        };
+        responses: {
+            /** @description The auth profile as stored */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthProfile"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The version sent is not current (`version_conflict`: reload and retry), the new name is taken, or new allowed hosts would leave out an endpoint's host (`conflict`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The body is not `application/json` */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listChannels: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Label selector: comma-separated `key=value` terms that must all match, for example
+                 *     `customer=Example Sports,tier=premium`.
+                 */
+                labels?: string;
+                /** @description Page size, 1 to 200. Default 50. */
+                limit?: number;
+                /** @description The `next_cursor` of the previous page. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of channels */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChannelPage"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createChannel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateChannel"];
+            };
+        };
+        responses: {
+            /** @description Created; `Location` names it */
+            201: {
+                headers: {
+                    /** @description The channel's URL */
+                    Location?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Channel"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name is taken (`conflict`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The body is not `application/json` */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getChannel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Channel id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The channel */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Channel"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteChannel: {
+        parameters: {
+            query: {
+                /**
+                 * @description The version you read. The delete happens only while it is still current; otherwise the
+                 *     answer is 409 `version_conflict`.
+                 */
+                version: number;
+            };
+            header?: never;
+            path: {
+                /** @description Channel id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The `version` query parameter is missing or not a number */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The version sent is not current (`version_conflict`), or the resource is still in use (`conflict`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateChannel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Channel id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateChannel"];
+            };
+        };
+        responses: {
+            /** @description The channel as stored */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Channel"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The version sent is not current (`version_conflict`: reload and retry), the new name is taken, or new allowed hosts would leave out an endpoint's host (`conflict`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The body is not `application/json` */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listEndpoints: {
+        parameters: {
+            query?: {
+                /** @description Only the endpoints of this channel. */
+                channel_id?: string;
+                /**
+                 * @description Only the endpoints that use this auth profile: the ones to point elsewhere before the
+                 *     profile can be deleted or its allowed hosts narrowed.
+                 */
+                auth_profile_id?: string;
+                /**
+                 * @description Label selector on the endpoints' own labels: comma-separated `key=value` terms that must
+                 *     all match.
+                 */
+                labels?: string;
+                /** @description Page size, 1 to 200. Default 50. */
+                limit?: number;
+                /** @description The `next_cursor` of the previous page. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of endpoints */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EndpointPage"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createEndpoint: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateEndpoint"];
+            };
+        };
+        responses: {
+            /** @description Created; `Location` names it */
+            201: {
+                headers: {
+                    /** @description The endpoint's URL */
+                    Location?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Endpoint"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name is taken (`conflict`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The body is not `application/json` */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getEndpoint: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Endpoint id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The endpoint */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Endpoint"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteEndpoint: {
+        parameters: {
+            query: {
+                /**
+                 * @description The version you read. The delete happens only while it is still current; otherwise the
+                 *     answer is 409 `version_conflict`.
+                 */
+                version: number;
+            };
+            header?: never;
+            path: {
+                /** @description Endpoint id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The `version` query parameter is missing or not a number */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The version sent is not current (`version_conflict`), or the resource is still in use (`conflict`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateEndpoint: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Endpoint id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateEndpoint"];
+            };
+        };
+        responses: {
+            /** @description The endpoint as stored */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Endpoint"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The version sent is not current (`version_conflict`: reload and retry), the new name is taken, or new allowed hosts would leave out an endpoint's host (`conflict`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The body is not `application/json` */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getMe: {
         parameters: {
             query?: never;
@@ -105,6 +1800,121 @@ export interface operations {
                 };
             };
             /** @description A dependency is unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listProbeProfiles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every probe profile */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeProfile"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getProbeProfile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Probe profile id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The probe profile */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeProfile"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
             503: {
                 headers: {
                     [name: string]: unknown;

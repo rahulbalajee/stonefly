@@ -7,6 +7,7 @@
 pub mod audit;
 mod error;
 pub mod identity;
+pub mod monitoring;
 pub mod ports;
 pub mod system;
 

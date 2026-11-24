@@ -1,0 +1,25 @@
+---
+source: crates/api/tests/monitoring.rs
+expression: body
+---
+{
+  "code": "validation_failed",
+  "detail": "name: must be 1 to 200 characters long; labels: label key \"Tier\" may contain only lowercase a-z, 0-9, '.', '_', '-' and '/'; endpoints.source.url: endpoint 1: must not carry a user name or password; put credentials in an auth profile",
+  "errors": [
+    {
+      "field": "name",
+      "reason": "must be 1 to 200 characters long"
+    },
+    {
+      "field": "labels",
+      "reason": "label key \"Tier\" may contain only lowercase a-z, 0-9, '.', '_', '-' and '/'"
+    },
+    {
+      "field": "endpoints.source.url",
+      "reason": "endpoint 1: must not carry a user name or password; put credentials in an auth profile"
+    }
+  ],
+  "status": 422,
+  "title": "Unprocessable Entity",
+  "type": "about:blank"
+}

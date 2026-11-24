@@ -1,0 +1,11 @@
+---
+source: crates/api/tests/monitoring.rs
+expression: conflict
+---
+{
+  "code": "version_conflict",
+  "detail": "the channel was changed since you read it (version 2 is current); reload it and try again",
+  "status": 409,
+  "title": "Conflict",
+  "type": "about:blank"
+}

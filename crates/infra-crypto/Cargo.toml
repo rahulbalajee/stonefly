@@ -1,0 +1,27 @@
+[package]
+name = "stonefly-infra-crypto"
+description = "Secret encryption: the Cipher port's adapters (AES-256-GCM with a local key now, a KMS key source later)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+stonefly-application.workspace = true
+aes-gcm.workspace = true
+async-trait.workspace = true
+secrecy.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+stonefly-domain.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

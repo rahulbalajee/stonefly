@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update channels\n                set name = $3, labels = $4, updated_at = $5, version = $6\n              where tenant_id = $1 and id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Jsonb",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fbea63a88c3be830ff7899118a9832bd482b7b0b0a2ff6d55f23f2bf95b5c54d"
+}

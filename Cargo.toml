@@ -5,6 +5,7 @@ members = [
     "crates/application",
     "crates/infra-postgres",
     "crates/infra-media",
+    "crates/infra-crypto",
     "crates/api",
     "crates/telemetry",
     "crates/testkit",
@@ -24,16 +25,21 @@ repository = "https://github.com/rahulbalajee/stonefly"
 stonefly-domain = { path = "crates/domain" }
 stonefly-application = { path = "crates/application" }
 stonefly-infra-postgres = { path = "crates/infra-postgres" }
+stonefly-infra-crypto = { path = "crates/infra-crypto" }
 stonefly-api = { path = "crates/api" }
 stonefly-telemetry = { path = "crates/telemetry" }
 stonefly-testkit = { path = "crates/testkit" }
 
 # External crates. Versions checked against crates.io on 2026-11-23.
+# url 2.5.9, aes-gcm 0.11.1, sha2 0.11.1 and insta 1.49.0 checked on 2026-11-24 (ADR 0014 for
+# the cipher). serde_path_to_error 0.1.20 (already in the tree through axum) checked on 2026-11-24.
+aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 anyhow = "1.0.105"
 async-trait = "0.1.92"
 axum = "0.8.9"
 clap = { version = "4.6.9", features = ["derive", "env"] }
 http-body-util = "0.1.5"
+insta = { version = "1.49.0", features = ["json"] }
 jiff = { version = "1.0.2", features = ["serde"] }
 jiff-sqlx = { version = "1.0.0", features = ["postgres"] }
 proptest = "1.12.0"
@@ -42,6 +48,8 @@ metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 secrecy = "0.10.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+serde_path_to_error = "0.1.20"
+sha2 = "0.11.1"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "uuid", "json"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
@@ -50,6 +58,7 @@ tower = { version = "0.5.3", features = ["timeout", "util"] }
 tower-http = { version = "0.7.1", features = ["request-id", "trace", "catch-panic"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+url = "2.5.9"
 utoipa = { version = "6.0.0", features = ["uuid"] }
 utoipa-axum = "0.3.0"
 utoipa-scalar = { version = "0.4.0", features = ["axum"] }

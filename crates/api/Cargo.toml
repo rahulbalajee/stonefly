@@ -16,8 +16,10 @@ axum.workspace = true
 jiff.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
+secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
+serde_path_to_error.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tower.workspace = true
@@ -31,6 +33,7 @@ uuid.workspace = true
 [dev-dependencies]
 stonefly-testkit.workspace = true
 http-body-util.workspace = true
+insta.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

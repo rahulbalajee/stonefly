@@ -43,6 +43,9 @@ A change is ready to merge when:
   `SequentialIds` from `stonefly-testkit`.
 - Every external call has a timeout. Long-lived tasks take a cancellation token.
 - Times are `jiff::Timestamp`; see ADR 0009.
+- API response shapes are pinned by `insta` snapshots in `crates/api/tests/snapshots/`. A
+  changed shape fails the test; when the change is intended, rerun with
+  `INSTA_UPDATE=always`, read the diff of the `.snap` files and commit them with the change.
 
 ### Database
 
@@ -52,6 +55,11 @@ A change is ready to merge when:
   so the running version always works with the new schema.
 - Every table carries `tenant_id`. Every repository method takes the tenant.
 - A mutation and its audit entry commit in the same transaction.
+- Values are validated when they are written and trusted when they are read: repositories
+  rebuild them with `restore` (structure only: the right jsonb shape, a known kind), never with
+  `parse`. So tightening a validator never turns older rows into 500s, and it is not enough on
+  its own either: ship it with a migration that fixes or flags the rows the new rule rejects,
+  or keep a lenient path for them, and say which in the PR.
 - Database tests use `#[sqlx::test]`, which creates a throwaway database per test.
 
 ### Web
@@ -63,8 +71,9 @@ A change is ready to merge when:
 
 ### Coverage
 
-The crates that hold the monitor's judgement, `stonefly-domain` and `stonefly-infra-media`, each
-have a 90% line-coverage floor in CI (`just coverage-floor`). Each crate is measured on its own,
+The crates that hold the monitor's judgement, `stonefly-domain` and `stonefly-infra-media`, and
+the one that guards its secrets, `stonefly-infra-crypto`, each have a 90% line-coverage floor in
+CI (`just coverage-floor`). Each crate is measured on its own,
 so one crate's coverage cannot make up for another's. Coverage is a floor, not a goal: test
 behaviour, not getters.
 

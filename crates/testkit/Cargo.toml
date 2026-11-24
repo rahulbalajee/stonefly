@@ -13,6 +13,7 @@ stonefly-domain.workspace = true
 stonefly-application.workspace = true
 async-trait.workspace = true
 jiff.workspace = true
+secrecy.workspace = true
 uuid.workspace = true
 
 [lints]

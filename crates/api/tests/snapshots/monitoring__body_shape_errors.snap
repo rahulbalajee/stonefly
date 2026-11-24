@@ -1,0 +1,30 @@
+---
+source: crates/api/tests/monitoring.rs
+expression: answers
+---
+[
+  [
+    {
+      "field": "name",
+      "reason": "is missing"
+    }
+  ],
+  [
+    {
+      "field": "endpoints.source",
+      "reason": "entry 2: is missing"
+    }
+  ],
+  [
+    {
+      "field": "endpoints.source.kind",
+      "reason": "entry 1: is not one of the accepted values"
+    }
+  ],
+  [
+    {
+      "field": "body",
+      "reason": "has a field this request does not accept"
+    }
+  ]
+]

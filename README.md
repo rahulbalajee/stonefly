@@ -20,7 +20,7 @@ You need Docker running and the tools that `just doctor` lists
 
 ```sh
 just doctor          # every tool present, with its version
-just deps-up         # PostgreSQL on localhost:55432
+just deps-up         # PostgreSQL on localhost:55432, a dev secrets key in .secrets/
 just migrate         # apply the schema
 just run-api         # API on :8080, operations endpoints on :9090
 just web-install     # once
@@ -48,6 +48,7 @@ crates/
   domain/           pure types and rules: no I/O, no async
   application/      use cases and the ports (traits) they need
   infra-postgres/   PostgreSQL adapters, migrations runner
+  infra-crypto/     the cipher that seals auth profile credentials (ADR 0014)
   api/              HTTP transport: routes, problem documents, middleware, OpenAPI
   telemetry/        logging, metrics, shutdown signals
   testkit/          fakes for every port

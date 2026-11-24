@@ -1,0 +1,137 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select id, tenant_id, name, allowed_hosts, credential_kind, credential_summary,\n                    secret_generation,\n                    created_at as \"created_at: Timestamp\",\n                    updated_at as \"updated_at: Timestamp\", version\n               from auth_profiles\n              where tenant_id = $1 and id = $2 and deleted_at is null",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "auth_profiles",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "auth_profiles",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "auth_profiles",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "allowed_hosts",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "auth_profiles",
+            "name": "allowed_hosts"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "credential_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "auth_profiles",
+            "name": "credential_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "credential_summary",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "auth_profiles",
+            "name": "credential_summary"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "secret_generation",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "auth_profiles",
+            "name": "secret_generation"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "created_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "auth_profiles",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "updated_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "auth_profiles",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "auth_profiles",
+            "name": "version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "9c182d0c8113ec0e2611068aa422c618f197652be1a8fd831fcf6e99a5b54d99"
+}

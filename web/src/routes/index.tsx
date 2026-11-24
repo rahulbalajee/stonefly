@@ -15,6 +15,10 @@ const PERMISSION_LABELS: Record<Permission, string> = {
   manage_monitoring: "Manage streams",
   manage_alerting: "Manage alerting",
   administer: "Administer",
+  "channels:read": "View channels",
+  "channels:write": "Manage channels",
+  "auth_profiles:read": "View auth profiles",
+  "auth_profiles:write": "Manage auth profiles",
 };
 
 function Overview() {

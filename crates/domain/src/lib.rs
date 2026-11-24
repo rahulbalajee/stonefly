@@ -6,6 +6,7 @@
 
 mod error;
 pub mod identity;
+pub mod monitoring;
 pub mod probe;
 
-pub use error::ValidationError;
+pub use error::{ValidationError, ValidationErrors, Validator};

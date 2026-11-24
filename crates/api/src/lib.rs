@@ -8,11 +8,18 @@
 //!   routed through the gateway.
 
 mod auth;
+mod auth_profiles;
+mod channels;
+mod endpoints;
 mod error;
+mod extract;
+mod fields;
 mod me;
 mod middleware;
 mod openapi;
 mod ops;
+mod probe_profiles;
+mod problems;
 mod state;
 
 use axum::Router;
@@ -22,7 +29,7 @@ use utoipa_scalar::{Scalar, Servable};
 pub use auth::{
     AuthError, Authenticated, Authenticator, DevAuthRefused, DevAuthenticator, Environment,
 };
-pub use error::{ApiError, Problem};
+pub use error::{ApiError, FieldError, Problem};
 pub use middleware::{HttpLimits, apply_layers};
 pub use openapi::openapi;
 pub use ops::{OpsState, ops_router};

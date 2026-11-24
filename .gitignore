@@ -20,7 +20,8 @@ override.tf.json
 *_override.tf
 *_override.tf.json
 
-# Local configuration and secrets
+# Local configuration and secrets (`.secrets/` holds the development secrets key)
+/.secrets/
 .env
 .env.*
 !.env.example
