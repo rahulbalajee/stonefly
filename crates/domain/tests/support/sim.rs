@@ -128,14 +128,20 @@ impl Origin {
         out
     }
 
-    /// The playlist a viewer gets at `t`: the origin's as of the cache's last refresh.
-    pub fn playlist_at(&self, t: f64) -> Option<RenditionSnapshot> {
-        let served = if self.cache_ttl > 0.0 {
-            ((t - self.cache_phase) / self.cache_ttl).floor() * self.cache_ttl + self.cache_phase
+    /// When the cache last refreshed at or before `t`: `t` itself without a cache.
+    pub fn refreshed_at(&self, t: f64) -> f64 {
+        if self.cache_ttl > 0.0 {
+            let refreshed = ((t - self.cache_phase) / self.cache_ttl).floor() * self.cache_ttl
+                + self.cache_phase;
+            refreshed.min(t)
         } else {
             t
-        };
-        let published = self.published_until(served.min(t));
+        }
+    }
+
+    /// The playlist a viewer gets at `t`: the origin's as of the cache's last refresh.
+    pub fn playlist_at(&self, t: f64) -> Option<RenditionSnapshot> {
+        let published = self.published_until(self.refreshed_at(t));
         let window = usize::try_from(self.window).unwrap();
         let listed = &published[published.len().saturating_sub(window)..];
         let newest = listed.last()?;
@@ -250,6 +256,30 @@ pub fn agent_reads_through(
     pacing: Pacing,
     spread: Spread,
 ) -> Vec<RenditionRead> {
+    agent_reads_served(copies, rendition, from, until, read_time, pacing, spread)
+        .into_iter()
+        .map(|served| served.read)
+        .collect()
+}
+
+/// A read and what the simulation knows of it and the probe does not: when the cache that
+/// served it last refreshed, so its playlist is the origin's as of then.
+#[derive(Debug, Clone)]
+pub struct Served {
+    pub read: RenditionRead,
+    pub refreshed_at: Timestamp,
+}
+
+/// [`agent_reads_through`], each read with when the copy that served it last refreshed.
+pub fn agent_reads_served(
+    copies: &[Origin],
+    rendition: &str,
+    from: f64,
+    until: f64,
+    read_time: f64,
+    pacing: Pacing,
+    spread: Spread,
+) -> Vec<Served> {
     let Some(origin) = copies.first() else {
         return Vec::new();
     };
@@ -277,7 +307,8 @@ pub fn agent_reads_through(
             }
         };
         turn += 1;
-        let snapshot = copies[copy].playlist_at(t + read_time);
+        let served_at = t + read_time;
+        let snapshot = copies[copy].playlist_at(served_at);
         let changed = match (&snapshot, last) {
             (Some(snapshot), Some(previous)) => snapshot.newest_sequence != previous,
             (Some(_), None) => true,
@@ -285,11 +316,14 @@ pub fn agent_reads_through(
         };
         if let Some(snapshot) = snapshot {
             last = Some(snapshot.newest_sequence);
-            reads.push(RenditionRead {
-                rendition: key(rendition),
-                started_at: plus(origin.epoch, t),
-                elapsed: secs(read_time),
-                outcome: ReadOutcome::Ok(snapshot),
+            reads.push(Served {
+                read: RenditionRead {
+                    rendition: key(rendition),
+                    started_at: plus(origin.epoch, t),
+                    elapsed: secs(read_time),
+                    outcome: ReadOutcome::Ok(snapshot),
+                },
+                refreshed_at: plus(origin.epoch, copies[copy].refreshed_at(served_at)),
             });
         }
         let rfc = if changed {
