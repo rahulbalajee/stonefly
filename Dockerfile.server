@@ -5,7 +5,7 @@
 #
 # Base images are pinned by digest; Dependabot proposes updates.
 
-FROM rust:1.100.0-slim-trixie@sha256:6f14b2b4b278ec0d50aa1d69541c304ce0f95e0f6268487aa9924af1c2e9aebe AS build
+FROM rust:1.100.0-slim-trixie@sha256:6f14b2b4b278ec0d50aa1d69541c304ce0f95e0f6268487aa9924af1c2e9aebe AS chef
 
 # Use the image's toolchain as is. Without this, rust-toolchain.toml would make rustup
 # download the developer components (clippy, rustfmt, llvm-tools) on every cold build.
@@ -13,18 +13,24 @@ ENV RUSTUP_TOOLCHAIN=1.100.0 \
     CARGO_TERM_COLOR=never \
     SQLX_OFFLINE=true
 
+# Dependencies compile in their own layer, keyed only on the manifests and Cargo.lock
+# (cargo-chef's recipe), so a code change rebuilds only our crates. Plain layers, not cache
+# mounts: CI's layer cache (GitHub Actions cache) saves layers and drops cache mounts.
+RUN cargo install --locked cargo-chef@0.1.78
 WORKDIR /src
-COPY . .
 
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS build
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --release --locked --recipe-path recipe.json --package stonefly-server
+
+COPY . .
 ARG STONEFLY_BUILD_REVISION=dev
 ENV STONEFLY_BUILD_REVISION=${STONEFLY_BUILD_REVISION}
-
-# Cache mounts keep the registry and compiled dependencies between builds on the same
-# builder, so a code change rebuilds only our crates.
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,target=/src/target,sharing=locked \
-    cargo build --release --locked -p stonefly-server \
+RUN cargo build --release --locked -p stonefly-server \
  && install -D -m 0555 target/release/stonefly-server /out/stonefly-server
 
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:532c7a94f9e96ba9db75eb9388f4227751131c7cb0a411d1a8521af4096135de
