@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::audit;
 use crate::endpoints::{EndpointRow, insert_endpoint};
-use crate::error::{corrupt, map_sqlx};
+use crate::error::map_sqlx;
 use crate::rows::{
     fetch_limit, labels_from_json, labels_to_json, missing_reference, page, selector_to_json,
     violates,
@@ -47,7 +47,7 @@ impl TryFrom<ChannelRow> for Channel {
         Ok(Channel::restore(
             ChannelId::from_uuid(row.id),
             TenantId::from_uuid(row.tenant_id),
-            ChannelName::parse(&row.name).map_err(corrupt)?,
+            ChannelName::restore(row.name),
             labels_from_json(row.labels)?,
             row.created_at.to_jiff(),
             row.updated_at.to_jiff(),

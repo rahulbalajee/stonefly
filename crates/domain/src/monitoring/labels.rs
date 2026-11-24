@@ -135,6 +135,20 @@ impl Labels {
         Ok(Self(labels))
     }
 
+    /// Stored labels, trusted as they passed [`Self::parse`] when they were written. Only
+    /// repositories call this.
+    pub fn restore<I>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        Self(
+            pairs
+                .into_iter()
+                .map(|(key, value)| (LabelKey(key), LabelValue(value)))
+                .collect(),
+        )
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.0.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }

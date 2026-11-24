@@ -55,6 +55,11 @@ A change is ready to merge when:
   so the running version always works with the new schema.
 - Every table carries `tenant_id`. Every repository method takes the tenant.
 - A mutation and its audit entry commit in the same transaction.
+- Values are validated when they are written and trusted when they are read: repositories
+  rebuild them with `restore` (structure only: the right jsonb shape, a known kind), never with
+  `parse`. So tightening a validator never turns older rows into 500s, and it is not enough on
+  its own either: ship it with a migration that fixes or flags the rows the new rule rejects,
+  or keep a lenient path for them, and say which in the PR.
 - Database tests use `#[sqlx::test]`, which creates a throwaway database per test.
 
 ### Web

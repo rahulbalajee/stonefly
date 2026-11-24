@@ -1222,6 +1222,59 @@ async fn a_ciphertext_that_will_not_open_is_an_error_not_an_empty_credential() {
     );
 }
 
+#[tokio::test]
+async fn a_credential_sealed_under_older_rules_still_opens() {
+    // Sealed when `x-forwarded-host` was still allowed, before it joined the reserved headers:
+    // tightening a rule must not make stored credentials unreadable for the agents.
+    use stonefly_application::ports::Cipher;
+    let h = harness();
+    let profile = h
+        .auth
+        .create(
+            &operator(),
+            CreateAuthProfile {
+                name: AuthProfileName::parse("Old token").unwrap(),
+                credential: credential(SECRET_VALUE),
+            },
+        )
+        .await
+        .unwrap();
+    let old = br#"{"kind":"static","headers":[["x-forwarded-host","origin.example.com"]],
+        "query_parameters":[],"cookies":[],"bearer_token":null}"#;
+    let sealed = h
+        .cipher
+        .seal(
+            old,
+            &SecretContext::auth_profile(profile.tenant_id(), profile.id(), 2),
+        )
+        .await
+        .unwrap();
+    let next = profile
+        .apply(
+            stonefly_domain::monitoring::AuthProfileChanges {
+                name: None,
+                summary: Some(profile.summary().clone()),
+            },
+            h.clock_now(),
+        )
+        .unwrap();
+    let audit = h.store.audit_entries()[0].clone();
+    AuthProfileRepository::update(&*h.store, &next, Some(&sealed), 1, &audit)
+        .await
+        .unwrap();
+
+    let opened = h
+        .secrets
+        .credential(profile.tenant_id(), profile.id())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let Credential::Static(opened) = opened;
+    let headers: Vec<_> = opened.headers().map(|(name, _)| name.to_owned()).collect();
+    assert_eq!(headers, ["x-forwarded-host"]);
+}
+
 // --- probe profiles and outages ---------------------------------------------------------------
 
 #[tokio::test]

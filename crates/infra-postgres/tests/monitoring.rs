@@ -1621,3 +1621,71 @@ async fn inline_endpoints_whose_names_clash_in_the_database_are_reported_as_endp
         "{errors}"
     );
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn rows_written_under_older_rules_still_read(pool: PgPool) {
+    // Values validated when they were written are trusted when read: a rule tightened later
+    // must not turn every stored row that predates it into a 500. These rows break today's
+    // rules (a tab in a name, an uppercase label key, a user name in a URL) but are well formed.
+    seed_tenants(&pool).await;
+    sqlx::query(
+        r#"insert into channels (id, tenant_id, name, labels, created_at, updated_at, version)
+           values ($1, $2, E'Sports\t1', '{"Old Key": "v"}', now(), now(), 1)"#,
+    )
+    .bind(Uuid::from_u128(10))
+    .bind(tenant(HOME).as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"insert into endpoints
+            (id, tenant_id, channel_id, name, labels, format, source_kind, source_config,
+             probe_profile_id, enabled, created_at, updated_at, version)
+           values ($1, $2, $3, E'pri\tmary', '{"CDN": "a,b"}', 'hls', 'static',
+                   '{"url": "https://user:pw@cdn.example.com/a.m3u8"}',
+                   '00000000-0000-0000-0000-000000000b02', true, now(), now(), 1)"#,
+    )
+    .bind(Uuid::from_u128(20))
+    .bind(tenant(HOME).as_uuid())
+    .bind(Uuid::from_u128(10))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"insert into auth_profiles
+            (id, tenant_id, name, credential_kind, credential_summary, secret_key_id,
+             secret_ciphertext, secret_generation, created_at, updated_at, version)
+           values ($1, $2, E'Old\ttoken', 'static',
+                   '{"header_names": ["Not A Token"], "query_parameter_names": [],
+                     "cookie_names": [], "bearer_token_set": false}',
+                   'local:0011223344556677', '\x01', 1, now(), now(), 1)"#,
+    )
+    .bind(Uuid::from_u128(30))
+    .bind(tenant(HOME).as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let channel = PgChannelRepository::new(pool.clone())
+        .get(tenant(HOME), ChannelId::from_uuid(Uuid::from_u128(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    let endpoint = PgEndpointRepository::new(pool.clone())
+        .get(tenant(HOME), EndpointId::from_uuid(Uuid::from_u128(20)))
+        .await
+        .unwrap()
+        .unwrap();
+    let profile = PgAuthProfileRepository::new(pool.clone())
+        .get(tenant(HOME), AuthProfileId::from_uuid(Uuid::from_u128(30)))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(channel.name().as_str(), "Sports\t1");
+    assert_eq!(channel.labels().iter().next(), Some(("Old Key", "v")));
+    assert_eq!(endpoint.name().as_str(), "pri\tmary");
+    let EndpointSource::Static { url } = endpoint.source();
+    assert_eq!(url.host(), "cdn.example.com");
+    assert_eq!(profile.name().as_str(), "Old\ttoken");
+}

@@ -61,8 +61,8 @@ pub(super) fn encode(credential: &Credential) -> Result<Zeroizing<Vec<u8>>, AppE
         })
 }
 
-/// The credential an opened plaintext holds, validated again as if it were new: a value that
-/// no longer passes the rules is corrupt, not trusted.
+/// The credential an opened plaintext holds. Only its structure is checked: it passed the rules
+/// when it was sealed, and a rule tightened since must not leave agents without it.
 pub(super) fn decode(plaintext: &SecretSlice<u8>) -> Result<Credential, AppError> {
     let corrupt = || {
         AppError::Internal(RepoError::Corrupt(
@@ -77,8 +77,11 @@ pub(super) fn decode(plaintext: &SecretSlice<u8>) -> Result<Credential, AppError
             query_parameters,
             cookies,
             bearer_token,
-        } => StaticCredential::new(headers, query_parameters, cookies, bearer_token)
-            .map(Credential::Static)
-            .map_err(|_| corrupt()),
+        } => Ok(Credential::Static(StaticCredential::restore(
+            headers,
+            query_parameters,
+            cookies,
+            bearer_token,
+        ))),
     }
 }

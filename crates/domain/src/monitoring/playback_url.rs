@@ -70,6 +70,14 @@ impl PlaybackUrl {
         Ok(Self(url))
     }
 
+    /// A stored URL, trusted as it passed [`Self::parse`] when it was written: only its shape
+    /// is checked, so a rule tightened later does not reject it. Only repositories call this.
+    pub fn restore(stored: &str) -> Result<Self, ValidationError> {
+        Url::parse(stored)
+            .map(Self)
+            .map_err(|_| ValidationError::new(FIELD, "is not a URL"))
+    }
+
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }

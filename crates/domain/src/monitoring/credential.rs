@@ -231,6 +231,29 @@ impl StaticCredential {
         })
     }
 
+    /// A credential as it was sealed, trusted because it passed [`Self::new`] then: a rule
+    /// tightened since (a header newly reserved) must not make it unreadable. Only the code that
+    /// opens sealed credentials calls this.
+    pub fn restore(
+        headers: Vec<(String, SecretString)>,
+        query_parameters: Vec<(String, SecretString)>,
+        cookies: Vec<(String, SecretString)>,
+        bearer_token: Option<SecretString>,
+    ) -> Self {
+        let named = |entries: Vec<(String, SecretString)>| {
+            entries
+                .into_iter()
+                .map(|(name, value)| (Name(name), value))
+                .collect()
+        };
+        Self {
+            headers: named(headers),
+            query_parameters: named(query_parameters),
+            cookies: named(cookies),
+            bearer_token,
+        }
+    }
+
     /// Header names (lowercase) and values, ordered by name.
     pub fn headers(&self) -> impl Iterator<Item = (&str, &SecretString)> {
         self.headers.iter().map(|(k, v)| (k.0.as_str(), v))

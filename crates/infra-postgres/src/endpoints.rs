@@ -58,7 +58,7 @@ impl TryFrom<EndpointRow> for Endpoint {
             id: EndpointId::from_uuid(row.id),
             tenant_id: TenantId::from_uuid(row.tenant_id),
             channel_id: ChannelId::from_uuid(row.channel_id),
-            name: EndpointName::parse(&row.name).map_err(corrupt)?,
+            name: EndpointName::restore(row.name),
             labels: labels_from_json(row.labels)?,
             format: StreamFormat::parse(&row.format).map_err(corrupt)?,
             source: source_from_columns(&row.source_kind, &row.source_config)?,

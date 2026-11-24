@@ -46,7 +46,7 @@ impl TryFrom<ProfileRow> for AuthProfile {
         Ok(AuthProfile::restore(StoredAuthProfile {
             id: AuthProfileId::from_uuid(row.id),
             tenant_id: TenantId::from_uuid(row.tenant_id),
-            name: AuthProfileName::parse(&row.name).map_err(corrupt)?,
+            name: AuthProfileName::restore(row.name),
             summary: summary_from_columns(&row.credential_kind, row.credential_summary)?,
             credential_generation: row.secret_generation.ok_or_else(|| {
                 corrupt(ValidationError::new(

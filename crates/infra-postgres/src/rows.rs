@@ -1,5 +1,9 @@
 //! Mapping between domain values and the jsonb and text columns of the monitoring tables, and
 //! the transaction steps the monitoring repositories share.
+//!
+//! Reads check structure only (a jsonb document of the right shape, a known kind) and trust
+//! the values: they passed the domain rules when they were written, and a rule tightened later
+//! must not turn older rows into errors.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -55,7 +59,7 @@ pub(crate) fn labels_from_json(value: Value) -> Result<Labels, RepoError> {
         };
         pairs.push((key, value));
     }
-    Labels::parse(pairs).map_err(corrupt)
+    Ok(Labels::restore(pairs))
 }
 
 pub(crate) fn source_to_columns(source: &EndpointSource) -> (&'static str, Value) {
@@ -74,7 +78,7 @@ pub(crate) fn source_from_columns(kind: &str, config: &Value) -> Result<Endpoint
                 .and_then(Value::as_str)
                 .ok_or_else(|| corrupt(ValidationError::new("source.url", "is missing")))?;
             Ok(EndpointSource::Static {
-                url: PlaybackUrl::parse(url).map_err(corrupt)?,
+                url: PlaybackUrl::restore(url).map_err(corrupt)?,
             })
         }
     }
