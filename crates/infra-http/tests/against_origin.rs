@@ -937,7 +937,15 @@ impl TwoEdges {
         let probe = Probe::start(setup).await;
         for (edge, ttl) in self.ttls.into_iter().enumerate() {
             probe.fault_on(edge, &Fault::StaleCache { ttl });
-            probe.fault_on(edge, &Fault::PdtSkew { by: -self.latency });
+            probe.fault_on(
+                edge,
+                &Fault::PdtSkew {
+                    by: -self.latency,
+                    // An unsignalled step: the edges' latency, not a clock change at the
+                    // encoder, so no discontinuity is announced.
+                    discontinuity: false,
+                },
+            );
         }
         probe
     }
