@@ -152,30 +152,26 @@ async fn urls_outside_the_rules_are_refused_and_never_echo_a_password() {
 }
 
 #[tokio::test]
-async fn a_hostname_resolving_to_private_addresses_is_blocked() {
+async fn a_hostname_resolving_to_private_addresses_is_blocked_without_naming_them() {
     let resolver = Arc::new(
         FakeResolver::default()
-            .host("private.test", &["10.0.0.1", "192.168.1.1"])
+            .host("private.test", &["10.96.12.7", "192.168.1.1"])
             .host("metadata.test", &["169.254.169.254"])
             .host("mapped.test", &["::ffff:127.0.0.2"]),
     );
     let fetcher = fetcher(&resolver);
     let server = serve(Router::new()).await;
-    for (host, words) in [
-        ("private.test", "10.0.0.1 is a private address"),
-        ("metadata.test", "cloud metadata"),
-        ("mapped.test", "::ffff:127.0.0.2 is a loopback address"),
-    ] {
+    for host in ["private.test", "metadata.test", "mapped.test"] {
         let fetch = fetcher
             .fetch(&playlist(named(host, server, "/live.m3u8")))
             .await;
         assert_eq!(kind(&fetch), FailureKind::Blocked, "{host}: {fetch:?}");
-        let detail = &failure(&fetch).detail;
-        assert!(
-            detail.contains(&format!("{host} resolves only to refused addresses")),
-            "{detail}"
+        // Naming the addresses or their ranges would let anyone who can add a stream map the
+        // cluster's internal names, so the detail says only that the policy refused the host.
+        assert_eq!(
+            failure(&fetch).detail,
+            format!("{host} resolves only to addresses the fetch policy refuses")
         );
-        assert!(detail.contains(words), "{detail}");
         assert_eq!(fetch.record.response, None);
     }
 }
@@ -219,10 +215,9 @@ async fn a_dns_answer_flipping_to_private_is_refused_on_the_next_lookup() {
     assert!(first.outcome.is_ok(), "{first:?}");
     let second = fetcher.fetch(&request).await;
     assert_eq!(kind(&second), FailureKind::Blocked, "{second:?}");
-    assert!(
-        failure(&second)
-            .detail
-            .contains("127.0.0.2 is a loopback address")
+    assert_eq!(
+        failure(&second).detail,
+        "flip.test resolves only to addresses the fetch policy refuses"
     );
     assert_eq!(resolver.lookups(), 2);
 }

@@ -49,8 +49,11 @@ pub(crate) enum ResolveError {
     Failed { host: String, reason: String },
     #[error("{host} has no address")]
     NoAddress { host: String },
-    #[error("{host} resolves only to refused addresses: {}", join(.refused))]
-    Refused { host: String, refused: Vec<Refused> },
+    /// Names neither the addresses nor their ranges: the detail reaches whoever added the
+    /// stream, and "postgres.default.svc.cluster.local is 10.96.12.7, a private address"
+    /// would map the cluster for them. The addresses go to a debug log instead.
+    #[error("{host} resolves only to addresses the fetch policy refuses")]
+    Refused { host: String },
 }
 
 fn join(refused: &[Refused]) -> String {
@@ -97,9 +100,13 @@ pub(crate) async fn vet(
         }
     }
     if allowed.is_empty() {
+        tracing::debug!(
+            host,
+            refused = join(&refused),
+            "every address of the host is refused by the fetch policy"
+        );
         return Err(ResolveError::Refused {
             host: host.to_owned(),
-            refused,
         });
     }
     Ok(allowed)
@@ -206,20 +213,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_host_with_only_refused_addresses_is_blocked_with_every_reason() {
+    async fn a_host_with_only_refused_addresses_is_blocked_without_naming_them() {
         let refused = vet(&table(), &AddressPolicy::default(), LIMIT, "private.test").await;
-        let message = refused.as_ref().map_err(ToString::to_string).err();
-        assert!(
-            matches!(refused, Err(ResolveError::Refused { ref host, ref refused }) if host == "private.test" && refused.len() == 2)
-        );
         assert_eq!(
-            message.as_deref(),
-            Some(
-                "private.test resolves only to refused addresses: 10.0.0.1 is a private \
-                 address (10.0.0.0/8); 169.254.169.254 is a link-local address, where cloud \
-                 metadata lives (169.254.0.0/16)"
-            )
+            refused,
+            Err(ResolveError::Refused {
+                host: "private.test".to_owned()
+            })
         );
+        let shown = refused
+            .map_err(|error| format!("{error} {error:?}"))
+            .err()
+            .unwrap_or_default();
+        assert!(
+            shown.starts_with("private.test resolves only to addresses the fetch policy refuses"),
+            "{shown}"
+        );
+        for internal in ["10.0.0.1", "169.254", "private address", "link-local", "/8"] {
+            assert!(!shown.contains(internal), "{internal} in {shown}");
+        }
     }
 
     #[tokio::test]

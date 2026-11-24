@@ -2707,6 +2707,7 @@ dependencies = [
  "stonefly-domain",
  "thiserror",
  "tokio",
+ "tracing",
  "url",
 ]
 
