@@ -1009,6 +1009,33 @@ async fn a_drift_slows_the_timeline_but_not_the_declared_durations() {
 }
 
 #[tokio::test]
+async fn segments_a_drift_listed_stay_available_after_the_catch_up() {
+    // Clearing a drift takes the whole drifted window out of the playlist at once. RFC 8216
+    // section 6.2.2 keeps each removed segment available for its duration plus the
+    // playlist's, for a client (or a cache) still holding the playlist from before.
+    let harness = Harness::new();
+    harness.fault(json!({"kind": "drift", "rate": 0.25})).await;
+    // 80 s at a quarter speed: the stream stands at 4,021 s, 1,005 segments complete.
+    harness.advance(seconds(80));
+    let drifted = harness.media("720p").await;
+    assert_eq!(drifted.media_sequence, 999);
+    harness.clear().await;
+    // 4,081 s on the wall clock: 1,020 complete.
+    assert_eq!(harness.media("720p").await.media_sequence, 1_014);
+    harness.advance(seconds(27));
+    for uri in uris(&drifted) {
+        let segment = harness.get(&format!("/live/demo/720p/{uri}")).await;
+        assert_eq!(segment.status, StatusCode::OK, "{uri}");
+    }
+    // 4 s + 6 x 4 s after the clear they may go.
+    harness.advance(seconds(2));
+    assert_eq!(
+        harness.get("/live/demo/720p/1004.ts").await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
 async fn replacing_or_clearing_a_drift_never_moves_a_frozen_playlist() {
     // A stall holds the playlist as the stream stood when it began. A drift replaced or
     // cleared later changes the media clock from that moment on only: reading the frozen

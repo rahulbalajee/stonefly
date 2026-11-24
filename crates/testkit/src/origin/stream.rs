@@ -114,7 +114,8 @@ struct FaultState {
     /// `None` for every rendition, under a name for that rendition alone. A rendition's entry
     /// stays while the whole stream's freeze holds it from an earlier instant than its own.
     frozen: Frozen,
-    /// Playlists a freeze held, whose segments stay available after it ends.
+    /// Playlists a freeze held or a drift left behind, whose segments stay available after
+    /// the freeze ends or the drift is cleared.
     released: Vec<Released>,
     /// The stream's media clock, with the drifts applied, replaced and cleared so far.
     clock: MediaClock,
@@ -126,9 +127,9 @@ struct FaultState {
 /// The moment each freeze began.
 type Frozen = BTreeMap<Option<Name>, Moment>;
 
-/// The segments of a playlist a freeze held, kept available after the freeze ends for their
-/// duration plus the playlist's (RFC 8216 section 6.2.2), however far behind the wall clock
-/// they are.
+/// The segments of a playlist a freeze held or a drift left behind, kept available after the
+/// freeze ends or the drift is cleared for their duration plus the playlist's (RFC 8216
+/// section 6.2.2), however far behind the wall clock they are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Released {
     /// `None` for every rendition.
@@ -258,7 +259,8 @@ impl StreamRuntime {
             return Answer::NotFound("not a segment name");
         };
         // Segments are what the origin holds now: a cached playlist is at most a playlist's
-        // duration old, and the window keeps that much behind it.
+        // duration old, and the window keeps that much behind it. What a freeze held or a
+        // drift's catch-up skipped is in `released`.
         let view = state.clock.at(frozen_view(
             frozen_for(&state.frozen, rendition),
             Moment::live(now),
@@ -362,8 +364,8 @@ impl StreamRuntime {
     }
 
     /// Removes the faults of one `kind`, or every fault. A playlist no fault freezes any more
-    /// resumes at the wall-clock window, and the segments of the playlist it held stay
-    /// available for a while.
+    /// resumes at the wall-clock window, and so does a drifted one; the segments of the
+    /// playlist either left behind stay available for a while.
     pub(crate) fn remove(&self, kind: Option<&str>, now: Timestamp) -> StreamStatus {
         let mut state = self.lock();
         state.changes = state.changes.saturating_add(1);
@@ -377,6 +379,7 @@ impl StreamRuntime {
             .iter()
             .map(|(key, since)| (key.clone(), window_at(state.clock.at(*since))))
             .collect();
+        let live = window_at(state.clock.at(Moment::live(now)));
         let drifting = |faults: &[ActiveFault]| {
             faults
                 .iter()
@@ -400,6 +403,12 @@ impl StreamRuntime {
         };
         if drifted && !drifting(&state.faults) {
             state.clock.resume(moment);
+            // The catch-up takes the whole drifted window out of the playlist at once. Its
+            // segments stay available like those of a freeze that ends, for the clients and
+            // caches still holding a playlist from before.
+            if let Some(window) = live {
+                state.released.push(release(None, window));
+            }
         }
         let still = frozen_keys(&state.faults);
         // The whole stream's freeze, if it goes on: a rendition that stopped before it stays
