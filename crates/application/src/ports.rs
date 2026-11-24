@@ -139,6 +139,16 @@ pub enum WriteOutcome {
     },
     /// The row refers to one that does not exist, belongs to another tenant, or was deleted.
     MissingReference(Reference),
+    /// This endpoint's URL host is not among its auth profile's allowed hosts, so the profile's
+    /// credential would be sent somewhere it is not meant for.
+    HostNotAllowed {
+        endpoint: EndpointId,
+    },
+    /// The auth profile's new allowed hosts leave out the host of this many live endpoints
+    /// that use it.
+    HostsInUse {
+        endpoints: i64,
+    },
     /// The row is still used by this many live endpoints and cannot be deleted.
     InUse {
         endpoints: i64,
@@ -150,7 +160,7 @@ pub enum WriteOutcome {
 pub struct EndpointFilter {
     pub channel: Option<ChannelId>,
     /// The endpoints that use this auth profile: the ones to point elsewhere before the profile
-    /// can be deleted.
+    /// can be deleted or its allowed hosts narrowed.
     pub auth_profile: Option<AuthProfileId>,
     pub labels: LabelSelector,
 }
@@ -207,7 +217,10 @@ pub type EndpointAudit<'a> = &'a (dyn Fn(&Endpoint) -> AuditEntry + Send + Sync)
 
 /// Endpoints, with the same transaction, version and soft-delete rules as channels. A write
 /// that names a channel or an auth profile holds it for the length of the transaction, so a
-/// concurrent delete of either cannot leave the endpoint pointing at a deleted row.
+/// concurrent delete of either cannot leave the endpoint pointing at a deleted row. A write
+/// with an auth profile checks the URL host against the profile's allowed hosts as read under
+/// that hold, so a concurrent change of the hosts cannot slip between check and write
+/// (`HostNotAllowed`).
 #[async_trait]
 pub trait EndpointRepository: Send + Sync {
     async fn get(&self, tenant: TenantId, id: EndpointId) -> Result<Option<Endpoint>, RepoError>;
@@ -267,7 +280,8 @@ pub trait AuthProfileRepository: Send + Sync {
     ) -> Result<WriteOutcome, RepoError>;
 
     /// `credential: None` keeps the stored ciphertext and its generation; `Some` replaces both,
-    /// the generation being the profile's [`AuthProfile::credential_generation`].
+    /// the generation being the profile's [`AuthProfile::credential_generation`]. Refused with
+    /// `HostsInUse` when the profile's allowed hosts would leave out a live endpoint using it.
     async fn update(
         &self,
         profile: &AuthProfile,

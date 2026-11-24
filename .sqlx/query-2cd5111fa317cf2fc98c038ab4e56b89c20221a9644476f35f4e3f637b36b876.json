@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select source_kind, source_config from endpoints\n              where tenant_id = $1 and auth_profile_id = $2 and deleted_at is null",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "source_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "source_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "source_config",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "source_config"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "2cd5111fa317cf2fc98c038ab4e56b89c20221a9644476f35f4e3f637b36b876"
+}

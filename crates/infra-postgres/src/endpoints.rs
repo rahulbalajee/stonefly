@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::audit;
 use crate::error::{corrupt, map_sqlx};
 use crate::rows::{
-    fetch_limit, labels_from_json, labels_to_json, missing_reference, page, selector_to_json,
+    fetch_limit, labels_from_json, labels_to_json, page, refusal, selector_to_json,
     source_from_columns, source_to_columns, violates,
 };
 
@@ -198,8 +198,8 @@ impl EndpointRepository for PgEndpointRepository {
         audit: &AuditEntry,
     ) -> Result<WriteOutcome, RepoError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        if let Some(reference) = missing_reference(&mut tx, endpoint, true).await? {
-            return Ok(WriteOutcome::MissingReference(reference));
+        if let Some(refusal) = refusal(&mut tx, endpoint, true).await? {
+            return Ok(refusal);
         }
         if let Some(outcome) = insert_endpoint(&mut tx, endpoint).await? {
             return Ok(outcome);
@@ -227,9 +227,10 @@ impl EndpointRepository for PgEndpointRepository {
             return Ok(outcome);
         }
         // A live endpoint's channel is live (deleting a channel deletes its endpoints under
-        // the same lock), so only the profiles need checking.
-        if let Some(reference) = missing_reference(&mut tx, endpoint, false).await? {
-            return Ok(WriteOutcome::MissingReference(reference));
+        // the same lock), so only the profiles need checking, and the URL host against the
+        // auth profile's allowed hosts again: either may have changed.
+        if let Some(refusal) = refusal(&mut tx, endpoint, false).await? {
+            return Ok(refusal);
         }
         let (source_kind, source_config) = source_to_columns(endpoint.source());
         // Scoped by tenant again, after the lock that already was.

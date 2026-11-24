@@ -18,9 +18,9 @@ use stonefly_application::ports::{
 };
 use stonefly_domain::identity::{Actor, Forbidden, Permission, Role, TenantId, UserId};
 use stonefly_domain::monitoring::{
-    AuthProfileId, AuthProfileName, ChannelChanges, ChannelId, ChannelName, Credential,
-    CredentialSummary, EndpointChanges, EndpointName, EndpointSource, LabelSelector, Labels,
-    PlaybackUrl, ProbeProfileId, StaticCredential, StreamFormat,
+    AllowedHosts, AuthProfileId, AuthProfileName, ChannelChanges, ChannelId, ChannelName,
+    Credential, CredentialSummary, EndpointChanges, EndpointName, EndpointSource, LabelSelector,
+    Labels, PlaybackUrl, ProbeProfileId, StaticCredential, StreamFormat,
 };
 use stonefly_testkit::{FakeCipher, FixedClock, InMemoryMonitoringStore, SequentialIds};
 use uuid::Uuid;
@@ -109,6 +109,10 @@ fn credential(header_value: &str) -> Credential {
     )
 }
 
+fn allowed(hosts: &[&str]) -> AllowedHosts {
+    AllowedHosts::parse(hosts).unwrap()
+}
+
 fn first_page() -> PageRequest {
     PageRequest {
         after: None,
@@ -145,6 +149,7 @@ async fn a_viewer_reads_configuration_but_cannot_change_it() {
             &operator(),
             CreateAuthProfile {
                 name: AuthProfileName::parse("CDN token").unwrap(),
+                allowed_hosts: allowed(&["cdn.example.com"]),
                 credential: credential(SECRET_VALUE),
             },
         )
@@ -204,6 +209,7 @@ async fn a_viewer_reads_configuration_but_cannot_change_it() {
                 &viewer(),
                 CreateAuthProfile {
                     name: AuthProfileName::parse("Other").unwrap(),
+                    allowed_hosts: allowed(&["cdn.example.com"]),
                     credential: credential(SECRET_VALUE),
                 },
             )
@@ -248,6 +254,7 @@ async fn another_tenant_can_neither_change_nor_delete_anything() {
             &operator(),
             CreateAuthProfile {
                 name: AuthProfileName::parse("CDN token").unwrap(),
+                allowed_hosts: allowed(&["cdn.example.com"]),
                 credential: credential(SECRET_VALUE),
             },
         )
@@ -328,6 +335,7 @@ async fn another_tenant_can_neither_change_nor_delete_anything() {
                 UpdateAuthProfile {
                     version: 1,
                     name: Some(AuthProfileName::parse("Taken over").unwrap()),
+                    allowed_hosts: None,
                     credential: None,
                 },
             )
@@ -983,6 +991,7 @@ async fn an_auth_profile_is_sealed_for_its_own_context_and_never_audited_with_va
             &operator(),
             CreateAuthProfile {
                 name: AuthProfileName::parse("CDN token").unwrap(),
+                allowed_hosts: allowed(&["cdn.example.com"]),
                 credential: credential(SECRET_VALUE),
             },
         )
@@ -1053,6 +1062,7 @@ async fn renaming_keeps_the_sealed_credential_and_replacing_it_reseals() {
             &operator(),
             CreateAuthProfile {
                 name: AuthProfileName::parse("CDN token").unwrap(),
+                allowed_hosts: allowed(&["cdn.example.com"]),
                 credential: credential(SECRET_VALUE),
             },
         )
@@ -1073,6 +1083,7 @@ async fn renaming_keeps_the_sealed_credential_and_replacing_it_reseals() {
             UpdateAuthProfile {
                 version: 1,
                 name: Some(AuthProfileName::parse("CDN token v2").unwrap()),
+                allowed_hosts: None,
                 credential: None,
             },
         )
@@ -1089,6 +1100,7 @@ async fn renaming_keeps_the_sealed_credential_and_replacing_it_reseals() {
             UpdateAuthProfile {
                 version: 2,
                 name: None,
+                allowed_hosts: None,
                 credential: Some(credential("rotated-value")),
             },
         )
@@ -1120,6 +1132,7 @@ async fn an_auth_profile_in_use_cannot_be_deleted() {
             &operator(),
             CreateAuthProfile {
                 name: AuthProfileName::parse("CDN token").unwrap(),
+                allowed_hosts: allowed(&["cdn.example.com"]),
                 credential: credential(SECRET_VALUE),
             },
         )
@@ -1174,6 +1187,7 @@ async fn without_a_configured_cipher_an_auth_profile_is_refused_and_nothing_is_s
             &operator(),
             CreateAuthProfile {
                 name: AuthProfileName::parse("CDN token").unwrap(),
+                allowed_hosts: allowed(&["cdn.example.com"]),
                 credential: credential(SECRET_VALUE),
             },
         )
@@ -1196,6 +1210,7 @@ async fn a_ciphertext_that_will_not_open_is_an_error_not_an_empty_credential() {
             &operator(),
             CreateAuthProfile {
                 name: AuthProfileName::parse("CDN token").unwrap(),
+                allowed_hosts: allowed(&["cdn.example.com"]),
                 credential: credential(SECRET_VALUE),
             },
         )
@@ -1234,6 +1249,7 @@ async fn a_credential_sealed_under_older_rules_still_opens() {
             &operator(),
             CreateAuthProfile {
                 name: AuthProfileName::parse("Old token").unwrap(),
+                allowed_hosts: allowed(&["cdn.example.com"]),
                 credential: credential(SECRET_VALUE),
             },
         )
@@ -1252,8 +1268,8 @@ async fn a_credential_sealed_under_older_rules_still_opens() {
     let next = profile
         .apply(
             stonefly_domain::monitoring::AuthProfileChanges {
-                name: None,
                 summary: Some(profile.summary().clone()),
+                ..stonefly_domain::monitoring::AuthProfileChanges::default()
             },
             h.clock_now(),
         )
@@ -1273,6 +1289,211 @@ async fn a_credential_sealed_under_older_rules_still_opens() {
     let Credential::Static(opened) = opened;
     let headers: Vec<_> = opened.headers().map(|(name, _)| name.to_owned()).collect();
     assert_eq!(headers, ["x-forwarded-host"]);
+}
+
+// --- where a credential may go ---------------------------------------------------------------
+
+fn field_error(err: &AppError) -> (String, String) {
+    let AppError::Validation(errors) = err else {
+        panic!("expected a validation error, got {err:?}")
+    };
+    let first = &errors.as_slice()[0];
+    (first.field.to_string(), first.reason.clone())
+}
+
+#[tokio::test]
+async fn an_endpoint_uses_a_profile_only_with_a_url_on_one_of_its_hosts() {
+    // Whoever may edit endpoints must not be able to send a profile's secrets to a host of
+    // their choosing, by attaching the profile or by moving the URL.
+    let h = harness();
+    let profile = h
+        .auth
+        .create(
+            &operator(),
+            CreateAuthProfile {
+                name: AuthProfileName::parse("CDN token").unwrap(),
+                allowed_hosts: allowed(&["cdn.example.com", "*.example.net"]),
+                credential: credential(SECRET_VALUE),
+            },
+        )
+        .await
+        .unwrap();
+    let with_profile = |name: &str, url: &str| EndpointSpec {
+        auth_profile_id: Some(profile.id()),
+        ..spec(name, url)
+    };
+
+    let err = h
+        .channels
+        .create(
+            &operator(),
+            create_channel(
+                "Sports 1",
+                vec![
+                    with_profile("primary", "https://cdn.example.com/a.m3u8"),
+                    with_profile("backup", "https://collector.example.org/a.m3u8"),
+                ],
+            ),
+        )
+        .await
+        .unwrap_err();
+    let (field, reason) = field_error(&err);
+    assert_eq!(field, "endpoints.source.url");
+    assert!(reason.starts_with("endpoint 2:"), "{reason}");
+    assert!(
+        h.store.audit_entries().len() == 1,
+        "nothing but the profile was written"
+    );
+
+    let channel = h
+        .channels
+        .create(&operator(), create_channel("Sports 1", Vec::new()))
+        .await
+        .unwrap();
+    let edge = h
+        .endpoints
+        .create(
+            &operator(),
+            channel.id(),
+            with_profile("edge", "https://edge-1.example.net/a.m3u8"),
+        )
+        .await
+        .unwrap();
+    let err = h
+        .endpoints
+        .create(
+            &operator(),
+            channel.id(),
+            with_profile("other", "https://collector.example.org/a.m3u8"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(field_error(&err).0, "source.url");
+
+    let moved = h
+        .endpoints
+        .update(
+            &operator(),
+            edge.id(),
+            UpdateEndpoint {
+                version: 1,
+                changes: EndpointChanges {
+                    source: Some(EndpointSource::Static {
+                        url: PlaybackUrl::parse("https://collector.example.org/a.m3u8").unwrap(),
+                    }),
+                    ..EndpointChanges::default()
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(field_error(&moved).0, "source.url");
+
+    let plain = h
+        .endpoints
+        .create(
+            &operator(),
+            channel.id(),
+            spec("plain", "https://collector.example.org/a.m3u8"),
+        )
+        .await
+        .unwrap();
+    let attached = h
+        .endpoints
+        .update(
+            &operator(),
+            plain.id(),
+            UpdateEndpoint {
+                version: 1,
+                changes: EndpointChanges {
+                    auth_profile_id: Some(Some(profile.id())),
+                    ..EndpointChanges::default()
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(field_error(&attached).0, "source.url");
+    assert_eq!(
+        h.endpoints
+            .get(&operator(), edge.id())
+            .await
+            .unwrap()
+            .version(),
+        1,
+        "a refused update changes nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_profile_s_hosts_cannot_be_narrowed_under_an_endpoint_using_it() {
+    let h = harness();
+    let profile = h
+        .auth
+        .create(
+            &operator(),
+            CreateAuthProfile {
+                name: AuthProfileName::parse("CDN token").unwrap(),
+                allowed_hosts: allowed(&["cdn.example.com", "*.example.net"]),
+                credential: credential(SECRET_VALUE),
+            },
+        )
+        .await
+        .unwrap();
+    h.channels
+        .create(
+            &operator(),
+            create_channel(
+                "Sports 1",
+                vec![EndpointSpec {
+                    auth_profile_id: Some(profile.id()),
+                    ..spec("edge", "https://edge-1.example.net/a.m3u8")
+                }],
+            ),
+        )
+        .await
+        .unwrap();
+    let set_hosts = |version, hosts: &[&str]| UpdateAuthProfile {
+        version,
+        name: None,
+        allowed_hosts: Some(allowed(hosts)),
+        credential: None,
+    };
+
+    let err = h
+        .auth
+        .update(
+            &operator(),
+            profile.id(),
+            set_hosts(1, &["cdn.example.com"]),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, AppError::Conflict(what) if what.contains("1 endpoint")),
+        "{err:?}"
+    );
+
+    let kept = h
+        .auth
+        .update(
+            &operator(),
+            profile.id(),
+            set_hosts(1, &["cdn.example.com", "edge-1.example.net"]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kept.version(), 2);
+    let last = h.store.audit_entries().pop().unwrap();
+    assert_eq!(last.action, "auth_profile.updated");
+    assert_eq!(
+        last.details["before"]["allowed_hosts"],
+        serde_json::json!(["cdn.example.com", "*.example.net"])
+    );
+    assert_eq!(
+        last.details["after"]["allowed_hosts"],
+        serde_json::json!(["cdn.example.com", "edge-1.example.net"])
+    );
 }
 
 // --- probe profiles and outages ---------------------------------------------------------------

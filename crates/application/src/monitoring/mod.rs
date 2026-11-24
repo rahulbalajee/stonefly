@@ -75,8 +75,28 @@ fn written(
             ValidationError::new(field, reason).into()
         }
         WriteOutcome::InUse { endpoints } => AppError::Conflict(format!(
-            "the {entity} is used by {endpoints} endpoint{}; point them elsewhere first",
+            "the {entity} is used by {endpoints} endpoint{}; point them elsewhere first (the \
+             endpoints list filters by auth_profile_id)",
             if endpoints == 1 { "" } else { "s" }
+        )),
+        WriteOutcome::HostNotAllowed { .. } => ValidationError::new(
+            match fields {
+                Fields::Endpoint => "source.url",
+                Fields::InlineEndpoint => "endpoints.source.url",
+            },
+            HOST_NOT_ALLOWED,
+        )
+        .into(),
+        WriteOutcome::HostsInUse { endpoints } => AppError::Conflict(format!(
+            "{endpoints} endpoint{} of this {entity} use{} a host the new allowed_hosts leave \
+             out; change their URL or profile first (the endpoints list filters by \
+             auth_profile_id)",
+            if endpoints == 1 { "" } else { "s" },
+            if endpoints == 1 { "s" } else { "" }
         )),
     })
 }
+
+/// Why an endpoint cannot use its auth profile with its URL.
+const HOST_NOT_ALLOWED: &str = "the URL's host is not one of the auth profile's allowed_hosts, so its credential would be \
+     sent where it is not meant to go; add the host to the profile or use another profile";

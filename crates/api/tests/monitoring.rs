@@ -145,6 +145,7 @@ fn channel_body(name: &str) -> Value {
 fn profile_body(name: &str) -> Value {
     json!({
         "name": name,
+        "allowed_hosts": ["cdn.example.com"],
         "credential": {
             "kind": "static",
             "headers": { "X-Token": SECRET },
@@ -711,6 +712,7 @@ async fn a_bad_credential_is_422_without_echoing_the_value() {
                 "/api/v1/auth-profiles",
                 Some(json!({
                     "name": "Bad",
+                    "allowed_hosts": ["cdn.example.com"],
                     "credential": {
                         "kind": "static",
                         "headers": { "Host": "other.example.com", "X-A": "SECRET\r\nX-B: 1" }
@@ -754,6 +756,7 @@ async fn no_422_ever_echoes_a_secret_from_the_body() {
             "/api/v1/auth-profiles".to_owned(),
             json!({
                 "name": "A",
+                "allowed_hosts": ["cdn.example.com"],
                 "credential": { "kind": "static", "headers": "X-Token: SUPERSECRET-A" }
             }),
             "SUPERSECRET-A",
@@ -764,6 +767,7 @@ async fn no_422_ever_echoes_a_secret_from_the_body() {
             "/api/v1/auth-profiles".to_owned(),
             json!({
                 "name": "A",
+                "allowed_hosts": ["cdn.example.com"],
                 "credential": { "kind": "static", "bearer_token": 8_675_309_123_u64 }
             }),
             "8675309123",
@@ -774,6 +778,7 @@ async fn no_422_ever_echoes_a_secret_from_the_body() {
             "/api/v1/auth-profiles".to_owned(),
             json!({
                 "name": "A",
+                "allowed_hosts": ["cdn.example.com"],
                 "credential": { "kind": "static", "query_parameters": { "token=SUPERSECRET-C": "v" } }
             }),
             "SUPERSECRET-C",
@@ -784,6 +789,7 @@ async fn no_422_ever_echoes_a_secret_from_the_body() {
             "/api/v1/auth-profiles".to_owned(),
             json!({
                 "name": "A",
+                "allowed_hosts": ["cdn.example.com"],
                 "credential": { "kind": "static", "headers": { "X-Token: SUPERSECRET-D": "v" } }
             }),
             "SUPERSECRET-D",
@@ -794,6 +800,7 @@ async fn no_422_ever_echoes_a_secret_from_the_body() {
             "/api/v1/auth-profiles".to_owned(),
             json!({
                 "name": "A",
+                "allowed_hosts": ["cdn.example.com"],
                 "credential": { "kind": "static", "cookies": { "session=SUPERSECRET-E": "v" } }
             }),
             "SUPERSECRET-E",
@@ -929,6 +936,74 @@ async fn without_a_secrets_key_auth_profiles_answer_503() {
 
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(problem_code(&body), "secrets_unavailable");
+}
+
+#[tokio::test]
+async fn a_profile_s_credential_goes_only_to_its_allowed_hosts() {
+    let api = Api::new();
+    let (missing, body) = api
+        .send(
+            "POST",
+            "/api/v1/auth-profiles",
+            Some(
+                json!({ "name": "Token", "credential": { "kind": "static", "bearer_token": "t" } }),
+            ),
+        )
+        .await;
+    assert_eq!(missing.status(), StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["errors"][0]["field"], "allowed_hosts");
+    let mut profile_request = profile_body("Token");
+    profile_request["allowed_hosts"] = json!(["cdn.example.com", "*.example.net"]);
+    let (_, profile) = api
+        .send("POST", "/api/v1/auth-profiles", Some(profile_request))
+        .await;
+    assert_eq!(
+        profile["allowed_hosts"],
+        json!(["cdn.example.com", "*.example.net"])
+    );
+    let (_, channel) = api
+        .send(
+            "POST",
+            "/api/v1/channels",
+            Some(json!({ "name": "Sports 1" })),
+        )
+        .await;
+    let endpoint_on = |host: &str| {
+        json!({
+            "channel_id": channel["id"],
+            "name": host,
+            "source": { "kind": "static", "url": format!("https://{host}/live.m3u8") },
+            "auth_profile_id": profile["id"]
+        })
+    };
+
+    let (refused, body) = api
+        .send(
+            "POST",
+            "/api/v1/endpoints",
+            Some(endpoint_on("collector.example.org")),
+        )
+        .await;
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["errors"][0]["field"], "source.url");
+    let (accepted, body) = api
+        .send(
+            "POST",
+            "/api/v1/endpoints",
+            Some(endpoint_on("edge.example.net")),
+        )
+        .await;
+    assert_eq!(accepted.status(), StatusCode::CREATED, "{body}");
+
+    let (narrowed, body) = api
+        .send(
+            "PATCH",
+            &format!("/api/v1/auth-profiles/{}", profile["id"].as_str().unwrap()),
+            Some(json!({ "version": 1, "allowed_hosts": ["cdn.example.com"] })),
+        )
+        .await;
+    assert_eq!(narrowed.status(), StatusCode::CONFLICT, "{body}");
+    assert_eq!(problem_code(&body), "conflict");
 }
 
 #[tokio::test]

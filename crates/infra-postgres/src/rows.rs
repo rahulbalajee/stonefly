@@ -8,12 +8,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
-use stonefly_application::ports::{Page, Reference, RepoError};
+use stonefly_application::ports::{Page, Reference, RepoError, WriteOutcome};
 use stonefly_domain::ValidationError;
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{
-    CredentialKind, CredentialSummary, Endpoint, EndpointSource, LabelSelector, Labels,
-    PlaybackUrl, SourceKind,
+    AllowedHosts, CredentialKind, CredentialSummary, Endpoint, EndpointSource, LabelSelector,
+    Labels, PlaybackUrl, SourceKind,
 };
 use uuid::Uuid;
 
@@ -150,14 +150,17 @@ pub(crate) fn fetch_limit(limit: u32) -> i64 {
     i64::from(limit) + 1
 }
 
-/// The reference of `endpoint` that does not resolve in its tenant, if any. Found rows stay
-/// locked `FOR SHARE` until the transaction ends, so a concurrent delete of the channel or the
-/// auth profile waits for this write and then sees the endpoint.
-pub(crate) async fn missing_reference(
+/// Why `endpoint` cannot be written, if it cannot: a reference that does not resolve in its
+/// tenant, or a URL host its auth profile does not allow. Found rows stay locked `FOR SHARE`
+/// until the transaction ends, so a concurrent delete of the channel or the auth profile, or a
+/// change of the profile's allowed hosts, waits for this write and then sees the endpoint. The
+/// hosts are read by the statement that takes the lock, so they are the ones this write is
+/// checked against.
+pub(crate) async fn refusal(
     conn: &mut PgConnection,
     endpoint: &Endpoint,
     check_channel: bool,
-) -> Result<Option<Reference>, RepoError> {
+) -> Result<Option<WriteOutcome>, RepoError> {
     let tenant = endpoint.tenant_id().as_uuid();
     if check_channel {
         let channel = sqlx::query_scalar!(
@@ -171,12 +174,12 @@ pub(crate) async fn missing_reference(
         .await
         .map_err(map_sqlx)?;
         if channel.is_none() {
-            return Ok(Some(Reference::Channel));
+            return Ok(Some(WriteOutcome::MissingReference(Reference::Channel)));
         }
     }
     if let Some(profile) = endpoint.auth_profile_id() {
-        let found = sqlx::query_scalar!(
-            "select id from auth_profiles
+        let hosts = sqlx::query_scalar!(
+            "select allowed_hosts from auth_profiles
               where tenant_id = $1 and id = $2 and deleted_at is null
               for share",
             tenant,
@@ -185,8 +188,13 @@ pub(crate) async fn missing_reference(
         .fetch_optional(&mut *conn)
         .await
         .map_err(map_sqlx)?;
-        if found.is_none() {
-            return Ok(Some(Reference::AuthProfile));
+        let Some(hosts) = hosts else {
+            return Ok(Some(WriteOutcome::MissingReference(Reference::AuthProfile)));
+        };
+        if !AllowedHosts::restore(hosts).permits(endpoint.source().host()) {
+            return Ok(Some(WriteOutcome::HostNotAllowed {
+                endpoint: endpoint.id(),
+            }));
         }
     }
     if !probe_profile_visible(
@@ -196,7 +204,9 @@ pub(crate) async fn missing_reference(
     )
     .await?
     {
-        return Ok(Some(Reference::ProbeProfile));
+        return Ok(Some(WriteOutcome::MissingReference(
+            Reference::ProbeProfile,
+        )));
     }
     Ok(None)
 }

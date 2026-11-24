@@ -23,10 +23,11 @@ use stonefly_application::ports::{
 };
 use stonefly_domain::identity::{Actor, Role, Tenant, TenantId, TenantName, TenantSlug, UserId};
 use stonefly_domain::monitoring::{
-    AuthProfile, AuthProfileId, AuthProfileName, Channel, ChannelChanges, ChannelId, ChannelName,
-    Credential, CredentialSummary, Endpoint, EndpointChanges, EndpointId, EndpointName,
-    EndpointSource, LabelSelector, Labels, NamedProbeProfile, NewAuthProfile, NewChannel,
-    NewEndpoint, PlaybackUrl, ProbeProfileId, StaticCredential, StoredAuthProfile, StreamFormat,
+    AllowedHosts, AuthProfile, AuthProfileId, AuthProfileName, Channel, ChannelChanges, ChannelId,
+    ChannelName, Credential, CredentialSummary, Endpoint, EndpointChanges, EndpointId,
+    EndpointName, EndpointSource, LabelSelector, Labels, NamedProbeProfile, NewAuthProfile,
+    NewChannel, NewEndpoint, PlaybackUrl, ProbeProfileId, StaticCredential, StoredAuthProfile,
+    StreamFormat,
 };
 use stonefly_infra_crypto::{AesGcmCipher, LocalKey};
 use stonefly_infra_postgres::{
@@ -114,6 +115,7 @@ fn profile(n: u128, tenant_n: u128, name: &str) -> AuthProfile {
         id: AuthProfileId::from_uuid(Uuid::from_u128(n)),
         tenant_id: tenant(tenant_n),
         name: AuthProfileName::parse(name).unwrap(),
+        allowed_hosts: allowed(&["cdn.example.com"]),
         summary: CredentialSummary::Static {
             header_names: vec!["x-token".to_owned()],
             query_parameter_names: vec!["t".to_owned()],
@@ -122,6 +124,10 @@ fn profile(n: u128, tenant_n: u128, name: &str) -> AuthProfile {
         },
         now: now(),
     })
+}
+
+fn allowed(hosts: &[&str]) -> AllowedHosts {
+    AllowedHosts::parse(hosts).unwrap()
 }
 
 fn sealed(byte: u8) -> SealedSecret {
@@ -763,6 +769,7 @@ async fn another_tenant_can_neither_change_nor_delete_a_row(pool: PgPool) {
         id: token.id(),
         tenant_id: tenant(OTHER),
         name: AuthProfileName::parse("Taken over").unwrap(),
+        allowed_hosts: token.allowed_hosts().clone(),
         summary: token.summary().clone(),
         credential_generation: 2,
         created_at: now(),
@@ -1016,7 +1023,7 @@ async fn an_auth_profile_keeps_its_secret_apart_and_erases_it_on_delete(pool: Pg
         .apply(
             stonefly_domain::monitoring::AuthProfileChanges {
                 name: Some(AuthProfileName::parse("CDN token v2").unwrap()),
-                summary: None,
+                ..stonefly_domain::monitoring::AuthProfileChanges::default()
             },
             now(),
         )
@@ -1043,8 +1050,8 @@ async fn an_auth_profile_keeps_its_secret_apart_and_erases_it_on_delete(pool: Pg
     let rotated = renamed
         .apply(
             stonefly_domain::monitoring::AuthProfileChanges {
-                name: None,
                 summary: Some(renamed.summary().clone()),
+                ..stonefly_domain::monitoring::AuthProfileChanges::default()
             },
             now(),
         )
@@ -1262,6 +1269,200 @@ async fn a_profile_delete_waits_for_an_endpoint_write_in_flight_and_then_refuses
     assert_eq!(outcome, WriteOutcome::InUse { endpoints: 1 });
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_endpoint_write_waits_for_a_host_change_in_flight_and_is_checked_against_it(
+    pool: PgPool,
+) {
+    seed_tenants(&pool).await;
+    let channels = PgChannelRepository::new(pool.clone());
+    let profiles = PgAuthProfileRepository::new(pool.clone());
+    let sports = channel(10, HOME, "Sports 1", "premium");
+    channels
+        .insert(&sports, &[], &[audit(100, tenant(HOME), "c")])
+        .await
+        .unwrap();
+    let token = profile(30, HOME, "CDN token");
+    profiles
+        .insert(&token, &sealed(1), &audit(101, tenant(HOME), "a"))
+        .await
+        .unwrap();
+
+    // The profile's hosts narrowed in flight: locked and changed, not yet committed.
+    let mut narrowing = pool.begin().await.unwrap();
+    sqlx::query("update auth_profiles set allowed_hosts = '{other.example.com}' where id = $1")
+        .bind(token.id().as_uuid())
+        .execute(&mut *narrowing)
+        .await
+        .unwrap();
+    let endpoints = PgEndpointRepository::new(pool.clone());
+    let candidate = endpoint(20, &sports, "primary", Some(token.id()));
+    let candidate_id = candidate.id();
+    let insert = tokio::spawn(async move {
+        endpoints
+            .insert(&candidate, &audit(102, tenant(HOME), "e"))
+            .await
+    });
+    tokio::time::sleep(SETTLE).await;
+    assert!(
+        !insert.is_finished(),
+        "the insert did not wait for the profile lock"
+    );
+    narrowing.commit().await.unwrap();
+
+    let outcome = insert.await.unwrap().unwrap();
+    assert_eq!(
+        outcome,
+        WriteOutcome::HostNotAllowed {
+            endpoint: candidate_id
+        }
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_host_change_waits_for_an_endpoint_write_in_flight_and_then_refuses(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let channels = PgChannelRepository::new(pool.clone());
+    let profiles = PgAuthProfileRepository::new(pool.clone());
+    let sports = channel(10, HOME, "Sports 1", "premium");
+    channels
+        .insert(&sports, &[], &[audit(100, tenant(HOME), "c")])
+        .await
+        .unwrap();
+    let token = profile(30, HOME, "CDN token");
+    profiles
+        .insert(&token, &sealed(1), &audit(101, tenant(HOME), "a"))
+        .await
+        .unwrap();
+
+    // An endpoint write in flight, as the repository makes it.
+    let mut writing = pool.begin().await.unwrap();
+    sqlx::query("select allowed_hosts from auth_profiles where id = $1 for share")
+        .bind(token.id().as_uuid())
+        .execute(&mut *writing)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into endpoints (id, tenant_id, channel_id, name, format, source_kind,
+            source_config, auth_profile_id, probe_profile_id, enabled, created_at, updated_at,
+            version)
+         values ($1, $2, $3, 'primary', 'hls', 'static',
+            '{\"url\": \"https://cdn.example.com/live.m3u8\"}', $4, $5, true, now(), now(), 1)",
+    )
+    .bind(Uuid::from_u128(20))
+    .bind(tenant(HOME).as_uuid())
+    .bind(sports.id().as_uuid())
+    .bind(token.id().as_uuid())
+    .bind(ProbeProfileId::STANDARD.as_uuid())
+    .execute(&mut *writing)
+    .await
+    .unwrap();
+    let narrowed = token
+        .apply(
+            stonefly_domain::monitoring::AuthProfileChanges {
+                allowed_hosts: Some(allowed(&["other.example.com"])),
+                ..stonefly_domain::monitoring::AuthProfileChanges::default()
+            },
+            now(),
+        )
+        .unwrap();
+    let updating = PgAuthProfileRepository::new(pool.clone());
+    let update = tokio::spawn(async move {
+        updating
+            .update(&narrowed, None, 1, &audit(102, tenant(HOME), "a"))
+            .await
+    });
+    tokio::time::sleep(SETTLE).await;
+    assert!(
+        !update.is_finished(),
+        "the host change did not wait for the endpoint write"
+    );
+    writing.commit().await.unwrap();
+
+    let outcome = update.await.unwrap().unwrap();
+    assert_eq!(outcome, WriteOutcome::HostsInUse { endpoints: 1 });
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_endpoint_write_with_a_profile_checks_its_host(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let channels = PgChannelRepository::new(pool.clone());
+    let endpoints = PgEndpointRepository::new(pool.clone());
+    let profiles = PgAuthProfileRepository::new(pool.clone());
+    let token = AuthProfile::new(NewAuthProfile {
+        id: AuthProfileId::from_uuid(Uuid::from_u128(30)),
+        tenant_id: tenant(HOME),
+        name: AuthProfileName::parse("Token").unwrap(),
+        allowed_hosts: allowed(&["*.example.net"]),
+        summary: profile(31, HOME, "x").summary().clone(),
+        now: now(),
+    });
+    profiles
+        .insert(&token, &sealed(1), &audit(100, tenant(HOME), "a"))
+        .await
+        .unwrap();
+    let sports = channel(10, HOME, "Sports 1", "premium");
+    let on_host = |n: u128, name: &str, url: &str| {
+        Endpoint::restore(stonefly_domain::monitoring::StoredEndpoint {
+            source: EndpointSource::Static {
+                url: PlaybackUrl::parse(url).unwrap(),
+            },
+            ..stored(&endpoint(n, &sports, name, Some(token.id())))
+        })
+    };
+    let allowed_one = on_host(20, "edge", "https://edge.example.net/a.m3u8");
+    let refused = on_host(21, "other", "https://cdn.example.com/a.m3u8");
+
+    let inline = channels
+        .insert(
+            &sports,
+            &[allowed_one.clone(), refused.clone()],
+            &[audit(101, tenant(HOME), "c")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        inline,
+        WriteOutcome::HostNotAllowed {
+            endpoint: refused.id()
+        }
+    );
+    channels
+        .insert(
+            &sports,
+            std::slice::from_ref(&allowed_one),
+            &[audit(102, tenant(HOME), "c")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        endpoints
+            .insert(&refused, &audit(103, tenant(HOME), "e"))
+            .await
+            .unwrap(),
+        WriteOutcome::HostNotAllowed {
+            endpoint: refused.id()
+        }
+    );
+    let moved = Endpoint::restore(stonefly_domain::monitoring::StoredEndpoint {
+        source: refused.source().clone(),
+        version: 2,
+        ..stored(&allowed_one)
+    });
+    assert_eq!(
+        endpoints
+            .update(&moved, 1, &audit(104, tenant(HOME), "e"))
+            .await
+            .unwrap(),
+        WriteOutcome::HostNotAllowed {
+            endpoint: allowed_one.id()
+        }
+    );
+    assert_eq!(
+        endpoints.get(tenant(HOME), allowed_one.id()).await.unwrap(),
+        Some(allowed_one)
+    );
+}
+
 // --- through the services, with the real cipher -------------------------------------------------
 
 const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
@@ -1286,6 +1487,7 @@ fn secrets_service(pool: &PgPool) -> ProbeSecrets {
 fn create_profile(name: &str) -> CreateAuthProfile {
     CreateAuthProfile {
         name: AuthProfileName::parse(name).unwrap(),
+        allowed_hosts: allowed(&["cdn.example.com"]),
         credential: Credential::Static(
             StaticCredential::new(
                 vec![("X-Token".to_owned(), SecretString::from(SECRET))],
@@ -1328,6 +1530,7 @@ async fn secrets_never_reach_an_audit_row_or_the_clear_columns(pool: PgPool) {
             stonefly_application::monitoring::UpdateAuthProfile {
                 version: 1,
                 name: None,
+                allowed_hosts: None,
                 credential: Some(create_profile("ignored").credential),
             },
         )
@@ -1450,6 +1653,7 @@ async fn a_replaced_credential_cannot_be_put_back_by_copying_its_old_ciphertext(
             stonefly_application::monitoring::UpdateAuthProfile {
                 version: 1,
                 name: Some(AuthProfileName::parse("Token v2").unwrap()),
+                allowed_hosts: None,
                 credential: None,
             },
         )
@@ -1467,6 +1671,7 @@ async fn a_replaced_credential_cannot_be_put_back_by_copying_its_old_ciphertext(
             stonefly_application::monitoring::UpdateAuthProfile {
                 version: 2,
                 name: None,
+                allowed_hosts: None,
                 credential: Some(create_profile("ignored").credential),
             },
         )
@@ -1653,9 +1858,9 @@ async fn rows_written_under_older_rules_still_read(pool: PgPool) {
     .unwrap();
     sqlx::query(
         r#"insert into auth_profiles
-            (id, tenant_id, name, credential_kind, credential_summary, secret_key_id,
-             secret_ciphertext, secret_generation, created_at, updated_at, version)
-           values ($1, $2, E'Old\ttoken', 'static',
+            (id, tenant_id, name, allowed_hosts, credential_kind, credential_summary,
+             secret_key_id, secret_ciphertext, secret_generation, created_at, updated_at, version)
+           values ($1, $2, E'Old\ttoken', '{"CDN.Example.com:443"}', 'static',
                    '{"header_names": ["Not A Token"], "query_parameter_names": [],
                      "cookie_names": [], "bearer_token_set": false}',
                    'local:0011223344556677', '\x01', 1, now(), now(), 1)"#,
@@ -1688,4 +1893,8 @@ async fn rows_written_under_older_rules_still_read(pool: PgPool) {
     let EndpointSource::Static { url } = endpoint.source();
     assert_eq!(url.host(), "cdn.example.com");
     assert_eq!(profile.name().as_str(), "Old\ttoken");
+    assert_eq!(
+        profile.allowed_hosts().to_strings(),
+        ["CDN.Example.com:443"]
+    );
 }

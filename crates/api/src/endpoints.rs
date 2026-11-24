@@ -99,7 +99,8 @@ pub(crate) struct EndpointInput {
     #[serde(default)]
     format: StreamFormatDto,
     source: SourceDto,
-    /// The auth profile whose credential every request carries.
+    /// The auth profile whose credential every request carries. The URL's host must be one of
+    /// the profile's allowed hosts.
     #[serde(default)]
     auth_profile_id: Option<Uuid>,
     /// Default: the standard built-in profile.
@@ -299,7 +300,7 @@ pub(crate) struct EndpointListParams {
     /// Only the endpoints of this channel.
     channel_id: Option<Uuid>,
     /// Only the endpoints that use this auth profile: the ones to point elsewhere before the
-    /// profile can be deleted.
+    /// profile can be deleted or its allowed hosts narrowed.
     auth_profile_id: Option<Uuid>,
     /// Label selector on the endpoints' own labels: comma-separated `key=value` terms that must
     /// all match.

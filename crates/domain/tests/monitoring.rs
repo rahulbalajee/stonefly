@@ -7,9 +7,9 @@ use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretString};
 use stonefly_domain::identity::{Permission, Role, TenantId};
 use stonefly_domain::monitoring::{
-    AuthProfile, AuthProfileChanges, AuthProfileId, AuthProfileName, Channel, ChannelChanges,
-    ChannelId, ChannelName, Credential, CredentialKind, CredentialSummary, Endpoint,
-    EndpointChanges, EndpointId, EndpointName, EndpointSource, LabelSelector, Labels,
+    AllowedHosts, AuthProfile, AuthProfileChanges, AuthProfileId, AuthProfileName, Channel,
+    ChannelChanges, ChannelId, ChannelName, Credential, CredentialKind, CredentialSummary,
+    Endpoint, EndpointChanges, EndpointId, EndpointName, EndpointSource, LabelSelector, Labels,
     NamedProbeProfile, NewAuthProfile, NewChannel, NewEndpoint, PlaybackUrl, ProbeProfileId,
     SourceKind, StaticCredential, StoredAuthProfile, StoredEndpoint, StreamFormat,
 };
@@ -559,6 +559,78 @@ fn static_credential_reports_every_bad_part_at_once() {
     );
 }
 
+// --- allowed hosts ------------------------------------------------------------------------
+
+fn hosts(raw: &[&str]) -> Result<AllowedHosts, stonefly_domain::ValidationErrors> {
+    AllowedHosts::parse(raw)
+}
+
+#[test]
+fn allowed_hosts_are_exact_names_or_wildcards_over_subdomains() {
+    let allowed = hosts(&[" CDN.Example.com ", "*.example.net", "203.0.113.10"]).unwrap();
+
+    assert_eq!(
+        allowed.to_strings(),
+        ["cdn.example.com", "*.example.net", "203.0.113.10"]
+    );
+    for (host, permitted) in [
+        ("cdn.example.com", true),
+        ("www.cdn.example.com", false),
+        ("example.com", false),
+        ("edge.example.net", true),
+        ("a.b.example.net", true),
+        ("example.net", false),
+        ("evil-example.net", false),
+        ("example.net.evil.example", false),
+        ("203.0.113.10", true),
+        ("203.0.113.11", false),
+    ] {
+        assert_eq!(allowed.permits(host), permitted, "{host}");
+    }
+    assert_eq!(
+        AllowedHosts::restore(allowed.to_strings()),
+        allowed,
+        "a stored list reads back as written"
+    );
+}
+
+#[test]
+fn allowed_host_rules_reject_each_bad_entry_by_position() {
+    for (raw, expected) in [
+        (vec![], "1 to 50"),
+        (vec![""], "host 1: must not be empty"),
+        (vec!["https://cdn.example.com"], "without a scheme"),
+        (vec!["cdn.example.com/live"], "without a scheme or a path"),
+        (vec!["cdn.example.com:443"], "without a port"),
+        (vec!["[2001:db8::1]"], "IPv6"),
+        (vec!["cdn.*.example.com"], "only start"),
+        (vec!["*"], "at least two labels"),
+        (vec!["*.com"], "at least two labels"),
+        (vec!["*.113.10"], "at least two labels"),
+        (vec!["-cdn.example.com"], "letters, digits"),
+        (vec!["cdn..example.com"], "letters, digits"),
+        (vec!["cdn.example.com."], "letters, digits"),
+        (vec!["cdn_a.example.com"], "letters, digits"),
+        (vec!["bücher.example"], "ASCII form"),
+        (
+            vec!["ok.example.com", "OK.example.com"],
+            "host 2 repeats host 1",
+        ),
+    ] {
+        let errors = hosts(&raw).unwrap_err();
+        let text = errors.to_string();
+        assert!(text.contains(expected), "{raw:?}: {text}");
+        assert!(
+            errors.as_slice().iter().all(|e| e.field == "allowed_hosts"),
+            "{text}"
+        );
+    }
+    let too_many: Vec<String> = (0..=AllowedHosts::MAX)
+        .map(|i| format!("cdn-{i}.example.com"))
+        .collect();
+    assert!(AllowedHosts::parse(&too_many).is_err());
+}
+
 // --- entities -----------------------------------------------------------------------------
 
 fn tenant() -> TenantId {
@@ -719,6 +791,7 @@ fn an_auth_profile_change_bumps_the_version_and_a_no_op_does_not() {
         id: AuthProfileId::from_uuid(Uuid::from_u128(30)),
         tenant_id: tenant(),
         name: AuthProfileName::parse("CDN token").unwrap(),
+        allowed_hosts: hosts(&["cdn.example.com"]).unwrap(),
         summary: summary.clone(),
         now: t(0),
     });
@@ -728,19 +801,36 @@ fn an_auth_profile_change_bumps_the_version_and_a_no_op_does_not() {
     let same_name = original.apply(
         AuthProfileChanges {
             name: Some(AuthProfileName::parse("CDN token").unwrap()),
+            allowed_hosts: Some(hosts(&["CDN.example.com"]).unwrap()),
             summary: None,
         },
         t(1),
     );
     assert_eq!(same_name, None);
+    let widened = original
+        .apply(
+            AuthProfileChanges {
+                allowed_hosts: Some(hosts(&["cdn.example.com", "*.example.net"]).unwrap()),
+                ..AuthProfileChanges::default()
+            },
+            t(1),
+        )
+        .unwrap();
+    assert_eq!(widened.version(), 2);
+    assert!(widened.allowed_hosts().permits("edge.example.net"));
+    assert_eq!(
+        widened.credential_generation(),
+        1,
+        "hosts are not the credential"
+    );
 
     // A replaced credential is a change even when its summary looks the same: the values,
     // which the summary does not show, may differ.
     let rotated = original
         .apply(
             AuthProfileChanges {
-                name: None,
                 summary: Some(summary.clone()),
+                ..AuthProfileChanges::default()
             },
             t(2),
         )
@@ -759,7 +849,7 @@ fn an_auth_profile_change_bumps_the_version_and_a_no_op_does_not() {
         .apply(
             AuthProfileChanges {
                 name: Some(AuthProfileName::parse("CDN token v2").unwrap()),
-                summary: None,
+                ..AuthProfileChanges::default()
             },
             t(3),
         )
@@ -771,6 +861,7 @@ fn an_auth_profile_change_bumps_the_version_and_a_no_op_does_not() {
         id: rotated.id(),
         tenant_id: rotated.tenant_id(),
         name: rotated.name().clone(),
+        allowed_hosts: rotated.allowed_hosts().clone(),
         summary: rotated.summary().clone(),
         credential_generation: rotated.credential_generation(),
         created_at: rotated.created_at(),

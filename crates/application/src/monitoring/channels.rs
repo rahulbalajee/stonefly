@@ -8,7 +8,7 @@ use stonefly_domain::monitoring::{
 };
 
 use super::endpoints::EndpointSpec;
-use super::{Fields, details, written};
+use super::{Fields, HOST_NOT_ALLOWED, details, written};
 use crate::AppError;
 use crate::ports::{ChannelRepository, Clock, IdGenerator, Page, PageRequest, WriteOutcome};
 
@@ -113,19 +113,39 @@ impl ChannelService {
             ));
         }
         let outcome = self.channels.insert(&channel, &endpoints, &audit).await?;
-        if let WriteOutcome::EndpointNameTaken { endpoint } = outcome {
-            let position = endpoints
+        // Refusals about one inline endpoint name it by its position in the request.
+        let position = |endpoint: EndpointId| {
+            endpoints
                 .iter()
                 .position(|e| e.id() == endpoint)
-                .map_or(0, |index| index + 1);
-            return Err(ValidationError::new(
-                "endpoints.name",
-                format!(
-                    "endpoint {position}: an earlier endpoint in this request has the same name, \
-                     ignoring case; names must differ within a channel"
-                ),
-            )
-            .into());
+                .map_or(0, |index| index + 1)
+        };
+        match outcome {
+            WriteOutcome::EndpointNameTaken { endpoint } => {
+                return Err(ValidationError::new(
+                    "endpoints.name",
+                    format!(
+                        "endpoint {}: an earlier endpoint in this request has the same name, \
+                         ignoring case; names must differ within a channel",
+                        position(endpoint)
+                    ),
+                )
+                .into());
+            }
+            WriteOutcome::HostNotAllowed { endpoint } => {
+                return Err(ValidationError::new(
+                    "endpoints.source.url",
+                    format!("endpoint {}: {HOST_NOT_ALLOWED}", position(endpoint)),
+                )
+                .into());
+            }
+            WriteOutcome::Written
+            | WriteOutcome::NotFound
+            | WriteOutcome::VersionConflict { .. }
+            | WriteOutcome::NameTaken
+            | WriteOutcome::MissingReference(_)
+            | WriteOutcome::InUse { .. }
+            | WriteOutcome::HostsInUse { .. } => {}
         }
         written(
             "channel",

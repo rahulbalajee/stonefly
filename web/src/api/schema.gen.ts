@@ -37,7 +37,7 @@ export interface paths {
         delete: operations["deleteAuthProfile"];
         options?: never;
         head?: never;
-        /** Rename an auth profile or replace its credential. Send the version you read. */
+        /** Change an auth profile's name, allowed hosts or credential. Send the version you read. */
         patch: operations["updateAuthProfile"];
         trace?: never;
     };
@@ -173,6 +173,11 @@ export interface components {
         /** @description A named credential that endpoints refer to, shown without its secret values. */
         AuthProfile: {
             /**
+             * @description The hosts the credential may be sent to: exact host names, or `*.` and a domain for
+             *     every host below it. Not secret.
+             */
+            allowed_hosts: string[];
+            /**
              * Format: date-time
              * @description RFC 3339, UTC.
              */
@@ -232,6 +237,12 @@ export interface components {
             next_cursor?: string | null;
         };
         CreateAuthProfile: {
+            /**
+             * @description The hosts the credential may be sent to, 1 to 50: exact host names (`cdn.example.com`)
+             *     or `*.` and a domain of at least two labels for every host below it
+             *     (`*.example.com`). An endpoint can use the profile only with a URL on one of them.
+             */
+            allowed_hosts: string[];
             credential: components["schemas"]["CredentialInput"];
             /** @description 1 to 100 characters, unique in the tenant ignoring case. */
             name: string;
@@ -393,7 +404,8 @@ export interface components {
         NewEndpoint: {
             /**
              * Format: uuid
-             * @description The auth profile whose credential every request carries.
+             * @description The auth profile whose credential every request carries. The URL's host must be one of
+             *     the profile's allowed hosts.
              */
             auth_profile_id?: string | null;
             /** @description Default true. A disabled endpoint keeps its configuration but is not probed. */
@@ -489,6 +501,11 @@ export interface components {
          *     stored secret; sending one replaces all of it.
          */
         UpdateAuthProfile: {
+            /**
+             * @description Replaces the list. Refused with 409 while an endpoint using the profile has a URL host
+             *     the new list leaves out.
+             */
+            allowed_hosts?: string[] | null;
             credential?: components["schemas"]["CredentialInput"] | null;
             name?: string | null;
             /**
@@ -594,7 +611,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description One or more inputs break a rule; `errors` lists each field with its reason */
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -683,7 +700,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description One or more inputs break a rule; `errors` lists each field with its reason */
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -904,7 +921,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The version sent is not current (`version_conflict`: reload and retry), or the new name is taken (`conflict`) */
+            /** @description The version sent is not current (`version_conflict`: reload and retry), the new name is taken, or new allowed hosts would leave out an endpoint's host (`conflict`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -922,7 +939,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description One or more inputs break a rule; `errors` lists each field with its reason */
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -997,7 +1014,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description One or more inputs break a rule; `errors` lists each field with its reason */
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -1086,7 +1103,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description One or more inputs break a rule; `errors` lists each field with its reason */
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -1307,7 +1324,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The version sent is not current (`version_conflict`: reload and retry), or the new name is taken (`conflict`) */
+            /** @description The version sent is not current (`version_conflict`: reload and retry), the new name is taken, or new allowed hosts would leave out an endpoint's host (`conflict`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -1325,7 +1342,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description One or more inputs break a rule; `errors` lists each field with its reason */
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -1352,7 +1369,7 @@ export interface operations {
                 channel_id?: string;
                 /**
                  * @description Only the endpoints that use this auth profile: the ones to point elsewhere before the
-                 *     profile can be deleted.
+                 *     profile can be deleted or its allowed hosts narrowed.
                  */
                 auth_profile_id?: string;
                 /**
@@ -1407,7 +1424,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description One or more inputs break a rule; `errors` lists each field with its reason */
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -1496,7 +1513,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description One or more inputs break a rule; `errors` lists each field with its reason */
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -1717,7 +1734,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The version sent is not current (`version_conflict`: reload and retry), or the new name is taken (`conflict`) */
+            /** @description The version sent is not current (`version_conflict`: reload and retry), the new name is taken, or new allowed hosts would leave out an endpoint's host (`conflict`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -1735,7 +1752,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description One or more inputs break a rule; `errors` lists each field with its reason */
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
             422: {
                 headers: {
                     [name: string]: unknown;

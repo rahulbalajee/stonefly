@@ -1,6 +1,6 @@
 use jiff::Timestamp;
 
-use super::{AuthProfileId, AuthProfileName, CredentialKind, CredentialSummary};
+use super::{AllowedHosts, AuthProfileId, AuthProfileName, CredentialKind, CredentialSummary};
 use crate::identity::TenantId;
 
 /// Everything needed to create an auth profile. The credential itself is sealed by the
@@ -10,6 +10,7 @@ pub struct NewAuthProfile {
     pub id: AuthProfileId,
     pub tenant_id: TenantId,
     pub name: AuthProfileName,
+    pub allowed_hosts: AllowedHosts,
     pub summary: CredentialSummary,
     pub now: Timestamp,
 }
@@ -19,6 +20,7 @@ pub struct NewAuthProfile {
 #[derive(Debug, Clone, Default)]
 pub struct AuthProfileChanges {
     pub name: Option<AuthProfileName>,
+    pub allowed_hosts: Option<AllowedHosts>,
     pub summary: Option<CredentialSummary>,
 }
 
@@ -28,6 +30,7 @@ pub struct StoredAuthProfile {
     pub id: AuthProfileId,
     pub tenant_id: TenantId,
     pub name: AuthProfileName,
+    pub allowed_hosts: AllowedHosts,
     pub summary: CredentialSummary,
     pub credential_generation: i64,
     pub created_at: Timestamp,
@@ -41,6 +44,7 @@ pub struct AuthProfile {
     id: AuthProfileId,
     tenant_id: TenantId,
     name: AuthProfileName,
+    allowed_hosts: AllowedHosts,
     summary: CredentialSummary,
     credential_generation: i64,
     created_at: Timestamp,
@@ -54,6 +58,7 @@ impl AuthProfile {
             id: new.id,
             tenant_id: new.tenant_id,
             name: new.name,
+            allowed_hosts: new.allowed_hosts,
             summary: new.summary,
             credential_generation: 1,
             created_at: new.now,
@@ -68,6 +73,7 @@ impl AuthProfile {
             id: stored.id,
             tenant_id: stored.tenant_id,
             name: stored.name,
+            allowed_hosts: stored.allowed_hosts,
             summary: stored.summary,
             credential_generation: stored.credential_generation,
             created_at: stored.created_at,
@@ -84,6 +90,13 @@ impl AuthProfile {
         let mut replaced = false;
         if let Some(name) = changes.name.filter(|name| *name != self.name) {
             next.name = name;
+            changed = true;
+        }
+        if let Some(hosts) = changes
+            .allowed_hosts
+            .filter(|hosts| *hosts != self.allowed_hosts)
+        {
+            next.allowed_hosts = hosts;
             changed = true;
         }
         if let Some(summary) = changes.summary {
@@ -111,6 +124,12 @@ impl AuthProfile {
 
     pub fn name(&self) -> &AuthProfileName {
         &self.name
+    }
+
+    /// The hosts the credential may be sent to. An endpoint uses the profile only with a URL
+    /// on one of them.
+    pub fn allowed_hosts(&self) -> &AllowedHosts {
+        &self.allowed_hosts
     }
 
     pub fn credential_kind(&self) -> CredentialKind {

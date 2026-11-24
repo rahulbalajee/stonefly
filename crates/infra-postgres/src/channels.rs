@@ -13,8 +13,7 @@ use crate::audit;
 use crate::endpoints::{EndpointRow, insert_endpoint};
 use crate::error::map_sqlx;
 use crate::rows::{
-    fetch_limit, labels_from_json, labels_to_json, missing_reference, page, selector_to_json,
-    violates,
+    fetch_limit, labels_from_json, labels_to_json, page, refusal, selector_to_json, violates,
 };
 
 const LIVE_NAME: &str = "channels_live_name";
@@ -136,8 +135,8 @@ impl ChannelRepository for PgChannelRepository {
         }
         for endpoint in endpoints {
             // The channel is this transaction's own new row: only the profiles need checking.
-            if let Some(reference) = missing_reference(&mut tx, endpoint, false).await? {
-                return Ok(WriteOutcome::MissingReference(reference));
+            if let Some(refusal) = refusal(&mut tx, endpoint, false).await? {
+                return Ok(refusal);
             }
             // The channel is new, so a clash on the endpoint name index is between two of
             // this request's endpoints: say which, not that the channel's name is taken.

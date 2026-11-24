@@ -11,6 +11,7 @@
 //! watermark URLs, a CDN signed-URL generator) is a new variant with its own rules, not a
 //! schema rewrite. Exhaustive matches make every place that must learn about it fail to build.
 
+mod allowed_hosts;
 mod auth_profile;
 mod channel;
 mod credential;
@@ -22,6 +23,7 @@ mod playback_url;
 mod probe_profile;
 mod source;
 
+pub use allowed_hosts::{AllowedHosts, HostPattern};
 pub use auth_profile::{AuthProfile, AuthProfileChanges, NewAuthProfile, StoredAuthProfile};
 pub use channel::{Channel, ChannelChanges, NewChannel};
 pub use credential::{Credential, CredentialKind, CredentialSummary, StaticCredential};

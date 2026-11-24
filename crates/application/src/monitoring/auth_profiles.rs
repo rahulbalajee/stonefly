@@ -3,7 +3,8 @@ use std::sync::Arc;
 use serde_json::Value;
 use stonefly_domain::identity::{Actor, Permission};
 use stonefly_domain::monitoring::{
-    AuthProfile, AuthProfileChanges, AuthProfileId, AuthProfileName, Credential, NewAuthProfile,
+    AllowedHosts, AuthProfile, AuthProfileChanges, AuthProfileId, AuthProfileName, Credential,
+    NewAuthProfile,
 };
 
 use super::{Fields, credential_codec, details, written};
@@ -16,6 +17,8 @@ use crate::ports::{
 #[derive(Debug)]
 pub struct CreateAuthProfile {
     pub name: AuthProfileName,
+    /// The hosts the credential may be sent to.
+    pub allowed_hosts: AllowedHosts,
     pub credential: Credential,
 }
 
@@ -26,6 +29,9 @@ pub struct UpdateAuthProfile {
     /// The version the caller read.
     pub version: i64,
     pub name: Option<AuthProfileName>,
+    /// Replaces the list. Refused while a live endpoint using the profile has a host the new
+    /// list leaves out.
+    pub allowed_hosts: Option<AllowedHosts>,
     pub credential: Option<Credential>,
 }
 
@@ -87,6 +93,7 @@ impl AuthProfileService {
             id,
             tenant_id: actor.tenant(),
             name: cmd.name,
+            allowed_hosts: cmd.allowed_hosts,
             summary: cmd.credential.summary(),
             now,
         });
@@ -122,6 +129,7 @@ impl AuthProfileService {
         let now = self.clock.now();
         let changes = AuthProfileChanges {
             name: cmd.name,
+            allowed_hosts: cmd.allowed_hosts,
             summary: cmd.credential.as_ref().map(Credential::summary),
         };
         let Some(next) = current.apply(changes, now) else {

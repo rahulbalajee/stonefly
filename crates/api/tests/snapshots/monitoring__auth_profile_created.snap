@@ -3,6 +3,9 @@ source: crates/api/tests/monitoring.rs
 expression: body
 ---
 {
+  "allowed_hosts": [
+    "cdn.example.com"
+  ],
   "created_at": "2027-01-15T08:00:00Z",
   "credential": {
     "bearer_token_set": true,

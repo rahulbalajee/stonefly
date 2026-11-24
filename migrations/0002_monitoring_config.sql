@@ -43,6 +43,11 @@ create table auth_profiles (
     id                 uuid        primary key,
     tenant_id          uuid        not null references tenants (id),
     name               text        not null check (char_length(name) between 1 and 100),
+    -- The hosts the credential may be sent to: exact names, or '*.' and a domain for its
+    -- subdomains. An endpoint uses the profile only with a URL on one of them, checked by the
+    -- repositories under the row lock, since the rule (wildcards) lives in the domain code.
+    allowed_hosts      text[]      not null
+                                   check (cardinality(allowed_hosts) between 1 and 50),
     credential_kind    text        not null check (credential_kind in ('static')),
     -- What the credential sets, without values: header, parameter and cookie names, and
     -- whether a bearer token is present. Shown by the API; never secret.

@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use stonefly_application::monitoring::{CreateAuthProfile, UpdateAuthProfile};
 use stonefly_application::ports::Page;
 use stonefly_domain::monitoring::{
-    AuthProfile, AuthProfileId, AuthProfileName, Credential, CredentialSummary, StaticCredential,
+    AllowedHosts, AuthProfile, AuthProfileId, AuthProfileName, Credential, CredentialSummary,
+    StaticCredential,
 };
 use stonefly_domain::{ValidationErrors, Validator};
 use utoipa::ToSchema;
@@ -138,6 +139,9 @@ impl From<&CredentialSummary> for CredentialSummaryDto {
 pub(crate) struct AuthProfileResponse {
     id: Uuid,
     name: String,
+    /// The hosts the credential may be sent to: exact host names, or `*.` and a domain for
+    /// every host below it. Not secret.
+    allowed_hosts: Vec<String>,
     credential: CredentialSummaryDto,
     /// Send it back with an update or delete; it moves on every change.
     version: i64,
@@ -154,6 +158,7 @@ impl From<AuthProfile> for AuthProfileResponse {
         Self {
             id: profile.id().as_uuid(),
             name: profile.name().as_str().to_owned(),
+            allowed_hosts: profile.allowed_hosts().to_strings(),
             credential: profile.summary().into(),
             version: profile.version(),
             created_at: profile.created_at(),
@@ -198,6 +203,10 @@ pub(crate) struct AuthProfileListParams {
 pub(crate) struct CreateAuthProfileRequest {
     /// 1 to 100 characters, unique in the tenant ignoring case.
     name: String,
+    /// The hosts the credential may be sent to, 1 to 50: exact host names (`cdn.example.com`)
+    /// or `*.` and a domain of at least two labels for every host below it
+    /// (`*.example.com`). An endpoint can use the profile only with a URL on one of them.
+    allowed_hosts: Vec<String>,
     credential: CredentialInputDto,
 }
 
@@ -205,10 +214,12 @@ impl CreateAuthProfileRequest {
     fn into_command(self) -> Result<CreateAuthProfile, ValidationErrors> {
         let mut v = Validator::default();
         let name = v.check(AuthProfileName::parse(&self.name));
+        let allowed_hosts = v.check_all(AllowedHosts::parse(&self.allowed_hosts));
         let credential = v.check_all(self.credential.into_domain());
         v.finish(|| {
             Some(CreateAuthProfile {
                 name: name?,
+                allowed_hosts: allowed_hosts?,
                 credential: credential?,
             })
         })
@@ -224,6 +235,9 @@ pub(crate) struct UpdateAuthProfileRequest {
     /// The version you read.
     version: i64,
     name: Option<String>,
+    /// Replaces the list. Refused with 409 while an endpoint using the profile has a URL host
+    /// the new list leaves out.
+    allowed_hosts: Option<Vec<String>>,
     credential: Option<CredentialInputDto>,
 }
 
@@ -231,6 +245,9 @@ impl UpdateAuthProfileRequest {
     fn into_command(self) -> Result<UpdateAuthProfile, ValidationErrors> {
         let mut v = Validator::default();
         let name = self.name.map(|raw| v.check(AuthProfileName::parse(&raw)));
+        let allowed_hosts = self
+            .allowed_hosts
+            .map(|raw| v.check_all(AllowedHosts::parse(&raw)));
         let credential = self.credential.map(|raw| v.check_all(raw.into_domain()));
         let version = self.version;
         v.finish(|| {
@@ -238,6 +255,10 @@ impl UpdateAuthProfileRequest {
                 version,
                 name: match name {
                     Some(name) => Some(name?),
+                    None => None,
+                },
+                allowed_hosts: match allowed_hosts {
+                    Some(hosts) => Some(hosts?),
                     None => None,
                 },
                 credential: match credential {
@@ -317,7 +338,7 @@ pub(crate) async fn get_auth_profile(
     Ok(Json(profile.into()))
 }
 
-/// Rename an auth profile or replace its credential. Send the version you read.
+/// Change an auth profile's name, allowed hosts or credential. Send the version you read.
 #[utoipa::path(
     patch,
     path = "/auth-profiles/{id}",

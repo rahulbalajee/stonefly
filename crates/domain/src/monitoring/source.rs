@@ -51,6 +51,15 @@ impl EndpointSource {
             Self::Static { .. } => SourceKind::Static,
         }
     }
+
+    /// The host requests go to, and so the host an auth profile's credential would be sent to.
+    /// A resolver kind whose host is only known when it resolves will say so here; the agent
+    /// checks the resolved host against the profile again before sending (PR 1.5).
+    pub fn host(&self) -> &str {
+        match self {
+            Self::Static { url } => url.host(),
+        }
+    }
 }
 
 /// The streaming format an endpoint serves, which picks the agent's manifest reader.

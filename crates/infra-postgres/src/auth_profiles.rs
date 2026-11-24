@@ -7,12 +7,16 @@ use stonefly_application::ports::{
 };
 use stonefly_domain::ValidationError;
 use stonefly_domain::identity::TenantId;
-use stonefly_domain::monitoring::{AuthProfile, AuthProfileId, AuthProfileName, StoredAuthProfile};
+use stonefly_domain::monitoring::{
+    AllowedHosts, AuthProfile, AuthProfileId, AuthProfileName, StoredAuthProfile,
+};
 use uuid::Uuid;
 
 use crate::audit;
 use crate::error::{corrupt, map_sqlx};
-use crate::rows::{fetch_limit, page, summary_from_columns, summary_to_columns, violates};
+use crate::rows::{
+    fetch_limit, page, source_from_columns, summary_from_columns, summary_to_columns, violates,
+};
 
 const LIVE_NAME: &str = "auth_profiles_live_name";
 
@@ -31,6 +35,7 @@ struct ProfileRow {
     id: Uuid,
     tenant_id: Uuid,
     name: String,
+    allowed_hosts: Vec<String>,
     credential_kind: String,
     credential_summary: serde_json::Value,
     secret_generation: Option<i64>,
@@ -47,6 +52,7 @@ impl TryFrom<ProfileRow> for AuthProfile {
             id: AuthProfileId::from_uuid(row.id),
             tenant_id: TenantId::from_uuid(row.tenant_id),
             name: AuthProfileName::restore(row.name),
+            allowed_hosts: AllowedHosts::restore(row.allowed_hosts),
             summary: summary_from_columns(&row.credential_kind, row.credential_summary)?,
             credential_generation: row.secret_generation.ok_or_else(|| {
                 corrupt(ValidationError::new(
@@ -95,7 +101,8 @@ impl AuthProfileRepository for PgAuthProfileRepository {
     ) -> Result<Option<AuthProfile>, RepoError> {
         sqlx::query_as!(
             ProfileRow,
-            "select id, tenant_id, name, credential_kind, credential_summary, secret_generation,
+            "select id, tenant_id, name, allowed_hosts, credential_kind, credential_summary,
+                    secret_generation,
                     created_at as \"created_at: Timestamp\",
                     updated_at as \"updated_at: Timestamp\", version
                from auth_profiles
@@ -117,7 +124,8 @@ impl AuthProfileRepository for PgAuthProfileRepository {
     ) -> Result<Page<AuthProfile>, RepoError> {
         let rows = sqlx::query_as!(
             ProfileRow,
-            "select id, tenant_id, name, credential_kind, credential_summary, secret_generation,
+            "select id, tenant_id, name, allowed_hosts, credential_kind, credential_summary,
+                    secret_generation,
                     created_at as \"created_at: Timestamp\",
                     updated_at as \"updated_at: Timestamp\", version
                from auth_profiles
@@ -149,13 +157,14 @@ impl AuthProfileRepository for PgAuthProfileRepository {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         let inserted = sqlx::query!(
             "insert into auth_profiles
-                (id, tenant_id, name, credential_kind, credential_summary,
+                (id, tenant_id, name, allowed_hosts, credential_kind, credential_summary,
                  secret_key_id, secret_ciphertext, secret_generation,
                  created_at, updated_at, version)
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
             profile.id().as_uuid(),
             profile.tenant_id().as_uuid(),
             profile.name().as_str(),
+            &profile.allowed_hosts().to_strings(),
             kind,
             summary,
             credential.key_id,
@@ -191,18 +200,42 @@ impl AuthProfileRepository for PgAuthProfileRepository {
         {
             return Ok(outcome);
         }
+        // Endpoint writes with this profile hold it FOR SHARE, so with the row locked FOR
+        // UPDATE every endpoint that uses it is visible here, and none can join until commit.
+        let users = sqlx::query!(
+            "select source_kind, source_config from endpoints
+              where tenant_id = $1 and auth_profile_id = $2 and deleted_at is null",
+            profile.tenant_id().as_uuid(),
+            profile.id().as_uuid(),
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let mut left_out: i64 = 0;
+        for user in users {
+            let source = source_from_columns(&user.source_kind, &user.source_config)?;
+            if !profile.allowed_hosts().permits(source.host()) {
+                left_out += 1;
+            }
+        }
+        if left_out > 0 {
+            return Ok(WriteOutcome::HostsInUse {
+                endpoints: left_out,
+            });
+        }
         // Scoped by tenant again, after the lock that already was.
         let updated = sqlx::query!(
             "update auth_profiles
-                set name = $3, credential_kind = $4, credential_summary = $5,
-                    secret_key_id = coalesce($6, secret_key_id),
-                    secret_ciphertext = coalesce($7, secret_ciphertext),
-                    secret_generation = coalesce($8, secret_generation),
-                    updated_at = $9, version = $10
+                set name = $3, allowed_hosts = $4, credential_kind = $5, credential_summary = $6,
+                    secret_key_id = coalesce($7, secret_key_id),
+                    secret_ciphertext = coalesce($8, secret_ciphertext),
+                    secret_generation = coalesce($9, secret_generation),
+                    updated_at = $10, version = $11
               where tenant_id = $1 and id = $2",
             profile.tenant_id().as_uuid(),
             profile.id().as_uuid(),
             profile.name().as_str(),
+            &profile.allowed_hosts().to_strings(),
             kind,
             summary,
             credential.map(|c| c.key_id.as_str()),

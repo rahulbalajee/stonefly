@@ -111,5 +111,9 @@ fn summary(summary: &CredentialSummary) -> Value {
 }
 
 pub(super) fn auth_profile(profile: &AuthProfile) -> Value {
-    json!({ "name": profile.name().as_str(), "credential": summary(profile.summary()) })
+    json!({
+        "name": profile.name().as_str(),
+        "allowed_hosts": profile.allowed_hosts().to_strings(),
+        "credential": summary(profile.summary()),
+    })
 }

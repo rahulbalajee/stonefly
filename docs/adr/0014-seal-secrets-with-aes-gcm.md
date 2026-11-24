@@ -91,6 +91,33 @@ to it for the API and the console.
   the offending value.
 - Only `ProbeSecrets`, a service for the agent assignment path, opens a credential. It takes no
   actor, so the public API's state never holds one and no public handler can reach it.
+
+### Where a credential may be sent
+
+Encryption at rest does not stop a credential from being redirected. Without a limit, anyone
+with `channels:write` could attach any auth profile to an endpoint whose URL host they control,
+or move an endpoint's URL to such a host and keep its profile; once agents receive opened
+credentials (PR 1.4) the secrets would go there. So every auth profile carries `allowed_hosts`,
+1 to 50 entries, shown by the API (they are not secret):
+
+- an entry is an exact host name (`cdn.example.com`, lowercase, an IPv4 address matches as
+  written) or `*.` and a domain of at least two labels (`*.example.com`), which covers every
+  host below that domain but not the domain itself; IPv6 addresses, ports, schemes and paths
+  are refused;
+- creating or updating an endpoint with a profile (attaching it, changing the URL, or both)
+  requires the URL's host to match an entry, otherwise 422 on `source.url`
+  (`endpoints.source.url` with the endpoint's position inside a new channel);
+- changing a profile's hosts is refused with 409 while a live endpoint using it has a host the
+  new list leaves out (`GET /api/v1/endpoints?auth_profile_id=...` lists them);
+- the check runs in the repository, inside the write's transaction, against the hosts read by
+  the statement that locks the profile (`FOR SHARE` for endpoint writes, `FOR UPDATE` for the
+  profile change), so a concurrent change of either side cannot slip between check and write.
+  Tests hold one side's transaction open and show the other waits and then refuses;
+- changes to `allowed_hosts` are audited with the list before and after.
+
+The agent checks the host it is about to send to against the profile again (PR 1.5): the
+server's check covers the stored URL, the agent's covers redirects and, later, source kinds
+whose host is only known once a resolver has answered.
 - Deleting an auth profile clears its ciphertext, so a deleted profile's secret is gone, not
   hidden behind a flag.
 

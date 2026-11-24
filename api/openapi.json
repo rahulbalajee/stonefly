@@ -80,7 +80,7 @@
             }
           },
           "422": {
-            "description": "One or more inputs break a rule; `errors` lists each field with its reason",
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -187,7 +187,7 @@
             }
           },
           "422": {
-            "description": "One or more inputs break a rule; `errors` lists each field with its reason",
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -379,7 +379,7 @@
         "tags": [
           "auth_profiles"
         ],
-        "summary": "Rename an auth profile or replace its credential. Send the version you read.",
+        "summary": "Change an auth profile's name, allowed hosts or credential. Send the version you read.",
         "operationId": "updateAuthProfile",
         "parameters": [
           {
@@ -455,7 +455,7 @@
             }
           },
           "409": {
-            "description": "The version sent is not current (`version_conflict`: reload and retry), or the new name is taken (`conflict`)",
+            "description": "The version sent is not current (`version_conflict`: reload and retry), the new name is taken, or new allowed hosts would leave out an endpoint's host (`conflict`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -475,7 +475,7 @@
             }
           },
           "422": {
-            "description": "One or more inputs break a rule; `errors` lists each field with its reason",
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -577,7 +577,7 @@
             }
           },
           "422": {
-            "description": "One or more inputs break a rule; `errors` lists each field with its reason",
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -684,7 +684,7 @@
             }
           },
           "422": {
-            "description": "One or more inputs break a rule; `errors` lists each field with its reason",
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -952,7 +952,7 @@
             }
           },
           "409": {
-            "description": "The version sent is not current (`version_conflict`: reload and retry), or the new name is taken (`conflict`)",
+            "description": "The version sent is not current (`version_conflict`: reload and retry), the new name is taken, or new allowed hosts would leave out an endpoint's host (`conflict`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -972,7 +972,7 @@
             }
           },
           "422": {
-            "description": "One or more inputs break a rule; `errors` lists each field with its reason",
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1015,7 +1015,7 @@
           {
             "name": "auth_profile_id",
             "in": "query",
-            "description": "Only the endpoints that use this auth profile: the ones to point elsewhere before the\nprofile can be deleted.",
+            "description": "Only the endpoints that use this auth profile: the ones to point elsewhere before the\nprofile can be deleted or its allowed hosts narrowed.",
             "required": false,
             "schema": {
               "type": "string",
@@ -1094,7 +1094,7 @@
             }
           },
           "422": {
-            "description": "One or more inputs break a rule; `errors` lists each field with its reason",
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1201,7 +1201,7 @@
             }
           },
           "422": {
-            "description": "One or more inputs break a rule; `errors` lists each field with its reason",
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1469,7 +1469,7 @@
             }
           },
           "409": {
-            "description": "The version sent is not current (`version_conflict`: reload and retry), or the new name is taken (`conflict`)",
+            "description": "The version sent is not current (`version_conflict`: reload and retry), the new name is taken, or new allowed hosts would leave out an endpoint's host (`conflict`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1489,7 +1489,7 @@
             }
           },
           "422": {
-            "description": "One or more inputs break a rule; `errors` lists each field with its reason",
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1698,12 +1698,20 @@
         "required": [
           "id",
           "name",
+          "allowed_hosts",
           "credential",
           "version",
           "created_at",
           "updated_at"
         ],
         "properties": {
+          "allowed_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The hosts the credential may be sent to: exact host names, or `*.` and a domain for\nevery host below it. Not secret."
+          },
           "created_at": {
             "type": "string",
             "format": "date-time",
@@ -1824,9 +1832,17 @@
         "type": "object",
         "required": [
           "name",
+          "allowed_hosts",
           "credential"
         ],
         "properties": {
+          "allowed_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The hosts the credential may be sent to, 1 to 50: exact host names (`cdn.example.com`)\nor `*.` and a domain of at least two labels for every host below it\n(`*.example.com`). An endpoint can use the profile only with a URL on one of them."
+          },
           "credential": {
             "$ref": "#/components/schemas/CredentialInput"
           },
@@ -2228,7 +2244,7 @@
               "null"
             ],
             "format": "uuid",
-            "description": "The auth profile whose credential every request carries."
+            "description": "The auth profile whose credential every request carries. The URL's host must be one of\nthe profile's allowed hosts."
           },
           "enabled": {
             "type": "boolean",
@@ -2459,6 +2475,16 @@
           "version"
         ],
         "properties": {
+          "allowed_hosts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Replaces the list. Refused with 409 while an endpoint using the profile has a URL host\nthe new list leaves out."
+          },
           "credential": {
             "oneOf": [
               {

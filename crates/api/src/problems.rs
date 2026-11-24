@@ -22,7 +22,8 @@ const MALFORMED: (u16, &str) = (
 const NOT_JSON: (u16, &str) = (415, "The body is not `application/json`");
 const INVALID: (u16, &str) = (
     422,
-    "One or more inputs break a rule; `errors` lists each field with its reason",
+    "One or more inputs break a rule; `errors` lists each field with its reason. For an \
+     endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
 );
 
 fn problems(list: &[(u16, &str)]) -> BTreeMap<String, RefOr<Response>> {
@@ -89,8 +90,9 @@ impl IntoResponses for UpdateProblems {
             NOT_FOUND,
             (
                 409,
-                "The version sent is not current (`version_conflict`: reload and retry), or the \
-                 new name is taken (`conflict`)",
+                "The version sent is not current (`version_conflict`: reload and retry), the new \
+                 name is taken, or new allowed hosts would leave out an endpoint's host \
+                 (`conflict`)",
             ),
             NOT_JSON,
             INVALID,

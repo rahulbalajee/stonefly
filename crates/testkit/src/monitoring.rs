@@ -128,26 +128,36 @@ impl State {
             .filter(|row| !row.deleted && row.profile.tenant_id() == tenant)
     }
 
-    /// The reference an endpoint makes that does not resolve, if any.
-    fn missing_reference(&self, endpoint: &Endpoint) -> Option<Reference> {
+    /// Why an endpoint cannot be written as it is, if it cannot: a reference that does not
+    /// resolve, or a URL host its auth profile does not allow.
+    fn refusal(&self, endpoint: &Endpoint) -> Option<WriteOutcome> {
         let tenant = endpoint.tenant_id();
         if self
             .live_channel(tenant, endpoint.channel_id().as_uuid())
             .is_none()
         {
-            return Some(Reference::Channel);
+            return Some(WriteOutcome::MissingReference(Reference::Channel));
         }
-        if let Some(profile) = endpoint.auth_profile_id()
-            && self.live_profile(tenant, profile.as_uuid()).is_none()
-        {
-            return Some(Reference::AuthProfile);
+        if let Some(profile) = endpoint.auth_profile_id() {
+            let Some(row) = self.live_profile(tenant, profile.as_uuid()) else {
+                return Some(WriteOutcome::MissingReference(Reference::AuthProfile));
+            };
+            if !row
+                .profile
+                .allowed_hosts()
+                .permits(endpoint.source().host())
+            {
+                return Some(WriteOutcome::HostNotAllowed {
+                    endpoint: endpoint.id(),
+                });
+            }
         }
         let probe = endpoint.probe_profile_id();
         if !NamedProbeProfile::builtins()
             .iter()
             .any(|p| p.id() == probe)
         {
-            return Some(Reference::ProbeProfile);
+            return Some(WriteOutcome::MissingReference(Reference::ProbeProfile));
         }
         None
     }
@@ -214,9 +224,9 @@ impl ChannelRepository for InMemoryMonitoringStore {
             },
         );
         for (index, endpoint) in endpoints.iter().enumerate() {
-            if let Some(reference) = state.missing_reference(endpoint) {
+            if let Some(refusal) = state.refusal(endpoint) {
                 state.channels.remove(&channel.id().as_uuid());
-                return Ok(WriteOutcome::MissingReference(reference));
+                return Ok(refusal);
             }
             if endpoints[..index]
                 .iter()
@@ -351,8 +361,8 @@ impl EndpointRepository for InMemoryMonitoringStore {
     ) -> Result<WriteOutcome, RepoError> {
         self.ensure_available()?;
         let mut state = lock(&self.state);
-        if let Some(reference) = state.missing_reference(endpoint) {
-            return Ok(WriteOutcome::MissingReference(reference));
+        if let Some(refusal) = state.refusal(endpoint) {
+            return Ok(refusal);
         }
         if state.endpoint_name_taken(endpoint) {
             return Ok(WriteOutcome::NameTaken);
@@ -385,8 +395,8 @@ impl EndpointRepository for InMemoryMonitoringStore {
                 current: current.version(),
             });
         }
-        if let Some(reference) = state.missing_reference(endpoint) {
-            return Ok(WriteOutcome::MissingReference(reference));
+        if let Some(refusal) = state.refusal(endpoint) {
+            return Ok(refusal);
         }
         if state.endpoint_name_taken(endpoint) {
             return Ok(WriteOutcome::NameTaken);
@@ -508,6 +518,21 @@ impl AuthProfileRepository for InMemoryMonitoringStore {
                 && same_name(row.profile.name().as_str(), profile.name().as_str())
         }) {
             return Ok(WriteOutcome::NameTaken);
+        }
+        let left_out = state
+            .endpoints
+            .values()
+            .filter(|row| {
+                !row.deleted
+                    && row.value.tenant_id() == profile.tenant_id()
+                    && row.value.auth_profile_id() == Some(profile.id())
+                    && !profile.allowed_hosts().permits(row.value.source().host())
+            })
+            .count();
+        if left_out > 0 {
+            return Ok(WriteOutcome::HostsInUse {
+                endpoints: i64::try_from(left_out).unwrap_or(i64::MAX),
+            });
         }
         if let Some(row) = state.profiles.get_mut(&profile.id().as_uuid()) {
             row.profile = profile.clone();
