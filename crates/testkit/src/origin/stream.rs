@@ -16,6 +16,11 @@
 //! Sequence jumps and PDT skews do not move a view: they label the segments every view lists,
 //! frozen and cached ones included, at once. That is the fault, and it keeps one numbering at
 //! a time, so a segment URI always names one segment.
+//!
+//! A gap or an irregular cadence shapes the segments produced from the moment it is applied,
+//! read on the live media clock and never on a held view: a freeze or a cache holds what the
+//! playlists show, not what the stream produces, so a fault applied while one holds them
+//! leaves alone every segment completed before it.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -298,11 +303,11 @@ impl StreamRuntime {
             at: now,
             changes: state.changes.saturating_add(1),
         };
+        // Anchored on the live media clock, never on a held view: a freeze or a cache holds
+        // what the playlists show, not what the stream produces, so the segments completed
+        // while one held them predate this fault and come back unshaped when it ends.
         let anchor = Anchor {
-            segment: self.timeline.completed(state.clock.at(frozen_view(
-                frozen_for(&state.frozen, ""),
-                Moment::live(now),
-            ))),
+            segment: self.timeline.completed(state.clock.at(moment)),
             moment,
         };
         let mut clock = state.clock.clone();

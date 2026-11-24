@@ -304,7 +304,8 @@ pub struct ActiveFault {
 /// media clock keeps it, with every earlier rate (see `MediaClock`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Anchor {
-    /// The first segment not yet complete: the first one a gap or an irregular cadence shapes.
+    /// The first segment not yet complete on the live media clock, whatever freeze holds the
+    /// playlists: the first one a gap or an irregular cadence shapes.
     pub(crate) segment: u64,
     /// The moment of the change that applied it, which orders it among changes made at the
     /// same instant.

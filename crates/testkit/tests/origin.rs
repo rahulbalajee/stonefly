@@ -1346,6 +1346,74 @@ async fn an_irregular_cadence_declares_uneven_durations_that_keep_time() {
 }
 
 #[tokio::test]
+async fn a_fault_applied_during_a_freeze_shapes_only_what_is_produced_after_it() {
+    // A freeze holds what the playlists show, not what the stream produces: the segments
+    // completed while it held them predate a gap or a cadence applied later, and come back
+    // whole once it ends. Stream-wide freezes and a stall of the rendition itself alike.
+    let freezes = [
+        (json!({"kind": "stall"}), "stall"),
+        (json!({"kind": "end_list"}), "end_list"),
+        (json!({"kind": "stall", "rendition": "720p"}), "stall"),
+    ];
+    for (freeze, kind) in freezes {
+        let harness = Harness::new();
+        // Frozen at 4,001 s, with 999 the newest segment listed.
+        harness.fault(freeze.clone()).await;
+        let frozen = harness.get(MEDIA).await.body;
+        // At 4,013 s, 1,000 to 1,002 are complete and 1,003 is being recorded.
+        harness.advance(seconds(12));
+        harness
+            .fault(json!({"kind": "gap", "rendition": "720p"}))
+            .await;
+        harness
+            .fault(json!({"kind": "irregular_cadence", "spread": "1.2s", "rendition": "360p"}))
+            .await;
+        assert_eq!(harness.get(MEDIA).await.body, frozen, "{freeze}");
+
+        harness.advance(seconds(8));
+        let reply = harness
+            .control(
+                Method::DELETE,
+                &format!("/control/streams/demo/faults/{kind}"),
+                None,
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        // At 4,021 s every playlist lists 999 to 1,004.
+        let gapped = harness.media("720p").await;
+        let gaps: Vec<u64> = (0..gapped.segments.len())
+            .filter(|index| gapped.segments[*index].gap)
+            .map(|index| gapped.sequence_of(index))
+            .collect();
+        assert_eq!(gaps, [1_003, 1_004], "{freeze}");
+        for (sequence, status) in [
+            (1_000, StatusCode::OK),
+            (1_002, StatusCode::OK),
+            (1_003, StatusCode::NOT_FOUND),
+        ] {
+            let reply = harness.get(&format!("/live/demo/720p/{sequence}.ts")).await;
+            assert_eq!(reply.status, status, "{freeze} {sequence}");
+        }
+        let uneven = harness.media("360p").await;
+        let declared: Vec<(u64, f64)> = (0..uneven.segments.len())
+            .map(|index| (uneven.sequence_of(index), uneven.segments[index].duration))
+            .collect();
+        assert_eq!(
+            declared,
+            [
+                (999, 4.0),
+                (1_000, 4.0),
+                (1_001, 4.0),
+                (1_002, 4.0),
+                (1_003, 4.4),
+                (1_004, 4.4)
+            ],
+            "{freeze}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn malformed_playlists_break_the_way_their_defect_says() {
     let harness = Harness::new();
     let read = async |harness: &Harness| {
