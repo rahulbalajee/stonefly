@@ -12,6 +12,7 @@ repository.workspace = true
 stonefly-domain.workspace = true
 async-trait.workspace = true
 jiff.workspace = true
+secrecy.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

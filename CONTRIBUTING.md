@@ -63,8 +63,9 @@ A change is ready to merge when:
 
 ### Coverage
 
-The crates that hold the monitor's judgement, `stonefly-domain` and `stonefly-infra-media`, each
-have a 90% line-coverage floor in CI (`just coverage-floor`). Each crate is measured on its own,
+The crates that hold the monitor's judgement, `stonefly-domain` and `stonefly-infra-media`, and
+the one that guards its secrets, `stonefly-infra-crypto`, each have a 90% line-coverage floor in
+CI (`just coverage-floor`). Each crate is measured on its own,
 so one crate's coverage cannot make up for another's. Coverage is a floor, not a goal: test
 behaviour, not getters.
 

@@ -1,0 +1,100 @@
+# 0014. Seal secrets with AES-256-GCM, bound to their owner, behind a Cipher port
+
+- Status: accepted
+- Date: 2026-11-24
+
+## Context
+
+Auth profiles hold what a protected stream needs on every request: headers, query parameters,
+cookies or a bearer token. The master plan (4.5, 4.10) requires those values to be encrypted at
+rest, sent to agents only over the agent protocol, and held in memory only. Standard Brightcove
+live URLs need none of this (their pathmap tokens are in the URL and carry no expiry, Phase 1
+plan D4), but a customer's own CDN can add a viewer token scheme, and later credential kinds
+(CDN signed-URL generators) keep signing keys here too.
+
+What we defend against:
+
+- a database dump or backup that leaks: the values must be useless without the key;
+- a row copied onto another: someone with write access to the database, or a bug, moving one
+  stream's credential to another profile or tenant must not yield a working credential;
+- leaks through side channels we control: API responses, audit rows, logs, error messages;
+- key mix-ups during a rotation or a change of key source.
+
+The local key now has to become a KMS-wrapped data key in AWS (Phase 3) without rewriting
+stored values or the services that use them.
+
+## Decision
+
+### The port
+
+`stonefly_application::ports::Cipher` seals and opens bytes against a `SecretContext` (purpose,
+tenant id, owner id). It is async because a KMS key source answers over the network. A sealed
+value is a `SealedSecret`: the id of the key that sealed it and the adapter's ciphertext. The
+auth profile service is the only caller today; it seals the whole credential (names and values,
+as JSON) and stores a non-secret summary (which names are set, whether a bearer token is) next
+to it for the API and the console.
+
+### The adapter: `stonefly-infra-crypto`
+
+- **Algorithm.** AES-256-GCM from RustCrypto's `aes-gcm` 0.11.1, with its `zeroize` feature so
+  key schedules are wiped when dropped.
+- **Layout.** One format byte (1), a 96-bit nonce, then the ciphertext and its 16-byte tag. The
+  key id is stored in its own column. A later layout takes a new format byte and both stay
+  readable.
+- **Nonces.** Random, from the operating system, for every seal. With random 96-bit nonces
+  AES-GCM stays within its bounds for about 2^32 messages per key; auth profiles are written a
+  few times a day, so a key is rotated for other reasons long before that.
+- **Associated data.** `stonefly/v1/`, the purpose name, a zero byte, the tenant id and the
+  owner (auth profile) id as 16 bytes each. A ciphertext moved to another profile or tenant
+  fails authentication instead of opening. A test proves it.
+- **Key.** 32 random bytes written as 64 hexadecimal characters in a file
+  (`--secrets-key-file`, `STONEFLY_SECRETS_KEY_FILE`; create one with `openssl rand -hex 32`).
+  Surrounding whitespace is ignored; any other size or encoding refuses to start, without
+  echoing the file. The server refuses to start in production without a key. A local server
+  without one runs with `UnconfiguredCipher`: auth profiles answer 503 "not configured" and
+  everything else works. `just deps-up` creates a git-ignored development key in `.secrets/`.
+- **Key id.** `local:` plus the first 8 bytes, in hex, of SHA-256 over a domain prefix and the
+  key. It is derived, so no setting can pair a key with the wrong id; every replica computes the
+  same one; and it reveals nothing useful about the key. The prefix names the key source, so a
+  KMS source (`kms:...`) cannot collide with it.
+- **Rotation.** `AesGcmCipher` seals with one active key and opens with it or any retired key,
+  chosen by the stored key id. Rotating means adding the new key as active, keeping the old one
+  as retired, re-sealing every value (a job not built yet), then dropping the old key.
+
+### Handling around it
+
+- Secret values live in `secrecy::SecretString` and `SecretSlice<u8>` in memory, which never
+  print. The serialised credential is zeroed after sealing; copies that serde makes while
+  writing it are best effort, which is the honest limit of a managed-memory serialiser.
+- The API accepts secrets on create and update and never returns them; responses say which
+  names are set. Audit rows record names and that a credential was replaced, never values.
+  Validation errors name the rule and the header or parameter, never the value.
+- Deleting an auth profile clears its ciphertext, so a deleted profile's secret is gone, not
+  hidden behind a flag.
+
+### Why this crate
+
+- **RustCrypto `aes-gcm`**: pure Rust, so no C toolchain in the image build; MIT or Apache-2.0;
+  maintained (0.11.1 released 2026-08); audited by NCC Group with no significant findings (its
+  README). It picks hardware AES and carry-less multiplication at run time on x86-64 (AES-NI,
+  CLMUL) and 64-bit ARM, which is where it is constant time; both of our targets have them.
+- **ring**: equally sound, but builds C and assembly, and offers no zeroizing of key material.
+- **aws-lc-rs**: the choice if FIPS-validated cryptography is ever required, at the cost of a
+  CMake and C build in every image. Revisit then; the port keeps the swap local.
+- **AES-GCM-SIV** (nonce-misuse resistant) was considered. At our write rate random nonces are
+  safe, and AES-GCM is what KMS envelope encryption pairs with, so one algorithm serves both
+  key sources.
+
+## Consequences
+
+- A KMS envelope adapter is a second implementation of the port with its own key-id prefix;
+  the schema, the services and the stored values do not change.
+- Losing the key file loses every stored credential: they must be entered again. Keep the key
+  apart from database backups (a key next to the dump defeats the encryption) and back it up
+  on its own. In kind the key is created into a Kubernetes Secret (Phase 1 PR 1.7).
+- The chart does not mount a key yet; a production deployment needs one before it can start
+  (PR 1.7 for kind, Phase 4 for AWS).
+- Agents receive opened credentials over the agent protocol (PR 1.4). In kind that path is
+  plain HTTP inside the cluster behind a NetworkPolicy until remote regions bring TLS (Phase 7).
+- Revisit if FIPS validation is required, if secret writes grow by orders of magnitude, or when
+  KMS arrives.

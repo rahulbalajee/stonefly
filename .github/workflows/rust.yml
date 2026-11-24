@@ -77,12 +77,14 @@ jobs:
         run: cargo nextest run --workspace --locked --no-tests=warn
       - name: Doc tests
         run: cargo test --workspace --locked --doc
-      # The rule crates carry the monitor's judgement, so each holds its own floor; one crate's
-      # coverage cannot make up for another's. See CONTRIBUTING.md.
-      - name: Coverage floor on the rule crates
+      # The rule crates carry the monitor's judgement and the crypto crate guards the secrets, so
+      # each holds its own floor; one crate's coverage cannot make up for another's. See
+      # CONTRIBUTING.md.
+      - name: Coverage floor on the rule and crypto crates
         run: |
           cargo llvm-cov nextest -p stonefly-domain --locked --fail-under-lines 90 --summary-only
           cargo llvm-cov nextest -p stonefly-infra-media --locked --fail-under-lines 90 --summary-only
+          cargo llvm-cov nextest -p stonefly-infra-crypto --locked --fail-under-lines 90 --summary-only
 
   supply-chain:
     name: dependencies
