@@ -97,10 +97,25 @@ impl fmt::Debug for FetchRequest {
 
 /// What one fetch produced: always a record, then the body or why there is none. The body is
 /// empty for segments, which are counted and dropped.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Fetch {
     pub record: FetchRecord,
     pub outcome: Result<Bytes, FetchFailure>,
+}
+
+/// Shows the body's length, never the body: a media playlist lists segment URIs, and those
+/// carry the stream's tokens. Debug output ends up in logs and test failures.
+impl fmt::Debug for Fetch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let outcome = self
+            .outcome
+            .as_ref()
+            .map(|body| format!("{} bytes", body.len()));
+        f.debug_struct("Fetch")
+            .field("record", &self.record)
+            .field("outcome", &outcome)
+            .finish()
+    }
 }
 
 /// Why a fetcher could not be built.

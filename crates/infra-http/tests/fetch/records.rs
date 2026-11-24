@@ -98,6 +98,23 @@ async fn an_error_status_keeps_its_record() {
 }
 
 #[tokio::test]
+async fn debug_output_shows_the_body_length_and_not_the_body() {
+    // A media playlist lists tokenized segment URIs; Debug output ends up in logs.
+    const BODY: &str = "#EXTM3U\nsegment_1.ts?token=s3gment-t0ken\n";
+    let server = serve(Router::new().route("/live.m3u8", get(|| async { BODY }))).await;
+    let fetch = fetcher(&no_dns())
+        .fetch(&playlist(url(server, "/live.m3u8")))
+        .await;
+    assert_eq!(fetch.outcome.as_deref(), Ok(BODY.as_bytes()));
+    let shown = format!("{fetch:?}");
+    assert!(!shown.contains("s3gment-t0ken"), "{shown}");
+    assert!(
+        shown.contains(&format!("outcome: Ok(\"{} bytes\")", BODY.len())),
+        "{shown}"
+    );
+}
+
+#[tokio::test]
 async fn connections_are_reused_like_a_player() {
     let server = serve(Router::new().route("/live.m3u8", get(|| async { PLAYLIST }))).await;
     let resolver = Arc::new(FakeResolver::default().host("origin.test", &["127.0.0.1"]));
