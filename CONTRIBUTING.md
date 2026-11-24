@@ -62,6 +62,25 @@ A change is ready to merge when:
   or keep a lenient path for them, and say which in the PR.
 - Database tests use `#[sqlx::test]`, which creates a throwaway database per test.
 
+### Stored probe state
+
+- `endpoint_state.memory` holds the probe state machine's memory between reports: the serde
+  form of `EndpointState` and of every type it holds (`crates/domain/src/probe/`).
+  `EndpointState::MEMORY_FORMAT` names that form, and a row is decoded only when its number is
+  this build's; any other is set aside and the endpoint measures afresh (ADR 0015).
+- Any change to the stored form raises `MEMORY_FORMAT` in the same change: a field added,
+  removed, renamed or retyped, a variant added, a serde attribute changed, or a stored value
+  that keeps its shape but changes its meaning. A rule that only reads the memory differently
+  does not.
+- The test `probe::state::memory_format` holds you to it. When it fails: raise
+  `MEMORY_FORMAT`; give the new field or variant a value in the representative state
+  (`history/representative.rs`, or `stored_enum_variants`); record the new snapshot with
+  `INSTA_UPDATE=always` and delete the previous format's `.snap` (git keeps it); append the line
+  the test asks for to `FORMATS`. Never edit a line of `FORMATS`, and never re-record a format's
+  snapshot in place: rows of that format may exist.
+- Say in the pull request that every endpoint reads `unknown` and measures afresh once after
+  the deploy; it shows as a burst of `stonefly_state_memory_resets_total`.
+
 ### Web
 
 - Strict TypeScript, Biome for lint and format (`pnpm run fix`).

@@ -33,10 +33,16 @@ impl Default for EndpointState {
 }
 
 impl EndpointState {
-    /// The version of the serialised form (the serde derives on this type and on everything it
-    /// holds). Ingestion stores the state between reports and compares this number before
-    /// reading it back; changing the shape of the history means raising it, and a stored state
-    /// of another version is resumed with [`Self::resume`] instead of misread.
+    /// The version of the stored form: what the serde derives on this type, and on everything
+    /// it holds, write. Ingestion keeps the state in the endpoint's state row between reports
+    /// and reads it back only when the row's format is this one; any other row resumes afresh
+    /// ([`Self::resume`]) instead of being misread.
+    ///
+    /// The rule (ADR 0015, CONTRIBUTING): any change to the stored form raises this number in
+    /// the same change. A field added, removed, renamed or retyped, a variant added, a serde
+    /// attribute changed, a stored value given a new meaning: each would otherwise be decoded
+    /// blindly by the next build, or fail to decode and be set aside as damaged. The test in
+    /// `state/memory_format.rs` pins the form of each number and fails until it is raised.
     pub const MEMORY_FORMAT: u32 = 1;
 
     pub fn new() -> Self {
@@ -49,21 +55,42 @@ impl EndpointState {
         }
     }
 
-    /// A state rebuilt from its status alone, when the memory of measurements behind it cannot
-    /// be read back (it was stored in another [`Self::MEMORY_FORMAT`]). The status and its age
-    /// survive, so no transition is invented; the measurements do not, so nothing is judged
-    /// across what was lost, as after a gap in observations.
+    /// A fresh state for an endpoint whose stored memory is not read back: it was stored in
+    /// another [`Self::MEMORY_FORMAT`] (older, or unknown to this build), or it does not
+    /// decode. Nothing measured survives, so nothing is judged across what was lost, as after a
+    /// gap in observations, and the endpoint reads unknown until the checks have measured
+    /// afresh: it is never left down, or up, on measurements it can no longer show.
+    ///
+    /// `status` and its age are what the row kept. Unless that was unknown already, the second
+    /// value is the change to unknown, for the caller to record like any other. It is stamped
+    /// at the last observation the lost memory had seen (`now` without one), so it comes before
+    /// every change the next report judges. The time of that observation is kept, as after
+    /// [`Self::expire`]: a late observation still never moves the endpoint's clock backwards.
     pub fn resume(
         status: Status,
         status_since: Option<Timestamp>,
         last_observation_at: Option<Timestamp>,
-    ) -> Self {
-        Self {
+        now: Timestamp,
+    ) -> (Self, Option<StatusChange>) {
+        let mut state = Self {
             status,
             status_since,
             last_observation_at,
             ..Self::new()
-        }
+        };
+        let at = [status_since, last_observation_at]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(now);
+        let change = state.transition(
+            Status::Unknown,
+            "measuring afresh: the measurements behind the previous status were stored in a \
+             form this version cannot read"
+                .to_owned(),
+            at,
+        );
+        (state, change)
     }
 
     pub fn status(&self) -> Status {
@@ -284,3 +311,6 @@ fn describe(result: &CheckResult) -> String {
         None => format!("{}: {}", result.kind, result.verdict.summary),
     }
 }
+
+#[cfg(test)]
+mod memory_format;

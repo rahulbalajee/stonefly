@@ -46,8 +46,9 @@ probe agent; the analyze agent arrives with Phase 5.
 - **Health is judged at ingestion, in one transaction** (ADR 0015). The API locks the
   endpoint's state row, restores the state machine's memory from it, runs the pure state
   machine on new observations, and writes observations, state and status changes atomically.
-  Statuses, checks and where each threshold comes from: ADR 0012. A blind monitor reports
-  `unknown`, never `down`.
+  The memory is versioned (`MEMORY_FORMAT`); a row of another format is never decoded: the
+  endpoint measures afresh and reads `unknown`. Statuses, checks and where each threshold
+  comes from: ADR 0012. A blind monitor reports `unknown`, never `down`.
 - **One agent per endpoint, fenced by generation** (ADR 0013). The engine places endpoints on
   live, capable agents by rendezvous hashing; every move bumps the assignment's generation, and
   ingestion refuses reports of an older one, so a stalled agent cannot write to an endpoint it

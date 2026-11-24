@@ -31,10 +31,43 @@ time it goes stale, and the state machine's memory as JSON in a versioned format
    row's lock), and a `pg_notify` per change, delivered only if the transaction commits.
 
 Two replicas ingesting for one endpoint take turns on the row, so a transition is recorded
-once. A memory in another format resumes from the status alone (`EndpointState::resume`): no
-transition is invented, and nothing is judged across what was lost. JSON numbers are written
-and read back exactly (`serde_json`'s `float_roundtrip`): a speed ratio one bit off can land on
-the other side of a threshold, which the round-trip property test found.
+once. JSON numbers are written and read back exactly (`serde_json`'s `float_roundtrip`): a
+speed ratio one bit off can land on the other side of a threshold, which the round-trip
+property test found.
+
+**The memory's format.** The memory is the serde form of `EndpointState` and of everything it
+holds, and `EndpointState::MEMORY_FORMAT` names that form: the row stores the number beside the
+JSON. The rule: any change to the stored form raises the number in the same change. That is a
+field added, removed, renamed or retyped, an enum variant added, a serde attribute changed, or a
+stored value that keeps its shape but changes its meaning; a rule that only reads the memory
+differently does not need it. No deployed build has stored a memory yet, so format 1 is the
+form this ADR first stores, timeline breaks included, and the rule binds every change from
+here on (the per-rendition high-water marks in flight among them).
+
+A test enforces it (`crates/domain/src/probe/state/memory_format.rs`). It builds a
+representative state with struct literals, so a stored field added, removed or renamed stops it
+compiling; it matches every stored enum without a wildcard, so a new variant does too; it pins
+the stored JSON in an insta snapshot named after the format; and it pins a digest of that JSON
+per format in a list that is appended to, never edited. Re-recording the snapshot alone cannot
+make a changed form pass.
+
+Reading a row back, only this build's number is decoded. A row of an earlier format, of a
+number this build does not know (written by a newer build during a rollout, or left by one
+rolled back), or of this build's number that does not decode is never decoded blindly: it is
+set aside, and the endpoint resumes with a fresh state (`EndpointState::resume`). It reads
+`unknown` while its checks measure afresh and is never left `down`, or `up`, on measurements
+it can no longer show. Leaving the stored status is a status change like any other, recorded
+in the same transaction with the reason "measuring afresh: ..." and stamped at the last
+observation the lost memory had seen, so the history of changes stays continuous, the next
+report's changes come after it, and the channel's status follows. Each set-aside is logged (a
+warning with the endpoint, the stored and current formats and the cause) and counted in
+`stonefly_state_memory_resets_total`, labelled `cause` (`older_format`, `unknown_format`,
+`undecodable`) and `source` (`ingest`, `staleness`). The decoding error itself is not logged:
+it can quote stored values, rendition URIs among them, and those may carry a path token.
+
+Old memories are set aside rather than migrated: an upgrade per format would be code to write
+and test for every rule change, to save memory that rebuilds itself within minutes, and
+measuring afresh is already what happens after a gap in observations.
 
 **Staleness.** Each state row carries `stale_after`: its last observation plus the staleness
 window, max(3 x target duration, 15 s). The engine claims rows past it one per transaction with
@@ -72,8 +105,15 @@ hourly, under an advisory lock.
   Polls and samples are inserted one statement per table per report: one report of 500 polls
   and 500 samples took about 50 ms in a debug build against a local PostgreSQL (the ingestion
   test prints it).
-- Changing the memory format bumps `MEMORY_FORMAT`; endpoints then resume from their status
-  once, with no false transitions.
+- Raising `MEMORY_FORMAT` costs every endpoint its measurements once, at its first report
+  after the deploy: each reads `unknown` and measures afresh, which takes minutes (the
+  live-edge trend needs up to its 150 target duration window). A stream that is down shows
+  `unknown`, then `down` again once its checks have measured it. Such a deploy shows as a burst
+  of `stonefly_state_memory_resets_total{cause="older_format"}`; any other cause outside a
+  rollout is a stored form changed without a new number, or a damaged row.
+- While builds of two formats run side by side (a rolling deploy), an endpoint whose reports
+  reach both can be set aside more than once until the rollout ends; each time it reads
+  `unknown`, never `down`.
 - A fresh install has no partitions until the engine first runs, so ingestion fails until
   then; the engine creates them at start.
 - Revisit the raw retention or the partition size if a day's partition grows past what a

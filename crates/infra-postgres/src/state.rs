@@ -5,7 +5,7 @@
 use jiff_sqlx::{Timestamp, ToSqlx};
 use serde_json::Value;
 use sqlx::PgConnection;
-use stonefly_application::ports::{IdGenerator, RepoError};
+use stonefly_application::ports::{IdGenerator, MemoryReset, MemoryResetCause, RepoError};
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{ChannelId, EndpointId};
 use stonefly_domain::probe::{EndpointState, ProfileKind, Status, StatusChange, channel_status};
@@ -29,6 +29,9 @@ pub(crate) struct LockedState {
     pub(crate) state: EndpointState,
     pub(crate) reason: String,
     pub(crate) recent_batches: Vec<Uuid>,
+    /// Set when the stored memory was set aside instead of decoded: why, and the change to
+    /// unknown it caused, which the caller records before any other.
+    pub(crate) reset: Option<(MemoryReset, Option<StatusChange>)>,
 }
 
 impl LockedState {
@@ -89,14 +92,16 @@ pub(crate) async fn lock_or_create(
     .execute(&mut *conn)
     .await
     .map_err(map_sqlx)?;
-    lock(conn, tenant, endpoint).await
+    lock(conn, tenant, endpoint, now).await
 }
 
-/// Locks an existing state row. `None` when there is none.
+/// Locks an existing state row. `None` when there is none. `now` stamps the change to unknown
+/// when the stored memory is set aside and the row has no observation to stamp it with.
 pub(crate) async fn lock(
     conn: &mut PgConnection,
     tenant: TenantId,
     endpoint: EndpointId,
+    now: jiff::Timestamp,
 ) -> Result<Option<LockedState>, RepoError> {
     let row = sqlx::query!(
         "select s.channel_id, s.status, s.status_since as \"status_since: Timestamp\",
@@ -117,15 +122,38 @@ pub(crate) async fn lock(
         return Ok(None);
     };
     let status = status_from(&row.status)?;
-    let since = row.status_since.map(|t| t.to_jiff());
-    let last = row.last_observation_at.map(|t| t.to_jiff());
-    // A memory of another format, or one that no longer reads, resumes from the status alone:
-    // ingestion keeps working, and only the measurements behind the status are lost.
-    let state = if u32::try_from(row.memory_format).ok() == Some(EndpointState::MEMORY_FORMAT) {
-        serde_json::from_value(row.memory)
-            .unwrap_or_else(|_| EndpointState::resume(status, since, last))
-    } else {
-        EndpointState::resume(status, since, last)
+    let stored_format = i64::from(row.memory_format);
+    // Only a memory in this build's format is decoded: any other was written for another
+    // shape, and decoding it anyway could misread a field instead of failing. Whatever cannot
+    // be read is set aside and the endpoint measures afresh (ADR 0015); ingestion keeps
+    // working, and only the measurements behind the status are lost.
+    let cause = MemoryResetCause::of_format(stored_format, EndpointState::MEMORY_FORMAT);
+    let decoded = match cause {
+        None => serde_json::from_value::<EndpointState>(row.memory)
+            .map_err(|_| MemoryResetCause::Undecodable),
+        Some(cause) => Err(cause),
+    };
+    let (state, reason, reset) = match decoded {
+        Ok(state) => (state, row.reason, None),
+        Err(cause) => {
+            // The decoding error is not kept: it can quote stored values, rendition URIs
+            // among them, and those may carry a path token.
+            let (state, change) = EndpointState::resume(
+                status,
+                row.status_since.map(|t| t.to_jiff()),
+                row.last_observation_at.map(|t| t.to_jiff()),
+                now,
+            );
+            let reason = change
+                .as_ref()
+                .map_or_else(|| state.reason(), |change| change.reason.clone());
+            let reset = MemoryReset {
+                endpoint,
+                stored_format,
+                cause,
+            };
+            (state, reason, Some((reset, change)))
+        }
     };
     Ok(Some(LockedState {
         tenant,
@@ -133,8 +161,9 @@ pub(crate) async fn lock(
         channel: ChannelId::from_uuid(row.channel_id),
         profile: profile_from(&row.profile)?,
         state,
-        reason: row.reason,
+        reason,
         recent_batches: row.recent_batches,
+        reset,
     }))
 }
 

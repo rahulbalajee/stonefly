@@ -159,23 +159,29 @@ fn a_speed_ratio_reads_back_to_the_last_bit() {
     assert_same_judgement(&[report]).unwrap();
 }
 
-/// The format is versioned so a change of the memory's shape is a decision, not an accident:
-/// ingestion compares it with the stored format before reading a row back.
+/// A state whose memory is not read back (stored in another format, or not decoding) starts
+/// afresh rather than resuming on what it can no longer show: it reads unknown, never down,
+/// and the move from the stored status is a recorded change. That change is stamped at the
+/// last observation the lost memory had seen, so it comes before whatever the next report
+/// judges.
 #[test]
-fn the_memory_format_is_versioned() {
-    assert_eq!(EndpointState::MEMORY_FORMAT, 1);
-}
-
-/// A state whose memory could not be read back (a format change) restarts from what the row
-/// keeps in columns: the status and its age survive, the measurements do not, so nothing is
-/// judged across the lost memory, and the next report decides afresh.
-#[test]
-fn a_state_resumed_without_memory_keeps_its_status_and_forgets_its_measurements() {
+fn a_state_resumed_without_memory_reads_unknown_and_measures_afresh() {
     let since = epoch();
     let last = plus(since, 30.0);
-    let mut state = EndpointState::resume(Status::Down, Some(since), Some(last));
-    assert_eq!(state.status(), Status::Down);
-    assert_eq!(state.status_since(), Some(since));
+    let now = plus(last, 5.0);
+    let (mut state, change) = EndpointState::resume(Status::Down, Some(since), Some(last), now);
+    let change = change.expect("leaving down is a change");
+    assert_eq!(
+        (change.from, change.to, change.at),
+        (Status::Down, Status::Unknown, last)
+    );
+    assert!(
+        change.reason.contains("measuring afresh"),
+        "{}",
+        change.reason
+    );
+    assert_eq!(state.status(), Status::Unknown);
+    assert_eq!(state.status_since(), Some(last));
     assert_eq!(state.last_observation_at(), Some(last));
     assert!(!state.history().has_successful_read());
     assert_eq!(state.results().count(), 0);
@@ -202,9 +208,26 @@ fn a_state_resumed_without_memory_keeps_its_status_and_forgets_its_measurements(
             .iter()
             .map(|change: &StatusChange| (change.from, change.to))
             .collect::<Vec<_>>(),
-        [(Status::Down, Status::Up)]
+        [(Status::Unknown, Status::Up)]
     );
     assert_eq!(state.reason(), "all checks pass");
+}
+
+/// An endpoint that was unknown already resumes without a change and keeps the age of its
+/// status. Without any observation the change is stamped when the memory was found unreadable.
+#[test]
+fn resuming_an_unknown_endpoint_changes_nothing() {
+    let since = epoch();
+    let now = plus(since, 90.0);
+    let (state, change) = EndpointState::resume(Status::Unknown, Some(since), None, now);
+    assert_eq!(change, None);
+    assert_eq!(state.status(), Status::Unknown);
+    assert_eq!(state.status_since(), Some(since));
+
+    let (_, change) = EndpointState::resume(Status::Degraded, None, None, now);
+    assert_eq!(change.map(|change| change.at), Some(now));
+    let (_, change) = EndpointState::resume(Status::Up, Some(since), None, now);
+    assert_eq!(change.map(|change| change.at), Some(since));
 }
 
 fn healthy(sequence: u64) -> RenditionSnapshot {

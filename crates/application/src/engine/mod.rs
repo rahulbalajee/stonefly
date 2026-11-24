@@ -136,6 +136,7 @@ impl EngineService {
                 .await?;
             total.examined += pass.examined;
             total.changed += pass.changed;
+            total.memory_resets.extend(pass.memory_resets);
             if pass.examined < self.settings.staleness_batch {
                 return Ok(total);
             }

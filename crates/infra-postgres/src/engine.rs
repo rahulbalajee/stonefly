@@ -20,6 +20,7 @@ use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{
     ChannelId, CredentialKind, EndpointId, SourceKind, StreamFormat,
 };
+use stonefly_domain::probe::StatusChange;
 
 use crate::agents::capabilities_from;
 use crate::error::{corrupt, map_sqlx};
@@ -219,31 +220,38 @@ impl StalenessStore for PgEngineStore {
             summary.examined += 1;
             let tenant = TenantId::from_uuid(row.tenant_id);
             let endpoint = EndpointId::from_uuid(row.endpoint_id);
-            let Some(mut locked) = state::lock(&mut tx, tenant, endpoint).await? else {
+            let Some(mut locked) = state::lock(&mut tx, tenant, endpoint, now).await? else {
                 continue;
             };
-            match judge.expire(&mut locked.state, locked.profile, now) {
-                Expiry::NotYet { stale_after } => {
-                    state::write(&mut tx, &locked, Some(stale_after), now).await?;
-                }
+            // A memory set aside turned the endpoint unknown already; that change is recorded
+            // here, first, whatever the expiry finds.
+            let mut changes: Vec<StatusChange> = Vec::new();
+            if let Some((reset, change)) = locked.reset.take() {
+                summary.memory_resets.push(reset);
+                changes.extend(change);
+            }
+            let stale_after = match judge.expire(&mut locked.state, locked.profile, now) {
+                Expiry::NotYet { stale_after } => Some(stale_after),
                 Expiry::Expired(change) => {
                     if let Some(change) = &change {
                         locked.reason.clone_from(&change.reason);
                     }
-                    state::write(&mut tx, &locked, None, now).await?;
-                    if let Some(change) = change {
-                        state::record_changes(
-                            &mut tx,
-                            &locked,
-                            std::slice::from_ref(&change),
-                            ChangeSource::Staleness,
-                            ids,
-                            now,
-                        )
-                        .await?;
-                        summary.changed += 1;
-                    }
+                    changes.extend(change);
+                    None
                 }
+            };
+            state::write(&mut tx, &locked, stale_after, now).await?;
+            if !changes.is_empty() {
+                state::record_changes(
+                    &mut tx,
+                    &locked,
+                    &changes,
+                    ChangeSource::Staleness,
+                    ids,
+                    now,
+                )
+                .await?;
+                summary.changed += 1;
             }
             tx.commit().await.map_err(map_sqlx)?;
         }

@@ -13,8 +13,9 @@ use stonefly_application::audit::AuditEntry;
 use stonefly_application::ports::{
     AgentRecord, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository,
     AssignedEndpoint, AssignedProfile, ClaimedProbeTest, CompleteOutcome, IdGenerator,
-    IngestOutcome, IngestStore, IngestUnit, ProbeTest, ProbeTestRepository, ProbeTestStatus,
-    RegisterOutcome, RepoError, ReportJudge, TokenHash, WriteOutcome,
+    IngestOutcome, IngestStore, IngestUnit, MemoryReset, MemoryResetCause, ProbeTest,
+    ProbeTestRepository, ProbeTestStatus, RegisterOutcome, RepoError, ReportJudge, TokenHash,
+    WriteOutcome,
 };
 use stonefly_domain::agents::{AgentId, AgentTokenId, Requirements};
 use stonefly_domain::identity::TenantId;
@@ -42,6 +43,10 @@ pub struct StoredEndpoint {
     pub polls: usize,
     pub samples: usize,
     pub changes: Vec<StatusChange>,
+    /// Set by [`InMemoryAgentStore::make_memory_unreadable`]: the next report finds the
+    /// memory unreadable for this reason, as the PostgreSQL adapter would a row of another
+    /// format.
+    unreadable: Option<(i64, MemoryResetCause)>,
 }
 
 #[derive(Debug, Default)]
@@ -104,6 +109,21 @@ impl InMemoryAgentStore {
 
     pub fn stored(&self, endpoint: EndpointId) -> Option<StoredEndpoint> {
         lock(&self.state).stored.get(&endpoint).cloned()
+    }
+
+    /// Makes the endpoint's stored memory unreadable for the next report, as if it had been
+    /// stored in `format` by another build (or damaged, for [`MemoryResetCause::Undecodable`]).
+    pub fn make_memory_unreadable(
+        &self,
+        endpoint: EndpointId,
+        format: i64,
+        cause: MemoryResetCause,
+    ) {
+        lock(&self.state)
+            .stored
+            .entry(endpoint)
+            .or_default()
+            .unreadable = Some((format, cause));
     }
 
     pub fn agents(&self) -> Vec<AgentRecord> {
@@ -424,13 +444,31 @@ impl IngestStore for InMemoryAgentStore {
         if stored.batches.contains(&unit.batch_id) {
             return Ok(IngestOutcome::Duplicate);
         }
+        let mut changes = Vec::new();
+        let memory_reset = stored.unreadable.take().map(|(stored_format, cause)| {
+            let (fresh, change) = EndpointState::resume(
+                stored.state.status(),
+                stored.state.status_since(),
+                stored.state.last_observation_at(),
+                unit.received_at,
+            );
+            stored.state = fresh;
+            changes.extend(change);
+            MemoryReset {
+                endpoint: report.endpoint_id,
+                stored_format,
+                cause,
+            }
+        });
         let judgement = judge.judge(&mut stored.state, assigned.probe_profile);
+        changes.extend(judgement.changes);
         stored.batches.push(unit.batch_id);
         stored.polls += judgement.polls.len();
         stored.samples += judgement.samples.len();
-        stored.changes.extend(judgement.changes.iter().cloned());
+        stored.changes.extend(changes.iter().cloned());
         Ok(IngestOutcome::Stored {
-            changes: judgement.changes,
+            changes,
+            memory_reset,
         })
     }
 }

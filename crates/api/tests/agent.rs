@@ -4,7 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -12,6 +12,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use jiff::{SignedDuration, Timestamp};
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use stonefly_api::{AgentState, HttpLimits, LongPoll, agent_router};
@@ -20,7 +21,7 @@ use stonefly_application::agents::{
 };
 use stonefly_application::ingest::{IngestService, IngestWindow};
 use stonefly_application::monitoring::{AuthProfileService, CreateAuthProfile, ProbeSecrets};
-use stonefly_application::ports::{AssignedProfile, Clock};
+use stonefly_application::ports::{AssignedProfile, Clock, MemoryResetCause};
 use stonefly_domain::agents::{AgentId, AgentName, Region};
 use stonefly_domain::identity::{Actor, Role, TenantId, UserId};
 use stonefly_domain::monitoring::{
@@ -505,6 +506,63 @@ async fn a_report_from_a_stale_generation_is_409_and_the_rest_is_stored() {
             .stored(EndpointId::from_uuid(Uuid::from_u128(21)))
             .is_none()
     );
+}
+
+/// The process's metrics recorder, installed once for the whole test binary: the counters are
+/// global, and only the test below moves the one it reads.
+fn metrics() -> &'static PrometheusHandle {
+    static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+    HANDLE.get_or_init(|| PrometheusBuilder::new().install_recorder().unwrap())
+}
+
+/// A stored memory the store could not read is logged and counted, by cause, and the report is
+/// still stored: the endpoint leaves its status for unknown and is judged afresh.
+#[tokio::test]
+async fn a_memory_set_aside_is_counted_and_the_report_still_stored() {
+    let metrics = metrics();
+    let l = registered(quick()).await;
+    l.store.assign(endpoint(20, None), Some(agent()), 1, None);
+    let endpoint_20 = EndpointId::from_uuid(Uuid::from_u128(20));
+    let first = batch(1, vec![report(20, 1, vec![read(now(&l), 1)])]);
+    let (status, _, _) = send(
+        &l.app,
+        post("/agent/v1/observations", Some(&l.token), &first),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    l.store
+        .make_memory_unreadable(endpoint_20, 0, MemoryResetCause::OlderFormat);
+    let later = now(&l).checked_add(SignedDuration::from_secs(6)).unwrap();
+    let second = batch(2, vec![report(20, 1, vec![read(later, 2)])]);
+    let (status, _, receipt) = send(
+        &l.app,
+        post("/agent/v1/observations", Some(&l.token), &second),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["stored"], json!([Uuid::from_u128(20)]));
+    let changes: Vec<_> = l
+        .store
+        .stored(endpoint_20)
+        .unwrap()
+        .changes
+        .iter()
+        .map(|change| (change.from.as_str(), change.to.as_str()))
+        .collect();
+    assert_eq!(
+        changes,
+        [("unknown", "up"), ("up", "unknown"), ("unknown", "up")]
+    );
+    let rendered = metrics.render();
+    let counted: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.starts_with("stonefly_state_memory_resets_total{"))
+        .collect();
+    assert_eq!(counted.len(), 1, "{rendered}");
+    assert!(counted[0].contains(r#"cause="older_format""#), "{rendered}");
+    assert!(counted[0].contains(r#"source="ingest""#), "{rendered}");
+    assert!(counted[0].ends_with(" 1"), "{rendered}");
 }
 
 #[tokio::test]

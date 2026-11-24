@@ -22,7 +22,7 @@ use crate::AppError;
 use crate::agents::{AgentPrincipal, AgentService};
 use crate::ports::{
     Clock, IdGenerator, IngestOutcome, IngestStore, IngestUnit, JudgedPoll, JudgedSample,
-    Judgement, PollInput, ReportInput, ReportJudge, SampleInput,
+    Judgement, MemoryReset, PollInput, ReportInput, ReportJudge, SampleInput,
 };
 
 /// How far an observation's time may be from the server's clock. Older observations are a
@@ -62,6 +62,9 @@ pub struct BatchOutcome {
     pub refused_too_old: u32,
     pub refused_too_new: u32,
     pub changes: Vec<(EndpointId, StatusChange)>,
+    /// Endpoints whose stored memory was set aside instead of decoded (ADR 0015), for the
+    /// transport to log and count.
+    pub memory_resets: Vec<MemoryReset>,
 }
 
 pub struct IngestService {
@@ -132,11 +135,15 @@ impl IngestService {
                 received_at,
             };
             match self.store.ingest(unit, &judge, self.ids.as_ref()).await? {
-                IngestOutcome::Stored { changes } => {
+                IngestOutcome::Stored {
+                    changes,
+                    memory_reset,
+                } => {
                     outcome.stored.push(endpoint);
                     outcome
                         .changes
                         .extend(changes.into_iter().map(|change| (endpoint, change)));
+                    outcome.memory_resets.extend(memory_reset);
                 }
                 IngestOutcome::Duplicate => outcome.duplicates.push(endpoint),
                 IngestOutcome::Fenced { current_generation } => {

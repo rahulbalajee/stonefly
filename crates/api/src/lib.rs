@@ -29,7 +29,7 @@ use axum::Router;
 use axum::routing::get;
 use utoipa_scalar::{Scalar, Servable};
 
-pub use agent::{AgentError, AgentState, LongPoll, agent_router};
+pub use agent::{AgentError, AgentState, LongPoll, agent_router, record_memory_reset};
 pub use auth::{
     AuthError, Authenticated, Authenticator, DevAuthRefused, DevAuthenticator, Environment,
 };

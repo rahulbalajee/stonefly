@@ -24,6 +24,7 @@ use stonefly_application::ingest::IngestService;
 use crate::middleware::{HttpLimits, apply_layers};
 
 pub use error::AgentError;
+pub use handlers::record_memory_reset;
 
 /// What the agent listener's handlers call.
 #[derive(Clone)]

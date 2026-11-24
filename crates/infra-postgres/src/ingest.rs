@@ -87,9 +87,16 @@ impl IngestStore for PgIngestStore {
             });
         };
         if locked.has_batch(unit.batch_id) {
+            // Nothing is written, so a memory set aside here stays as stored, for the next
+            // new batch to set aside and report.
             return Ok(IngestOutcome::Duplicate);
         }
+        let (memory_reset, mut changes) = match locked.reset.take() {
+            Some((reset, change)) => (Some(reset), change.into_iter().collect()),
+            None => (None, Vec::new()),
+        };
         let judgement = judge.judge(&mut locked.state, locked.profile);
+        changes.extend(judgement.changes);
         locked.remember_batch(unit.batch_id);
         locked.reason = locked.state.reason();
         insert_polls(&mut tx, &unit, &judgement.polls).await?;
@@ -99,7 +106,7 @@ impl IngestStore for PgIngestStore {
         state::record_changes(
             &mut tx,
             &locked,
-            &judgement.changes,
+            &changes,
             ChangeSource::Ingest,
             ids,
             unit.received_at,
@@ -107,7 +114,8 @@ impl IngestStore for PgIngestStore {
         .await?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(IngestOutcome::Stored {
-            changes: judgement.changes,
+            changes,
+            memory_reset,
         })
     }
 }

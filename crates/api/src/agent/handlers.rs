@@ -9,7 +9,9 @@ use jiff::SignedDuration;
 use serde::Deserialize;
 use stonefly_application::agents::Registration;
 use stonefly_application::ingest::BatchInput;
+use stonefly_application::ports::MemoryReset;
 use stonefly_domain::agents::{AgentId, AgentName};
+use stonefly_domain::probe::EndpointState;
 use stonefly_protocol as protocol;
 use uuid::Uuid;
 
@@ -154,6 +156,9 @@ pub(super) async fn observations(
             },
         )
         .await?;
+    for reset in &outcome.memory_resets {
+        record_memory_reset(reset, "ingest");
+    }
     if outcome.refused_too_old > 0 || outcome.refused_too_new > 0 {
         tracing::warn!(
             agent_id = %batch.agent_id,
@@ -183,6 +188,27 @@ pub(super) async fn observations(
             protocol::StaleGeneration::new(fenced, receipt),
         )))
     }
+}
+
+/// Logs and counts an endpoint whose stored memory was set aside (ADR 0015). Each one cuts a
+/// status history short: the endpoint reads unknown until its checks have measured afresh. A
+/// burst after a deploy is the expected cost of a raised `MEMORY_FORMAT`; any other is a
+/// rollout mixing builds, or a change of the stored form that kept the number.
+pub fn record_memory_reset(reset: &MemoryReset, source: &'static str) {
+    tracing::warn!(
+        endpoint_id = %reset.endpoint,
+        stored_format = reset.stored_format,
+        memory_format = EndpointState::MEMORY_FORMAT,
+        cause = reset.cause.as_str(),
+        source,
+        "stored probe state set aside: the endpoint measures afresh"
+    );
+    metrics::counter!(
+        "stonefly_state_memory_resets_total",
+        "cause" => reset.cause.as_str(),
+        "source" => source
+    )
+    .increment(1);
 }
 
 /// `POST /agent/v1/probe-tests/{id}/result`. The agent is the one that claimed the test; its id

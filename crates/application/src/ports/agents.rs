@@ -381,13 +381,66 @@ pub struct IngestUnit<'a> {
 /// What ingesting one report did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IngestOutcome {
-    /// Judged and stored, with the status changes it caused.
-    Stored { changes: Vec<StatusChange> },
+    /// Judged and stored, with the status changes it caused, a [`MemoryReset`]'s first, and
+    /// the reset when the stored memory was set aside.
+    Stored {
+        changes: Vec<StatusChange>,
+        memory_reset: Option<MemoryReset>,
+    },
     /// This batch's report for the endpoint was stored before: nothing written again.
     Duplicate,
     /// The session no longer holds the assignment (another agent or a newer generation, or the
     /// endpoint is assigned to nobody): nothing written.
     Fenced { current_generation: Option<i64> },
+}
+
+/// An endpoint whose stored memory was set aside instead of decoded, so it measures afresh
+/// and reads unknown until it has ([`EndpointState::resume`], ADR 0015). The stores report it;
+/// whoever ran the step logs and counts it, because each one is a status history cut short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryReset {
+    pub endpoint: EndpointId,
+    /// The format the row was stored in.
+    pub stored_format: i64,
+    pub cause: MemoryResetCause,
+}
+
+/// Why a stored memory was not decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryResetCause {
+    /// A format before this build's: the stored form changed since the row was written. Every
+    /// endpoint meets this once after an upgrade that raised `MEMORY_FORMAT`.
+    OlderFormat,
+    /// A format this build does not know: a newer build wrote it (a rollout in progress, or a
+    /// rollback), or the row is damaged.
+    UnknownFormat,
+    /// This build's format, yet it does not decode: the stored form changed without a new
+    /// format, which the memory format test exists to stop, or the row is damaged.
+    Undecodable,
+}
+
+impl MemoryResetCause {
+    /// The name in logs and in the `cause` label of `stonefly_state_memory_resets_total`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OlderFormat => "older_format",
+            Self::UnknownFormat => "unknown_format",
+            Self::Undecodable => "undecodable",
+        }
+    }
+
+    /// Why a memory stored in `stored` is not decoded as this build's `current` format, or
+    /// `None` when it is that format and may be decoded.
+    pub fn of_format(stored: i64, current: u32) -> Option<Self> {
+        let current = i64::from(current);
+        if stored == current {
+            None
+        } else if (1..current).contains(&stored) {
+            Some(Self::OlderFormat)
+        } else {
+            Some(Self::UnknownFormat)
+        }
+    }
 }
 
 #[async_trait]
@@ -396,7 +449,9 @@ pub trait IngestStore: Send + Sync {
     /// and generation under a shared lock (so a reassignment waits for it, and it for a
     /// reassignment), lock the endpoint's state row, skip a batch already stored, run `judge`
     /// on the stored state, then write the observations, the new state, the channel's state and
-    /// a row per status change, and notify listeners of each change on commit.
+    /// a row per status change, and notify listeners of each change on commit. A stored memory
+    /// of another format, or one that does not decode, is set aside first
+    /// ([`EndpointState::resume`]) and reported in the outcome.
     async fn ingest(
         &self,
         unit: IngestUnit<'_>,
@@ -422,18 +477,21 @@ pub trait StaleJudge: Send + Sync {
     fn expire(&self, state: &mut EndpointState, profile: ProfileKind, now: Timestamp) -> Expiry;
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StalenessSummary {
     /// Rows past their staleness time that this pass claimed.
     pub examined: u32,
     /// Of those, the ones whose status changed.
     pub changed: u32,
+    /// Of those, the ones whose stored memory was set aside instead of decoded.
+    pub memory_resets: Vec<MemoryReset>,
 }
 
 #[async_trait]
 pub trait StalenessStore: Send + Sync {
     /// Expires up to `limit` endpoint states whose staleness time has passed, each in its own
-    /// transaction with its status change and channel state. Each row is claimed with
+    /// transaction with its status change and channel state. A stored memory this build cannot
+    /// read is set aside as ingestion does, and listed in the summary. Each row is claimed with
     /// `SKIP LOCKED`, so a row an ingestion or the other engine holds is left to it.
     async fn expire_stale(
         &self,

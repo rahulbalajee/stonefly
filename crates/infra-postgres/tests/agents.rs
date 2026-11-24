@@ -17,10 +17,10 @@ use stonefly_application::engine::{NOT_PROBED, RendezvousPlanner, RetentionPlan}
 use stonefly_application::ingest::judge_report;
 use stonefly_application::ports::{
     AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository, AssignmentStore,
-    CompleteOutcome, Expiry, IngestOutcome, IngestStore, IngestUnit, Judgement, PartitionStore,
-    PollInput, ProbeTest, ProbeTestRepository, ProbeTestStatus, ReadInput, RegisterOutcome,
-    ReportInput, ReportJudge, RollupStore, SampleInput, StaleJudge, StalenessStore, TokenHash,
-    WriteOutcome,
+    CompleteOutcome, Expiry, IngestOutcome, IngestStore, IngestUnit, Judgement, MemoryReset,
+    MemoryResetCause, PartitionStore, PollInput, ProbeTest, ProbeTestRepository, ProbeTestStatus,
+    ReadInput, RegisterOutcome, ReportInput, ReportJudge, RollupStore, SampleInput, StaleJudge,
+    StalenessStore, TokenHash, WriteOutcome,
 };
 use stonefly_application::ports::{AuthProfileRepository, ChannelRepository, TenantRepository};
 use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
@@ -619,7 +619,11 @@ async fn a_report_is_judged_and_stored_with_its_status_change(pool: PgPool) {
     let mut first = report(ENDPOINT, 1, vec![ok(0.0, 100), ok(6.0, 101)]);
     first.samples.push(sample(6.5, 101));
     let outcome = ingest(&pool, AGENT_A, 1, &first, &ids).await;
-    let IngestOutcome::Stored { changes: stored } = outcome else {
+    let IngestOutcome::Stored {
+        changes: stored,
+        memory_reset: None,
+    } = outcome
+    else {
         panic!("not stored: {outcome:?}");
     };
     assert_eq!(stored.len(), 1);
@@ -667,7 +671,8 @@ async fn a_report_is_judged_and_stored_with_its_status_change(pool: PgPool) {
         1,
         (0..10).map(|i| failed(12.0 + f64::from(i) * 2.0)).collect(),
     );
-    let IngestOutcome::Stored { changes: later } = ingest(&pool, AGENT_A, 2, &failing, &ids).await
+    let IngestOutcome::Stored { changes: later, .. } =
+        ingest(&pool, AGENT_A, 2, &failing, &ids).await
     else {
         panic!("not stored");
     };
@@ -1000,6 +1005,236 @@ async fn staleness_skips_a_row_an_ingestion_holds_instead_of_waiting(pool: PgPoo
     .unwrap();
     assert_eq!((pass.examined, pass.changed), (1, 1));
     gate.rollback().await.unwrap();
+}
+
+// --- the stored memory's format ---------------------------------------------------------------
+
+/// Rewrites an endpoint's stored memory as another build, or a damaged row, would have left it.
+async fn store_memory(pool: &PgPool, endpoint: u128, format: i32, memory: serde_json::Value) {
+    sqlx::query("update endpoint_state set memory = $2, memory_format = $3 where endpoint_id = $1")
+        .bind(Uuid::from_u128(endpoint))
+        .bind(memory)
+        .bind(format)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// One endpoint's status changes in order: from, to, source, reason and time.
+async fn changes_of(
+    pool: &PgPool,
+    endpoint: u128,
+) -> Vec<(String, String, String, String, Timestamp)> {
+    let rows: Vec<(String, String, String, String, jiff_sqlx::Timestamp)> = sqlx::query_as(
+        "select from_status, to_status, source, reason, at from status_changes
+          where endpoint_id = $1 order by at, id",
+    )
+    .bind(Uuid::from_u128(endpoint))
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    rows.into_iter()
+        .map(|(from, to, source, reason, at)| (from, to, source, reason, at.to_jiff()))
+        .collect()
+}
+
+async fn state_row(pool: &PgPool, endpoint: u128) -> (String, String, i32, Option<Timestamp>) {
+    let row: (String, String, i32, Option<jiff_sqlx::Timestamp>) = sqlx::query_as(
+        "select status, reason, memory_format, last_observation_at from endpoint_state
+          where endpoint_id = $1",
+    )
+    .bind(Uuid::from_u128(endpoint))
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (row.0, row.1, row.2, row.3.map(|t| t.to_jiff()))
+}
+
+/// Up, then down after twenty seconds of failed reads.
+fn up_then_down(endpoint: u128) -> ReportInput {
+    let mut reads = vec![ok(0.0, 100)];
+    reads.extend((1..=10).map(|i| failed(f64::from(i) * 2.0)));
+    report(endpoint, 1, reads)
+}
+
+fn current_format() -> i32 {
+    i32::try_from(EndpointState::MEMORY_FORMAT).unwrap()
+}
+
+/// A memory stored in an older format, in one this build does not know, or in this build's
+/// format but not decoding, is never decoded blindly: the endpoint measures afresh, leaves down
+/// for unknown with a recorded change (never staying down on measurements it can no longer
+/// show), and the next reads judge it from nothing. The row is then written in this build's
+/// format, so it happens once.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_memory_this_build_cannot_read_is_set_aside_and_the_endpoint_measures_afresh(
+    pool: PgPool,
+) {
+    seed_assigned(&pool, 3).await;
+    let ids = SequentialIds::default();
+    for i in 0..3 {
+        ingest(&pool, AGENT_A, 10 + i, &up_then_down(ENDPOINT + i), &ids).await;
+        assert_eq!(state_row(&pool, ENDPOINT + i).await.0, "down");
+    }
+    let (_, _, _, last) = state_row(&pool, ENDPOINT).await;
+    let memory: serde_json::Value =
+        sqlx::query_scalar("select memory from endpoint_state where endpoint_id = $1")
+            .bind(Uuid::from_u128(ENDPOINT))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    // An earlier number (with a memory that would still decode: it is set aside all the same),
+    // a later one, and this build's number holding something else.
+    store_memory(&pool, ENDPOINT, current_format() - 1, memory.clone()).await;
+    store_memory(&pool, ENDPOINT + 1, current_format() + 1, memory).await;
+    store_memory(
+        &pool,
+        ENDPOINT + 2,
+        current_format(),
+        json!({ "history": [] }),
+    )
+    .await;
+
+    // The number before this build's is an older format once there is one; before that it is
+    // no format at all. Either way the cause is the one `of_format` gives (unit tested).
+    let earlier = MemoryResetCause::of_format(
+        i64::from(current_format() - 1),
+        EndpointState::MEMORY_FORMAT,
+    )
+    .unwrap();
+    let causes = [
+        (current_format() - 1, earlier),
+        (current_format() + 1, MemoryResetCause::UnknownFormat),
+        (current_format(), MemoryResetCause::Undecodable),
+    ];
+    for (i, (format, cause)) in (0_u128..).zip(causes) {
+        let outcome = ingest(
+            &pool,
+            AGENT_A,
+            20 + i,
+            &report(ENDPOINT + i, 1, vec![ok(25.0, 107)]),
+            &ids,
+        )
+        .await;
+        let IngestOutcome::Stored {
+            changes: reported,
+            memory_reset,
+        } = outcome
+        else {
+            panic!("not stored: {outcome:?}");
+        };
+        // Reported for the transport to log and count, with the change it caused first.
+        assert_eq!(
+            memory_reset,
+            Some(MemoryReset {
+                endpoint: endpoint_id(ENDPOINT + i),
+                stored_format: i64::from(format),
+                cause,
+            })
+        );
+        assert_eq!(
+            reported
+                .iter()
+                .map(|change| (change.from, change.to))
+                .collect::<Vec<_>>(),
+            [
+                (Status::Down, Status::Unknown),
+                (Status::Unknown, Status::Up)
+            ]
+        );
+        let changes = changes_of(&pool, ENDPOINT + i).await;
+        let transitions: Vec<_> = changes
+            .iter()
+            .map(|(from, to, source, _, _)| (from.as_str(), to.as_str(), source.as_str()))
+            .collect();
+        assert_eq!(
+            transitions[transitions.len() - 3..],
+            [
+                ("degraded", "down", "ingest"),
+                ("down", "unknown", "ingest"),
+                ("unknown", "up", "ingest"),
+            ],
+            "endpoint {i}"
+        );
+        let (_, _, _, reason, at) = &changes[changes.len() - 2];
+        assert!(reason.contains("measuring afresh"), "{reason}");
+        assert_eq!(
+            Some(*at),
+            last,
+            "stamped at the last observation it had seen"
+        );
+        let (status, reason, format, _) = state_row(&pool, ENDPOINT + i).await;
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("up", "all checks pass")
+        );
+        assert_eq!(format, current_format());
+    }
+    let channel: String = sqlx::query_scalar("select status from channel_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(channel, "up");
+
+    // Written back in this build's format: the next report resumes from it.
+    let before = changes_of(&pool, ENDPOINT).await.len();
+    let outcome = ingest(
+        &pool,
+        AGENT_A,
+        30,
+        &report(ENDPOINT, 1, vec![ok(28.0, 108)]),
+        &ids,
+    )
+    .await;
+    assert!(
+        matches!(
+            outcome,
+            IngestOutcome::Stored {
+                memory_reset: None,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(changes_of(&pool, ENDPOINT).await.len(), before);
+}
+
+/// The staleness pass reads the memory too: an unreadable one is set aside the same way, and
+/// the endpoint, already unknown afresh, is not expired a second time.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_staleness_pass_sets_an_unreadable_memory_aside_too(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let ids = SequentialIds::default();
+    ingest(&pool, AGENT_A, 10, &up_then_down(ENDPOINT), &ids).await;
+    store_memory(&pool, ENDPOINT, current_format() + 1, json!(null)).await;
+
+    let before = changes_of(&pool, ENDPOINT).await.len();
+
+    let pass = PgEngineStore::new(pool.clone())
+        .expire_stale(plus(60.0), 100, &EngineExpire, &ids)
+        .await
+        .unwrap();
+    assert_eq!((pass.examined, pass.changed), (1, 1));
+    assert_eq!(
+        pass.memory_resets,
+        [MemoryReset {
+            endpoint: endpoint_id(ENDPOINT),
+            stored_format: i64::from(current_format() + 1),
+            cause: MemoryResetCause::UnknownFormat,
+        }]
+    );
+    let changes = changes_of(&pool, ENDPOINT).await;
+    assert_eq!(changes.len(), before + 1, "one change, not a second expiry");
+    let (from, to, source, reason, _) = changes.last().unwrap();
+    assert_eq!(
+        (from.as_str(), to.as_str(), source.as_str()),
+        ("down", "unknown", "staleness")
+    );
+    assert!(reason.contains("measuring afresh"), "{reason}");
+    let (status, reason, format, _) = state_row(&pool, ENDPOINT).await;
+    assert_eq!(status, "unknown");
+    assert!(reason.contains("measuring afresh"), "{reason}");
+    assert_eq!(format, current_format());
 }
 
 // --- rollups ----------------------------------------------------------------------------------

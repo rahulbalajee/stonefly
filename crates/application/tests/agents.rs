@@ -18,7 +18,8 @@ use stonefly_application::agents::{
 use stonefly_application::ingest::{BatchInput, IngestService, IngestWindow};
 use stonefly_application::monitoring::{AuthProfileService, CreateAuthProfile, ProbeSecrets};
 use stonefly_application::ports::{
-    AssignedProfile, PollInput, ProbeTestStatus, ReadInput, ReportInput,
+    AssignedProfile, MemoryReset, MemoryResetCause, PollInput, ProbeTestStatus, ReadInput,
+    ReportInput,
 };
 use stonefly_domain::agents::{AgentId, AgentName, Capabilities, Region};
 use stonefly_domain::identity::{Actor, Forbidden, Permission, Role, TenantId, UserId};
@@ -489,6 +490,75 @@ async fn ingestion_judges_fences_and_drops_observations_outside_the_window() {
         .unwrap();
     assert!(outcome.stored.is_empty() && outcome.duplicates.is_empty());
     assert_eq!(outcome.refused_too_old, 1);
+}
+
+/// A memory the store could not read is set aside and reported, with the change to unknown
+/// it caused ahead of what the report itself changed.
+#[tokio::test]
+async fn a_memory_set_aside_is_reported_in_the_batch_outcome() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service
+        .register(&who, registration(agent()))
+        .await
+        .unwrap();
+    h.agents.assign(endpoint(20, None), Some(agent()), 1, None);
+    let endpoint_20 = EndpointId::from_uuid(Uuid::from_u128(20));
+    let batch = |n: u128, at: f64, sequence: u64| BatchInput {
+        agent: agent(),
+        batch_id: Uuid::from_u128(n),
+        reports: vec![report(20, 1, vec![ok_read(plus(&h, at), sequence)])],
+    };
+    let first = h.ingest.ingest(&who, batch(1, -10.0, 1)).await.unwrap();
+    assert!(first.memory_resets.is_empty());
+
+    h.agents
+        .make_memory_unreadable(endpoint_20, 0, MemoryResetCause::UnknownFormat);
+    let outcome = h.ingest.ingest(&who, batch(2, -4.0, 2)).await.unwrap();
+    assert_eq!(
+        outcome.memory_resets,
+        [MemoryReset {
+            endpoint: endpoint_20,
+            stored_format: 0,
+            cause: MemoryResetCause::UnknownFormat,
+        }]
+    );
+    assert_eq!(
+        outcome
+            .changes
+            .iter()
+            .map(|(endpoint, change)| (*endpoint, change.from, change.to))
+            .collect::<Vec<_>>(),
+        [
+            (endpoint_20, Status::Up, Status::Unknown),
+            (endpoint_20, Status::Unknown, Status::Up),
+        ]
+    );
+}
+
+/// Only this build's format is decoded; an earlier one is older, anything else (a later
+/// format, zero, a negative number) is unknown.
+#[test]
+fn a_stored_format_is_this_builds_older_or_unknown() {
+    assert_eq!(MemoryResetCause::of_format(3, 3), None);
+    assert_eq!(
+        MemoryResetCause::of_format(1, 3),
+        Some(MemoryResetCause::OlderFormat)
+    );
+    assert_eq!(
+        MemoryResetCause::of_format(2, 3),
+        Some(MemoryResetCause::OlderFormat)
+    );
+    for unknown in [4, 0, -1, i64::MAX] {
+        assert_eq!(
+            MemoryResetCause::of_format(unknown, 3),
+            Some(MemoryResetCause::UnknownFormat),
+            "{unknown}"
+        );
+    }
+    assert_eq!(MemoryResetCause::OlderFormat.as_str(), "older_format");
+    assert_eq!(MemoryResetCause::UnknownFormat.as_str(), "unknown_format");
+    assert_eq!(MemoryResetCause::Undecodable.as_str(), "undecodable");
 }
 
 #[tokio::test]

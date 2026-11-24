@@ -128,6 +128,9 @@ pub(crate) async fn run(args: EngineArgs) -> anyhow::Result<()> {
                 let engine = engine.clone();
                 async move {
                     let done = engine.expire_stale().await?;
+                    for reset in &done.memory_resets {
+                        stonefly_api::record_memory_reset(reset, "staleness");
+                    }
                     if done.changed > 0 {
                         tracing::info!(
                             changed = done.changed,
