@@ -1,6 +1,7 @@
 //! What an agent reports. These are facts with timestamps from the agent's clock; judging them
 //! is the job of the checks.
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 use jiff::{SignedDuration, Timestamp};
@@ -81,7 +82,7 @@ pub enum ReadOutcome {
 }
 
 /// What one successful read of a rendition showed, reduced to what the checks need.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenditionSnapshot {
     /// HLS `EXT-X-TARGETDURATION`: the longest a segment may be, which paces reloads.
     pub target_duration: SignedDuration,
@@ -139,7 +140,7 @@ pub struct TimelineBreak {
 }
 
 /// The declared gaps of one playlist.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SegmentGaps {
     /// Sequence number of the newest segment declared as a gap.
     pub newest_sequence: u64,
@@ -167,7 +168,7 @@ impl RenditionSnapshot {
 }
 
 /// A specification breach in a playlist that still parsed, with the line it is on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecWarning {
     pub line: Option<u32>,
     pub message: String,
@@ -219,7 +220,7 @@ impl SegmentSample {
 }
 
 /// Why a request did not produce a usable response.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FetchFailure {
     pub kind: FailureKind,
     /// Operator-facing detail, already free of secrets.
@@ -245,7 +246,8 @@ impl fmt::Display for FetchFailure {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FailureKind {
     /// The server answered with a status that is not success.
     HttpStatus(u16),

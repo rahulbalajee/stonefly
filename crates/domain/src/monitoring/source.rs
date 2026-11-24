@@ -6,7 +6,7 @@ use super::PlaybackUrl;
 use crate::ValidationError;
 
 /// The registry of source kinds. Each kind is a way to obtain the URL to probe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SourceKind {
     /// The stored URL, used as is. Covers every standard Brightcove live URL: their pathmap
     /// tokens carry no expiry, so a stored URL keeps working.
@@ -63,7 +63,7 @@ impl EndpointSource {
 }
 
 /// The streaming format an endpoint serves, which picks the agent's manifest reader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum StreamFormat {
     /// HTTP Live Streaming (RFC 8216).
     Hls,

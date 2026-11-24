@@ -1,5 +1,6 @@
 //! The state machine: observations in, check results and one status out.
 
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use jiff::{SignedDuration, Timestamp};
@@ -16,7 +17,7 @@ use super::{
 /// [`expire`](Self::expire) turns the endpoint unknown when reports stop. Both are pure and
 /// deterministic, which is what lets ingestion run them inside one database transaction on
 /// any API replica.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EndpointState {
     history: EndpointHistory,
     results: BTreeMap<CheckKind, CheckResult>,
@@ -32,6 +33,12 @@ impl Default for EndpointState {
 }
 
 impl EndpointState {
+    /// The version of the serialised form (the serde derives on this type and on everything it
+    /// holds). Ingestion stores the state between reports and compares this number before
+    /// reading it back; changing the shape of the history means raising it, and a stored state
+    /// of another version is resumed with [`Self::resume`] instead of misread.
+    pub const MEMORY_FORMAT: u32 = 1;
+
     pub fn new() -> Self {
         Self {
             history: EndpointHistory::default(),
@@ -39,6 +46,23 @@ impl EndpointState {
             status: Status::Unknown,
             status_since: None,
             last_observation_at: None,
+        }
+    }
+
+    /// A state rebuilt from its status alone, when the memory of measurements behind it cannot
+    /// be read back (it was stored in another [`Self::MEMORY_FORMAT`]). The status and its age
+    /// survive, so no transition is invented; the measurements do not, so nothing is judged
+    /// across what was lost, as after a gap in observations.
+    pub fn resume(
+        status: Status,
+        status_since: Option<Timestamp>,
+        last_observation_at: Option<Timestamp>,
+    ) -> Self {
+        Self {
+            status,
+            status_since,
+            last_observation_at,
+            ..Self::new()
         }
     }
 

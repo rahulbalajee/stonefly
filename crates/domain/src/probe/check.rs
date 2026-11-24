@@ -1,5 +1,6 @@
 //! What a check is, and what it says.
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 use jiff::Timestamp;
@@ -19,7 +20,8 @@ pub trait Check: fmt::Debug + Send + Sync {
 
 /// Identifies a check in storage, the API and the console. The names are stable: renaming
 /// one is a data migration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CheckKind {
     ManifestUnreachable,
     ManifestInvalid,
@@ -76,7 +78,8 @@ impl fmt::Display for CheckKind {
 }
 
 /// How a check judged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Level {
     Ok,
     /// Nothing to judge by yet: too few reads, no timestamps, an untrusted clock.
@@ -114,7 +117,7 @@ impl fmt::Display for Level {
 }
 
 /// A check's judgement, with the evidence in words and the rendition it is about.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verdict {
     pub level: Level,
     pub summary: String,
@@ -167,7 +170,7 @@ impl Verdict {
 }
 
 /// A check's current verdict and since when it has held at this level.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckResult {
     pub kind: CheckKind,
     pub verdict: Verdict,

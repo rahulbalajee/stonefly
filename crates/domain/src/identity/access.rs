@@ -25,10 +25,16 @@ pub enum Permission {
     AuthProfilesRead,
     /// Create, change and delete auth profiles, including their secrets.
     AuthProfilesWrite,
+    /// Run a probe test: an agent fetches a URL and reports what it found, before the stream
+    /// is saved. It sends requests from the agents' addresses, so it is an operator's action.
+    ProbeTestsRun,
+    /// Read the probe agents: region, last poll, streams assigned, clock offset. Nothing
+    /// secret.
+    AgentsRead,
 }
 
 impl Permission {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::ViewMonitoring,
         Self::ManageMonitoring,
         Self::ManageAlerting,
@@ -37,6 +43,8 @@ impl Permission {
         Self::ChannelsWrite,
         Self::AuthProfilesRead,
         Self::AuthProfilesWrite,
+        Self::ProbeTestsRun,
+        Self::AgentsRead,
     ];
 
     /// The resource permissions of the API plan (`channels:read`) are named resource then
@@ -51,6 +59,8 @@ impl Permission {
             Self::ChannelsWrite => "channels:write",
             Self::AuthProfilesRead => "auth_profiles:read",
             Self::AuthProfilesWrite => "auth_profiles:write",
+            Self::ProbeTestsRun => "probe_tests:run",
+            Self::AgentsRead => "agents:read",
         }
     }
 }
@@ -86,11 +96,13 @@ impl Role {
         match permission {
             Permission::ViewMonitoring
             | Permission::ChannelsRead
-            | Permission::AuthProfilesRead => true,
+            | Permission::AuthProfilesRead
+            | Permission::AgentsRead => true,
             Permission::ManageMonitoring
             | Permission::ManageAlerting
             | Permission::ChannelsWrite
-            | Permission::AuthProfilesWrite => match self {
+            | Permission::AuthProfilesWrite
+            | Permission::ProbeTestsRun => match self {
                 Self::Viewer => false,
                 Self::Operator | Self::Admin => true,
             },
@@ -197,6 +209,7 @@ mod tests {
                     Permission::ViewMonitoring,
                     Permission::ChannelsRead,
                     Permission::AuthProfilesRead,
+                    Permission::AgentsRead,
                 ],
             ),
             (
@@ -209,6 +222,8 @@ mod tests {
                     Permission::ChannelsWrite,
                     Permission::AuthProfilesRead,
                     Permission::AuthProfilesWrite,
+                    Permission::ProbeTestsRun,
+                    Permission::AgentsRead,
                 ],
             ),
             (Role::Admin, Permission::ALL.to_vec()),

@@ -1,6 +1,7 @@
 //! What the checks remember about an endpoint: the recent past of each rendition and of the
 //! ladder. Recording is the only way to change it, so every check sees the same facts.
 
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use jiff::{SignedDuration, Timestamp};
@@ -10,7 +11,7 @@ use super::{
     RenditionSnapshot, SampleOutcome, SegmentSample, SpecWarning, Thresholds, TimelineBreak,
 };
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EndpointHistory {
     renditions: BTreeMap<RenditionKey, RenditionHistory>,
     ladder: LadderHistory,
@@ -92,7 +93,7 @@ impl EndpointHistory {
 }
 
 /// The recent past of one rendition.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenditionHistory {
     last_read_at: Timestamp,
     latest: Option<RenditionSnapshot>,
@@ -679,7 +680,7 @@ fn extend_run(run: &mut Option<FailureRun>, at: Timestamp, failure: &FetchFailur
 
 /// Consecutive failed reads. Its span runs from the first to the latest failed read, never to
 /// "now": time with no read at all says nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailureRun {
     pub first_at: Timestamp,
     pub last_at: Timestamp,
@@ -700,7 +701,7 @@ impl FailureRun {
 /// cache the copy changes only when it refreshes, so it refreshed after an earlier read that
 /// listed an older newest segment. The production rate and the live edge are judged on these
 /// bounds rather than on when the reads happened to look.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Progress {
     /// Start of the read.
     pub at: Timestamp,
@@ -718,7 +719,7 @@ pub struct Progress {
 }
 
 /// The newest sequence went backwards: an encoder restart or a failover to another pipeline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Restart {
     pub at: Timestamp,
     pub from: u64,
@@ -787,7 +788,8 @@ pub struct UnseenSegments {
 }
 
 /// The live-edge lag of one successful read, or why it could not be measured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LagReading {
     /// `lag` is the read's completion time minus the end of the newest segment. Negative when
     /// the playlist's timestamps run ahead of the clock.
@@ -798,7 +800,7 @@ pub enum LagReading {
     ClockUntrusted { offset: Option<SignedDuration> },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LagSample {
     pub at: Timestamp,
     pub lag: SignedDuration,
@@ -813,7 +815,7 @@ pub struct LagSample {
 }
 
 /// Runs over sampled segment downloads.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SegmentRuns {
     pub sampled: bool,
     /// Consecutive samples that could not be downloaded.
@@ -825,6 +827,7 @@ pub struct SegmentRuns {
     pub slow_fail: u32,
     /// Speed ratio of the latest sample when it was timed; infinite for a timeout, `None`
     /// when the latest sample could not be downloaded.
+    #[serde(with = "ratio")]
     pub last_ratio: Option<f64>,
     /// Start of the latest sample recorded; an older one arriving later is ignored.
     last_sample_at: Option<Timestamp>,
@@ -846,14 +849,14 @@ impl SegmentRuns {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MissingSegment {
     pub sequence: u64,
     pub failure: FetchFailure,
 }
 
 /// The recent past of the ladder.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LadderHistory {
     baseline: Option<BTreeSet<RenditionKey>>,
     gap: Option<LadderGap>,
@@ -927,7 +930,7 @@ impl LadderHistory {
 }
 
 /// Renditions of the baseline missing from the latest ladder read. Never empty.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LadderGap {
     /// Each missing rendition with the start of the first read that missed it.
     pub missing: BTreeMap<RenditionKey, Timestamp>,
@@ -937,5 +940,45 @@ impl LadderGap {
     /// When the longest-missing rendition was first missed.
     pub fn since(&self) -> Option<Timestamp> {
         self.missing.values().min().copied()
+    }
+}
+
+/// How a speed ratio is kept in the state's memory. A timed-out download counts as infinitely
+/// slow, and JSON has no infinity (serde_json writes it as `null`, which would read back as
+/// "not timed"), so infinity is written as the word `"infinity"`. Ratios are download time over
+/// a positive duration, so no other value that is not a finite number arises.
+mod ratio {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Finite(f64),
+        Word(String),
+    }
+
+    const INFINITY: &str = "infinity";
+
+    #[allow(
+        clippy::ref_option,
+        reason = "serde's `with` hands the field over by reference"
+    )]
+    pub(super) fn serialize<S: Serializer>(ratio: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {
+        match ratio {
+            None => s.serialize_none(),
+            Some(value) if value.is_finite() => s.serialize_some(&Stored::Finite(*value)),
+            Some(_) => s.serialize_some(&Stored::Word(INFINITY.to_owned())),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+        match Option::<Stored>::deserialize(d)? {
+            None => Ok(None),
+            Some(Stored::Finite(value)) => Ok(Some(value)),
+            Some(Stored::Word(word)) if word == INFINITY => Ok(Some(f64::INFINITY)),
+            Some(Stored::Word(_)) => Err(serde::de::Error::custom(
+                "a speed ratio is a number or \"infinity\"",
+            )),
+        }
     }
 }

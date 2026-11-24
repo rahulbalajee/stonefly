@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 06abe17743b93bda15768566551c6814f1151bde59aae0f2b608ca512f21da02 # shrinks to reports = [Observations { ladder_reads: [], rendition_reads: [RenditionRead { rendition: RenditionKey("b.m3u8"), started_at: 2026-11-23T10:08:09.131705665Z, elapsed: 0s, outcome: Failed(FetchFailure { kind: HttpStatus(404), detail: "synthetic" }) }], segment_samples: [], clock_offset: None }, Observations { ladder_reads: [], rendition_reads: [], segment_samples: [SegmentSample { rendition: RenditionKey("b.m3u8"), sequence: 0, started_at: 2026-11-23T10:00:00Z, segment_duration: 6s 774ms 102µs 265ns, outcome: Downloaded { time_to_first_byte: 40ms 510µs 819ns, total: 405ms 108µs 187ns, bytes: 1000000 } }], clock_offset: None }, Observations { ladder_reads: [], rendition_reads: [], segment_samples: [], clock_offset: None }]

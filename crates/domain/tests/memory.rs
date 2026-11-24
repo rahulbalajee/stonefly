@@ -1,0 +1,337 @@
+//! The state machine's memory survives being saved and restored between any two reports.
+//!
+//! Ingestion judges each report inside one database transaction, on whichever API replica the
+//! agent's request reaches, so the [`EndpointState`] lives in the endpoint's state row between
+//! reports: serialised after one report, read back before the next. These properties prove that
+//! round trip loses nothing a later verdict depends on: a state saved and restored after every
+//! report judges exactly like one that never left memory.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    unreachable_pub,
+    reason = "tests and the builders they share"
+)]
+
+mod support;
+
+use jiff::{SignedDuration, Timestamp};
+use proptest::prelude::*;
+use proptest::test_runner::FileFailurePersistence;
+use stonefly_domain::probe::{
+    CheckSet, EndpointState, FailureKind, FetchFailure, LadderOutcome, LadderRead, LadderSnapshot,
+    Observations, ReadOutcome, RenditionRead, RenditionSnapshot, SampleOutcome, SegmentGaps,
+    SegmentSample, SpecWarning, Status, StatusChange, Thresholds,
+};
+use support::sim::{Origin, Slow, agent_reads, batches};
+use support::{key, plus, sample, sample_failed, secs, ts};
+
+fn epoch() -> Timestamp {
+    ts("2026-11-23T10:00:00Z")
+}
+
+fn config(cases: u32) -> ProptestConfig {
+    let cases = std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|raw| raw.parse().ok())
+        .unwrap_or(cases);
+    ProptestConfig {
+        cases,
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
+            "proptest-regressions",
+        ))),
+        ..ProptestConfig::default()
+    }
+}
+
+/// What ingestion does between two reports: write the state out and read it back.
+fn saved_and_restored(state: &EndpointState) -> EndpointState {
+    let stored = serde_json::to_vec(state).unwrap();
+    serde_json::from_slice(&stored).unwrap()
+}
+
+/// Runs the same reports through a state kept in memory and through one saved and restored
+/// before every report, and asserts they never diverge.
+fn assert_same_judgement(reports: &[Observations]) -> Result<(), TestCaseError> {
+    let checks = CheckSet::transport();
+    let thresholds = Thresholds::default();
+    let mut kept = EndpointState::new();
+    let mut stored = EndpointState::new();
+    for report in reports {
+        stored = saved_and_restored(&stored);
+        let kept_changes = kept.apply(report, &checks, &thresholds);
+        let stored_changes = stored.apply(report, &checks, &thresholds);
+        prop_assert_eq!(kept_changes, stored_changes);
+        prop_assert_eq!(&kept, &stored);
+    }
+    // The engine's staleness pass works on a restored state too.
+    let last = kept.last_observation_at().unwrap_or_else(epoch);
+    let later = plus(last, 120.0);
+    let mut restored = saved_and_restored(&stored);
+    prop_assert_eq!(
+        kept.expire(later, &thresholds),
+        restored.expire(later, &thresholds)
+    );
+    prop_assert_eq!(&kept, &restored);
+    Ok(())
+}
+
+fn origin(segment: f64) -> Origin {
+    Origin {
+        epoch: epoch(),
+        segment,
+        latency: segment * 2.0,
+        cache_ttl: 0.0,
+        cache_phase: 0.0,
+        window: 5,
+        stalls: Vec::new(),
+        slow: Vec::new(),
+    }
+}
+
+proptest! {
+    #![proptest_config(config(64))]
+
+    #[test]
+    fn a_restored_state_judges_a_simulated_stream_like_one_never_saved(
+        segment in 1.0..8.0_f64,
+        batch_every in 0.5..20.0_f64,
+        stalled in any::<bool>(),
+        slowed in any::<bool>(),
+    ) {
+        let mut origin = origin(segment);
+        if stalled {
+            origin.stalls.push((120.0, 120.0 + segment * 6.0));
+        }
+        if slowed {
+            origin.slow.push(Slow { from: 60.0, until: 300.0, rate: 0.6 });
+        }
+        let reads = agent_reads(&origin, "v.m3u8", segment * 2.0, 360.0, 0.05);
+        assert_same_judgement(&batches(epoch(), reads, batch_every, SignedDuration::ZERO))?;
+    }
+
+    #[test]
+    fn a_restored_state_judges_arbitrary_reports_like_one_never_saved(
+        reports in prop::collection::vec(arbitrary_report(), 1..10),
+    ) {
+        assert_same_judgement(&reports)?;
+    }
+}
+
+/// A timed-out download is recorded as an infinitely slow one. JSON has no infinity, so this
+/// pins that the memory keeps it as such instead of reading it back as "not timed".
+#[test]
+fn a_timed_out_sample_survives_the_round_trip() {
+    let start = epoch();
+    let report = Observations {
+        segment_samples: vec![
+            sample("v.m3u8", 1, start, 7.0),
+            sample_failed("v.m3u8", 2, plus(start, 6.0), FailureKind::Timeout),
+        ],
+        clock_offset: Some(SignedDuration::ZERO),
+        ..Observations::default()
+    };
+    assert_same_judgement(&[report.clone(), report]).unwrap();
+}
+
+/// Pinned from the arbitrary-reports property: serde_json's default float parser can read a
+/// number back one bit off (0.059802490596146916 came back as 0.05980249059614691), so the
+/// workspace builds it with `float_roundtrip`.
+#[test]
+fn a_speed_ratio_reads_back_to_the_last_bit() {
+    let mut sample = sample("b.m3u8", 1, epoch(), 0.0);
+    sample.segment_duration = SignedDuration::new(6, 774_102_265);
+    sample.outcome = SampleOutcome::Downloaded {
+        time_to_first_byte: SignedDuration::new(0, 40_510_819),
+        total: SignedDuration::new(0, 405_108_187),
+        bytes: 1_000_000,
+    };
+    let report = Observations {
+        segment_samples: vec![sample],
+        ..Observations::default()
+    };
+    assert_same_judgement(&[report]).unwrap();
+}
+
+/// The format is versioned so a change of the memory's shape is a decision, not an accident:
+/// ingestion compares it with the stored format before reading a row back.
+#[test]
+fn the_memory_format_is_versioned() {
+    assert_eq!(EndpointState::MEMORY_FORMAT, 1);
+}
+
+/// A state whose memory could not be read back (a format change) restarts from what the row
+/// keeps in columns: the status and its age survive, the measurements do not, so nothing is
+/// judged across the lost memory, and the next report decides afresh.
+#[test]
+fn a_state_resumed_without_memory_keeps_its_status_and_forgets_its_measurements() {
+    let since = epoch();
+    let last = plus(since, 30.0);
+    let mut state = EndpointState::resume(Status::Down, Some(since), Some(last));
+    assert_eq!(state.status(), Status::Down);
+    assert_eq!(state.status_since(), Some(since));
+    assert_eq!(state.last_observation_at(), Some(last));
+    assert!(!state.history().has_successful_read());
+    assert_eq!(state.results().count(), 0);
+
+    let thresholds = Thresholds::default();
+    let reads = vec![RenditionRead {
+        rendition: key("v.m3u8"),
+        started_at: plus(last, 2.0),
+        elapsed: secs(0.1),
+        outcome: ReadOutcome::Ok(healthy(10)),
+    }];
+    let changes = state.apply(
+        &Observations {
+            rendition_reads: reads,
+            clock_offset: Some(SignedDuration::ZERO),
+            ..Observations::default()
+        },
+        &CheckSet::transport(),
+        &thresholds,
+    );
+    assert_eq!(
+        changes
+            .iter()
+            .map(|change: &StatusChange| (change.from, change.to))
+            .collect::<Vec<_>>(),
+        [(Status::Down, Status::Up)]
+    );
+}
+
+fn healthy(sequence: u64) -> RenditionSnapshot {
+    RenditionSnapshot {
+        target_duration: secs(6.0),
+        newest_sequence: sequence,
+        segment_count: 5,
+        newest_segment_duration: secs(6.0),
+        newest_segment_start: None,
+        mean_segment_duration: secs(6.0),
+        cadence_spread: Some(SignedDuration::ZERO),
+        ended: false,
+        gaps: None,
+        spec_warnings: Vec::new(),
+    }
+}
+
+fn failure() -> impl Strategy<Value = FetchFailure> {
+    prop::sample::select(vec![
+        FailureKind::HttpStatus(404),
+        FailureKind::HttpStatus(503),
+        FailureKind::Timeout,
+        FailureKind::Network,
+        FailureKind::Blocked,
+        FailureKind::TooLarge,
+        FailureKind::Invalid,
+    ])
+    .prop_map(|kind| FetchFailure::new(kind, "synthetic"))
+}
+
+fn arbitrary_snapshot() -> impl Strategy<Value = RenditionSnapshot> {
+    (
+        -2.0..12.0_f64,
+        0_u64..40,
+        0.0..12.0_f64,
+        prop::option::of(-120.0..700.0_f64),
+        any::<bool>(),
+        prop::option::of(0.0..3.0_f64),
+        prop::option::of((0_u64..40, 1_u32..4)),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(target, sequence, duration, start, ended, spread, gaps, warned)| RenditionSnapshot {
+                target_duration: secs(target),
+                newest_sequence: sequence,
+                segment_count: 5,
+                newest_segment_duration: secs(duration),
+                newest_segment_start: start.map(|start| plus(epoch(), start)),
+                mean_segment_duration: secs(duration),
+                cadence_spread: spread.map(secs),
+                ended,
+                gaps: gaps.map(|(newest_sequence, count)| SegmentGaps {
+                    newest_sequence,
+                    count,
+                }),
+                spec_warnings: if warned {
+                    vec![SpecWarning {
+                        line: Some(4),
+                        message: "EXTINF 6.6 rounds above the target duration 6".to_owned(),
+                    }]
+                } else {
+                    Vec::new()
+                },
+            },
+        )
+}
+
+fn arbitrary_report() -> impl Strategy<Value = Observations> {
+    let rendition = || prop::sample::select(vec!["a.m3u8", "b.m3u8", "c.m3u8"]);
+    let read = (
+        rendition(),
+        0.0..600.0_f64,
+        0.0..3.0_f64,
+        prop::result::maybe_ok(arbitrary_snapshot(), failure()),
+    )
+        .prop_map(|(rendition, offset, elapsed, outcome)| RenditionRead {
+            rendition: key(rendition),
+            started_at: plus(epoch(), offset),
+            elapsed: secs(elapsed),
+            outcome: match outcome {
+                Ok(snapshot) => ReadOutcome::Ok(snapshot),
+                Err(failure) => ReadOutcome::Failed(failure),
+            },
+        });
+    let ladder = (
+        0.0..600.0_f64,
+        prop::collection::vec(rendition(), 0..3),
+        prop::option::of(failure()),
+    )
+        .prop_map(|(offset, renditions, failed)| LadderRead {
+            started_at: plus(epoch(), offset),
+            outcome: match failed {
+                Some(failure) => LadderOutcome::Failed(failure),
+                None => LadderOutcome::Ok(LadderSnapshot {
+                    renditions: renditions.into_iter().map(key).collect(),
+                    spec_warnings: Vec::new(),
+                }),
+            },
+        });
+    let sample = (
+        rendition(),
+        0_u64..40,
+        0.0..600.0_f64,
+        0.0..12.0_f64,
+        0.0..12.0_f64,
+        prop::option::of(failure()),
+    )
+        .prop_map(
+            |(rendition, sequence, offset, duration, download, failed)| SegmentSample {
+                rendition: key(rendition),
+                sequence,
+                started_at: plus(epoch(), offset),
+                segment_duration: secs(duration),
+                outcome: match failed {
+                    Some(failure) => SampleOutcome::Failed(failure),
+                    None => SampleOutcome::Downloaded {
+                        time_to_first_byte: secs(download / 10.0),
+                        total: secs(download),
+                        bytes: 1_000_000,
+                    },
+                },
+            },
+        );
+    (
+        prop::collection::vec(ladder, 0..3),
+        prop::collection::vec(read, 0..8),
+        prop::collection::vec(sample, 0..4),
+        prop::option::of(-3.0..3.0_f64),
+    )
+        .prop_map(
+            |(ladder_reads, rendition_reads, segment_samples, offset)| Observations {
+                ladder_reads,
+                rendition_reads,
+                segment_samples,
+                clock_offset: offset.map(secs),
+            },
+        )
+}
