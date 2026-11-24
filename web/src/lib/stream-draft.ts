@@ -239,6 +239,21 @@ export type SaveOp =
   | { kind: "update-endpoint"; key: string; id: string; body: UpdateEndpoint }
   | { kind: "create-endpoint"; key: string; body: CreateEndpoint };
 
+/**
+ * A name for an endpoint to hold for a moment while a ring of renames goes round (see
+ * `planStreamSave`). It keeps to the API's rules for endpoint names (`EndpointName` in the
+ * domain crate: 1 to 100 characters after trimming, no control characters, unique in the
+ * channel ignoring case) and carries the endpoint's own id, a UUID, so it is no other endpoint's
+ * name unless an operator typed that id.
+ *
+ * A save that stops after an endpoint took this name leaves it there until saving again
+ * finishes the rename, and a reload in between shows it. That is acceptable for a state one
+ * failed request long, and the name says what was happening.
+ */
+export function temporaryEndpointName(id: string): string {
+  return `renaming ${id}`;
+}
+
 function endpointChanges(
   base: EndpointDraft,
   draft: EndpointDraft,
@@ -260,11 +275,94 @@ function endpointChanges(
   return changes;
 }
 
+/** One endpoint's changes, before they are put in an order the API accepts. */
+interface PlannedUpdate {
+  key: string;
+  id: string;
+  version: number;
+  changes: Omit<UpdateEndpoint, "version">;
+  /** The name the server holds for it now. */
+  saved: string;
+}
+
+/** Endpoint names are unique in a channel ignoring case, so they are compared that way. */
+function nameKey(name: string): string {
+  return name.trim().toLowerCase();
+}
+
+/**
+ * The updates in an order the API accepts one request at a time. Names stay unique in the
+ * channel after every request, so an update that takes a name goes after the update that frees
+ * it (deletes, which free names too, have gone first). Each update waits on at most one other,
+ * the holder of the name it takes, so the waits form chains, sent from their far end, and
+ * rings (a swap, or longer), where no update can go first: one endpoint of the ring moves to a
+ * temporary name, the rest go round, and it takes its new name last. Updates that wait on
+ * nothing keep the form's order.
+ */
+function orderUpdates(updates: readonly PlannedUpdate[]): SaveOp[] {
+  const taken = (update: PlannedUpdate) =>
+    typeof update.changes.name === "string" ? nameKey(update.changes.name) : undefined;
+  const frees = (update: PlannedUpdate) => {
+    const name = taken(update);
+    return name !== undefined && name !== nameKey(update.saved);
+  };
+  // Only a holder with an update of its own can be waited on: one this save leaves alone keeps
+  // its name, and a deleted one has freed it already.
+  const holders = new Map(updates.map((update) => [nameKey(update.saved), update]));
+  const waitsOn = (update: PlannedUpdate): PlannedUpdate | undefined => {
+    const name = taken(update);
+    const holder = name === undefined ? undefined : holders.get(name);
+    // A holder that keeps the name never frees it: no order helps, and the API's refusal is
+    // shown on this endpoint's name. That covers an update taking its own name in a new case.
+    return holder !== undefined && frees(holder) ? holder : undefined;
+  };
+
+  const ops: SaveOp[] = [];
+  const sent = new Set<PlannedUpdate>();
+  const send = (update: PlannedUpdate) => {
+    sent.add(update);
+    ops.push({
+      kind: "update-endpoint",
+      key: update.key,
+      id: update.id,
+      body: { version: update.version, ...update.changes },
+    });
+  };
+  for (const start of updates) {
+    if (sent.has(start)) continue;
+    // Follow the waits until an update with nothing left to wait on, or back onto the path.
+    const path: PlannedUpdate[] = [];
+    let next: PlannedUpdate | undefined = start;
+    while (next !== undefined && !sent.has(next) && !path.includes(next)) {
+      path.push(next);
+      next = waitsOn(next);
+    }
+    const parked = next !== undefined && !sent.has(next) ? next : undefined;
+    if (parked === undefined) {
+      for (const update of path.reverse()) send(update);
+      continue;
+    }
+    const ring = path.indexOf(parked);
+    ops.push({
+      kind: "update-endpoint",
+      key: parked.key,
+      id: parked.id,
+      body: { version: parked.version, name: temporaryEndpointName(parked.id) },
+    });
+    for (const update of path.slice(ring + 1).reverse()) send(update);
+    // Planned at the version read; `atSavedVersion` sends it at the one the move returned.
+    send(parked);
+    for (const update of path.slice(0, ring).reverse()) send(update);
+  }
+  return ops;
+}
+
 /**
  * The requests that turn `base` (what was read, at `channelVersion`) into `draft`, sending only
  * what changed. The API has no request that saves a channel and its endpoints together, so this
  * is a sequence: the channel first, then deletes (so a removed endpoint's name is free for a
- * renamed or new one), then updates, then creates.
+ * renamed or new one), then updates, ordered so each name is free before it is taken
+ * (`orderUpdates`), then creates.
  */
 export function planStreamSave(
   channelId: string,
@@ -295,22 +393,19 @@ export function planStreamSave(
   }
 
   const baseById = new Map(base.endpoints.map((endpoint) => [endpoint.id, endpoint]));
+  const updates: PlannedUpdate[] = [];
   for (const endpoint of draft.endpoints) {
-    if (endpoint.id === null) {
+    const original = endpoint.id === null ? undefined : baseById.get(endpoint.id);
+    if (endpoint.id === null || original === undefined) {
       continue;
     }
-    const original = baseById.get(endpoint.id);
-    const version = original?.version ?? endpoint.version;
-    const changes = original === undefined ? {} : endpointChanges(original, endpoint);
+    const version = original.version ?? endpoint.version;
+    const changes = endpointChanges(original, endpoint);
     if (version !== null && Object.keys(changes).length > 0) {
-      ops.push({
-        kind: "update-endpoint",
-        key: endpoint.key,
-        id: endpoint.id,
-        body: { version, ...changes },
-      });
+      updates.push({ key: endpoint.key, id: endpoint.id, version, changes, saved: original.name });
     }
   }
+  ops.push(...orderUpdates(updates));
 
   for (const endpoint of draft.endpoints) {
     if (endpoint.id === null) {
@@ -329,6 +424,20 @@ export interface SaveState {
   base: StreamDraft;
   channelVersion: number;
   draft: StreamDraft;
+}
+
+/**
+ * A request as it goes out. An endpoint this save already wrote (one moved to a temporary name
+ * to break a ring of renames) is sent at the version that write returned, which the plan, made
+ * before anything was sent, cannot know. Every other request goes out as planned: `state.base`
+ * still holds the version it was planned with.
+ */
+export function atSavedVersion(state: SaveState, op: SaveOp): SaveOp {
+  if (op.kind !== "update-endpoint") {
+    return op;
+  }
+  const version = state.base.endpoints.find((endpoint) => endpoint.id === op.id)?.version;
+  return version === undefined || version === null ? op : { ...op, body: { ...op.body, version } };
 }
 
 /**

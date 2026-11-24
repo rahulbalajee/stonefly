@@ -1,6 +1,8 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
+import type { Endpoint } from "@/api/client";
+import { temporaryEndpointName } from "@/lib/stream-draft";
 import { FakeApi, FULL_PROFILE_ID, fetchHandler, STANDARD_PROFILE_ID } from "@/test/fake-api";
 import { renderApp } from "@/test/render";
 
@@ -291,6 +293,59 @@ describe("editing a stream", () => {
     ]);
     return { fake, channel, endpoints };
   }
+
+  /** Types `names` into the name fields of endpoints 1, 2... in order. */
+  async function renameEndpoints(user: ReturnType<typeof userEvent.setup>, names: string[]) {
+    for (const [index, name] of names.entries()) {
+      const group = await screen.findByRole("group", { name: `Endpoint ${index + 1}` });
+      const field = within(group).getByRole("textbox", { name: "Name" });
+      await user.clear(field);
+      await user.type(field, name);
+    }
+  }
+
+  it("swaps two endpoints' names in one save", async () => {
+    const { fake, channel, endpoints } = seeded();
+    const user = userEvent.setup();
+    const { router } = render(fake, `/streams/${channel.id}/edit`);
+
+    await renameEndpoints(user, ["cdn-b", "primary"]);
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() => expect(router.state.location.pathname).toBe(`/streams/${channel.id}`));
+    const [first, second] = endpoints.map((e) => fake.endpoints.get(e.id));
+    expect(first).toMatchObject({ name: "cdn-b", version: 3 });
+    expect(second).toMatchObject({ name: "primary", version: 2 });
+  });
+
+  it("finishes a swap that stopped on the temporary name when saved again", async () => {
+    const { fake, channel, endpoints } = seeded();
+    const [first, second] = endpoints as [Endpoint, Endpoint];
+    const user = userEvent.setup();
+    const { router } = render(fake, `/streams/${channel.id}/edit`);
+
+    await renameEndpoints(user, ["cdn-b", "primary"]);
+    fake.failNext("PATCH", new RegExp(`/endpoints/${second.id}$`), {
+      status: 503,
+      body: {
+        type: "about:blank",
+        title: "Service Unavailable",
+        status: 503,
+        code: "unavailable",
+        detail: "the database is not answering",
+      },
+    });
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("the database is not answering");
+    // The first endpoint already moved aside; a reload would show it under that name.
+    expect(fake.endpoints.get(first.id)?.name).toBe(temporaryEndpointName(first.id));
+
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe(`/streams/${channel.id}`));
+    expect(fake.endpoints.get(first.id)?.name).toBe("cdn-b");
+    expect(fake.endpoints.get(second.id)?.name).toBe("primary");
+  });
 
   it("sends only what changed, endpoint by endpoint, with the versions it read", async () => {
     const { fake, channel, endpoints } = seeded();

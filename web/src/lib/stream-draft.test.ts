@@ -3,6 +3,8 @@ import type { Channel, Endpoint } from "@/api/client";
 import { errorsFor, FORM } from "./form-errors";
 import type { PairRow } from "./pairs";
 import {
+  applySaved,
+  atSavedVersion,
   draftFromSaved,
   type EndpointDraft,
   emptyStream,
@@ -10,8 +12,10 @@ import {
   mergeAfterConflict,
   newEndpoint,
   planStreamSave,
+  type SaveOp,
   type StreamDraft,
   streamCreateErrors,
+  temporaryEndpointName,
   toCreateChannel,
   validateStream,
 } from "./stream-draft";
@@ -279,6 +283,162 @@ describe("planStreamSave", () => {
         },
       },
     ]);
+  });
+});
+
+describe("planStreamSave with renames", () => {
+  /** Endpoints 1 to `count` as saved (primary, cdn-2, cdn-3...), and a copy to edit. */
+  function stream(count: number) {
+    const saved = Array.from({ length: count }, (_, index) => endpoint(index + 1));
+    return { base: draftFromSaved(channel(), saved), draft: draftFromSaved(channel(), saved) };
+  }
+
+  /** Renames the draft's endpoints, each found by its saved name. */
+  function rename(draft: StreamDraft, names: Record<string, string>) {
+    for (const endpoint of draft.endpoints) {
+      endpoint.name = names[endpoint.name] ?? endpoint.name;
+    }
+  }
+
+  /** A plan at a glance: each request's endpoint by its saved name, and the name it sends. */
+  function steps(base: StreamDraft, ops: readonly SaveOp[]): string[] {
+    const saved = new Map(base.endpoints.map((endpoint) => [endpoint.id, endpoint.name]));
+    return ops.map((op) => {
+      if (op.kind === "update-channel") return "channel";
+      if (op.kind === "delete-endpoint") return `delete ${saved.get(op.id)}`;
+      if (op.kind === "create-endpoint") return `create ${op.body.name}`;
+      const name = op.body.name === temporaryEndpointName(op.id) ? "(temporary)" : op.body.name;
+      return `${saved.get(op.id)} -> ${name ?? "(same name)"}`;
+    });
+  }
+
+  it("swaps two names through a temporary name, as neither plain rename can go first", () => {
+    const { base, draft } = stream(2);
+    rename(draft, { primary: "cdn-2", "cdn-2": "primary" });
+    const [a, b] = draft.endpoints as [EndpointDraft, EndpointDraft];
+    expect(planStreamSave(CHANNEL_ID, base, 3, draft)).toEqual([
+      {
+        kind: "update-endpoint",
+        key: a.key,
+        id: a.id,
+        body: { version: 1, name: temporaryEndpointName(a.id ?? "") },
+      },
+      { kind: "update-endpoint", key: b.key, id: b.id, body: { version: 1, name: "primary" } },
+      // Planned at the version read; it goes out at the version the first request returned.
+      { kind: "update-endpoint", key: a.key, id: a.id, body: { version: 1, name: "cdn-2" } },
+    ]);
+  });
+
+  it("breaks a ring of three renames with one temporary name", () => {
+    const { base, draft } = stream(3);
+    rename(draft, { primary: "cdn-2", "cdn-2": "cdn-3", "cdn-3": "primary" });
+    expect(steps(base, planStreamSave(CHANNEL_ID, base, 3, draft))).toEqual([
+      "primary -> (temporary)",
+      "cdn-3 -> primary",
+      "cdn-2 -> cdn-3",
+      "primary -> cdn-2",
+    ]);
+  });
+
+  it("frees each name of a chain before it is taken, ignoring case as the API does", () => {
+    const { base, draft } = stream(3);
+    rename(draft, { primary: "CDN-2", "cdn-2": "cdn-3", "cdn-3": "backup" });
+    expect(steps(base, planStreamSave(CHANNEL_ID, base, 3, draft))).toEqual([
+      "cdn-3 -> backup",
+      "cdn-2 -> cdn-3",
+      "primary -> CDN-2",
+    ]);
+  });
+
+  it("renames into the name of a deleted endpoint and creates in the name it gave up", () => {
+    const { base, draft } = stream(2);
+    draft.endpoints.shift();
+    rename(draft, { "cdn-2": "primary" });
+    draft.endpoints.push({ ...newEndpoint(STANDARD, "cdn-2"), url: "https://new.example.com/a" });
+    expect(steps(base, planStreamSave(CHANNEL_ID, base, 3, draft))).toEqual([
+      "delete primary",
+      "cdn-2 -> primary",
+      "create cdn-2",
+    ]);
+  });
+
+  it("changes the case of a name in one request", () => {
+    const { base, draft } = stream(1);
+    rename(draft, { primary: "Primary" });
+    expect(steps(base, planStreamSave(CHANNEL_ID, base, 3, draft))).toEqual(["primary -> Primary"]);
+  });
+
+  it("keeps the form's order when the name taken is one nobody frees, for the API to refuse", () => {
+    // The holder keeps its name: it changes something else, or only the case of its name.
+    const holders: Partial<EndpointDraft>[] = [
+      { url: "https://cdn9.example.com/live/master.m3u8" },
+      { name: "CDN-2" },
+    ];
+    for (const holder of holders) {
+      const { base, draft } = stream(2);
+      rename(draft, { primary: "cdn-2" });
+      Object.assign(draft.endpoints[1] as EndpointDraft, holder);
+      expect(steps(base, planStreamSave(CHANNEL_ID, base, 3, draft))).toEqual([
+        "primary -> cdn-2",
+        `cdn-2 -> ${holder.name ?? "(same name)"}`,
+      ]);
+    }
+  });
+
+  it("finishes a swap that stopped on the temporary name when saved again", () => {
+    const { base, draft } = stream(2);
+    rename(draft, { primary: "cdn-2", "cdn-2": "primary" });
+    const [a, b] = draft.endpoints as [EndpointDraft, EndpointDraft];
+    const [park] = planStreamSave(CHANNEL_ID, base, 3, draft) as [SaveOp];
+    // The temporary name lands, then the next request fails. A reload would show that name.
+    const parkedName = temporaryEndpointName(a.id ?? "");
+    let state = applySaved(
+      { base, channelVersion: 3, draft },
+      park,
+      endpoint(1, { name: parkedName, version: 2 }),
+    );
+
+    const retry = planStreamSave(CHANNEL_ID, state.base, state.channelVersion, state.draft);
+    expect(retry).toEqual([
+      { kind: "update-endpoint", key: b.key, id: b.id, body: { version: 1, name: "primary" } },
+      { kind: "update-endpoint", key: a.key, id: a.id, body: { version: 2, name: "cdn-2" } },
+    ]);
+    // Stopping again after that, only the last rename is left.
+    state = applySaved(state, retry[0] as SaveOp, endpoint(2, { name: "primary", version: 2 }));
+    expect(planStreamSave(CHANNEL_ID, state.base, state.channelVersion, state.draft)).toEqual([
+      { kind: "update-endpoint", key: a.key, id: a.id, body: { version: 2, name: "cdn-2" } },
+    ]);
+  });
+
+  it("sends an endpoint this save already wrote at the version that write returned", () => {
+    const { base, draft } = stream(2);
+    rename(draft, { primary: "cdn-2", "cdn-2": "primary" });
+    const [park, other, last] = planStreamSave(CHANNEL_ID, base, 3, draft) as [
+      SaveOp,
+      SaveOp,
+      SaveOp,
+    ];
+    const start = { base, channelVersion: 3, draft };
+    expect(atSavedVersion(start, last)).toEqual(last);
+
+    const parked = applySaved(
+      start,
+      park,
+      endpoint(1, { name: temporaryEndpointName(endpoint(1).id), version: 2 }),
+    );
+    expect(atSavedVersion(parked, last)).toMatchObject({ body: { version: 2, name: "cdn-2" } });
+    expect(atSavedVersion(parked, other)).toEqual(other);
+  });
+
+  it("makes temporary names within the API's rules that no operator would pick", () => {
+    const id = endpoint(1).id;
+    const name = temporaryEndpointName(id);
+    expect(name).toContain(id);
+    expect(name.trim()).toBe(name);
+    // EndpointName: 1 to 100 characters, no control characters, unique ignoring case.
+    expect([...name].length).toBeLessThanOrEqual(100);
+    expect(/\p{Cc}/u.test(name)).toBe(false);
+    expect(temporaryEndpointName(endpoint(2).id).toLowerCase()).not.toBe(name.toLowerCase());
   });
 });
 

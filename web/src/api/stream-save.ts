@@ -2,12 +2,15 @@
  * Saving an edited stream. The API saves a channel and each endpoint separately, so an edit is
  * a sequence of requests (`planStreamSave`). Each success is recorded before the next request
  * goes out: when one fails, the form still knows what the server holds, and saving again sends
- * only what is missing instead of repeating what already landed.
+ * only what is missing instead of repeating what already landed. Recording also gives a second
+ * request to the same endpoint (after a move to a temporary name) the version the first
+ * returned (`atSavedVersion`).
  */
 
 import { addError, FORM, type FormErrors } from "@/lib/form-errors";
 import {
   applySaved,
+  atSavedVersion,
   channelUpdateErrors,
   endpointErrors,
   endpointPath,
@@ -63,7 +66,7 @@ export async function saveStream(
   let state = initial;
   for (const op of ops) {
     try {
-      state = applySaved(state, op, await run(api, channelId, op));
+      state = applySaved(state, op, await run(api, channelId, atSavedVersion(state, op)));
     } catch (error) {
       return { kind: "failed", state, op, error };
     }
