@@ -8,23 +8,43 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[features]
+# The fake origin (`stonefly_testkit::origin`): an HTTP server and the HLS model it renders
+# playlists with. Off by default, so a crate that uses testkit only for its fakes does not
+# compile an HTTP server into its unit tests. `stonefly-testorigin` and the origin's own tests
+# turn it on.
+origin = [
+    "dep:axum",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:stonefly-infra-media",
+    "dep:thiserror",
+    "dep:tokio",
+    "dep:tokio-util",
+    "dep:tracing",
+]
+
 [dependencies]
 stonefly-domain.workspace = true
 stonefly-application.workspace = true
-stonefly-infra-media.workspace = true
 async-trait.workspace = true
-axum.workspace = true
 jiff.workspace = true
 secrecy.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
-tokio.workspace = true
-tokio-util.workspace = true
-tracing.workspace = true
 uuid.workspace = true
 
+stonefly-infra-media = { workspace = true, optional = true }
+axum = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
 [dev-dependencies]
+# The origin's own tests need the feature; depending on this crate with it is how Cargo lets
+# a package's tests turn on one of its own features.
+stonefly-testkit = { workspace = true, features = ["origin"] }
 http-body-util.workspace = true
 proptest.workspace = true
 tokio = { workspace = true, features = ["test-util", "io-util"] }

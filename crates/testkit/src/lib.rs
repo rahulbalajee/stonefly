@@ -1,9 +1,11 @@
 //! Test doubles for the application ports, and the fake origin.
 //!
 //! Every fake is deterministic and in memory. Tests that need a real database use the
-//! PostgreSQL adapters against a disposable database instead. [`origin`] is the synthetic live
-//! HLS origin that the integration tests, the kind checks and `stonefly-testorigin` serve.
+//! PostgreSQL adapters against a disposable database instead. `origin`, behind the `origin`
+//! feature, is the synthetic live HLS origin that the integration tests, the kind checks and
+//! `stonefly-testorigin` serve.
 
+#[cfg(feature = "origin")]
 pub mod origin;
 
 mod cipher;

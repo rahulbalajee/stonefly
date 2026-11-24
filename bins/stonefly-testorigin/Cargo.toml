@@ -15,7 +15,7 @@ path = "src/main.rs"
 [dependencies]
 stonefly-application.workspace = true
 stonefly-telemetry.workspace = true
-stonefly-testkit.workspace = true
+stonefly-testkit = { workspace = true, features = ["origin"] }
 anyhow.workspace = true
 clap.workspace = true
 jiff.workspace = true
