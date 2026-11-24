@@ -5,8 +5,15 @@
 //! checked here after DNS resolution, and the connection goes to the checked address, so a
 //! hostname cannot be used to reach the inside (server-side request forgery, DNS rebinding).
 //!
-//! The reserved ranges follow the IANA special-purpose address registries. IPv6 forms that
-//! embed an IPv4 address (IPv4-mapped, NAT64, 6to4) are judged by the address they embed.
+//! IPv4: the ranges the IANA special-purpose registry marks as not globally reachable are
+//! refused, with multicast and the broadcast block. IPv6: only global unicast (2000::/3) is
+//! allowed, minus its reserved blocks; an allowlist of everything else would miss forms nobody
+//! listed (SIIT, the RFC 9780 dummy prefix). IPv6 forms that embed an IPv4 address
+//! (IPv4-mapped, NAT64, 6to4) are judged by the address they embed, before the 2000::/3 rule.
+//!
+//! Some internal addresses are globally routable all the same: an EKS cluster's IPv6 pod
+//! ranges, VPC ranges outside RFC 1918, the cluster's own public addresses. The deny list is
+//! for those, and it wins over the allowlist.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -21,32 +28,49 @@ pub struct Refused {
     pub reason: &'static str,
 }
 
-/// The addresses the fetcher may connect to: every globally routable unicast address, plus an
-/// explicit allowlist. The allowlist exists for the fake origin in kind and CI; production
-/// leaves it empty.
+const DENIED: &str = "on the fetch deny list";
+
+/// The addresses the fetcher may connect to: every globally routable unicast address, minus a
+/// deny list, plus an allowlist. The allowlist exists for the fake origin in kind and CI and
+/// production leaves it empty; the deny list holds the internal addresses that are globally
+/// routable. An address on both lists is refused.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct AddressPolicy {
     allow: Vec<IpNet>,
+    deny: Vec<IpNet>,
 }
 
 impl fmt::Debug for AddressPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let shown = |networks: &[IpNet]| -> Vec<String> {
+            networks.iter().map(ToString::to_string).collect()
+        };
         f.debug_struct("AddressPolicy")
-            .field(
-                "allow",
-                &self
-                    .allow
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>(),
-            )
+            .field("allow", &shown(&self.allow))
+            .field("deny", &shown(&self.deny))
             .finish()
     }
 }
 
 impl AddressPolicy {
-    pub fn new(allow: Vec<IpNet>) -> Self {
-        Self { allow }
+    /// Every globally routable unicast address; nothing allowlisted, nothing denied.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Admits networks the rules would refuse: the fake origin's address in kind and CI.
+    #[must_use]
+    pub fn allow(mut self, networks: impl IntoIterator<Item = IpNet>) -> Self {
+        self.allow.extend(networks);
+        self
+    }
+
+    /// Refuses networks the rules would admit: internal addresses that are globally routable.
+    /// Wins over [`AddressPolicy::allow`].
+    #[must_use]
+    pub fn deny(mut self, networks: impl IntoIterator<Item = IpNet>) -> Self {
+        self.deny.extend(networks);
+        self
     }
 
     /// The allowlisted networks, for logging at start.
@@ -54,47 +78,62 @@ impl AddressPolicy {
         &self.allow
     }
 
+    /// The denied networks, for logging at start.
+    pub fn denied(&self) -> &[IpNet] {
+        &self.deny
+    }
+
+    /// Checks one address. An IPv6 address that embeds an IPv4 one is matched against both
+    /// lists in either form, and otherwise judged as the IPv4 address it reaches; a refusal
+    /// reports the address as written.
     pub fn check(&self, address: IpAddr) -> Result<(), Refused> {
-        if self.allow.iter().any(|network| network.contains(&address)) {
+        let embedded = match address {
+            IpAddr::V4(_) => None,
+            IpAddr::V6(v6) => embedded_v4(v6),
+        };
+        let listed = |networks: &[IpNet]| {
+            [Some(address), embedded.map(IpAddr::V4)]
+                .into_iter()
+                .flatten()
+                .any(|form| networks.iter().any(|network| network.contains(&form)))
+        };
+        if listed(&self.deny) {
+            return Err(Refused {
+                address,
+                reason: DENIED,
+            });
+        }
+        if listed(&self.allow) {
             return Ok(());
         }
-        match address {
-            IpAddr::V4(v4) => self.check_v4(v4, address),
-            IpAddr::V6(v6) => self.check_v6(v6),
-        }
-    }
-
-    fn check_v4(&self, v4: Ipv4Addr, shown: IpAddr) -> Result<(), Refused> {
-        match V4_RESERVED.iter().find(|range| range.contains(v4)) {
-            Some(range) => Err(Refused {
-                address: shown,
-                reason: range.reason,
-            }),
+        let reason = match (address, embedded) {
+            (IpAddr::V4(v4), _) | (IpAddr::V6(_), Some(v4)) => v4_refusal(v4),
+            (IpAddr::V6(v6), None) => v6_refusal(v6),
+        };
+        match reason {
+            Some(reason) => Err(Refused { address, reason }),
             None => Ok(()),
         }
     }
+}
 
-    fn check_v6(&self, v6: Ipv6Addr) -> Result<(), Refused> {
-        let shown = IpAddr::V6(v6);
-        if let Some(embedded) = embedded_v4(v6) {
-            // Judged as the IPv4 address it reaches, allowlist included, but reported as written.
-            if self
-                .allow
-                .iter()
-                .any(|network| network.contains(&IpAddr::V4(embedded)))
-            {
-                return Ok(());
-            }
-            return self.check_v4(embedded, shown);
-        }
-        match V6_RESERVED.iter().find(|range| range.contains(v6)) {
-            Some(range) => Err(Refused {
-                address: shown,
-                reason: range.reason,
-            }),
-            None => Ok(()),
-        }
+fn v4_refusal(v4: Ipv4Addr) -> Option<&'static str> {
+    V4_RESERVED
+        .iter()
+        .find(|range| range.contains(v4))
+        .map(|range| range.reason)
+}
+
+/// Named ranges first, for a reason that says what the address is; then everything outside
+/// global unicast.
+fn v6_refusal(v6: Ipv6Addr) -> Option<&'static str> {
+    if let Some(range) = V6_RESERVED.iter().find(|range| range.contains(v6)) {
+        return Some(range.reason);
     }
+    if !GLOBAL_UNICAST.contains(v6) {
+        return Some(GLOBAL_UNICAST.reason);
+    }
+    None
 }
 
 /// The IPv4 address an IPv6 address reaches, for the forms that embed one.
@@ -226,7 +265,7 @@ const V4_RESERVED: [V4Range; 15] = [
     ),
 ];
 
-const V6_RESERVED: [V6Range; 15] = [
+const V6_RESERVED: [V6Range; 13] = [
     V6Range::new(0, 128, "the unspecified address (::)"),
     V6Range::new(1, 128, "the loopback address (::1)"),
     V6Range::new(0, 96, "an IPv4-compatible address, deprecated (::/96)"),
@@ -256,17 +295,16 @@ const V6_RESERVED: [V6Range; 15] = [
         "a site-local address, deprecated (fec0::/10)",
     ),
     V6Range::new(0xff00 << 112, 8, "a multicast address (ff00::/8)"),
-    V6Range::new(
-        0x0064_ff9b << 96,
-        96,
-        "a NAT64 address of an unknown form (64:ff9b::/96)",
-    ),
-    V6Range::new(
-        0x2002 << 112,
-        16,
-        "a 6to4 address of an unknown form (2002::/16)",
-    ),
 ];
+
+/// The only IPv6 space the fetcher connects to. Its reserved blocks are in [`V6_RESERVED`];
+/// 64:ff9b::/96 and 2002::/16 never get here, because they are judged by the IPv4 address
+/// they embed.
+const GLOBAL_UNICAST: V6Range = V6Range::new(
+    0x2000 << 112,
+    3,
+    "not a global unicast address (outside 2000::/3)",
+);
 
 #[cfg(test)]
 mod tests {
@@ -375,22 +413,98 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_is_allowed_only_inside_global_unicast() {
+        let policy = AddressPolicy::default();
+        // Each of these slipped past a list of reserved ranges: SIIT (::ffff:0:0:0/96), the
+        // RFC 9780 dummy prefix, and the unassigned space outside 2000::/3.
+        for raw in [
+            "::ffff:0:a9fe:a9fe",
+            "::ffff:0:7f00:1",
+            "100:0:0:1::1",
+            "::1:0:0:1",
+            "4000::1",
+            "1::1",
+            "e000::1",
+        ] {
+            let refused = policy.check(ip(raw)).err();
+            assert!(
+                refused.is_some_and(|refused| refused.reason.contains("global unicast")),
+                "{raw}: {refused:?}"
+            );
+        }
+        // Inside 2000::/3 the reserved blocks stay refused, and the embedded forms are judged
+        // by the IPv4 address they reach before the 2000::/3 rule applies.
+        for (raw, allowed) in [
+            ("2a00:1450:4001::200e", true),
+            ("3ffe::1", true),
+            ("2001:db8::1", false),
+            ("2001:1::1", false),
+            ("3fff:fff::1", false),
+            ("2002:808:808::1", true),
+            ("2002:a00:1::", false),
+            ("64:ff9b::808:808", true),
+            ("::ffff:8.8.8.8", true),
+        ] {
+            assert_eq!(policy.check(ip(raw)).is_ok(), allowed, "{raw}");
+        }
+    }
+
+    fn nets(raw: &[&str]) -> Vec<IpNet> {
+        raw.iter().map(|raw| raw.parse().unwrap()).collect()
+    }
+
+    #[test]
     fn the_allowlist_admits_its_networks_and_their_mapped_forms_only() {
-        let allow: Vec<IpNet> = ["127.0.0.1/32", "10.96.0.0/12"]
-            .iter()
-            .filter_map(|raw| raw.parse().ok())
-            .collect();
-        let policy = AddressPolicy::new(allow);
+        // kind allowlists the fake origin's own address, never the whole Service range.
+        let policy = AddressPolicy::new().allow(nets(&["127.0.0.1/32", "10.96.12.4/32"]));
         for raw in ["127.0.0.1", "::ffff:127.0.0.1", "10.96.12.4"] {
             assert_eq!(policy.check(ip(raw)), Ok(()), "{raw}");
         }
-        for raw in ["127.0.0.2", "::1", "10.0.0.1", "169.254.169.254"] {
+        for raw in [
+            "127.0.0.2",
+            "::1",
+            "10.96.12.5",
+            "10.0.0.1",
+            "169.254.169.254",
+        ] {
             assert!(policy.check(ip(raw)).is_err(), "{raw}");
         }
         assert_eq!(policy.allowed().len(), 2);
         assert_eq!(
             format!("{policy:?}"),
-            "AddressPolicy { allow: [\"127.0.0.1/32\", \"10.96.0.0/12\"] }"
+            "AddressPolicy { allow: [\"127.0.0.1/32\", \"10.96.12.4/32\"], deny: [] }"
         );
+    }
+
+    #[test]
+    fn the_deny_list_refuses_internal_global_addresses_and_wins_over_the_allowlist() {
+        // Globally routable addresses that are inside all the same: an EKS IPv6 pod range, a
+        // VPC range outside RFC 1918, the cluster's own public address.
+        let policy = AddressPolicy::new()
+            .allow(nets(&["52.0.0.0/16", "127.0.0.1/32"]))
+            .deny(nets(&[
+                "52.0.7.0/24",
+                "2600:1f18:aaaa::/48",
+                "127.0.0.1/32",
+            ]));
+        for raw in [
+            "52.0.7.9",
+            "::ffff:52.0.7.9",
+            "64:ff9b::3400:709",
+            "2002:3400:709::1",
+            "2600:1f18:aaaa::1",
+            "127.0.0.1",
+        ] {
+            assert_eq!(
+                policy.check(ip(raw)).map_err(|refused| refused.to_string()),
+                Err(format!("{raw} is on the fetch deny list")),
+                "{raw}"
+            );
+        }
+        for raw in ["52.0.8.1", "2600:1f18:bbbb::1", "8.8.8.8"] {
+            assert_eq!(policy.check(ip(raw)), Ok(()), "{raw}");
+        }
+        assert_eq!(policy.denied().len(), 3);
+        assert!(format!("{policy:?}").contains("deny: [\"52.0.7.0/24\""));
     }
 }

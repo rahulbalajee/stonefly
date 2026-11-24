@@ -37,7 +37,7 @@ pub(crate) fn short_limits() -> Limits {
 /// Only 127.0.0.1 is allowed, standing in for the public internet. 127.0.0.2 and every other
 /// loopback, private or link-local address stays refused.
 pub(crate) fn loopback_policy() -> AddressPolicy {
-    AddressPolicy::new(vec!["127.0.0.1/32".parse::<IpNet>().unwrap()])
+    AddressPolicy::new().allow(["127.0.0.1/32".parse::<IpNet>().unwrap()])
 }
 
 /// Scripted DNS. Each host has a queue of answers, one per lookup; the last one repeats.

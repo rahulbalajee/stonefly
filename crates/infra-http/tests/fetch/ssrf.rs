@@ -11,7 +11,12 @@ use axum::routing::get;
 use stonefly_domain::probe::FailureKind;
 use url::Url;
 
-use crate::support::{FakeResolver, failure, fetcher, kind, named, no_dns, playlist, serve, url};
+use stonefly_infra_http::{Fetcher, HostResolver};
+
+use crate::support::{
+    FakeResolver, failure, fetcher, kind, loopback_policy, named, no_dns, playlist, serve,
+    short_limits, url,
+};
 
 fn redirect(to: &str) -> Response {
     (StatusCode::FOUND, [(header::LOCATION, to.to_owned())]).into_response()
@@ -295,4 +300,24 @@ async fn a_redirect_without_a_usable_location_is_the_final_answer() {
     assert_eq!(kind(&none), FailureKind::HttpStatus(307), "{none:?}");
     let not_modified = fetcher.fetch(&playlist(url(server, "/not-modified"))).await;
     assert_eq!(kind(&not_modified), FailureKind::HttpStatus(304));
+}
+
+#[tokio::test]
+async fn the_deny_list_wins_over_the_allowlist_for_literals_and_names() {
+    let server = serve(Router::new().route("/ok", get(|| async { "#EXTM3U\n" }))).await;
+    let resolver: Arc<dyn HostResolver> =
+        Arc::new(FakeResolver::default().host("origin.test", &["127.0.0.1"]));
+    let fetcher = Fetcher::builder(loopback_policy().deny(["127.0.0.1/32".parse().unwrap()]))
+        .resolver(resolver)
+        .limits(short_limits())
+        .build()
+        .unwrap();
+    for request in [
+        playlist(url(server, "/ok")),
+        playlist(named("origin.test", server, "/ok")),
+    ] {
+        let fetch = fetcher.fetch(&request).await;
+        assert_eq!(kind(&fetch), FailureKind::Blocked, "{fetch:?}");
+        assert_eq!(fetch.record.response, None);
+    }
 }

@@ -224,7 +224,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_allowlist_applies_to_resolved_addresses_too() {
-        let policy = AddressPolicy::new(vec!["127.0.0.1/32".parse::<IpNet>().unwrap()]);
+        let policy = AddressPolicy::new().allow(["127.0.0.1/32".parse::<IpNet>().unwrap()]);
         assert_eq!(
             vet(&table(), &policy, LIMIT, "loopback.test").await,
             Ok(vec![ip("127.0.0.1")])

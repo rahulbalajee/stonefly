@@ -73,7 +73,7 @@ mod tests {
     }
 
     fn loopback_allowed() -> AddressPolicy {
-        AddressPolicy::new(vec!["127.0.0.1/32".parse::<IpNet>().unwrap()])
+        AddressPolicy::new().allow(["127.0.0.1/32".parse::<IpNet>().unwrap()])
     }
 
     #[test]
