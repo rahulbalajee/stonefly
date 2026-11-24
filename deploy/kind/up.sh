@@ -1,21 +1,43 @@
 #!/usr/bin/env bash
 # Creates (or reuses) the kind cluster, installs the Gateway and PostgreSQL, loads the locally
 # built images and installs the chart. Safe to re-run: every step converges.
+#
+# STONEFLY_KIND_CLUSTER and STONEFLY_KIND_HOST_PORT (defaults stonefly and 8088) run a second
+# cluster beside the usual one, for example to try a branch without touching it:
+#   STONEFLY_KIND_CLUSTER=stonefly-try STONEFLY_KIND_HOST_PORT=8098 deploy/kind/up.sh
+# kind-smoke and kind-down read the same variables. An existing cluster keeps the port it was
+# created with.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-CLUSTER=stonefly
+CLUSTER="${STONEFLY_KIND_CLUSTER:-stonefly}"
+HOST_PORT="${STONEFLY_KIND_HOST_PORT:-8088}"
 CONTEXT="kind-${CLUSTER}"
 ENVOY_GATEWAY_VERSION=v1.10.0
 
 step() { printf '\n==> %s\n' "$*"; }
 
+case "$HOST_PORT" in
+  "" | *[!0-9]*) echo "STONEFLY_KIND_HOST_PORT must be a port number, got '$HOST_PORT'" >&2; exit 2 ;;
+esac
+if [ "$HOST_PORT" -lt 1 ] || [ "$HOST_PORT" -gt 65535 ]; then
+  echo "STONEFLY_KIND_HOST_PORT must be between 1 and 65535, got $HOST_PORT" >&2
+  exit 2
+fi
+
 step "Cluster"
 if kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
   echo "kind cluster '$CLUSTER' already exists"
 else
-  kind create cluster --config deploy/kind/cluster.yaml --wait 120s
+  # cluster.yaml publishes the Gateway on 8088; another port is the same file with that one
+  # line changed, so the two can never drift apart.
+  config="$(sed -E "s/^( *hostPort:) 8088$/\1 ${HOST_PORT}/" deploy/kind/cluster.yaml)"
+  if ! printf '%s\n' "$config" | grep -Eq "^ *hostPort: ${HOST_PORT}$"; then
+    echo "deploy/kind/cluster.yaml no longer publishes hostPort 8088; update up.sh" >&2
+    exit 1
+  fi
+  printf '%s\n' "$config" | kind create cluster --name "$CLUSTER" --config - --wait 120s
 fi
 kubectl config use-context "$CONTEXT" >/dev/null
 
@@ -53,10 +75,10 @@ kubectl --context "$CONTEXT" -n stonefly wait --for=condition=Programmed gateway
 
 cat <<EOF
 
-Stonefly is running on kind.
-  Console    http://localhost:8088/
-  API        http://localhost:8088/api/v1/me
-  API docs   http://localhost:8088/api/docs
+Stonefly is running on kind (cluster ${CLUSTER}).
+  Console    http://localhost:${HOST_PORT}/
+  API        http://localhost:${HOST_PORT}/api/v1/me
+  API docs   http://localhost:${HOST_PORT}/api/docs
 Check it:    just kind-smoke
 Remove it:   just kind-down
 EOF

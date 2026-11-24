@@ -2,18 +2,20 @@
 # End-to-end check of a running kind stack (`just kind-up`): the route, the API backed by
 # PostgreSQL, the console's security headers, readiness, and the browser flow with the real
 # API and the real web server.
+# STONEFLY_KIND_CLUSTER and STONEFLY_KIND_HOST_PORT pick another cluster, as for up.sh.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-CONTEXT=kind-stonefly
-BASE=http://localhost:8088
+CLUSTER="${STONEFLY_KIND_CLUSTER:-stonefly}"
+CONTEXT="kind-${CLUSTER}"
+BASE="http://localhost:${STONEFLY_KIND_HOST_PORT:-8088}"
 failures=0
 
 pass() { printf '  ok    %s\n' "$*"; }
 fail() { printf '  FAIL  %s\n' "$*" >&2; failures=$((failures + 1)); }
 
-echo "Smoke test against ${BASE}"
+echo "Smoke test against ${BASE} (cluster ${CLUSTER})"
 
 # Retry briefly: right after install the Gateway may still be programming its routes.
 for _ in $(seq 1 30); do
