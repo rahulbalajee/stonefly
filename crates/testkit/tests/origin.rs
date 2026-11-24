@@ -944,6 +944,242 @@ async fn faults_combine_and_clear_together() {
 }
 
 #[tokio::test]
+async fn a_stall_on_one_rendition_holds_that_playlist_only() {
+    let harness = Harness::new();
+    let status = harness
+        .fault(json!({"kind": "stall", "rendition": "540p"}))
+        .await;
+    assert_eq!(status["frozen_since"], Value::Null);
+    assert_eq!(
+        status["frozen_renditions"]["540p"],
+        json!("2026-01-01T01:06:41Z")
+    );
+    harness.advance(seconds(20));
+    assert_eq!(harness.media("540p").await.media_sequence, 994);
+    assert_eq!(harness.media("720p").await.media_sequence, 999);
+    assert_eq!(
+        harness.get("/live/demo/540p/1000.ts").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        harness.get("/live/demo/720p/1000.ts").await.status,
+        StatusCode::OK
+    );
+    // A stall of every rendition on top keeps the earlier start for 540p.
+    harness.fault(json!({"kind": "stall"})).await;
+    harness.advance(seconds(8));
+    assert_eq!(harness.media("540p").await.media_sequence, 994);
+    assert_eq!(harness.media("720p").await.media_sequence, 999);
+    let cleared = harness.clear().await;
+    assert_eq!(cleared.get("frozen_renditions"), None);
+    assert_eq!(harness.media("540p").await.media_sequence, 1_001);
+}
+
+#[tokio::test]
+async fn a_drift_slows_the_timeline_but_not_the_declared_durations() {
+    let harness = Harness::new();
+    harness.fault(json!({"kind": "drift", "rate": 0.5})).await;
+    // 40 s of wall clock is 20 s of stream: 1,005 segments complete, newest 1,004.
+    harness.advance(seconds(40));
+    let media = harness.media("720p").await;
+    assert_eq!(media.newest_sequence(), Some(1_004));
+    for (index, segment) in media.segments.iter().enumerate() {
+        assert_eq!(segment.duration, 4.0);
+        let sequence = i64::try_from(media.sequence_of(index)).unwrap();
+        assert_eq!(segment.program_date_time, Some(start_of(sequence)));
+    }
+    // So the live edge (the end of segment 1,004) is now 20 s behind the clock.
+    assert_eq!(
+        harness.status().await["newest_sequence"],
+        json!(1_004),
+        "the status reports what the origin produced"
+    );
+    assert_eq!(
+        harness.get("/live/demo/720p/1005.ts").await.status,
+        StatusCode::NOT_FOUND
+    );
+    // A second drift continues from where the first left the stream: no jump.
+    harness.fault(json!({"kind": "drift", "rate": 0.25})).await;
+    assert_eq!(harness.media("720p").await.newest_sequence(), Some(1_004));
+    harness.advance(seconds(16));
+    assert_eq!(harness.media("720p").await.newest_sequence(), Some(1_005));
+    // Cleared, the timeline is the wall clock again: 1,014 complete.
+    harness.clear().await;
+    assert_eq!(harness.media("720p").await.newest_sequence(), Some(1_013));
+}
+
+#[tokio::test]
+async fn a_gap_marks_the_segments_produced_while_it_is_in_force() {
+    let harness = Harness::new();
+    harness
+        .fault(json!({"kind": "gap", "rendition": "720p"}))
+        .await;
+    harness.advance(seconds(12));
+    let media = harness.media("720p").await;
+    let gaps: Vec<u64> = (0..media.segments.len())
+        .filter(|index| media.segments[*index].gap)
+        .map(|index| media.sequence_of(index))
+        .collect();
+    // Segment 1,000 was being recorded when the gap began.
+    assert_eq!(gaps, [1_000, 1_001, 1_002]);
+    assert_eq!(
+        harness.get("/live/demo/720p/1001.ts").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        harness.get("/live/demo/720p/999.ts").await.status,
+        StatusCode::OK
+    );
+    // Other renditions are whole.
+    assert!(
+        harness
+            .media("360p")
+            .await
+            .segments
+            .iter()
+            .all(|segment| !segment.gap)
+    );
+    assert_eq!(
+        harness.get("/live/demo/360p/1001.ts").await.status,
+        StatusCode::OK
+    );
+    harness.clear().await;
+    assert!(
+        harness
+            .media("720p")
+            .await
+            .segments
+            .iter()
+            .all(|segment| !segment.gap)
+    );
+}
+
+#[tokio::test]
+async fn an_irregular_cadence_declares_uneven_durations_that_keep_time() {
+    let harness = Harness::new();
+    harness
+        .fault(json!({"kind": "irregular_cadence", "spread": "1.2s"}))
+        .await;
+    harness.advance(seconds(24));
+    let media = harness.media("720p").await;
+    let declared: Vec<(u64, f64)> = (0..media.segments.len())
+        .map(|index| (media.sequence_of(index), media.segments[index].duration))
+        .collect();
+    // From segment 1,000 on: one short (multiples of 3) and two long in every three.
+    assert_eq!(
+        declared,
+        [
+            (1_000, 4.4),
+            (1_001, 4.4),
+            (1_002, 3.2),
+            (1_003, 4.4),
+            (1_004, 4.4),
+            (1_005, 3.2)
+        ]
+    );
+    // Program date times keep the cadence.
+    assert_eq!(media.segments[5].program_date_time, Some(start_of(1_005)));
+    harness.clear().await;
+    assert!(
+        harness
+            .media("720p")
+            .await
+            .segments
+            .iter()
+            .all(|segment| segment.duration == 4.0)
+    );
+}
+
+#[tokio::test]
+async fn malformed_playlists_break_the_way_their_defect_says() {
+    let harness = Harness::new();
+    let read = async |harness: &Harness| {
+        let reply = harness.get(MEDIA).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        hls::parse(&reply.body)
+    };
+
+    harness
+        .fault(json!({"kind": "malformed_playlist", "defect": "missing_target_duration"}))
+        .await;
+    let invalid = read(&harness).await.unwrap_err();
+    assert_eq!(
+        invalid.reason().unwrap().code,
+        hls::DiagnosticCode::MissingTargetDuration
+    );
+
+    harness
+        .fault(json!({"kind": "malformed_playlist", "defect": "truncated"}))
+        .await;
+    let invalid = read(&harness).await.unwrap_err();
+    assert_eq!(
+        invalid.reason().unwrap().code,
+        hls::DiagnosticCode::NoSegments
+    );
+
+    harness
+        .fault(json!({"kind": "malformed_playlist", "defect": "extinf_over_target"}))
+        .await;
+    let parsed = read(&harness).await.unwrap();
+    assert_eq!(parsed.diagnostics.len(), 6, "{:?}", parsed.diagnostics);
+    assert!(
+        parsed
+            .diagnostics
+            .iter()
+            .all(|finding| finding.code == hls::DiagnosticCode::SegmentExceedsTarget)
+    );
+
+    // Only media playlists, and only the rendition named when one is.
+    harness.master().await;
+    harness
+        .fault(json!({"kind": "malformed_playlist", "defect": "truncated", "rendition": "540p"}))
+        .await;
+    harness.clear().await;
+    harness
+        .fault(json!({"kind": "malformed_playlist", "defect": "truncated", "rendition": "540p"}))
+        .await;
+    harness.media("720p").await;
+    assert!(read(&harness).await.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_throttled_segment_starts_at_once_and_arrives_over_the_delay() {
+    let harness = Harness::new();
+    harness
+        .fault(json!({"kind": "slow_segments", "delay": "3s", "mode": "throttle"}))
+        .await;
+    let started = tokio::time::Instant::now();
+    let response = harness
+        .origin
+        .router()
+        .oneshot(
+            Request::get("/live/demo/720p/999.ts")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let head = started.elapsed();
+    assert_eq!(
+        response.headers()[header::CONTENT_LENGTH],
+        (1_400_000 / 188 * 188).to_string()
+    );
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let total = started.elapsed();
+    assert_eq!(body.len(), 1_400_000 / 188 * 188);
+    assert!(head < std::time::Duration::from_millis(1), "{head:?}");
+    assert!(
+        (std::time::Duration::from_secs(3)..std::time::Duration::from_millis(3_100))
+            .contains(&total),
+        "{total:?}"
+    );
+    // The same bytes as an unthrottled segment.
+    harness.clear().await;
+    assert_eq!(harness.get("/live/demo/720p/999.ts").await.body, body);
+}
+
+#[tokio::test]
 async fn the_bearer_scheme_is_case_insensitive() {
     // RFC 7235 section 2.1: the authentication scheme is case-insensitive, and one or more
     // spaces separate it from the credentials.
@@ -1107,11 +1343,19 @@ async fn every_playlist_served_parses_with_zero_diagnostics() {
         vec![json!({"kind": "pdt_skew", "by": "-90s"})],
         vec![json!({"kind": "stale_cache", "ttl": "24s"})],
         vec![json!({"kind": "require_token", "token": "tok"})],
+        vec![json!({"kind": "stall", "rendition": "540p"})],
+        vec![json!({"kind": "drift", "rate": 0.3})],
+        vec![json!({"kind": "gap"})],
+        vec![json!({"kind": "irregular_cadence", "spread": "1.4s"})],
+        vec![json!({"kind": "connection", "target": "segment", "mode": "reset"})],
         vec![
             json!({"kind": "stall"}),
             json!({"kind": "end_list"}),
             json!({"kind": "pdt_skew", "by": "1s"}),
             json!({"kind": "stale_cache", "ttl": "4s"}),
+            json!({"kind": "drift", "rate": 0.7}),
+            json!({"kind": "gap", "rendition": "720p"}),
+            json!({"kind": "irregular_cadence", "spread": "0.6s"}),
         ],
     ];
     for looping in [None, Some(3), Some(15)] {
@@ -1152,6 +1396,102 @@ async fn raw(address: std::net::SocketAddr, request: &str) -> String {
     let mut response = String::new();
     stream.read_to_string(&mut response).await.unwrap();
     response
+}
+
+/// Sends `request` and reads until the server closes or `wait` passes: the bytes received,
+/// and whether the server closed the connection.
+async fn exchange(
+    address: std::net::SocketAddr,
+    request: &str,
+    wait: std::time::Duration,
+) -> (Vec<u8>, bool) {
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut received = Vec::new();
+    let closed = tokio::time::timeout(wait, async {
+        let mut buffer = [0u8; 65_536];
+        loop {
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => return,
+                Ok(read) => received.extend_from_slice(&buffer[..read]),
+            }
+        }
+    })
+    .await
+    .is_ok();
+    (received, closed)
+}
+
+#[tokio::test]
+async fn connection_faults_break_the_connection_itself() {
+    let clock = Arc::new(FixedClock::at(
+        start_of(1_000).checked_add(seconds(1)).unwrap(),
+    ));
+    let origin = Origin::new(
+        OriginConfig::builtin().unwrap(),
+        clock,
+        Arc::new(SyntheticSegments),
+    )
+    .unwrap();
+    let running = RunningOrigin::start(origin.clone()).await.unwrap();
+    let get = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: origin\r\n\r\n");
+    let apply = |json: Value| {
+        origin
+            .apply_fault("demo", serde_json::from_value(json).unwrap())
+            .unwrap();
+    };
+    let wait = std::time::Duration::from_secs(5);
+
+    // reset: the connection closes and not one byte of a response arrives.
+    apply(json!({"kind": "connection", "target": "segment", "mode": "reset"}));
+    let (received, closed) =
+        exchange(running.media_addr(), &get("/live/demo/720p/999.ts"), wait).await;
+    assert!(closed);
+    assert!(
+        received.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&received)
+    );
+    // Playlists of the same stream are untouched.
+    let (received, _) = exchange(
+        running.media_addr(),
+        "GET /live/demo/720p/index.m3u8 HTTP/1.1\r\nHost: origin\r\nConnection: close\r\n\r\n",
+        wait,
+    )
+    .await;
+    assert!(received.starts_with(b"HTTP/1.1 200"));
+
+    // close_mid_body: the head declares the full length, half the body arrives, then the
+    // connection closes.
+    apply(json!({"kind": "connection", "target": "media", "mode": "close_mid_body"}));
+    let (received, closed) = exchange(running.media_addr(), &get(MEDIA), wait).await;
+    assert!(closed);
+    let text = String::from_utf8_lossy(&received).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let declared: usize = head
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .strip_prefix("content-length: ")
+                .map(str::to_owned)
+        })
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(body.len(), declared / 2, "{text}");
+    assert!(body.starts_with("#EXTM3U"));
+
+    // hang: nothing at all while the client waits.
+    apply(json!({"kind": "connection", "target": "multivariant", "mode": "hang"}));
+    let (received, closed) = exchange(
+        running.media_addr(),
+        &get("/live/demo/master.m3u8"),
+        std::time::Duration::from_millis(300),
+    )
+    .await;
+    assert!(!closed);
+    assert!(received.is_empty());
 }
 
 #[tokio::test]

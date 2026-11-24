@@ -7,9 +7,12 @@
 //!   or with "not started" before the client has ever seen the stream start;
 //! - once a rendition has served a playlist lasting three target durations, every later one
 //!   lasts that long too (RFC 8216 section 6.2.2);
-//! - every segment a served media playlist lists can be fetched, unless a segment status
-//!   fault in force injects the error it answers;
+//! - every segment a served media playlist lists can be fetched, unless the playlist declares
+//!   it a gap or a segment status fault in force injects the error it answers;
 //! - with no fault in force, a media playlist is the wall-clock window.
+//!
+//! The faults that break playlists or connections on purpose (`malformed_playlist`,
+//! `connection`) and the slow ones are left out; their own tests cover them.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -64,6 +67,11 @@ fn fault() -> impl Strategy<Value = Value> {
     let rendition = prop_oneof![Just("a"), Just("b"), Just("c")];
     prop_oneof![
         Just(json!({"kind": "stall"})),
+        rendition.clone().prop_map(|rendition| json!({"kind": "stall", "rendition": rendition})),
+        (1u32..100).prop_map(|percent| json!({"kind": "drift", "rate": f64::from(percent) / 100.0})),
+        proptest::option::of(rendition.clone())
+            .prop_map(|rendition| json!({"kind": "gap", "rendition": rendition})),
+        (1i64..2_000).prop_map(|millis| json!({"kind": "irregular_cadence", "spread": format!("{millis}ms")})),
         Just(json!({"kind": "end_list"})),
         (prop_oneof![Just("master"), Just("media"), Just("segment")], 400u16..600)
             .prop_map(|(target, status)| json!({"kind": "http_status", "target": target, "status": status})),
@@ -244,10 +252,12 @@ proptest! {
                         prop_assert!(!full.contains(rendition), "{} lists {} s, under three target durations", rendition, seconds);
                     }
                     let failing = injected(&faults, Target::Segment, rendition);
-                    for uri in [&media.segments[0].uri, &media.segments[media.segments.len() - 1].uri] {
+                    for listed in [&media.segments[0], &media.segments[media.segments.len() - 1]] {
+                        let uri = &listed.uri;
                         let segment = get(&origin, &format!("/live/demo/{rendition}/{uri}")).await;
+                        let gap = listed.gap && segment.status == StatusCode::NOT_FOUND;
                         prop_assert!(
-                            segment.status == StatusCode::OK || Some(segment.status) == failing,
+                            segment.status == StatusCode::OK || Some(segment.status) == failing || gap,
                             "{} answered {}", uri, segment.status
                         );
                     }

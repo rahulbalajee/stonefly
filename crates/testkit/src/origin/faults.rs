@@ -30,10 +30,15 @@ pub enum Fault {
     /// the frozen playlist stay available for their duration plus the playlist's (RFC 8216
     /// section 6.2.2).
     ///
-    /// Written `Stall {}` rather than `Stall` because serde checks unknown fields only on
-    /// struct variants: `{"kind": "stall", "for": "10s"}` must be refused, not taken as a
-    /// stall that never ends.
-    Stall {},
+    /// `rendition` narrows it to one rendition, whose playlist stops while the others go on,
+    /// as when one encoder output of a ladder fails.
+    ///
+    /// A struct variant, so `{"kind": "stall", "for": "10s"}` is refused (serde checks
+    /// unknown fields only on struct variants) rather than taken as a stall that never ends.
+    Stall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rendition: Option<Name>,
+    },
 
     /// Requests for `target` answer `status` (400 to 599). `rendition` narrows a media or
     /// segment target to one rendition, the case of one failing rendition in a ladder.
@@ -44,10 +49,26 @@ pub enum Fault {
         rendition: Option<Name>,
     },
 
-    /// Segment responses wait `delay` (more than zero, at most 60 s) before answering, so
-    /// time to first byte and download time grow. `rendition` narrows it to one rendition.
+    /// Requests for `target` break at the connection: `reset` closes it before any byte of a
+    /// response, `hang` answers nothing until the client gives up, `close_mid_body` sends the
+    /// headers and half the body, then closes. `rendition` narrows a media or segment target
+    /// to one rendition.
+    Connection {
+        target: Target,
+        mode: ConnectionMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rendition: Option<Name>,
+    },
+
+    /// Segment responses take `delay` (more than zero, at most 60 s). With `mode`
+    /// `first_byte` (the default) the response waits `delay` before it starts, so time to
+    /// first byte grows; with `throttle` the headers and first bytes leave at once and the
+    /// rest of the body trickles out over `delay`, as on a congested link, so the download is
+    /// slow while the first byte is not. `rendition` narrows it to one rendition.
     SlowSegments {
         delay: SignedDuration,
+        #[serde(default)]
+        mode: SlowMode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rendition: Option<Name>,
     },
@@ -70,6 +91,15 @@ pub enum Fault {
     /// segment moves at once, and the offset then stays constant. At most 24 h either way.
     PdtSkew { by: SignedDuration },
 
+    /// The stream's timeline runs at `rate` (between 0 and 1, exclusive) of the wall clock
+    /// from now on, while `EXTINF` and the program date times still say real time: an
+    /// encoder starved of input, or a packager falling behind. New segments come slower
+    /// (production rate below real time once `rate` is under 0.4) and the live edge drifts
+    /// behind the clock a little more with every segment. Cleared, the timeline catches up
+    /// with the clock at once: a burst of segments, which the production rate reports when
+    /// the drift lasted longer than its two-minute window.
+    Drift { rate: f64 },
+
     /// Every request needs `Authorization: Bearer <token>` or the query parameter
     /// `token=<token>`, and answers 403 without. A playlist fetched with the query parameter
     /// carries it on its URIs, as CDN token propagation does, so players can follow it.
@@ -84,24 +114,58 @@ pub enum Fault {
     /// cached copy lists can still be fetched. A `ttl` up to about two target durations is the
     /// apparent stall the probe's 2.5 target duration tolerance exists for.
     StaleCache { ttl: SignedDuration },
+
+    /// Media playlists mark every segment produced from now on with `EXT-X-GAP`, as a
+    /// packager does when its input has no media for a while, and those segments answer 404.
+    /// Players skip them. `rendition` narrows it to one rendition.
+    Gap {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rendition: Option<Name>,
+    },
+
+    /// Segments produced from now on declare uneven durations, `spread` apart: in each run of
+    /// three, one is two thirds of `spread` shorter than the segment duration and two are a
+    /// third longer, so they still add up to the stream's cadence. Only the declared `EXTINF`
+    /// varies; each segment's bytes, program date time and publication time keep the cadence.
+    /// The longest must still round to at most the target duration, so the fault breaches
+    /// nothing else. `rendition` narrows it to one rendition.
+    IrregularCadence {
+        spread: SignedDuration,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rendition: Option<Name>,
+    },
+
+    /// Media playlists are broken in the way `defect` names: `missing_target_duration` and
+    /// `truncated` make them unusable (players refuse them), `extinf_over_target` is a breach
+    /// players tolerate. `rendition` narrows it to one rendition.
+    MalformedPlaylist {
+        defect: Defect,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rendition: Option<Name>,
+    },
 }
 
 impl Fault {
     /// Every `kind` the control API knows, in declaration order.
-    pub const KINDS: [&'static str; 9] = [
+    pub const KINDS: [&'static str; 14] = [
         "stall",
         "http_status",
+        "connection",
         "slow_segments",
         "drop_rendition",
         "end_list",
         "sequence_jump",
         "pdt_skew",
+        "drift",
         "require_token",
         "stale_cache",
+        "gap",
+        "irregular_cadence",
+        "malformed_playlist",
     ];
 }
 
-/// Which requests an [`Fault::HttpStatus`] answers.
+/// Which requests a [`Fault::HttpStatus`] or a [`Fault::Connection`] breaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Target {
@@ -110,6 +174,47 @@ pub enum Target {
     Multivariant,
     Media,
     Segment,
+}
+
+/// How a [`Fault::Connection`] breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionMode {
+    /// The connection closes before any byte of a response. The HTTP stack cannot send a TCP
+    /// RST, and clients treat both alike: a network error with nothing received.
+    Reset,
+    /// No response until the client gives up (5 minutes at most, then the connection closes).
+    Hang,
+    /// Headers and half the body, then the connection closes: the declared
+    /// `Content-Length` is never reached.
+    CloseMidBody,
+}
+
+/// How a [`Fault::SlowSegments`] slows a segment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlowMode {
+    /// The response starts after the delay.
+    #[default]
+    FirstByte,
+    /// The response starts at once and its body takes the delay to arrive.
+    Throttle,
+}
+
+/// What a [`Fault::MalformedPlaylist`] breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Defect {
+    /// No `EXT-X-TARGETDURATION`: unusable, a player cannot pace its reloads.
+    MissingTargetDuration,
+    /// The body stops after the header tags, before the first segment, as when a packager
+    /// rewrites playlists in place and a read catches one half written: unusable.
+    Truncated,
+    /// `EXT-X-TARGETDURATION` one second below the rounded segment duration, so every
+    /// `EXTINF` exceeds it (a packager truncating instead of rounding up): a breach of RFC
+    /// 8216 section 4.3.3.1 that players tolerate. Refused for segments that round to 1 s,
+    /// which leave no lower target duration.
+    ExtinfOverTarget,
 }
 
 /// The token a [`Fault::RequireToken`] demands. Limited to the characters a URL query can
@@ -180,6 +285,20 @@ pub struct ActiveFault {
     #[serde(flatten)]
     pub fault: Fault,
     pub applied_at: Timestamp,
+    /// Where the stream stood when the fault was applied, for faults that shape only what is
+    /// produced from then on.
+    #[serde(skip)]
+    pub(crate) anchor: Anchor,
+}
+
+/// Where a stream stood when a fault was applied.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Anchor {
+    /// The first segment not yet complete: the first one a gap or an irregular cadence shapes.
+    pub(crate) segment: u64,
+    /// The stream's media clock (the wall clock, or behind it under a drift), where a new
+    /// drift continues from.
+    pub(crate) media: Timestamp,
 }
 
 /// What a request asks for, as far as faults care.
@@ -214,17 +333,90 @@ pub(crate) struct Stale {
     pub(crate) since: Timestamp,
 }
 
+/// A [`Fault::Drift`] in force: from `since` (wall clock) the media clock runs at `rate`,
+/// starting from `base`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Drift {
+    pub(crate) rate: f64,
+    pub(crate) since: Timestamp,
+    pub(crate) base: Timestamp,
+}
+
+impl Drift {
+    /// The media clock at wall-clock instant `real`. Before `since` it runs at real speed into
+    /// `base`, so the function is continuous and never decreasing: views computed from it
+    /// never go back.
+    pub(crate) fn media(self, real: Timestamp) -> Timestamp {
+        let elapsed = real.duration_since(self.since);
+        let scaled = if elapsed.is_negative() {
+            elapsed
+        } else {
+            SignedDuration::try_from_secs_f64(elapsed.as_secs_f64() * self.rate).unwrap_or(elapsed)
+        };
+        self.base.checked_add(scaled).unwrap_or(real)
+    }
+}
+
+/// A [`Fault::IrregularCadence`] in force: the spread, and the first segment it shapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Cadence {
+    pub(crate) spread: SignedDuration,
+    pub(crate) from: u64,
+}
+
+impl Cadence {
+    /// The declared duration of segment `index` in a stream of `segment` long segments.
+    pub(crate) fn duration(self, segment: SignedDuration, index: u64) -> SignedDuration {
+        if index < self.from {
+            return segment;
+        }
+        let third = self.spread / 3;
+        if index.is_multiple_of(3) {
+            segment - third * 2
+        } else {
+            segment + third
+        }
+    }
+}
+
+/// What replaces the answer to a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Failure {
+    Status(u16),
+    Connection(ConnectionMode),
+}
+
+/// A [`Fault::SlowSegments`] in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Slow {
+    pub(crate) delay: SignedDuration,
+    pub(crate) mode: SlowMode,
+}
+
+/// Which renditions a freezing fault holds still.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Freeze<'f> {
+    No,
+    All,
+    Rendition(&'f Name),
+}
+
 /// What the faults in force do to one request.
 #[derive(Debug, Default)]
 pub(crate) struct Effects<'f> {
     pub(crate) token: Option<&'f Token>,
-    pub(crate) status: Option<u16>,
-    pub(crate) delay: Option<SignedDuration>,
+    pub(crate) failure: Option<Failure>,
+    pub(crate) slow: Option<Slow>,
     pub(crate) dropped: Vec<&'f Name>,
     pub(crate) end_list: bool,
     pub(crate) sequence_offset: i64,
     pub(crate) pdt_skew: SignedDuration,
     pub(crate) stale: Option<Stale>,
+    pub(crate) drift: Option<Drift>,
+    /// Segments from this one on are declared gaps.
+    pub(crate) gaps_from: Option<u64>,
+    pub(crate) cadence: Option<Cadence>,
+    pub(crate) defect: Option<Defect>,
 }
 
 impl<'f> Effects<'f> {
@@ -233,11 +425,14 @@ impl<'f> Effects<'f> {
     pub(crate) fn of(faults: &'f [ActiveFault], request: Request<'_>) -> Self {
         let mut effects = Self::default();
         for active in faults {
-            active
-                .fault
-                .contribute(request, active.applied_at, &mut effects);
+            active.fault.contribute(request, active, &mut effects);
         }
         effects
+    }
+
+    /// The stream's media clock at wall-clock instant `real`.
+    pub(crate) fn media(&self, real: Timestamp) -> Timestamp {
+        self.drift.map_or(real, |drift| drift.media(real))
     }
 }
 
@@ -254,29 +449,42 @@ impl Fault {
     /// The `kind` the control API names it by.
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::Stall {} => "stall",
+            Self::Stall { .. } => "stall",
             Self::HttpStatus { .. } => "http_status",
+            Self::Connection { .. } => "connection",
             Self::SlowSegments { .. } => "slow_segments",
             Self::DropRendition { .. } => "drop_rendition",
             Self::EndList {} => "end_list",
             Self::SequenceJump { .. } => "sequence_jump",
             Self::PdtSkew { .. } => "pdt_skew",
+            Self::Drift { .. } => "drift",
             Self::RequireToken { .. } => "require_token",
             Self::StaleCache { .. } => "stale_cache",
+            Self::Gap { .. } => "gap",
+            Self::IrregularCadence { .. } => "irregular_cadence",
+            Self::MalformedPlaylist { .. } => "malformed_playlist",
         }
     }
 
-    /// Whether the fault holds the playlists still while it is in force.
-    pub(crate) fn freezes(&self) -> bool {
+    /// Which playlists the fault holds still while it is in force.
+    pub(crate) fn freezes(&self) -> Freeze<'_> {
         match self {
-            Self::Stall {} | Self::EndList {} => true,
+            Self::Stall { rendition: None } | Self::EndList {} => Freeze::All,
+            Self::Stall {
+                rendition: Some(rendition),
+            } => Freeze::Rendition(rendition),
             Self::HttpStatus { .. }
+            | Self::Connection { .. }
             | Self::SlowSegments { .. }
             | Self::DropRendition { .. }
             | Self::SequenceJump { .. }
             | Self::PdtSkew { .. }
+            | Self::Drift { .. }
             | Self::RequireToken { .. }
-            | Self::StaleCache { .. } => false,
+            | Self::StaleCache { .. }
+            | Self::Gap { .. }
+            | Self::IrregularCadence { .. }
+            | Self::MalformedPlaylist { .. } => Freeze::No,
         }
     }
 
@@ -284,13 +492,20 @@ impl Fault {
         let (target, rendition) = match self {
             Self::HttpStatus {
                 target, rendition, ..
+            }
+            | Self::Connection {
+                target, rendition, ..
             } => (Some(*target), rendition.as_ref()),
-            Self::SlowSegments { rendition, .. } => (None, rendition.as_ref()),
+            Self::Stall { rendition }
+            | Self::SlowSegments { rendition, .. }
+            | Self::Gap { rendition }
+            | Self::IrregularCadence { rendition, .. }
+            | Self::MalformedPlaylist { rendition, .. } => (None, rendition.as_ref()),
             Self::DropRendition { rendition } => (None, Some(rendition)),
-            Self::Stall {}
-            | Self::EndList {}
+            Self::EndList {}
             | Self::SequenceJump { .. }
             | Self::PdtSkew { .. }
+            | Self::Drift { .. }
             | Self::RequireToken { .. }
             | Self::StaleCache { .. } => (None, None),
         };
@@ -315,8 +530,19 @@ impl Fault {
             }
             Some(_) | None => Ok(()),
         };
+        let narrowed = |target: Target, rendition: Option<&Name>| {
+            if target == Target::Multivariant && rendition.is_some() {
+                return invalid("a rendition narrows media and segment targets only".to_owned());
+            }
+            known(rendition)
+        };
+        let segment = stream.segment_duration;
+        let target_duration = stream
+            .timeline()
+            .map_or(1, |timeline| timeline.target_duration());
         match self {
-            Self::Stall {} | Self::EndList {} | Self::RequireToken { .. } => Ok(()),
+            Self::EndList {} | Self::RequireToken { .. } => Ok(()),
+            Self::Stall { rendition } | Self::Gap { rendition } => known(rendition.as_ref()),
             Self::HttpStatus {
                 target,
                 status,
@@ -325,14 +551,14 @@ impl Fault {
                 if !(400..=599).contains(status) {
                     return invalid(format!("status {status} must be an error, 400 to 599"));
                 }
-                if *target == Target::Multivariant && rendition.is_some() {
-                    return invalid(
-                        "a rendition narrows media and segment targets only".to_owned(),
-                    );
-                }
-                known(rendition.as_ref())
+                narrowed(*target, rendition.as_ref())
             }
-            Self::SlowSegments { delay, rendition } => {
+            Self::Connection {
+                target, rendition, ..
+            } => narrowed(*target, rendition.as_ref()),
+            Self::SlowSegments {
+                delay, rendition, ..
+            } => {
                 if !delay.is_positive() || *delay > MAX_DELAY {
                     return invalid(format!(
                         "delay {delay} must be more than zero and at most {MAX_DELAY}"
@@ -357,11 +583,17 @@ impl Fault {
                 }
                 Ok(())
             }
+            Self::Drift { rate } => {
+                if !(rate.is_finite() && *rate > 0.0 && *rate < 1.0) {
+                    return invalid(format!(
+                        "rate {rate} must be between 0 and 1, exclusive: the share of real time \
+                         the timeline keeps (0.5 is half speed)"
+                    ));
+                }
+                Ok(())
+            }
             Self::StaleCache { ttl } => {
-                let playlist = i32::try_from(stream.window)
-                    .ok()
-                    .and_then(|window| stream.segment_duration.checked_mul(window))
-                    .unwrap_or(SignedDuration::MAX);
+                let playlist = playlist_duration(stream);
                 if !ttl.is_positive() || *ttl > playlist {
                     return invalid(format!(
                         "ttl {ttl} must be more than zero and at most the playlist's duration, \
@@ -372,21 +604,69 @@ impl Fault {
                 }
                 Ok(())
             }
+            Self::IrregularCadence { spread, rendition } => {
+                let third = *spread / 3;
+                let longest = segment + third;
+                let shortest = segment - third * 2;
+                // Rounded as RFC 8216 section 4.3.3.1 rounds EXTINF against the target.
+                let rounds_to = longest.as_secs_f64().round();
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "target durations are a few seconds, far below 2^52"
+                )]
+                let target = target_duration as f64;
+                if !spread.is_positive() || !shortest.is_positive() || rounds_to > target {
+                    return invalid(format!(
+                        "spread {spread} must be more than zero, leave the shortest segment \
+                         ({shortest}) above zero, and keep the longest ({longest}) within the \
+                         target duration of {target_duration} s"
+                    ));
+                }
+                // RFC 8216 section 6.2.2: a playlist lasts at least three target durations.
+                // The shortest window holds one short segment more than its share.
+                let shortest_window = playlist_duration(stream) - third * 2;
+                if shortest_window.as_secs_f64() < 3.0 * target {
+                    return invalid(format!(
+                        "spread {spread} would make a window of {} segments last \
+                         {shortest_window}, under three target durations",
+                        stream.window
+                    ));
+                }
+                known(rendition.as_ref())
+            }
+            Self::MalformedPlaylist { defect, rendition } => {
+                let declarable = match defect {
+                    Defect::MissingTargetDuration | Defect::Truncated => true,
+                    Defect::ExtinfOverTarget => segment.as_secs_f64().round() >= 2.0,
+                };
+                if !declarable {
+                    return invalid(format!(
+                        "extinf_over_target needs segments that round to 2 s or more, to declare a \
+                         target duration of at least 1 s below them; these are {segment}"
+                    ));
+                }
+                known(rendition.as_ref())
+            }
         }
     }
 
     fn contribute<'f>(
         &'f self,
         request: Request<'_>,
-        applied_at: Timestamp,
+        active: &ActiveFault,
         effects: &mut Effects<'f>,
     ) {
         let narrows = |rendition: Option<&Name>| {
             rendition.is_none_or(|name| request.rendition() == Some(name.as_str()))
         };
+        // Faults that shape playlists and segments apply to the rendition named, and to the
+        // multivariant request only through what it reports for the stream as a whole.
+        let rendition_level = |rendition: Option<&Name>| {
+            request.target() != Target::Multivariant && narrows(rendition)
+        };
         match self {
             // Freezing is state, not a per-request effect: see `StreamRuntime`.
-            Self::Stall {} => {}
+            Self::Stall { .. } => {}
             Self::EndList {} => effects.end_list = true,
             Self::HttpStatus {
                 target,
@@ -394,26 +674,75 @@ impl Fault {
                 rendition,
             } => {
                 if *target == request.target() && narrows(rendition.as_ref()) {
-                    effects.status = Some(*status);
+                    effects.failure = Some(Failure::Status(*status));
                 }
             }
-            Self::SlowSegments { delay, rendition } => {
+            Self::Connection {
+                target,
+                mode,
+                rendition,
+            } => {
+                if *target == request.target() && narrows(rendition.as_ref()) {
+                    effects.failure = Some(Failure::Connection(*mode));
+                }
+            }
+            Self::SlowSegments {
+                delay,
+                mode,
+                rendition,
+            } => {
                 if request.target() == Target::Segment && narrows(rendition.as_ref()) {
-                    effects.delay = Some(*delay);
+                    effects.slow = Some(Slow {
+                        delay: *delay,
+                        mode: *mode,
+                    });
                 }
             }
             Self::DropRendition { rendition } => effects.dropped.push(rendition),
             Self::SequenceJump { by } => effects.sequence_offset = *by,
             Self::PdtSkew { by } => effects.pdt_skew = *by,
+            Self::Drift { rate } => {
+                effects.drift = Some(Drift {
+                    rate: *rate,
+                    since: active.applied_at,
+                    base: active.anchor.media,
+                });
+            }
             Self::RequireToken { token } => effects.token = Some(token),
             Self::StaleCache { ttl } => {
                 effects.stale = Some(Stale {
                     ttl: *ttl,
-                    since: applied_at,
+                    since: active.applied_at,
                 });
+            }
+            Self::Gap { rendition } => {
+                if rendition_level(rendition.as_ref()) {
+                    effects.gaps_from = Some(active.anchor.segment);
+                }
+            }
+            Self::IrregularCadence { spread, rendition } => {
+                if rendition_level(rendition.as_ref()) {
+                    effects.cadence = Some(Cadence {
+                        spread: *spread,
+                        from: active.anchor.segment,
+                    });
+                }
+            }
+            Self::MalformedPlaylist { defect, rendition } => {
+                if request.target() == Target::Media && narrows(rendition.as_ref()) {
+                    effects.defect = Some(*defect);
+                }
             }
         }
     }
+}
+
+/// How long a playlist of the stream lasts: `window` segments.
+fn playlist_duration(stream: &StreamConfig) -> SignedDuration {
+    i32::try_from(stream.window)
+        .ok()
+        .and_then(|window| stream.segment_duration.checked_mul(window))
+        .unwrap_or(SignedDuration::MAX)
 }
 
 #[cfg(test)]
@@ -429,14 +758,43 @@ mod tests {
         OriginConfig::builtin().unwrap().streams.remove(0)
     }
 
+    /// One stream of `segment_duration` segments, for the rules that depend on it.
+    fn stream_of(segment_duration: &str, window: u32) -> StreamConfig {
+        OriginConfig::from_json(&format!(
+            r#"{{"streams": [{{"name": "demo", "segment_duration": "{segment_duration}",
+                "window": {window}, "renditions": [
+                {{"name": "720p", "bandwidth": 1000, "codecs": "avc1.64001f"}}]}}]}}"#
+        ))
+        .unwrap()
+        .streams
+        .remove(0)
+    }
+
     fn name(raw: &str) -> Name {
         Name::parse(raw).unwrap()
+    }
+
+    fn active(json: &str) -> ActiveFault {
+        ActiveFault {
+            fault: fault(json).unwrap(),
+            applied_at: Timestamp::UNIX_EPOCH,
+            anchor: Anchor {
+                segment: 100,
+                media: Timestamp::UNIX_EPOCH,
+            },
+        }
     }
 
     #[test]
     fn every_fault_reads_from_its_documented_json() {
         let cases = [
-            (r#"{"kind": "stall"}"#, Fault::Stall {}),
+            (r#"{"kind": "stall"}"#, Fault::Stall { rendition: None }),
+            (
+                r#"{"kind": "stall", "rendition": "540p"}"#,
+                Fault::Stall {
+                    rendition: Some(name("540p")),
+                },
+            ),
             (
                 r#"{"kind": "http_status", "target": "master", "status": 503}"#,
                 Fault::HttpStatus {
@@ -454,10 +812,27 @@ mod tests {
                 },
             ),
             (
+                r#"{"kind": "connection", "target": "media", "mode": "close_mid_body"}"#,
+                Fault::Connection {
+                    target: Target::Media,
+                    mode: ConnectionMode::CloseMidBody,
+                    rendition: None,
+                },
+            ),
+            (
                 r#"{"kind": "slow_segments", "delay": "3s"}"#,
                 Fault::SlowSegments {
                     delay: SignedDuration::from_secs(3),
+                    mode: SlowMode::FirstByte,
                     rendition: None,
+                },
+            ),
+            (
+                r#"{"kind": "slow_segments", "delay": "3s", "mode": "throttle", "rendition": "360p"}"#,
+                Fault::SlowSegments {
+                    delay: SignedDuration::from_secs(3),
+                    mode: SlowMode::Throttle,
+                    rendition: Some(name("360p")),
                 },
             ),
             (
@@ -478,6 +853,10 @@ mod tests {
                 },
             ),
             (
+                r#"{"kind": "drift", "rate": 0.5}"#,
+                Fault::Drift { rate: 0.5 },
+            ),
+            (
                 r#"{"kind": "require_token", "token": "abc-123"}"#,
                 Fault::RequireToken {
                     token: Token::new("abc-123").unwrap(),
@@ -487,6 +866,21 @@ mod tests {
                 r#"{"kind": "stale_cache", "ttl": "8s"}"#,
                 Fault::StaleCache {
                     ttl: SignedDuration::from_secs(8),
+                },
+            ),
+            (r#"{"kind": "gap"}"#, Fault::Gap { rendition: None }),
+            (
+                r#"{"kind": "irregular_cadence", "spread": "1.2s"}"#,
+                Fault::IrregularCadence {
+                    spread: SignedDuration::from_millis(1_200),
+                    rendition: None,
+                },
+            ),
+            (
+                r#"{"kind": "malformed_playlist", "defect": "truncated", "rendition": "720p"}"#,
+                Fault::MalformedPlaylist {
+                    defect: Defect::Truncated,
+                    rendition: Some(name("720p")),
                 },
             ),
         ];
@@ -516,6 +910,14 @@ mod tests {
             r#"{"kind": "stale_cache"}"#,
             r#"{"kind": "stale_cache", "every": 2, "behind": 1}"#,
             r#"{"kind": "stale_cache", "ttl": "soon"}"#,
+            r#"{"kind": "connection", "target": "media"}"#,
+            r#"{"kind": "connection", "target": "media", "mode": "explode"}"#,
+            r#"{"kind": "slow_segments", "delay": "1s", "mode": "sideways"}"#,
+            r#"{"kind": "drift"}"#,
+            r#"{"kind": "drift", "rate": "half"}"#,
+            r#"{"kind": "gap", "count": 3}"#,
+            r#"{"kind": "irregular_cadence"}"#,
+            r#"{"kind": "malformed_playlist", "defect": "on_fire"}"#,
         ] {
             assert!(fault(json).is_err(), "{json} was accepted");
         }
@@ -541,6 +943,15 @@ mod tests {
                 r#"{"kind": "http_status", "target": "media", "status": 503, "rendition": "4k"}"#,
                 "no rendition \"4k\"",
             ),
+            (
+                r#"{"kind": "connection", "target": "master", "mode": "reset", "rendition": "720p"}"#,
+                "media and segment",
+            ),
+            (
+                r#"{"kind": "connection", "target": "segment", "mode": "hang", "rendition": "4k"}"#,
+                "no rendition",
+            ),
+            (r#"{"kind": "stall", "rendition": "4k"}"#, "no rendition"),
             (r#"{"kind": "slow_segments", "delay": "0s"}"#, "delay"),
             (r#"{"kind": "slow_segments", "delay": "-1s"}"#, "delay"),
             (r#"{"kind": "slow_segments", "delay": "61s"}"#, "delay"),
@@ -556,11 +967,30 @@ mod tests {
             (r#"{"kind": "sequence_jump", "by": 2000000000}"#, "jump"),
             (r#"{"kind": "pdt_skew", "by": "0s"}"#, "skew"),
             (r#"{"kind": "pdt_skew", "by": "25h"}"#, "skew"),
+            (r#"{"kind": "drift", "rate": 0}"#, "between 0 and 1"),
+            (r#"{"kind": "drift", "rate": 1}"#, "between 0 and 1"),
+            (r#"{"kind": "drift", "rate": -0.5}"#, "between 0 and 1"),
+            (r#"{"kind": "drift", "rate": 2.5}"#, "between 0 and 1"),
             (r#"{"kind": "stale_cache", "ttl": "0s"}"#, "ttl"),
             (r#"{"kind": "stale_cache", "ttl": "-1s"}"#, "ttl"),
             (
                 r#"{"kind": "stale_cache", "ttl": "24001ms"}"#,
                 "at most the playlist",
+            ),
+            (r#"{"kind": "gap", "rendition": "4k"}"#, "no rendition"),
+            (r#"{"kind": "irregular_cadence", "spread": "0s"}"#, "spread"),
+            // 4 s + 0.5 s rounds to 5, above the target duration of 4.
+            (
+                r#"{"kind": "irregular_cadence", "spread": "1.5s"}"#,
+                "within the target duration",
+            ),
+            (
+                r#"{"kind": "irregular_cadence", "spread": "1s", "rendition": "4k"}"#,
+                "no rendition",
+            ),
+            (
+                r#"{"kind": "malformed_playlist", "defect": "truncated", "rendition": "4k"}"#,
+                "no rendition",
             ),
         ];
         for (json, expected) in cases {
@@ -570,15 +1000,44 @@ mod tests {
         }
         for json in [
             r#"{"kind": "stall"}"#,
+            r#"{"kind": "stall", "rendition": "360p"}"#,
             r#"{"kind": "http_status", "target": "segment", "status": 503, "rendition": "720p"}"#,
-            r#"{"kind": "slow_segments", "delay": "60s"}"#,
+            r#"{"kind": "connection", "target": "master", "mode": "hang"}"#,
+            r#"{"kind": "slow_segments", "delay": "60s", "mode": "throttle"}"#,
             r#"{"kind": "sequence_jump", "by": -5}"#,
             r#"{"kind": "pdt_skew", "by": "-24h"}"#,
+            r#"{"kind": "drift", "rate": 0.01}"#,
+            r#"{"kind": "drift", "rate": 0.99}"#,
             r#"{"kind": "stale_cache", "ttl": "24s"}"#,
             r#"{"kind": "stale_cache", "ttl": "1ms"}"#,
+            r#"{"kind": "gap", "rendition": "540p"}"#,
+            r#"{"kind": "irregular_cadence", "spread": "1.47s"}"#,
+            r#"{"kind": "malformed_playlist", "defect": "extinf_over_target"}"#,
+            r#"{"kind": "malformed_playlist", "defect": "missing_target_duration"}"#,
         ] {
             assert!(fault(json).unwrap().validate(&stream).is_ok(), "{json}");
         }
+    }
+
+    #[test]
+    fn rules_that_depend_on_the_segment_duration_follow_it() {
+        let extinf =
+            fault(r#"{"kind": "malformed_playlist", "defect": "extinf_over_target"}"#).unwrap();
+        // 1.4 s rounds to 1: no target duration below it is left.
+        let err = extinf.validate(&stream_of("1.4s", 10)).unwrap_err();
+        assert!(err.to_string().contains("2 s or more"), "{err}");
+        assert!(extinf.validate(&stream_of("1.5s", 10)).is_ok());
+
+        // A 3-segment window of 4 s segments lasts 12 s, exactly three target durations, so
+        // any shorter segment would make it too short.
+        let cadence = fault(r#"{"kind": "irregular_cadence", "spread": "0.3s"}"#).unwrap();
+        let err = cadence.validate(&stream_of("4s", 3)).unwrap_err();
+        assert!(err.to_string().contains("three target durations"), "{err}");
+        assert!(cadence.validate(&stream_of("4s", 4)).is_ok());
+        // The shortest segment must stay above zero.
+        let wide = fault(r#"{"kind": "irregular_cadence", "spread": "0.9s"}"#).unwrap();
+        let err = wide.validate(&stream_of("600ms", 20)).unwrap_err();
+        assert!(err.to_string().contains("above zero"), "{err}");
     }
 
     #[test]
@@ -587,6 +1046,7 @@ mod tests {
         let shown = serde_json::to_string(&ActiveFault {
             fault: fault.clone(),
             applied_at: Timestamp::UNIX_EPOCH,
+            anchor: Anchor::default(),
         })
         .unwrap();
         assert_eq!(
@@ -598,11 +1058,6 @@ mod tests {
 
     #[test]
     fn effects_apply_to_the_targets_and_renditions_they_name() {
-        let at = Timestamp::UNIX_EPOCH;
-        let active = |json: &str| ActiveFault {
-            fault: fault(json).unwrap(),
-            applied_at: at,
-        };
         let faults = [
             active(r#"{"kind": "http_status", "target": "media", "status": 503}"#),
             active(
@@ -614,18 +1069,28 @@ mod tests {
             active(r#"{"kind": "pdt_skew", "by": "5s"}"#),
             active(r#"{"kind": "end_list"}"#),
             active(r#"{"kind": "stale_cache", "ttl": "8s"}"#),
+            active(r#"{"kind": "gap", "rendition": "540p"}"#),
+            active(r#"{"kind": "irregular_cadence", "spread": "1.2s"}"#),
+            active(r#"{"kind": "malformed_playlist", "defect": "truncated", "rendition": "360p"}"#),
+            active(
+                r#"{"kind": "connection", "target": "segment", "mode": "reset", "rendition": "540p"}"#,
+            ),
+            active(r#"{"kind": "drift", "rate": 0.5}"#),
         ];
         let master = Effects::of(&faults, Request::Multivariant);
-        assert_eq!(master.status, None);
+        assert_eq!(master.failure, None);
         assert_eq!(master.dropped, [&name("540p")]);
+        assert_eq!(master.gaps_from, None);
+        assert_eq!(master.cadence, None);
+        assert_eq!(master.defect, None);
 
         assert_eq!(
-            Effects::of(&faults, Request::Media("720p")).status,
-            Some(404)
+            Effects::of(&faults, Request::Media("720p")).failure,
+            Some(Failure::Status(404))
         );
         let low = Effects::of(&faults, Request::Media("360p"));
-        assert_eq!(low.status, Some(503));
-        assert_eq!(low.delay, None);
+        assert_eq!(low.failure, Some(Failure::Status(503)));
+        assert_eq!(low.slow, None);
         assert!(low.end_list);
         assert_eq!(low.sequence_offset, 7);
         assert_eq!(low.pdt_skew, SignedDuration::from_secs(5));
@@ -633,32 +1098,63 @@ mod tests {
             low.stale,
             Some(Stale {
                 ttl: SignedDuration::from_secs(8),
-                since: at
+                since: Timestamp::UNIX_EPOCH
             })
+        );
+        assert_eq!(low.defect, Some(Defect::Truncated));
+        assert_eq!(low.gaps_from, None);
+        assert_eq!(
+            low.cadence,
+            Some(Cadence {
+                spread: SignedDuration::from_millis(1_200),
+                from: 100
+            })
+        );
+        assert_eq!(
+            Effects::of(&faults, Request::Media("540p")).gaps_from,
+            Some(100)
         );
 
         assert_eq!(
-            Effects::of(&faults, Request::Segment("360p")).delay,
-            Some(SignedDuration::from_secs(2))
+            Effects::of(&faults, Request::Segment("360p")).slow,
+            Some(Slow {
+                delay: SignedDuration::from_secs(2),
+                mode: SlowMode::FirstByte
+            })
         );
-        assert_eq!(Effects::of(&faults, Request::Segment("720p")).delay, None);
-        assert_eq!(Effects::of(&faults, Request::Segment("720p")).status, None);
+        assert_eq!(Effects::of(&faults, Request::Segment("720p")).slow, None);
+        assert_eq!(Effects::of(&faults, Request::Segment("720p")).failure, None);
+        assert_eq!(
+            Effects::of(&faults, Request::Segment("540p")).failure,
+            Some(Failure::Connection(ConnectionMode::Reset))
+        );
+        assert_eq!(
+            Effects::of(&faults, Request::Media("540p")).defect,
+            None,
+            "a defect applies to media playlists of the rendition it names"
+        );
+        assert!(master.drift.is_some());
     }
 
     #[test]
-    fn only_stall_and_end_list_freeze_the_playlists() {
-        let freezing: Vec<&str> = [
-            r#"{"kind": "stall"}"#,
-            r#"{"kind": "end_list"}"#,
+    fn stalls_and_end_list_freeze_what_they_name() {
+        let freezes = |json: &str| fault(json).unwrap().freezes() != Freeze::No;
+        assert!(freezes(r#"{"kind": "stall"}"#));
+        assert!(freezes(r#"{"kind": "end_list"}"#));
+        assert_eq!(
+            fault(r#"{"kind": "stall", "rendition": "540p"}"#)
+                .unwrap()
+                .freezes(),
+            Freeze::Rendition(&name("540p"))
+        );
+        for json in [
             r#"{"kind": "sequence_jump", "by": 1}"#,
             r#"{"kind": "stale_cache", "ttl": "4s"}"#,
-        ]
-        .iter()
-        .map(|json| fault(json).unwrap())
-        .filter(Fault::freezes)
-        .map(|fault| fault.kind())
-        .collect();
-        assert_eq!(freezing, ["stall", "end_list"]);
+            r#"{"kind": "drift", "rate": 0.5}"#,
+            r#"{"kind": "gap"}"#,
+        ] {
+            assert!(!freezes(json), "{json}");
+        }
     }
 
     #[test]
@@ -677,5 +1173,58 @@ mod tests {
             slot(r#"{"kind": "pdt_skew", "by": "1s"}"#).slot(),
             slot(r#"{"kind": "pdt_skew", "by": "9s"}"#).slot()
         );
+        assert_ne!(
+            slot(r#"{"kind": "stall"}"#).slot(),
+            slot(r#"{"kind": "stall", "rendition": "720p"}"#).slot()
+        );
+        assert_eq!(
+            slot(r#"{"kind": "connection", "target": "media", "mode": "reset"}"#).slot(),
+            slot(r#"{"kind": "connection", "target": "media", "mode": "hang"}"#).slot()
+        );
+    }
+
+    #[test]
+    fn a_drift_slows_the_media_clock_continuously() {
+        let at = |seconds: i64| {
+            Timestamp::UNIX_EPOCH
+                .checked_add(SignedDuration::from_secs(seconds))
+                .unwrap()
+        };
+        let drift = Drift {
+            rate: 0.5,
+            since: at(100),
+            base: at(90),
+        };
+        assert_eq!(drift.media(at(100)), at(90));
+        assert_eq!(drift.media(at(140)), at(110));
+        // Before it was applied, real speed into the base: continuous, never decreasing.
+        assert_eq!(drift.media(at(99)), at(89));
+        let mut previous = drift.media(at(0));
+        for second in 0..1_000 {
+            let media = drift.media(at(second));
+            assert!(media >= previous, "{second}");
+            previous = media;
+        }
+    }
+
+    #[test]
+    fn an_irregular_cadence_keeps_the_stream_on_time() {
+        let segment = SignedDuration::from_secs(4);
+        let cadence = Cadence {
+            spread: SignedDuration::from_millis(1_200),
+            from: 10,
+        };
+        let declared: Vec<i128> = (8..16)
+            .map(|index| cadence.duration(segment, index).as_millis())
+            .collect();
+        assert_eq!(
+            declared,
+            [4_000, 4_000, 4_400, 4_400, 3_200, 4_400, 4_400, 3_200]
+        );
+        // Every run of three adds up to three segments.
+        let run: i128 = (12..15)
+            .map(|index| cadence.duration(segment, index).as_millis())
+            .sum();
+        assert_eq!(run, 12_000);
     }
 }

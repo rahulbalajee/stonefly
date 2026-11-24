@@ -6,17 +6,20 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, RawQuery, Request, State};
-use axum::http::header::{AGE, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::header::{AGE, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use futures_util::{StreamExt, stream};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::Origin;
+use super::faults::{Slow, SlowMode};
 use super::segments::SegmentRequest;
 use super::stream::{Answer, Credentials, PlaylistBody};
 
@@ -26,6 +29,14 @@ const MPEG_TS: &str = "video/mp2t";
 
 /// How long [`RunningOrigin::stop`] waits for open connections before it aborts them.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a `hang` connection fault holds a request before closing the connection. Every
+/// probe and player gives up long before; the limit only stops a forgotten client from
+/// holding the connection for ever.
+const HANG_LIMIT: Duration = Duration::from_secs(300);
+
+/// How often a throttled body sends its next piece.
+const THROTTLE_STEP: Duration = Duration::from_millis(100);
 
 pub(crate) fn media_router(origin: Origin) -> Router {
     Router::new()
@@ -55,7 +66,7 @@ async fn multivariant(
     let Some(runtime) = origin.stream(&stream) else {
         return text(StatusCode::NOT_FOUND, "no such stream");
     };
-    playlist(runtime.multivariant(credentials(&headers, query.as_deref())))
+    playlist(runtime.multivariant(credentials(&headers, query.as_deref()))).await
 }
 
 /// `index.m3u8` is the rendition's media playlist; `<sequence>.ts` is one of its segments.
@@ -71,13 +82,15 @@ async fn rendition_file(
     let credentials = credentials(&headers, query.as_deref());
     let now = origin.now();
     if file == "index.m3u8" {
-        return playlist(runtime.media(&rendition, now, credentials));
+        return playlist(runtime.media(&rendition, now, credentials)).await;
     }
     let plan = match runtime.segment(&rendition, &file, now, credentials) {
         Answer::Serve(plan) => plan,
         Answer::Forbidden => return forbidden(),
         Answer::Status(status) => return injected(status),
         Answer::NotFound(reason) => return text(StatusCode::NOT_FOUND, reason),
+        Answer::Reset => return reset(),
+        Answer::Hang => return hang().await,
     };
     let Some(config) = runtime.config().rendition(&rendition) else {
         return text(StatusCode::NOT_FOUND, "no such rendition");
@@ -94,10 +107,21 @@ async fn rendition_file(
             return text(StatusCode::INTERNAL_SERVER_ERROR, "segment unavailable");
         }
     };
-    if let Some(delay) = plan.delay.and_then(|delay| Duration::try_from(delay).ok()) {
-        tokio::time::sleep(delay).await;
+    match plan.slow {
+        Some(Slow {
+            delay,
+            mode: SlowMode::Throttle,
+        }) if !plan.cut => throttled(MPEG_TS, bytes, duration(delay)),
+        Some(Slow { delay, .. }) => {
+            tokio::time::sleep(duration(delay)).await;
+            complete(MPEG_TS, bytes, plan.cut)
+        }
+        None => complete(MPEG_TS, bytes, plan.cut),
     }
-    ([(CONTENT_TYPE, MPEG_TS)], bytes).into_response()
+}
+
+fn duration(delay: jiff::SignedDuration) -> Duration {
+    Duration::try_from(delay).unwrap_or_default()
 }
 
 fn credentials<'a>(headers: &'a HeaderMap, query: Option<&'a str>) -> Credentials<'a> {
@@ -122,25 +146,94 @@ fn bearer(value: &str) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") && !credentials.is_empty()).then_some(credentials)
 }
 
-fn playlist(answer: Answer<PlaylistBody>) -> Response {
+async fn playlist(answer: Answer<PlaylistBody>) -> Response {
     match answer {
         Answer::Serve(body) => {
+            let mut response = complete(PLAYLIST, Bytes::from(body.text), body.cut);
             // Players and probes must not cache: the stale-cache fault is the only cache, so
             // a test controls exactly how old a playlist is.
-            let mut response = (
-                [(CONTENT_TYPE, PLAYLIST), (CACHE_CONTROL, "no-cache")],
-                body.text,
-            )
-                .into_response();
+            let headers = response.headers_mut();
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
             if let Some(age) = body.age {
-                response.headers_mut().insert(AGE, HeaderValue::from(age));
+                headers.insert(AGE, HeaderValue::from(age));
             }
             response
         }
         Answer::Forbidden => forbidden(),
         Answer::Status(status) => injected(status),
         Answer::NotFound(reason) => text(StatusCode::NOT_FOUND, reason),
+        Answer::Reset => reset(),
+        Answer::Hang => hang().await,
     }
+}
+
+/// The whole body, or with `cut` its first half and then a closed connection.
+fn complete(content_type: &'static str, bytes: Bytes, cut: bool) -> Response {
+    if !cut {
+        return ([(CONTENT_TYPE, content_type)], bytes).into_response();
+    }
+    // The full length is declared, so the client knows the body stopped short.
+    let length = bytes.len();
+    let half = stream::once(async move { Ok(bytes.slice(..length / 2)) });
+    // Yield once before failing: the server writes out what it holds when the body has
+    // nothing ready, and drops it unsent when the body fails straight away.
+    let failure = stream::once(async {
+        tokio::task::yield_now().await;
+        Err(io::Error::other("injected close mid-body"))
+    });
+    with_length(content_type, length, Body::from_stream(half.chain(failure)))
+}
+
+/// The headers and the first piece at once, the rest spread evenly over `delay`.
+fn throttled(content_type: &'static str, bytes: Bytes, delay: Duration) -> Response {
+    let length = bytes.len();
+    let steps = usize::try_from(delay.as_millis() / THROTTLE_STEP.as_millis().max(1))
+        .unwrap_or(usize::MAX)
+        .clamp(1, 600);
+    // One piece more than there are waits, and never an empty piece.
+    let pieces = (steps + 1).min(length).max(1);
+    let waits = u32::try_from(pieces - 1).unwrap_or(u32::MAX);
+    let interval = delay.checked_div(waits).unwrap_or(delay);
+    let body = stream::unfold(0usize, move |piece| {
+        let bytes = bytes.clone();
+        async move {
+            if piece >= pieces {
+                return None;
+            }
+            if piece > 0 || pieces == 1 {
+                tokio::time::sleep(interval).await;
+            }
+            let range = piece * length / pieces..(piece + 1) * length / pieces;
+            Some((Ok::<Bytes, io::Error>(bytes.slice(range)), piece + 1))
+        }
+    });
+    with_length(content_type, length, Body::from_stream(body))
+}
+
+fn with_length(content_type: &'static str, length: usize, body: Body) -> Response {
+    let mut response = Response::new(body);
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(length));
+    response
+}
+
+/// Closes the connection without a response: the body fails before its first byte, so the
+/// server drops the connection before writing the head it had buffered.
+fn reset() -> Response {
+    let failed = stream::once(async {
+        Err::<Bytes, io::Error>(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "injected connection reset",
+        ))
+    });
+    Response::new(Body::from_stream(failed))
+}
+
+/// Answers nothing until the client gives up, or until [`HANG_LIMIT`].
+async fn hang() -> Response {
+    tokio::time::sleep(HANG_LIMIT).await;
+    reset()
 }
 
 fn forbidden() -> Response {

@@ -7,6 +7,7 @@ use stonefly_infra_media::hls::{
 };
 
 use super::config::{Name, StreamConfig};
+use super::faults::{Cadence, Defect};
 use super::timeline::{Discontinuities, Timeline};
 
 /// EXTINF with a fractional part needs protocol version 3 (RFC 8216 section 7).
@@ -66,10 +67,46 @@ pub(crate) struct MediaInputs<'a> {
     pub(crate) discontinuities: Discontinuities,
     /// Appended to every URI: empty, or `?token=...` when the token travels in the query.
     pub(crate) query: &'a str,
+    /// Segments from this one on carry `EXT-X-GAP`.
+    pub(crate) gaps_from: Option<u64>,
+    pub(crate) cadence: Option<Cadence>,
+    pub(crate) defect: Option<Defect>,
 }
 
-pub(crate) fn media_playlist(inputs: &MediaInputs<'_>) -> MediaPlaylist {
-    let duration = inputs.timeline.segment_duration().as_secs_f64();
+/// The media playlist as served: the model rendered, then broken as a
+/// [`Defect`] asks.
+pub(crate) fn media_playlist(inputs: &MediaInputs<'_>) -> String {
+    let mut playlist = media_model(inputs);
+    match inputs.defect {
+        None => playlist.render(),
+        Some(Defect::Truncated) => {
+            // The header tags as written so far, and nothing after them.
+            playlist.segments.clear();
+            playlist.end_list = false;
+            playlist.render()
+        }
+        Some(Defect::ExtinfOverTarget) => {
+            playlist.target_duration = rounded_seconds(inputs.timeline.segment_duration())
+                .saturating_sub(1)
+                .max(1);
+            playlist.render()
+        }
+        Some(Defect::MissingTargetDuration) => playlist
+            .render()
+            .lines()
+            .filter(|line| !line.starts_with("#EXT-X-TARGETDURATION:"))
+            .flat_map(|line| [line, "\n"])
+            .collect(),
+    }
+}
+
+/// A duration rounded to whole seconds, halves up, as RFC 8216 rounds `EXTINF`.
+fn rounded_seconds(duration: SignedDuration) -> u64 {
+    u64::try_from((duration.as_millis() + 500) / 1_000).unwrap_or(0)
+}
+
+fn media_model(inputs: &MediaInputs<'_>) -> MediaPlaylist {
+    let segment = inputs.timeline.segment_duration();
     let segments = (inputs.window.first..=inputs.window.newest)
         .map(|index| {
             // `Window::at` keeps every listed index at or above any negative offset.
@@ -78,16 +115,19 @@ pub(crate) fn media_playlist(inputs: &MediaInputs<'_>) -> MediaPlaylist {
                 .timeline
                 .start_of(index)
                 .and_then(|start| start.checked_add(inputs.pdt_skew).ok());
+            let duration = inputs
+                .cadence
+                .map_or(segment, |cadence| cadence.duration(segment, index));
             MediaSegment {
                 uri: format!("{sequence}.ts{}", inputs.query),
-                duration,
+                duration: duration.as_secs_f64(),
                 title: None,
                 discontinuity: inputs.discontinuities.has(index),
                 program_date_time,
                 key: None,
                 map: None,
                 byte_range: None,
-                gap: false,
+                gap: inputs.gaps_from.is_some_and(|from| index >= from),
             }
         })
         .collect();

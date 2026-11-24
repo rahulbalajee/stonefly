@@ -17,8 +17,10 @@ use stonefly_telemetry::{LogConfig, LogFormat};
                   soak test.\n\n\
                   Media: GET /live/{stream}/master.m3u8, /live/{stream}/{rendition}/index.m3u8, \
                   /live/{stream}/{rendition}/{sequence}.ts, and /healthz.\n\
-                  Control (its own listener): GET /control/streams, and GET, POST (a JSON fault) \
-                  or DELETE /control/streams/{stream}/faults."
+                  Control (its own listener): GET /control/streams, GET, POST (a JSON fault) or \
+                  DELETE /control/streams/{stream}/faults, and DELETE \
+                  /control/streams/{stream}/faults/{kind}.\n\n\
+                  Faults live in this process's memory: run one replica."
 )]
 pub(crate) struct Cli {
     #[command(flatten)]

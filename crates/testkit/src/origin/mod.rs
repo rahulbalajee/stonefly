@@ -9,8 +9,24 @@
 //! cleared: a cleared fault leaves nothing behind in the playlists.
 //!
 //! **Faults live in process memory.** Applying one changes only the process that took the
-//! request, so the origin runs as one replica (the Helm chart sets `replicas: 1`). Two
+//! request, so the origin runs as one replica and its deployment pins `replicas: 1`. Two
 //! replicas behind one Service would answer the same request differently.
+//!
+//! **Faults and the probe rules they drive** (each to every level it has; the
+//! `origin_rules` test proves it through the real parser and state machine):
+//!
+//! | rule | faults |
+//! |---|---|
+//! | `manifest_unreachable` | `http_status` or `connection` on the multivariant or every media playlist, `require_token` |
+//! | `manifest_invalid` | `malformed_playlist`: `missing_target_duration`, `truncated` (fail), `extinf_over_target` (warn) |
+//! | `stream_ended` | `end_list` |
+//! | `playlist_stalled` | `stall` (all or one rendition), `stale_cache` with a `ttl` over 2.5 target durations (warn) |
+//! | `production_rate` | `drift` below 0.4, a `sequence_jump` either way, clearing a long `drift` |
+//! | `live_edge` | `drift` (growing lag), `stall`, `pdt_skew` (a step: steady lag, or ahead) |
+//! | `segment_missing` | `http_status` or `connection` (`reset`, `close_mid_body`) on segments, `gap` |
+//! | `segment_slow` | `slow_segments` (`first_byte` or `throttle`), `connection` `hang` on segments |
+//! | `rendition_missing` | `drop_rendition`, `http_status` or `connection` on one rendition |
+//! | `cadence_irregular` | `irregular_cadence` |
 //!
 //! **Media routes**, on one listener:
 //!
@@ -51,7 +67,7 @@ use jiff::Timestamp;
 use stonefly_application::ports::Clock;
 
 pub use config::{ConfigError, Name, OriginConfig, RenditionConfig, Resolution, StreamConfig};
-pub use faults::{ActiveFault, Fault, FaultError, Target, Token};
+pub use faults::{ActiveFault, ConnectionMode, Defect, Fault, FaultError, SlowMode, Target, Token};
 pub use segments::{
     MediaDirectory, SegmentError, SegmentRequest, SegmentSource, SyntheticSegments,
 };
