@@ -1,0 +1,174 @@
+//! A synthetic live HLS origin with fault injection: the fake origin of the integration tests,
+//! the kind end-to-end checks, demos and the soak test. `stonefly-testorigin` serves it as a
+//! process; tests run it in process with [`RunningOrigin`] or call its routers directly.
+//!
+//! **Timeline.** Each stream's segments come from the clock: segment `n` covers
+//! `[epoch + n * d, epoch + (n + 1) * d)` and is listed once complete, with
+//! `EXT-X-PROGRAM-DATE-TIME` on every segment. A restarted origin, or a second replica, serves
+//! the same playlist at the same moment. Faults are the only state, held in memory by each
+//! process.
+//!
+//! **Media routes**, on one listener:
+//!
+//! - `GET /live/{stream}/master.m3u8`: the multivariant playlist.
+//! - `GET /live/{stream}/{rendition}/index.m3u8`: a media playlist, the newest `window`
+//!   segments.
+//! - `GET /live/{stream}/{rendition}/{sequence}.ts`: a segment by media sequence number; 404
+//!   before it is published and once it has been out of the playlist longer than RFC 8216
+//!   section 6.2.2 asks a server to keep it.
+//! - `GET /healthz`.
+//!
+//! **Control API**, on another listener, so nothing a probe or player reaches can change the
+//! stream:
+//!
+//! - `GET /control/streams`, `GET /control/streams/{name}/faults`: state.
+//! - `POST /control/streams/{name}/faults` with a [`Fault`] as JSON: apply it.
+//! - `DELETE /control/streams/{name}/faults`: clear every fault.
+//!
+//! **Segments** come from a [`SegmentSource`]: synthetic null packets of the right size in
+//! tests, real looping media in the container image.
+
+mod config;
+mod control;
+mod faults;
+mod playlists;
+mod segments;
+mod server;
+mod stream;
+mod timeline;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+use axum::Router;
+use jiff::Timestamp;
+use stonefly_application::ports::Clock;
+
+pub use config::{ConfigError, Name, OriginConfig, RenditionConfig, Resolution, StreamConfig};
+pub use faults::{ActiveFault, Fault, FaultError, Target, Token};
+pub use segments::{
+    MediaDirectory, SegmentError, SegmentRequest, SegmentSource, SyntheticSegments,
+};
+pub use server::{RunningOrigin, serve};
+pub use stream::StreamStatus;
+pub use timeline::Timeline;
+
+use stream::StreamRuntime;
+
+#[derive(Debug, thiserror::Error)]
+pub enum OriginError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+
+    #[error("the segment source cannot serve this configuration")]
+    Segments(#[from] SegmentError),
+}
+
+/// The origin: its streams, its clock and where its segment bytes come from. Cheap to clone;
+/// clones share the faults in force.
+#[derive(Clone)]
+pub struct Origin {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    streams: BTreeMap<String, StreamRuntime>,
+    clock: Arc<dyn Clock>,
+    segments: Arc<dyn SegmentSource>,
+}
+
+impl fmt::Debug for Origin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Origin")
+            .field("streams", &self.inner.streams.keys().collect::<Vec<_>>())
+            .field("segments", &self.inner.segments)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Origin {
+    /// Validates the configuration against itself and against the segment source, so a
+    /// mismatch fails at start rather than on the first request.
+    pub fn new(
+        config: OriginConfig,
+        clock: Arc<dyn Clock>,
+        segments: Arc<dyn SegmentSource>,
+    ) -> Result<Self, OriginError> {
+        config.validate()?;
+        segments.check(&config)?;
+        let loop_length = segments.loop_length();
+        let mut streams = BTreeMap::new();
+        for stream in config.streams {
+            let name = stream.name.to_string();
+            let runtime = StreamRuntime::new(stream, loop_length).ok_or_else(|| {
+                ConfigError::Invalid(format!("stream {name}: segment_duration must be positive"))
+            })?;
+            streams.insert(name, runtime);
+        }
+        Ok(Self {
+            inner: Arc::new(Inner {
+                streams,
+                clock,
+                segments,
+            }),
+        })
+    }
+
+    /// The media routes and `/healthz`.
+    pub fn router(&self) -> Router {
+        server::media_router(self.clone())
+    }
+
+    /// The control API. Serve it on its own listener, never where a probe or player connects.
+    pub fn control_router(&self) -> Router {
+        control::control_router(self.clone())
+    }
+
+    pub fn apply_fault(&self, stream: &str, fault: Fault) -> Result<StreamStatus, FaultError> {
+        self.runtime(stream)?.apply(fault, self.now())
+    }
+
+    pub fn clear_faults(&self, stream: &str) -> Result<StreamStatus, FaultError> {
+        Ok(self.runtime(stream)?.clear(self.now()))
+    }
+
+    pub fn status(&self, stream: &str) -> Result<StreamStatus, FaultError> {
+        Ok(self.runtime(stream)?.status(self.now()))
+    }
+
+    pub fn statuses(&self) -> Vec<StreamStatus> {
+        let now = self.now();
+        self.inner
+            .streams
+            .values()
+            .map(|runtime| runtime.status(now))
+            .collect()
+    }
+
+    pub fn stream_names(&self) -> Vec<&str> {
+        self.inner.streams.keys().map(String::as_str).collect()
+    }
+
+    /// The segment source's kind, for logs.
+    pub fn segment_source(&self) -> &'static str {
+        self.inner.segments.kind()
+    }
+
+    fn runtime(&self, stream: &str) -> Result<&StreamRuntime, FaultError> {
+        self.stream(stream)
+            .ok_or_else(|| FaultError::UnknownStream(stream.to_owned()))
+    }
+
+    pub(crate) fn stream(&self, name: &str) -> Option<&StreamRuntime> {
+        self.inner.streams.get(name)
+    }
+
+    pub(crate) fn now(&self) -> Timestamp {
+        self.inner.clock.now()
+    }
+
+    pub(crate) fn segments(&self) -> &dyn SegmentSource {
+        self.inner.segments.as_ref()
+    }
+}

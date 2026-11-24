@@ -1,6 +1,6 @@
 [package]
 name = "stonefly-testkit"
-description = "Fakes for every port and fixture builders, shared by the test suites."
+description = "Fakes for every port, fixture builders and the fake origin, shared by the test suites."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,10 +11,24 @@ repository.workspace = true
 [dependencies]
 stonefly-domain.workspace = true
 stonefly-application.workspace = true
+stonefly-infra-media.workspace = true
 async-trait.workspace = true
+axum.workspace = true
 jiff.workspace = true
 secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+proptest.workspace = true
+tokio = { workspace = true, features = ["test-util", "io-util"] }
+tower.workspace = true
 
 [lints]
 workspace = true
