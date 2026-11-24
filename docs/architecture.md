@@ -44,7 +44,11 @@ with Phases 1 and 2.
   place, and the same agent can run in another region or network.
 - **Health is judged at ingestion, in one transaction.** The API locks the endpoint's state
   row, runs the pure state machine on new observations, and writes observations, state,
-  incidents and outbox rows atomically.
+  incidents and outbox rows atomically. Statuses, checks and where each threshold comes from:
+  ADR 0012. A blind monitor reports `unknown`, never `down`.
+- **Formats behind a reader port** (ADR 0011). An agent turns each manifest into
+  format-neutral snapshots through a `ManifestReader`; HLS is the first reader, DASH the next,
+  and the checks never see the format.
 - **The engine owns time.** Staleness, "held for N seconds", notification retries,
   schedules, rollups and partition upkeep, each loop claiming work with `SKIP LOCKED`.
 - **PostgreSQL only** (ADR 0002), until a measurement says otherwise.
@@ -52,7 +56,7 @@ with Phases 1 and 2.
 ## Code layers
 
 ```
-api, infra-postgres, (later infra-http, infra-media, infra-aws, agent)
+api, infra-postgres, infra-media, (later infra-http, infra-aws, agent)
         |  implement ports, call use cases
         v
 application   use cases, port traits (repositories, clock, ids, notifier, ...)
@@ -76,9 +80,12 @@ in production NOC tooling:
 
 - Playlist not advancing: amber at 2.5 x target duration, red at 4 x.
 - "Stalled" is judged only between two successful reads; time with no read is unknown.
+- One failed read is not an outage: amber after two in a row, red when failures span 15 s.
 - A steady live-edge lag is latency, not a fault; growing lag is.
 - Speed ratio (download time over segment duration) at or above 0.8 sustained is amber, at
   or above 1.0 is red.
+
+ADR 0012 lists every threshold, its source, and where Stonefly deliberately differs.
 
 Every outbound request goes through one hardened fetcher that refuses private, loopback,
 link-local and metadata addresses after DNS resolution.

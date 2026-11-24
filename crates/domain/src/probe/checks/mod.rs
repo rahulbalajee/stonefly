@@ -1,0 +1,128 @@
+//! The transport checks, and [`CheckSet`], the registry that runs them.
+
+mod availability;
+mod cadence;
+mod ended;
+mod live_edge;
+mod rate;
+mod segments;
+mod stall;
+
+use std::collections::BTreeSet;
+
+use jiff::SignedDuration;
+
+pub use availability::{ManifestInvalid, ManifestUnreachable, RenditionMissing};
+pub use cadence::CadenceIrregular;
+pub use ended::StreamEnded;
+pub use live_edge::LiveEdge;
+pub use rate::ProductionRate;
+pub use segments::{SegmentMissing, SegmentSlow};
+pub use stall::PlaylistStalled;
+
+use super::{Check, CheckKind, EndpointHistory, RenditionHistory, RenditionKey, Verdict};
+use crate::ValidationError;
+
+/// The checks an endpoint is judged by. Each kind appears at most once.
+#[derive(Debug)]
+pub struct CheckSet {
+    checks: Vec<Box<dyn Check>>,
+}
+
+impl CheckSet {
+    pub fn new(checks: Vec<Box<dyn Check>>) -> Result<Self, ValidationError> {
+        let mut kinds = BTreeSet::new();
+        for check in &checks {
+            if !kinds.insert(check.kind()) {
+                return Err(ValidationError::new(
+                    "checks",
+                    format!("{} appears more than once", check.kind()),
+                ));
+            }
+        }
+        Ok(Self { checks })
+    }
+
+    /// The ten transport checks: they need no keys and work on every stream, encrypted or not.
+    pub fn transport() -> Self {
+        Self {
+            checks: vec![
+                Box::new(ManifestUnreachable),
+                Box::new(ManifestInvalid),
+                Box::new(StreamEnded),
+                Box::new(PlaylistStalled),
+                Box::new(ProductionRate),
+                Box::new(LiveEdge),
+                Box::new(SegmentMissing),
+                Box::new(SegmentSlow),
+                Box::new(RenditionMissing),
+                Box::new(CadenceIrregular),
+            ],
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &dyn Check> {
+        self.checks.iter().map(AsRef::as_ref)
+    }
+
+    pub fn kinds(&self) -> impl Iterator<Item = CheckKind> + '_ {
+        self.iter().map(|check| check.kind())
+    }
+}
+
+/// The worst verdict over the renditions, each tagged with its rendition. `judge` returns
+/// `None` for a rendition it has nothing to say about; with nothing said at all the verdict is
+/// unknown with `nothing_yet` as its reason.
+fn per_rendition(
+    history: &EndpointHistory,
+    nothing_yet: &str,
+    judge: impl Fn(&RenditionHistory) -> Option<Verdict>,
+) -> Verdict {
+    Verdict::worst(
+        history
+            .renditions()
+            .filter_map(|(key, rendition)| judge(rendition).map(|verdict| verdict.on(key))),
+    )
+    .unwrap_or_else(|| Verdict::unknown(nothing_yet))
+}
+
+fn secs(duration: SignedDuration) -> f64 {
+    duration.as_secs_f64()
+}
+
+fn list(keys: &[RenditionKey]) -> String {
+    keys.iter()
+        .map(RenditionKey::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_transport_set_has_every_kind_once() {
+        let set = CheckSet::transport();
+        let kinds: Vec<_> = set.kinds().collect();
+        assert_eq!(kinds, CheckKind::ALL);
+        let again = CheckSet::new(vec![Box::new(StreamEnded), Box::new(PlaylistStalled)]).unwrap();
+        assert_eq!(again.kinds().count(), 2);
+    }
+
+    #[test]
+    fn a_kind_cannot_be_registered_twice() {
+        let err = CheckSet::new(vec![Box::new(StreamEnded), Box::new(StreamEnded)]).unwrap_err();
+        assert_eq!(err.field, "checks");
+        assert!(err.reason.contains("stream_ended"), "{err}");
+    }
+
+    #[test]
+    fn lists_join_rendition_keys() {
+        let keys = [
+            RenditionKey::parse("a.m3u8").unwrap(),
+            RenditionKey::parse("b.m3u8").unwrap(),
+        ];
+        assert_eq!(list(&keys), "a.m3u8, b.m3u8");
+    }
+}
