@@ -45,6 +45,7 @@ pub use observations::{
     BatchReceipt, EndpointReport, Failure, FailureKind, FencedEndpoint, Gaps, Header,
     InvalidReport, LadderOutcome, LadderRead, ObservationBatch, Poll, ReadOutcome, Redirect,
     RenditionRead, RequestRecord, Sample, SampleOutcome, Snapshot, SpecWarning, StaleGeneration,
+    TimelineBreak,
 };
 pub use probe_tests::{
     ProbeTestFindings, ProbeTestJob, ProbeTestOutcome, ProbeTestResult, RenditionSummary,

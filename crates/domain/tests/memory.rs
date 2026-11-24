@@ -21,9 +21,9 @@ use proptest::test_runner::FileFailurePersistence;
 use stonefly_domain::probe::{
     CheckSet, EndpointState, FailureKind, FetchFailure, LadderOutcome, LadderRead, LadderSnapshot,
     Observations, ReadOutcome, RenditionRead, RenditionSnapshot, SampleOutcome, SegmentGaps,
-    SegmentSample, SpecWarning, Status, StatusChange, Thresholds,
+    SegmentSample, SpecWarning, Status, StatusChange, Thresholds, TimelineBreak,
 };
-use support::sim::{Origin, Slow, agent_reads, batches};
+use support::sim::{ClockStep, Origin, Slow, agent_reads, batches};
 use support::{key, plus, sample, sample_failed, secs, ts};
 
 fn epoch() -> Timestamp {
@@ -86,6 +86,7 @@ fn origin(segment: f64) -> Origin {
         window: 5,
         stalls: Vec::new(),
         slow: Vec::new(),
+        steps: Vec::new(),
     }
 }
 
@@ -98,6 +99,7 @@ proptest! {
         batch_every in 0.5..20.0_f64,
         stalled in any::<bool>(),
         slowed in any::<bool>(),
+        stepped in prop::option::of(any::<bool>()),
     ) {
         let mut origin = origin(segment);
         if stalled {
@@ -105,6 +107,10 @@ proptest! {
         }
         if slowed {
             origin.slow.push(Slow { from: 60.0, until: 300.0, rate: 0.6 });
+        }
+        // A clock step, signalled or not, so the memory of a timeline reset is restored too.
+        if let Some(signalled) = stepped {
+            origin.steps.push(ClockStep { at: 200.0, by: -30.0, signalled });
         }
         let reads = agent_reads(&origin, "v.m3u8", segment * 2.0, 360.0, 0.05);
         assert_same_judgement(&batches(epoch(), reads, batch_every, SignedDuration::ZERO))?;
@@ -212,6 +218,8 @@ fn healthy(sequence: u64) -> RenditionSnapshot {
         cadence_spread: Some(SignedDuration::ZERO),
         ended: false,
         gaps: None,
+        timeline_breaks: Vec::new(),
+        timeline_breaks_known_from: sequence.saturating_sub(4),
         spec_warnings: Vec::new(),
     }
 }
@@ -239,29 +247,41 @@ fn arbitrary_snapshot() -> impl Strategy<Value = RenditionSnapshot> {
         prop::option::of(0.0..3.0_f64),
         prop::option::of((0_u64..40, 1_u32..4)),
         any::<bool>(),
+        prop::collection::vec((0_u64..40, prop::option::of(-60.0..60.0_f64)), 0..3),
+        0_u64..40,
     )
         .prop_map(
-            |(target, sequence, duration, start, ended, spread, gaps, warned)| RenditionSnapshot {
-                target_duration: secs(target),
-                newest_sequence: sequence,
-                segment_count: 5,
-                newest_segment_duration: secs(duration),
-                newest_segment_start: start.map(|start| plus(epoch(), start)),
-                mean_segment_duration: secs(duration),
-                cadence_spread: spread.map(secs),
-                ended,
-                gaps: gaps.map(|(newest_sequence, count)| SegmentGaps {
-                    newest_sequence,
-                    count,
-                }),
-                spec_warnings: if warned {
-                    vec![SpecWarning {
-                        line: Some(4),
-                        message: "EXTINF 6.6 rounds above the target duration 6".to_owned(),
-                    }]
-                } else {
-                    Vec::new()
-                },
+            |(target, sequence, duration, start, ended, spread, gaps, warned, breaks, known)| {
+                RenditionSnapshot {
+                    target_duration: secs(target),
+                    newest_sequence: sequence,
+                    segment_count: 5,
+                    newest_segment_duration: secs(duration),
+                    newest_segment_start: start.map(|start| plus(epoch(), start)),
+                    mean_segment_duration: secs(duration),
+                    cadence_spread: spread.map(secs),
+                    ended,
+                    gaps: gaps.map(|(newest_sequence, count)| SegmentGaps {
+                        newest_sequence,
+                        count,
+                    }),
+                    timeline_breaks: breaks
+                        .into_iter()
+                        .map(|(sequence, jump)| TimelineBreak {
+                            sequence,
+                            timestamp_jump: jump.map(secs),
+                        })
+                        .collect(),
+                    timeline_breaks_known_from: known,
+                    spec_warnings: if warned {
+                        vec![SpecWarning {
+                            line: Some(4),
+                            message: "EXTINF 6.6 rounds above the target duration 6".to_owned(),
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                }
             },
         )
 }

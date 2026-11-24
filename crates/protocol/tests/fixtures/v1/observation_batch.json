@@ -38,6 +38,8 @@
                   "cadence_spread": "PT0S",
                   "ended": false,
                   "gaps": null,
+                  "timeline_breaks": [{ "sequence": 1040, "timestamp_jump": "-PT30S" }],
+                  "timeline_breaks_known_from": 1039,
                   "spec_warnings": []
                 }
               }

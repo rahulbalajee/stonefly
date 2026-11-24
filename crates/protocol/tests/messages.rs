@@ -17,7 +17,7 @@ use stonefly_protocol::{
     PROTOCOL_VERSION, Poll, ProbeSettings, ProbeTestFindings, ProbeTestJob, ProbeTestOutcome,
     ProbeTestResult, Problem, ReadOutcome, RegisterRequest, RegisterResponse, RenditionRead,
     RenditionSelection, RenditionSummary, RequestRecord, Sample, SampleOutcome, Sampling,
-    SecretValue, Snapshot, Source, SpecWarning, StaleGeneration,
+    SecretValue, Snapshot, Source, SpecWarning, StaleGeneration, TimelineBreak,
 };
 use uuid::Uuid;
 
@@ -62,6 +62,11 @@ fn snapshot() -> Snapshot {
         cadence_spread: Some(SignedDuration::ZERO),
         ended: false,
         gaps: None,
+        timeline_breaks: vec![TimelineBreak {
+            sequence: 1040,
+            timestamp_jump: Some(SignedDuration::from_millis(-30_000)),
+        }],
+        timeline_breaks_known_from: 1039,
         spec_warnings: vec![SpecWarning {
             line: Some(7),
             message: "EXTINF 6.6 rounds above the target duration 6".to_owned(),
@@ -294,6 +299,11 @@ fn frozen_version_one_payloads_still_decode() {
     let batch: ObservationBatch =
         serde_json::from_str(include_str!("fixtures/v1/observation_batch.json")).unwrap();
     assert_eq!(batch.observation_count(), 4);
+    let ReadOutcome::Ok(snapshot) = &batch.reports[0].polls[0].renditions[0].outcome else {
+        panic!("the first read failed");
+    };
+    assert_eq!(snapshot.timeline_breaks[0].sequence, 1040);
+    assert_eq!(snapshot.timeline_breaks_known_from, 1039);
     let result: ProbeTestResult =
         serde_json::from_str(include_str!("fixtures/v1/probe_test_result.json")).unwrap();
     assert!(matches!(result.outcome, ProbeTestOutcome::Ok(_)));
@@ -340,6 +350,14 @@ fn a_report_converts_to_the_domain_observations_the_checks_read() {
     };
     assert_eq!(read.newest_sequence, 1042);
     assert_eq!(read.spec_warnings[0].line, Some(7));
+    assert_eq!(
+        read.timeline_breaks,
+        [domain::TimelineBreak {
+            sequence: 1040,
+            timestamp_jump: Some(SignedDuration::from_secs(-30)),
+        }]
+    );
+    assert_eq!(read.timeline_breaks_known_from, 1039);
     assert!(matches!(
         &observations.rendition_reads[1].outcome,
         domain::ReadOutcome::Failed(failure) if failure.kind == domain::FailureKind::Timeout

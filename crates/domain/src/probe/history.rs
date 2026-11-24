@@ -743,7 +743,7 @@ pub struct StaleCopy {
 /// A timeline break the playlist signalled, across which its timestamps jumped by more than
 /// [`Thresholds::timeline_jump_tolerance_for`]: the live edge's measurement started afresh at
 /// the read that first listed it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineStep {
     /// Start of the read that first listed the segment after the break.
     pub at: Timestamp,
@@ -754,7 +754,8 @@ pub struct TimelineStep {
 }
 
 /// Why the live edge's measurement last started afresh at a read that listed new segments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TimelineReset {
     /// The playlist signalled a timeline break across which its timestamps jumped.
     Step(TimelineStep),
@@ -777,7 +778,7 @@ impl TimelineReset {
 /// could not show whether the timestamps jump: it no longer listed what came before them (the
 /// window moved past, or an HLS delta update skipped them). The live edge's measurement
 /// started afresh at that read, since a clock step there cannot be ruled out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnseenSegments {
     /// Start of the next successful read after they reached the playlist, which started the
     /// measurement afresh.

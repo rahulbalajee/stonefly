@@ -230,6 +230,8 @@ fn healthy(sequence: u64) -> RenditionSnapshot {
         cadence_spread: Some(SignedDuration::ZERO),
         ended: false,
         gaps: None,
+        timeline_breaks: Vec::new(),
+        timeline_breaks_known_from: sequence.saturating_sub(4),
         spec_warnings: Vec::new(),
     }
 }

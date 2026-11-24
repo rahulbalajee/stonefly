@@ -222,7 +222,8 @@ fn read(at: Timestamp, sequence: u64) -> Value {
             "segment_count": 5,
             "newest_segment_duration": "PT6S",
             "mean_segment_duration": "PT6S",
-            "ended": false
+            "ended": false,
+            "timeline_breaks_known_from": sequence.saturating_sub(4)
         }},
         "request": { "url": "https://cdn.example.com/live/v.m3u8", "status": 200,
                      "elapsed": "PT0.05S", "bytes": 512 }

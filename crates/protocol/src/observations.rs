@@ -264,6 +264,15 @@ pub struct Snapshot {
     pub ended: bool,
     #[serde(default)]
     pub gaps: Option<Gaps>,
+    /// Where the playlist says its timeline breaks (HLS `EXT-X-DISCONTINUITY`), oldest first.
+    /// Absent or empty when it signals none.
+    #[serde(default)]
+    pub timeline_breaks: Vec<TimelineBreak>,
+    /// The oldest segment from which `timeline_breaks` is complete: the read cannot tell
+    /// whether the timeline breaks before an older one. Required, because no default is safe:
+    /// too low hides a clock step the read could not see, too high restarts the live edge's
+    /// measurement on every read.
+    pub timeline_breaks_known_from: u64,
     #[serde(default)]
     pub spec_warnings: Vec<SpecWarning>,
 }
@@ -273,6 +282,35 @@ pub struct Snapshot {
 pub struct Gaps {
     pub newest_sequence: u64,
     pub count: u32,
+}
+
+/// A point where the playlist says its timeline breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineBreak {
+    /// Sequence number of the first segment after the break.
+    pub sequence: u64,
+    /// The start of the first segment after the break minus the end of the one before it, by
+    /// their `EXT-X-PROGRAM-DATE-TIME`; absent when the playlist does not timestamp both sides.
+    #[serde(default)]
+    pub timestamp_jump: Option<SignedDuration>,
+}
+
+impl From<&domain::TimelineBreak> for TimelineBreak {
+    fn from(signalled: &domain::TimelineBreak) -> Self {
+        Self {
+            sequence: signalled.sequence,
+            timestamp_jump: signalled.timestamp_jump,
+        }
+    }
+}
+
+impl TimelineBreak {
+    fn to_domain(self) -> domain::TimelineBreak {
+        domain::TimelineBreak {
+            sequence: self.sequence,
+            timestamp_jump: self.timestamp_jump,
+        }
+    }
 }
 
 impl From<&domain::RenditionSnapshot> for Snapshot {
@@ -290,6 +328,12 @@ impl From<&domain::RenditionSnapshot> for Snapshot {
                 newest_sequence: gaps.newest_sequence,
                 count: gaps.count,
             }),
+            timeline_breaks: snapshot
+                .timeline_breaks
+                .iter()
+                .map(TimelineBreak::from)
+                .collect(),
+            timeline_breaks_known_from: snapshot.timeline_breaks_known_from,
             spec_warnings: snapshot
                 .spec_warnings
                 .iter()
@@ -314,6 +358,13 @@ impl Snapshot {
                 newest_sequence: gaps.newest_sequence,
                 count: gaps.count,
             }),
+            timeline_breaks: self
+                .timeline_breaks
+                .iter()
+                .copied()
+                .map(TimelineBreak::to_domain)
+                .collect(),
+            timeline_breaks_known_from: self.timeline_breaks_known_from,
             spec_warnings: self
                 .spec_warnings
                 .iter()

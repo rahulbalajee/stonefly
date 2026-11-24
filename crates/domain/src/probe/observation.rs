@@ -126,7 +126,7 @@ pub struct RenditionSnapshot {
 /// a new DASH period): the media on either side need not be continuous, and neither need its
 /// wall-clock timestamps. Encoders signal one when they restart, fail over or step their clock,
 /// and so do ad splices and media that loops.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineBreak {
     /// Sequence number of the first segment after the break, which names the break: it is
     /// first listed when that segment is.

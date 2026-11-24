@@ -177,6 +177,8 @@ fn ok_read(at: Timestamp, sequence: u64) -> ReadInput {
                 cadence_spread: None,
                 ended: false,
                 gaps: None,
+                timeline_breaks: Vec::new(),
+                timeline_breaks_known_from: sequence.saturating_sub(4),
                 spec_warnings: Vec::new(),
             }),
         },
