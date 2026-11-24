@@ -32,8 +32,6 @@ stonefly-infra-media = { path = "crates/infra-media" }
 stonefly-api = { path = "crates/api" }
 stonefly-telemetry = { path = "crates/telemetry" }
 stonefly-testkit = { path = "crates/testkit" }
-stonefly-infra-media = { path = "crates/infra-media" }
-stonefly-infra-http = { path = "crates/infra-http" }
 
 # External crates. Versions checked against crates.io on 2026-11-23.
 # url 2.5.9, aes-gcm 0.11.1, sha2 0.11.1 and insta 1.49.0 checked on 2026-11-24 (ADR 0014 for
