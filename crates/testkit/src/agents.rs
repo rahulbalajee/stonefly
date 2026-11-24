@@ -11,10 +11,11 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 use stonefly_application::audit::AuditEntry;
 use stonefly_application::ports::{
-    AgentCap, AgentRecord, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository,
-    AssignedEndpoint, AssignedProfile, ClaimedProbeTest, CompleteOutcome, IdGenerator,
-    IngestOutcome, IngestStore, IngestUnit, MemoryReset, MemoryResetCause, ProbeTest,
-    ProbeTestRepository, ProbeTestStatus, RegisterOutcome, RepoError, ReportJudge, Standing,
+    AgentCap, AgentRecord, AgentRegistration, AgentRepository, AgentSeen, AgentToken,
+    AgentTokenRepository, AssignedEndpoint, AssignedProfile, ClaimedProbeTest, CompleteOutcome,
+    IdGenerator, IngestOutcome, IngestStore, IngestUnit, MemoryReset, MemoryResetCause, Page,
+    PageRequest, ProbeTest, ProbeTestRepository, ProbeTestStatus, RegisterOutcome, RepoError,
+    ReportJudge, Standing,
     TokenHash, WriteOutcome,
 };
 use stonefly_domain::agents::{AgentId, AgentTokenId, Requirements};
@@ -350,13 +351,24 @@ impl AgentRepository for InMemoryAgentStore {
             .collect())
     }
 
-    async fn list(&self, tenant: TenantId) -> Result<Vec<AgentRecord>, RepoError> {
+    async fn list(
+        &self,
+        tenant: TenantId,
+        seen: AgentSeen,
+        page: PageRequest,
+    ) -> Result<Page<AgentRecord>, RepoError> {
         self.check()?;
         let state = lock(&self.state);
         let mut agents: Vec<_> = state
             .agents
             .values()
             .filter(|agent| agent.tenant_id == tenant)
+            .filter(|agent| match seen {
+                AgentSeen::Any => true,
+                AgentSeen::Since(at) => agent.last_seen_at >= at,
+                AgentSeen::Before(at) => agent.last_seen_at < at,
+            })
+            .filter(|agent| page.after.is_none_or(|after| agent.id.as_uuid() > after))
             .map(|agent| AgentRecord {
                 assigned: i64::try_from(
                     state
@@ -369,12 +381,18 @@ impl AgentRepository for InMemoryAgentStore {
                 ..agent.clone()
             })
             .collect();
-        agents.sort_by(|a, b| {
-            b.last_seen_at
-                .cmp(&a.last_seen_at)
-                .then(a.id.as_uuid().cmp(&b.id.as_uuid()))
-        });
-        Ok(agents)
+        agents.sort_by_key(|agent| agent.id.as_uuid());
+        let limit = usize::try_from(page.limit).unwrap_or(usize::MAX);
+        let more = agents.len() > limit;
+        agents.truncate(limit);
+        Ok(Page {
+            next_after: if more {
+                agents.last().map(|agent| agent.id.as_uuid())
+            } else {
+                None
+            },
+            items: agents,
+        })
     }
 }
 

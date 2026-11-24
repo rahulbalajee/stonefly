@@ -24,14 +24,15 @@ use stonefly_application::ingest::{
 };
 use stonefly_application::monitoring::{EndpointService, ProbeSecrets, UpdateEndpoint};
 use stonefly_application::ports::{
-    AgentCap, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository,
+    AgentCap, AgentRegistration, AgentRepository, AgentSeen, AgentToken, AgentTokenRepository,
     AssignmentStore, CompleteOutcome, Expiry, IngestOutcome, IngestStore, IngestUnit, Judgement,
     MemoryReset, MemoryResetCause, PartitionStore, PollInput, ProbeTest, ProbeTestRepository,
     ProbeTestStatus, ReadInput, RegisterOutcome, RepoError, ReportInput, ReportJudge, RollupStore,
     SampleInput, StaleJudge, StalenessStore, Standing, TokenHash, WriteOutcome,
 };
 use stonefly_application::ports::{
-    AuthProfileRepository, ChannelRepository, EndpointRepository, TenantRepository,
+    AuthProfileRepository, ChannelRepository, EndpointRepository, Page, PageRequest,
+    TenantRepository,
 };
 use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
 use stonefly_domain::identity::{Actor, Role, Tenant, TenantId, TenantName, TenantSlug, UserId};
@@ -480,7 +481,15 @@ async fn an_agent_id_belongs_to_the_token_that_registered_it(pool: PgPool) {
             .await
             .unwrap()
     );
-    let listed = agents.list(tenant(HOME)).await.unwrap();
+    let all = PageRequest {
+        after: None,
+        limit: 50,
+    };
+    let listed = agents
+        .list(tenant(HOME), AgentSeen::Any, all)
+        .await
+        .unwrap()
+        .items;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].last_seen_at, plus(8.0));
     assert_eq!(listed[0].registered_at, plus(5.0));
@@ -489,7 +498,78 @@ async fn an_agent_id_belongs_to_the_token_that_registered_it(pool: PgPool) {
         Some(SignedDuration::from_millis(-250))
     );
     assert_eq!(listed[0].capabilities, Capabilities::all());
-    assert!(agents.list(tenant(OTHER)).await.unwrap().is_empty());
+    assert!(
+        agents
+            .list(tenant(OTHER), AgentSeen::Any, all)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+}
+
+/// Agents accumulate (a restarted process is a new agent), so the list is paged by id and
+/// filters on when each was last seen.
+#[sqlx::test(migrations = "../../migrations")]
+async fn agents_are_listed_a_page_at_a_time_live_or_dead(pool: PgPool) {
+    seed_tenants(&pool).await;
+    seed_token(&pool).await;
+    for (agent, seen) in [(AGENT_A, 0.0), (AGENT_B, 20.0), (AGENT_B + 1, 30.0)] {
+        register(&pool, agent, plus(seen)).await;
+    }
+    let agents = PgAgentRepository::new(pool.clone());
+    let first = agents
+        .list(
+            tenant(HOME),
+            AgentSeen::Any,
+            PageRequest {
+                after: None,
+                limit: 2,
+            },
+        )
+        .await
+        .unwrap();
+    let ids = |page: &Page<_>| -> Vec<Uuid> {
+        page.items
+            .iter()
+            .map(|agent: &stonefly_application::ports::AgentRecord| agent.id.as_uuid())
+            .collect()
+    };
+    assert_eq!(
+        ids(&first),
+        [Uuid::from_u128(AGENT_A), Uuid::from_u128(AGENT_B)]
+    );
+    assert_eq!(first.next_after, Some(Uuid::from_u128(AGENT_B)));
+    let second = agents
+        .list(
+            tenant(HOME),
+            AgentSeen::Any,
+            PageRequest {
+                after: first.next_after,
+                limit: 2,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ids(&second), [Uuid::from_u128(AGENT_B + 1)]);
+    assert_eq!(second.next_after, None);
+    let all = PageRequest {
+        after: None,
+        limit: 50,
+    };
+    let live = agents
+        .list(tenant(HOME), AgentSeen::Since(plus(20.0)), all)
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(&live),
+        [Uuid::from_u128(AGENT_B), Uuid::from_u128(AGENT_B + 1)]
+    );
+    let dead = agents
+        .list(tenant(HOME), AgentSeen::Before(plus(20.0)), all)
+        .await
+        .unwrap();
+    assert_eq!(ids(&dead), [Uuid::from_u128(AGENT_A)]);
 }
 
 /// A token's live agents are capped, counted under the token row's lock so registrations at

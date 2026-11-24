@@ -20,7 +20,7 @@ use stonefly_domain::monitoring::{
 use stonefly_domain::probe::{EndpointState, ProfileKind, Status, StatusChange};
 use uuid::Uuid;
 
-use super::{IdGenerator, RepoError, WriteOutcome};
+use super::{IdGenerator, Page, PageRequest, RepoError, WriteOutcome};
 use crate::audit::AuditEntry;
 
 // --- agent tokens -----------------------------------------------------------------------------
@@ -264,8 +264,24 @@ pub trait AgentRepository: Send + Sync {
         agent: AgentId,
     ) -> Result<Vec<AssignedEndpoint>, RepoError>;
 
-    /// Every agent of the tenant, most recently seen first.
-    async fn list(&self, tenant: TenantId) -> Result<Vec<AgentRecord>, RepoError>;
+    /// The tenant's agents in id order, a page at a time: every agent process that ever
+    /// registered, since a restarted process is a new agent, so the list grows.
+    async fn list(
+        &self,
+        tenant: TenantId,
+        seen: AgentSeen,
+        page: PageRequest,
+    ) -> Result<Page<AgentRecord>, RepoError>;
+}
+
+/// Which agents a list returns, by when they last polled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentSeen {
+    Any,
+    /// Seen at or after this time: the live ones, given the liveness timeout before now.
+    Since(Timestamp),
+    /// Last seen before this time: the dead ones.
+    Before(Timestamp),
 }
 
 // --- probe tests ------------------------------------------------------------------------------

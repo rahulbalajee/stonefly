@@ -21,8 +21,8 @@ use stonefly_application::ingest::{BatchInput, IngestService, IngestWindow, judg
 use stonefly_application::monitoring::{AuthProfileService, CreateAuthProfile, ProbeSecrets};
 use stonefly_application::ports::{
     AssignedProfile, Clock, IdGenerator, IngestOutcome, IngestStore, IngestUnit, MemoryReset,
-    MemoryResetCause, PollInput, ProbeTestStatus, ReadInput, RepoError, ReportInput, ReportJudge,
-    RequestedProfile, SampleInput,
+    MemoryResetCause, PageRequest, PollInput, ProbeTestStatus, ReadInput, RepoError, ReportInput,
+    ReportJudge, RequestedProfile, SampleInput,
 };
 use stonefly_domain::agents::{AgentId, AgentName, Capabilities, Region};
 use stonefly_domain::identity::{Actor, Forbidden, Permission, Role, TenantId, UserId};
@@ -1339,10 +1339,40 @@ async fn every_role_lists_agents_with_whether_they_are_alive() {
     let h = harness();
     let who = principal(&h).await;
     h.service.register(&who, registration()).await.unwrap();
-    let (_, listed) = h.directory.list(&actor(Role::Viewer)).await.unwrap();
-    assert_eq!(listed.len(), 1);
-    assert!(listed[0].1);
+    let all = PageRequest {
+        after: None,
+        limit: 50,
+    };
+    let (_, listed) = h
+        .directory
+        .list(&actor(Role::Viewer), None, all)
+        .await
+        .unwrap();
+    assert_eq!(listed.items.len(), 1);
+    assert!(listed.items[0].1);
+    let (_, dead) = h
+        .directory
+        .list(&actor(Role::Viewer), Some(false), all)
+        .await
+        .unwrap();
+    assert!(dead.items.is_empty());
     h.clock.advance(SignedDuration::from_secs(16));
-    let (_, listed) = h.directory.list(&actor(Role::Viewer)).await.unwrap();
-    assert!(!listed[0].1);
+    let (_, listed) = h
+        .directory
+        .list(&actor(Role::Viewer), None, all)
+        .await
+        .unwrap();
+    assert!(!listed.items[0].1);
+    let (_, live) = h
+        .directory
+        .list(&actor(Role::Viewer), Some(true), all)
+        .await
+        .unwrap();
+    assert!(live.items.is_empty());
+    let (_, dead) = h
+        .directory
+        .list(&actor(Role::Viewer), Some(false), all)
+        .await
+        .unwrap();
+    assert_eq!(dead.items.len(), 1);
 }
