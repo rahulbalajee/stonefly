@@ -10,6 +10,7 @@ members = [
     "crates/telemetry",
     "crates/testkit",
     "bins/stonefly-server",
+    "bins/stonefly-testorigin",
 ]
 
 [workspace.package]

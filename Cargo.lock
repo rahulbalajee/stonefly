@@ -2182,6 +2182,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "stonefly-testorigin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "jiff",
+ "serde_json",
+ "stonefly-application",
+ "stonefly-telemetry",
+ "stonefly-testkit",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "stringprep"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

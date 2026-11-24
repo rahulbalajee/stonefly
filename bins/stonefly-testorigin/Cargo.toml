@@ -1,0 +1,30 @@
+[package]
+name = "stonefly-testorigin"
+description = "Synthetic live HLS origin with fault injection, for tests, kind, demos and the soak test."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "stonefly-testorigin"
+path = "src/main.rs"
+
+[dependencies]
+stonefly-application.workspace = true
+stonefly-telemetry.workspace = true
+stonefly-testkit.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+jiff.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
