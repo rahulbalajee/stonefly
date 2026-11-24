@@ -9,7 +9,9 @@
 //!   lasts that long too (RFC 8216 section 6.2.2);
 //! - every segment a served media playlist lists can be fetched, unless the playlist declares
 //!   it a gap or a segment status fault in force injects the error it answers;
-//! - with no fault in force, a media playlist is the wall-clock window.
+//! - with no fault in force, a media playlist is the wall-clock window;
+//! - a playlist a freeze or a cache holds never moves, and a fault applied while one holds it
+//!   shapes only the segments the stream produces after it.
 //!
 //! The faults that break playlists or connections on purpose (`malformed_playlist`,
 //! `connection`) and the slow ones are left out; their own tests cover them.
@@ -27,7 +29,7 @@ use stonefly_application::ports::Clock;
 use stonefly_infra_media::hls::{self, MediaPlaylist, Playlist};
 use stonefly_testkit::FixedClock;
 use stonefly_testkit::origin::{
-    ActiveFault, Fault, Origin, OriginConfig, SegmentError, SegmentRequest, SegmentSource,
+    ActiveFault, Fault, Name, Origin, OriginConfig, SegmentError, SegmentRequest, SegmentSource,
     SyntheticSegments, Target,
 };
 use tower::ServiceExt;
@@ -279,14 +281,21 @@ fn elapsed_millis(clock: &FixedClock, epoch: Timestamp) -> i64 {
     (clock.now().as_millisecond() - epoch.as_millisecond()).max(0)
 }
 
-/// The faults that hold a view (the freezes, the cache) and the ones that map it onto the
-/// timeline or label it (drift, sequence jump, PDT skew), in any order and replacing each
-/// other.
+/// The faults that hold a view (the freezes, the cache), the ones that map it onto the
+/// timeline or label it (drift, sequence jump, PDT skew) and the ones that shape the segments
+/// produced after them (gap, irregular cadence), in any order and replacing each other.
 fn mapping_fault() -> impl Strategy<Value = Value> {
     let rendition = prop_oneof![Just("a"), Just("b"), Just("c")];
     prop_oneof![
         Just(json!({"kind": "stall"})),
-        rendition.prop_map(|rendition| json!({"kind": "stall", "rendition": rendition})),
+        rendition
+            .clone()
+            .prop_map(|rendition| json!({"kind": "stall", "rendition": rendition})),
+        proptest::option::of(rendition.clone())
+            .prop_map(|rendition| json!({"kind": "gap", "rendition": rendition})),
+        (1i64..2_000, proptest::option::of(rendition)).prop_map(|(millis, rendition)| {
+            json!({"kind": "irregular_cadence", "spread": format!("{millis}ms"), "rendition": rendition})
+        }),
         Just(json!({"kind": "end_list"})),
         (1u32..100)
             .prop_map(|percent| json!({"kind": "drift", "rate": f64::from(percent) / 100.0})),
@@ -301,13 +310,15 @@ fn mapping_fault() -> impl Strategy<Value = Value> {
     ]
 }
 
-const MAPPING_KINDS: [&str; 6] = [
+const MAPPING_KINDS: [&str; 8] = [
     "stall",
     "end_list",
     "drift",
     "stale_cache",
     "sequence_jump",
     "pdt_skew",
+    "gap",
+    "irregular_cadence",
 ];
 
 fn mapping_step() -> impl Strategy<Value = Step> {
@@ -369,6 +380,70 @@ fn held(faults: &[ActiveFault], rendition: &str, epoch: Timestamp, now: Timestam
     held
 }
 
+/// A gap or an irregular cadence the origin accepted, with the first segment it must shape:
+/// the one being produced when it was applied.
+#[derive(Debug, Clone)]
+struct Anchored {
+    fault: Fault,
+    applied_at: Timestamp,
+    from: u64,
+}
+
+/// What the gap and the cadence in force for `rendition` declare: the first gap, and the
+/// spread with the first segment it shapes. The latest applied that covers it wins.
+fn shaping(
+    faults: &[ActiveFault],
+    anchored: &[Anchored],
+    rendition: &str,
+) -> (Option<u64>, Option<(SignedDuration, u64)>) {
+    let from = |active: &ActiveFault| {
+        anchored
+            .iter()
+            .rev()
+            .find(|anchor| anchor.fault == active.fault && anchor.applied_at == active.applied_at)
+            .map(|anchor| anchor.from)
+            .unwrap()
+    };
+    let covers = |only: Option<&Name>| only.is_none_or(|name| name.as_str() == rendition);
+    let mut gaps_from = None;
+    let mut cadence = None;
+    for active in faults {
+        if let Fault::Gap { rendition: only } = &active.fault
+            && covers(only.as_ref())
+        {
+            gaps_from = Some(from(active));
+        }
+        if let Fault::IrregularCadence {
+            spread,
+            rendition: only,
+        } = &active.fault
+            && covers(only.as_ref())
+        {
+            cadence = Some((*spread, from(active)));
+        }
+    }
+    (gaps_from, cadence)
+}
+
+/// The `EXTINF` of segment `index` under `cadence`, as the fault documents it: from the first
+/// segment it shapes, the multiples of three are two thirds of the spread short and the others
+/// a third long.
+fn declared(millis: i64, cadence: Option<(SignedDuration, u64)>, index: u64) -> f64 {
+    let segment = SignedDuration::from_millis(millis);
+    let duration = match cadence {
+        Some((spread, from)) if index >= from => {
+            let third = spread / 3;
+            if index.is_multiple_of(3) {
+                segment - third * 2
+            } else {
+                segment + third
+            }
+        }
+        Some(_) | None => segment,
+    };
+    duration.as_secs_f64()
+}
+
 /// One media playlist as a client saw it: the timeline segments it listed, read back from
 /// their program date times, and what held it.
 #[derive(Debug, Clone)]
@@ -384,7 +459,13 @@ proptest! {
     /// playlist a freeze holds, or a cached copy between two fills, never changes, and the
     /// newest segment a client sees never goes back. Sequence numbers and program date times
     /// are labels on the timeline: the numbers go back only by what a sequence jump in force
-    /// says, and every listed segment can be fetched.
+    /// says, and every listed segment can be fetched, or answers 404 when declared a gap.
+    ///
+    /// A freeze or a cache holds what playlists show, not what the stream produces: a gap or
+    /// an irregular cadence shapes exactly the segments from the one being produced when it
+    /// was applied, on the stream's media clock, so one applied during a freeze never alters a
+    /// segment completed before it. That segment is read from a twin of the stream that only
+    /// the drifts reach, whose newest segment is the newest the stream has produced.
     #[test]
     fn held_views_never_move_and_the_newest_segment_never_goes_back(
         (millis, window) in shape(),
@@ -406,7 +487,9 @@ proptest! {
             }]}).to_string()).unwrap();
             let epoch: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
             let clock = Arc::new(FixedClock::at(epoch.checked_add(SignedDuration::from_millis(start)).unwrap()));
-            let origin = Origin::new(config, clock.clone(), Arc::new(SyntheticSegments)).unwrap();
+            let origin = Origin::new(config.clone(), clock.clone(), Arc::new(SyntheticSegments)).unwrap();
+            let producing = Origin::new(config, clock.clone(), Arc::new(SyntheticSegments)).unwrap();
+            let mut anchored: Vec<Anchored> = Vec::new();
             let mut last: std::collections::HashMap<&str, Seen> = std::collections::HashMap::new();
 
             for (number, step) in steps.into_iter().enumerate() {
@@ -419,15 +502,28 @@ proptest! {
                         let parsed: Fault = serde_json::from_value(fault).unwrap();
                         // A refused fault (a jump below zero) leaves the stream as it was; the
                         // property above checks that.
-                        if origin.apply_fault("demo", parsed).is_err() {
+                        if origin.apply_fault("demo", parsed.clone()).is_err() {
                             continue;
+                        }
+                        if matches!(parsed, Fault::Drift { .. }) {
+                            producing.apply_fault("demo", parsed.clone()).unwrap();
+                        }
+                        if matches!(parsed, Fault::Gap { .. } | Fault::IrregularCadence { .. }) {
+                            let newest = producing.status("demo").unwrap().newest_sequence;
+                            anchored.push(Anchored {
+                                fault: parsed,
+                                applied_at: clock.now(),
+                                from: newest.map_or(0, |newest| newest + 1),
+                            });
                         }
                     }
                     Step::Clear => {
                         origin.clear_faults("demo").unwrap();
+                        producing.clear_faults("demo").unwrap();
                     }
                     Step::ClearKind(kind) => {
                         origin.clear_fault_kind("demo", kind).unwrap();
+                        producing.clear_fault_kind("demo", kind).unwrap();
                     }
                 }
                 let now = clock.now();
@@ -442,6 +538,7 @@ proptest! {
                         panic!("not a media playlist");
                     };
                     let held = held(&faults, rendition, epoch, now);
+                    let (gaps_from, cadence) = shaping(&faults, &anchored, rendition);
                     let mut indices = Vec::new();
                     for (position, segment) in media.segments.iter().enumerate() {
                         let start = segment.program_date_time.unwrap().checked_sub(held.pdt_skew).unwrap();
@@ -455,11 +552,23 @@ proptest! {
                             "{} is numbered {} under a jump of {}", index, sequence, held.sequence_offset
                         );
                         prop_assert_eq!(&segment.uri, &format!("{sequence}.ts"));
+                        prop_assert_eq!(
+                            segment.gap,
+                            gaps_from.is_some_and(|from| index >= from),
+                            "step {} {}: {} segment {} under gaps from {:?}", number, action, rendition, index, gaps_from
+                        );
+                        prop_assert_eq!(
+                            segment.duration,
+                            declared(millis, cadence, index),
+                            "step {} {}: {} segment {} under {:?}", number, action, rendition, index, cadence
+                        );
                         indices.push(index);
                     }
-                    for uri in [&media.segments[0].uri, &media.segments[media.segments.len() - 1].uri] {
+                    for listed in [&media.segments[0], &media.segments[media.segments.len() - 1]] {
+                        let uri = &listed.uri;
+                        let expected = if listed.gap { StatusCode::NOT_FOUND } else { StatusCode::OK };
                         let segment = get(&origin, &format!("/live/demo/{rendition}/{uri}")).await;
-                        prop_assert_eq!(segment.status, StatusCode::OK, "step {} {}: {} {}", number, action, rendition, uri);
+                        prop_assert_eq!(segment.status, expected, "step {} {}: {} {}", number, action, rendition, uri);
                     }
                     let seen = Seen { held, indices };
                     if let Some(before) = last.get(rendition) {
