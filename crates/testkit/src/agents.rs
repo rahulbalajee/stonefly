@@ -11,7 +11,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 use stonefly_application::audit::AuditEntry;
 use stonefly_application::ports::{
-    AgentRecord, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository,
+    AgentCap, AgentRecord, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository,
     AssignedEndpoint, AssignedProfile, ClaimedProbeTest, CompleteOutcome, IdGenerator,
     IngestOutcome, IngestStore, IngestUnit, MemoryReset, MemoryResetCause, ProbeTest,
     ProbeTestRepository, ProbeTestStatus, RegisterOutcome, RepoError, ReportJudge, Standing,
@@ -218,15 +218,23 @@ impl AgentRepository for InMemoryAgentStore {
     async fn register(
         &self,
         registration: &AgentRegistration,
+        cap: AgentCap,
     ) -> Result<RegisterOutcome, RepoError> {
         self.check()?;
         let mut state = lock(&self.state);
-        if let Some(existing) = state.agents.get(&registration.id)
-            && existing.token_id != registration.token_id
-        {
-            return Ok(RegisterOutcome::TokenMismatch);
+        if state.revoked(registration.token_id) {
+            return Ok(RegisterOutcome::Revoked);
         }
-        let previous = state.agents.get(&registration.id).cloned();
+        let live = state
+            .agents
+            .values()
+            .filter(|agent| {
+                agent.token_id == registration.token_id && agent.last_seen_at >= cap.live_since
+            })
+            .count();
+        if live >= usize::try_from(cap.max).unwrap_or(usize::MAX) {
+            return Ok(RegisterOutcome::AtCapacity);
+        }
         state.agents.insert(
             registration.id,
             AgentRecord {
@@ -239,10 +247,8 @@ impl AgentRepository for InMemoryAgentStore {
                 protocol_version: registration.protocol_version,
                 capabilities: registration.capabilities.clone(),
                 registered_at: registration.at,
-                last_seen_at: previous
-                    .as_ref()
-                    .map_or(registration.at, |p| p.last_seen_at.max(registration.at)),
-                clock_offset: previous.and_then(|p| p.clock_offset),
+                last_seen_at: registration.at,
+                clock_offset: None,
                 assigned: 0,
             },
         );

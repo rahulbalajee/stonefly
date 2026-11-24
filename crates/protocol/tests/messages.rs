@@ -183,7 +183,6 @@ fn every_message_has_a_reviewed_shape() {
     insta::assert_json_snapshot!(
         "register_request",
         RegisterRequest {
-            agent_id: id(0xa1),
             name: "stonefly-agent-7d9f".to_owned(),
             agent_version: "0.1.0".to_owned(),
             protocol_version: PROTOCOL_VERSION,
@@ -294,6 +293,14 @@ fn frozen_version_one_payloads_still_decode() {
     let register: RegisterRequest =
         serde_json::from_str(include_str!("fixtures/v1/register_request.json")).unwrap();
     assert_eq!(register.protocol_version, 1);
+    // The agent never names itself: an id it sends anyway is ignored, as any unknown field.
+    let mut naming_itself: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/v1/register_request.json")).unwrap();
+    naming_itself["agent_id"] = serde_json::json!("0190f5a2-7c1e-7000-8000-00000000a001");
+    assert_eq!(
+        serde_json::from_value::<RegisterRequest>(naming_itself).unwrap(),
+        register
+    );
     let assignments: AssignmentsResponse =
         serde_json::from_str(include_str!("fixtures/v1/assignments_response.json")).unwrap();
     assert_eq!(assignments.assignments.unwrap()[0].generation, 3);

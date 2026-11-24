@@ -84,6 +84,10 @@ async fn listener(long_poll: LongPoll) -> Listener {
         store.clone(),
         Arc::new(ProbeSecrets::new(monitoring.clone(), cipher.clone())),
         clock.clone(),
+        // Its own sequence: the first agent registered is AGENT.
+        Arc::new(SequentialIds::starting_after(
+            u64::try_from(AGENT - 1).unwrap(),
+        )),
         AgentSettings::default(),
     ));
     let ingest = Arc::new(IngestService::new(
@@ -172,7 +176,6 @@ fn get(path: &str, token: &str) -> Request<Body> {
 
 fn register_body(protocol_version: u32) -> Value {
     json!({
-        "agent_id": Uuid::from_u128(AGENT),
         "name": "agent-0",
         "agent_version": "0.1.0",
         "protocol_version": protocol_version,
@@ -377,10 +380,62 @@ async fn registration_returns_the_tokens_region_and_refuses_other_protocols() {
     assert_eq!(body["protocol_version"], 1);
     assert_eq!(body["liveness_timeout"], "PT15S");
     assert_eq!(body["server_time"], now(&l).to_string());
+    assert_eq!(body["agent_id"], Uuid::from_u128(AGENT).to_string());
     // The kind it does not know is left out; the ones it knows are kept.
     let agents = l.store.agents();
     assert_eq!(agents.len(), 1);
     assert_eq!(agents[0].capabilities.credential_kinds.len(), 1);
+}
+
+/// The server mints the agent id: one an agent sends is ignored, so it cannot pick an id that
+/// wins the endpoints it wants (rendezvous weights are public), and each registration is a new
+/// agent.
+#[tokio::test]
+async fn the_server_mints_the_agent_id_and_ignores_one_the_agent_sends() {
+    let l = listener(quick()).await;
+    let mut chosen = register_body(1);
+    chosen["agent_id"] = json!(Uuid::from_u128(0xc0ffee));
+    let mut minted = Vec::new();
+    for _ in 0..2 {
+        let (status, _, body) =
+            send(&l.app, post("/agent/v1/register", Some(&l.token), &chosen)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        minted.push(body["agent_id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(
+        minted,
+        [
+            Uuid::from_u128(AGENT).to_string(),
+            Uuid::from_u128(AGENT + 1).to_string()
+        ]
+    );
+    let ids: Vec<_> = l.store.agents().iter().map(|a| a.id.as_uuid()).collect();
+    assert!(!ids.contains(&Uuid::from_u128(0xc0ffee)));
+}
+
+/// A token's live agents are capped (16 by default): the next registration is refused with
+/// 429 `too_many_agents`, which the agent retries with backoff.
+#[tokio::test]
+async fn registrations_beyond_the_tokens_cap_are_429_too_many_agents() {
+    let l = listener(quick()).await;
+    for _ in 0..AgentSettings::default().max_agents_per_token {
+        let (status, _, _) = send(
+            &l.app,
+            post("/agent/v1/register", Some(&l.token), &register_body(1)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, content_type, body) = send(
+        &l.app,
+        post("/agent/v1/register", Some(&l.token), &register_body(1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(content_type, "application/problem+json");
+    assert_eq!(body["code"], "too_many_agents");
+    assert_eq!(body["title"], "Too Many Requests");
+    assert!(body["detail"].as_str().unwrap().contains("16 live agents"));
 }
 
 // --- the long poll ----------------------------------------------------------------------------

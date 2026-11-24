@@ -111,13 +111,22 @@ pub struct AgentRegistration {
     pub at: Timestamp,
 }
 
+/// How many live agents one token may have: agents seen since `live_since`, at most `max`.
+/// A leaked token can then field a bounded number of agents, not as many as it likes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentCap {
+    pub live_since: Timestamp,
+    pub max: u32,
+}
+
 /// What a registration did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegisterOutcome {
     Registered,
-    /// The agent id is already registered under another token. Ids are random per process, so
-    /// this is a misconfiguration or an impersonation attempt; refused either way.
-    TokenMismatch,
+    /// The token already has `AgentCap::max` live agents; nothing was written.
+    AtCapacity,
+    /// The token was revoked after the request was authenticated; nothing was written.
+    Revoked,
 }
 
 /// An agent as the console lists it.
@@ -170,10 +179,13 @@ pub enum Standing {
 
 #[async_trait]
 pub trait AgentRepository: Send + Sync {
-    /// Records the agent, or updates it when it registers again (a reconnect).
+    /// Records a new agent under its token, unless the token already has as many live agents
+    /// as `cap` allows. Registrations of one token are serialised, so two at once cannot both
+    /// take the last place.
     async fn register(
         &self,
         registration: &AgentRegistration,
+        cap: AgentCap,
     ) -> Result<RegisterOutcome, RepoError>;
 
     /// A heartbeat. `false` when no agent with this id belongs to this token, or the token was

@@ -16,6 +16,9 @@ pub enum AgentError {
     /// The agent id is not registered under this token: register (again).
     #[error("this agent is not registered; register again")]
     UnknownAgent,
+    /// The token already has as many live agents as allowed.
+    #[error("{0}")]
+    TooManyAgents(String),
     #[error("protocol version {0} is not served here; this server speaks version 1")]
     UnsupportedProtocol(u32),
     #[error("{0}")]
@@ -41,6 +44,7 @@ impl AgentError {
         let (status, code) = match self {
             Self::Unauthenticated => (401, "unauthenticated"),
             Self::UnknownAgent => (404, "unknown_agent"),
+            Self::TooManyAgents(_) => (429, "too_many_agents"),
             Self::UnsupportedProtocol(_) => (400, "unsupported_protocol"),
             Self::PayloadTooLarge(_) => (413, "payload_too_large"),
             Self::InvalidReport(_) => (422, "invalid_report"),
@@ -71,6 +75,7 @@ impl IntoResponse for AgentError {
             Self::StaleGeneration(stale) => serde_json::to_vec(stale.as_ref()),
             Self::Unauthenticated
             | Self::UnknownAgent
+            | Self::TooManyAgents(_)
             | Self::UnsupportedProtocol(_)
             | Self::PayloadTooLarge(_)
             | Self::InvalidReport(_)

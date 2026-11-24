@@ -13,12 +13,12 @@ use serde_json::json;
 use stonefly_application::AppError;
 use stonefly_application::agents::{
     AgentDirectory, AgentPrincipal, AgentService, AgentSettings, AgentTokenService, NewProbeTest,
-    ProbeTestService, Registration,
+    ProbeTestService, RegisterAnswer, Registered, Registration,
 };
 use stonefly_application::ingest::{BatchInput, IngestService, IngestWindow, judge_report};
 use stonefly_application::monitoring::{AuthProfileService, CreateAuthProfile, ProbeSecrets};
 use stonefly_application::ports::{
-    AssignedProfile, MemoryReset, MemoryResetCause, PollInput, ProbeTestStatus, ReadInput,
+    AssignedProfile, Clock, MemoryReset, MemoryResetCause, PollInput, ProbeTestStatus, ReadInput,
     ReportInput, SampleInput,
 };
 use stonefly_domain::agents::{AgentId, AgentName, Capabilities, Region};
@@ -66,6 +66,8 @@ fn harness() -> Harness {
         agents.clone(),
         secrets,
         clock.clone(),
+        // Its own sequence, so the first agent registered is `agent()`, the second 0xa2.
+        Arc::new(SequentialIds::starting_after(0xa0)),
         AgentSettings::default(),
     ));
     Harness {
@@ -114,9 +116,8 @@ fn agent() -> AgentId {
     AgentId::from_uuid(Uuid::from_u128(0xa1))
 }
 
-fn registration(id: AgentId) -> Registration {
+fn registration() -> Registration {
     Registration {
-        agent_id: id,
         name: AgentName::parse("agent-0").unwrap(),
         agent_version: "0.1.0".to_owned(),
         protocol_version: 1,
@@ -139,6 +140,59 @@ async fn principal(h: &Harness) -> AgentPrincipal {
         .await
         .unwrap()
         .unwrap()
+}
+
+/// A token fields at most `max_agents_per_token` live agents: a leaked token cannot register
+/// agents without end (to win endpoints and collect their credentials). Agents that stopped
+/// age out after the liveness timeout and free their places; a revoked token registers none.
+#[tokio::test]
+async fn a_token_registers_at_most_its_cap_of_live_agents() {
+    let h = harness();
+    let who = principal(&h).await;
+    let service = AgentService::new(
+        h.agents.clone(),
+        h.agents.clone(),
+        Arc::new(ProbeSecrets::new(h.monitoring.clone(), h.cipher.clone())),
+        h.clock.clone(),
+        Arc::new(SequentialIds::starting_after(0xa0)),
+        AgentSettings {
+            max_agents_per_token: 2,
+            ..AgentSettings::default()
+        },
+    );
+    for _ in 0..2 {
+        assert!(matches!(
+            service.register(&who, registration()).await.unwrap(),
+            RegisterAnswer::Registered(_)
+        ));
+    }
+    assert_eq!(
+        service.register(&who, registration()).await.unwrap(),
+        RegisterAnswer::AtCapacity { max: 2 }
+    );
+    // One keeps polling, the other stopped: after the liveness timeout one place is free.
+    h.clock.advance(SignedDuration::from_secs(10));
+    service
+        .heartbeat(&who, AgentId::from_uuid(Uuid::from_u128(0xa1)), None)
+        .await
+        .unwrap();
+    h.clock.advance(SignedDuration::from_secs(6));
+    let RegisterAnswer::Registered(third) = service.register(&who, registration()).await.unwrap()
+    else {
+        panic!("not registered");
+    };
+    // A fresh id, never one of the agents before it (the refused registration used 0xa3).
+    assert_eq!(third.agent_id, AgentId::from_uuid(Uuid::from_u128(0xa4)));
+    assert_eq!(
+        service.register(&who, registration()).await.unwrap(),
+        RegisterAnswer::AtCapacity { max: 2 }
+    );
+
+    h.tokens.revoke(tenant(), who.token_id).await.unwrap();
+    assert_eq!(
+        service.register(&who, registration()).await.unwrap(),
+        RegisterAnswer::Revoked
+    );
 }
 
 fn endpoint(n: u128, auth: Option<stonefly_domain::monitoring::AuthProfileId>) -> Endpoint {
@@ -265,15 +319,17 @@ async fn an_agent_must_register_before_it_polls_and_keeps_its_token() {
         h.service.poll(&who, agent(), None, None).await,
         Err(AppError::NotFound { entity: "agent" })
     ));
-    let registered = h
-        .service
-        .register(&who, registration(agent()))
-        .await
-        .unwrap();
+    let RegisterAnswer::Registered(registered) =
+        h.service.register(&who, registration()).await.unwrap()
+    else {
+        panic!("not registered");
+    };
+    // The id is minted by the server, never chosen by the agent.
+    assert_eq!(registered.agent_id, agent());
     assert_eq!(registered.region.as_str(), "home");
     assert_eq!(registered.liveness_timeout, SignedDuration::from_secs(15));
 
-    // Another token's agents cannot take the id over.
+    // Another token's agents cannot use the id: a registration of theirs is a new agent.
     let other = h
         .tokens
         .create(
@@ -289,10 +345,12 @@ async fn an_agent_must_register_before_it_polls_and_keeps_its_token() {
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(
-        h.service.register(&thief, registration(agent())).await,
-        Err(AppError::Conflict(_))
-    ));
+    let RegisterAnswer::Registered(theirs) =
+        h.service.register(&thief, registration()).await.unwrap()
+    else {
+        panic!("not registered");
+    };
+    assert_ne!(theirs.agent_id, agent());
     assert!(matches!(
         h.service.poll(&thief, agent(), None, None).await,
         Err(AppError::NotFound { entity: "agent" })
@@ -303,10 +361,7 @@ async fn an_agent_must_register_before_it_polls_and_keeps_its_token() {
 async fn the_assignment_set_is_sent_whole_when_its_version_changes() {
     let h = harness();
     let who = principal(&h).await;
-    h.service
-        .register(&who, registration(agent()))
-        .await
-        .unwrap();
+    h.service.register(&who, registration()).await.unwrap();
 
     let empty = h.service.poll(&who, agent(), None, None).await.unwrap();
     assert_eq!(empty.assignments.as_ref().map(Vec::len), Some(0));
@@ -355,10 +410,7 @@ async fn the_assignment_set_is_sent_whole_when_its_version_changes() {
 async fn credentials_are_opened_for_the_agent_with_their_allowed_hosts() {
     let h = harness();
     let who = principal(&h).await;
-    h.service
-        .register(&who, registration(agent()))
-        .await
-        .unwrap();
+    h.service.register(&who, registration()).await.unwrap();
     let profile = h
         .auth
         .create(
@@ -465,10 +517,7 @@ async fn profile_with_secret(h: &Harness) -> AssignedProfile {
 async fn a_withheld_assignment_is_sent_once_its_credential_opens() {
     let h = harness();
     let who = principal(&h).await;
-    h.service
-        .register(&who, registration(agent()))
-        .await
-        .unwrap();
+    h.service.register(&who, registration()).await.unwrap();
     let profile = profile_with_secret(&h).await;
     h.agents.assign(
         endpoint(20, Some(profile.id)),
@@ -530,10 +579,7 @@ async fn a_withheld_assignment_is_sent_once_its_credential_opens() {
 async fn a_credential_that_cannot_be_read_just_now_fails_the_poll_for_a_retry() {
     let h = harness();
     let who = principal(&h).await;
-    h.service
-        .register(&who, registration(agent()))
-        .await
-        .unwrap();
+    h.service.register(&who, registration()).await.unwrap();
     let profile = profile_with_secret(&h).await;
     h.agents.assign(
         endpoint(20, Some(profile.id)),
@@ -558,10 +604,7 @@ async fn a_credential_that_cannot_be_read_just_now_fails_the_poll_for_a_retry() 
 async fn a_probe_test_whose_credential_cannot_be_opened_is_failed_with_its_reason() {
     let h = harness();
     let who = principal(&h).await;
-    h.service
-        .register(&who, registration(agent()))
-        .await
-        .unwrap();
+    h.service.register(&who, registration()).await.unwrap();
     let profile = profile_with_secret(&h).await;
     let test = h
         .tests
@@ -595,10 +638,7 @@ async fn a_probe_test_whose_credential_cannot_be_opened_is_failed_with_its_reaso
 async fn ingestion_judges_fences_and_drops_observations_outside_the_window() {
     let h = harness();
     let who = principal(&h).await;
-    h.service
-        .register(&who, registration(agent()))
-        .await
-        .unwrap();
+    h.service.register(&who, registration()).await.unwrap();
     h.agents.assign(endpoint(20, None), Some(agent()), 1, None);
     h.agents.assign(endpoint(21, None), Some(agent()), 3, None);
 
@@ -665,10 +705,7 @@ async fn ingestion_judges_fences_and_drops_observations_outside_the_window() {
 async fn the_time_window_corrects_each_report_by_its_clock_offset() {
     let h = harness();
     let who = principal(&h).await;
-    h.service
-        .register(&who, registration(agent()))
-        .await
-        .unwrap();
+    h.service.register(&who, registration()).await.unwrap();
     h.agents.assign(endpoint(20, None), Some(agent()), 1, None);
     h.agents.assign(endpoint(21, None), Some(agent()), 1, None);
     h.agents.assign(endpoint(22, None), Some(agent()), 1, None);
@@ -748,10 +785,7 @@ fn failed_downloads_count_their_bytes_and_byte_sums_never_wrap() {
 async fn a_batch_reporting_one_endpoint_twice_is_refused() {
     let h = harness();
     let who = principal(&h).await;
-    h.service
-        .register(&who, registration(agent()))
-        .await
-        .unwrap();
+    h.service.register(&who, registration()).await.unwrap();
     h.agents.assign(endpoint(20, None), Some(agent()), 1, None);
     let refused = h
         .ingest
@@ -784,10 +818,7 @@ async fn a_batch_reporting_one_endpoint_twice_is_refused() {
 async fn a_memory_set_aside_is_reported_in_the_batch_outcome() {
     let h = harness();
     let who = principal(&h).await;
-    h.service
-        .register(&who, registration(agent()))
-        .await
-        .unwrap();
+    h.service.register(&who, registration()).await.unwrap();
     h.agents.assign(endpoint(20, None), Some(agent()), 1, None);
     let endpoint_20 = EndpointId::from_uuid(Uuid::from_u128(20));
     let batch = |n: u128, at: f64, sequence: u64| BatchInput {
@@ -908,18 +939,20 @@ async fn probe_tests_need_their_permission_and_reach_one_agent() {
     );
 
     let who = principal(&h).await;
-    h.service
-        .register(&who, registration(agent()))
-        .await
-        .unwrap();
+    h.service.register(&who, registration()).await.unwrap();
     let view = h.service.poll(&who, agent(), None, None).await.unwrap();
     assert_eq!(view.probe_tests.len(), 1);
     assert!(view.has_news());
     let second = AgentId::from_uuid(Uuid::from_u128(0xa2));
-    h.service
-        .register(&who, registration(second))
-        .await
-        .unwrap();
+    assert_eq!(
+        h.service.register(&who, registration()).await.unwrap(),
+        RegisterAnswer::Registered(Registered {
+            agent_id: second,
+            region: Region::parse("home").unwrap(),
+            server_time: Clock::now(h.clock.as_ref()),
+            liveness_timeout: SignedDuration::from_secs(15),
+        })
+    );
     assert!(
         h.service
             .poll(&who, second, None, None)
@@ -958,10 +991,7 @@ async fn probe_tests_need_their_permission_and_reach_one_agent() {
 async fn a_probe_test_result_needs_the_agents_own_token() {
     let h = harness();
     let who = principal(&h).await;
-    h.service
-        .register(&who, registration(agent()))
-        .await
-        .unwrap();
+    h.service.register(&who, registration()).await.unwrap();
     let test = h
         .tests
         .create(&actor(Role::Operator), new_test())
@@ -1009,10 +1039,7 @@ async fn a_probe_test_result_needs_the_agents_own_token() {
 async fn every_role_lists_agents_with_whether_they_are_alive() {
     let h = harness();
     let who = principal(&h).await;
-    h.service
-        .register(&who, registration(agent()))
-        .await
-        .unwrap();
+    h.service.register(&who, registration()).await.unwrap();
     let (_, listed) = h.directory.list(&actor(Role::Viewer)).await.unwrap();
     assert_eq!(listed.len(), 1);
     assert!(listed[0].1);

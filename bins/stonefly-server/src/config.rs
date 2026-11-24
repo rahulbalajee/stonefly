@@ -349,6 +349,12 @@ pub(crate) struct AgentListenerArgs {
     /// setting; keep the two equal.
     #[arg(long, env = "STONEFLY_AGENT_LIVENESS_TIMEOUT", default_value = "15s", value_parser = parse_duration)]
     pub(crate) agent_liveness_timeout: Duration,
+    /// Live agents one agent token may have at most. A registration beyond it is refused (429
+    /// `too_many_agents`), so a leaked token can field only this many agents; a deployment's
+    /// replicas, with restarts, sit well below the default.
+    #[arg(long, env = "STONEFLY_AGENT_MAX_PER_TOKEN", default_value_t = 16,
+          value_parser = clap::value_parser!(u32).range(1..=1024))]
+    pub(crate) agent_max_per_token: u32,
     /// Largest accepted agent request body, in bytes: a batch of 500 observations with their
     /// request records.
     #[arg(long, env = "STONEFLY_AGENT_BODY_LIMIT_BYTES", default_value_t = 8 * 1024 * 1024,
@@ -658,6 +664,7 @@ mod tests {
         assert_eq!(args.agent.long_poll_hold(), Duration::from_secs(10));
         assert_eq!(args.agent.agent_liveness_timeout, Duration::from_secs(15));
         assert_eq!(args.agent.agent_body_limit_bytes, 8 * 1024 * 1024);
+        assert_eq!(args.agent.agent_max_per_token, 16);
         args.validate().unwrap();
 
         let args = api_args(&[

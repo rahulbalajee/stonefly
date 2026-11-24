@@ -69,6 +69,14 @@ impl Clock for FixedClock {
 #[derive(Debug, Default)]
 pub struct SequentialIds(AtomicU64);
 
+impl SequentialIds {
+    /// Ids counting up from `n + 1`, for a service whose first id a test names (the agent
+    /// service mints agent ids, so `starting_after(0xa0)` makes the first agent `0xa1`).
+    pub fn starting_after(n: u64) -> Self {
+        Self(AtomicU64::new(n))
+    }
+}
+
 impl IdGenerator for SequentialIds {
     fn new_id(&self) -> Uuid {
         Uuid::from_u128(u128::from(self.0.fetch_add(1, Ordering::SeqCst) + 1))

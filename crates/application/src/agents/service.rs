@@ -14,17 +14,21 @@ use super::{AgentPrincipal, digest};
 use crate::AppError;
 use crate::monitoring::ProbeSecrets;
 use crate::ports::{
-    AgentRegistration, AgentRepository, AssignedEndpoint, AssignedProfile, CipherError, Clock,
-    CompleteOutcome, ProbeTest, ProbeTestRepository, RegisterOutcome, RepoError, Standing,
+    AgentCap, AgentRegistration, AgentRepository, AssignedEndpoint, AssignedProfile, CipherError,
+    Clock, CompleteOutcome, IdGenerator, ProbeTest, ProbeTestRepository, RegisterOutcome,
+    RepoError, Standing,
 };
 
 /// Settings of the agent protocol that the server decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentSettings {
-    /// An agent whose last poll is older than this is dead: its endpoints move.
+    /// An agent whose last request is older than this is dead: its endpoints move.
     pub liveness_timeout: SignedDuration,
     /// Probe tests one agent claims per poll at most.
     pub probe_tests_per_poll: u32,
+    /// Live agents one token may have at most (16 by default): a leaked token can field only
+    /// this many agents, and one deployment's replicas sit well below it.
+    pub max_agents_per_token: u32,
 }
 
 impl Default for AgentSettings {
@@ -32,26 +36,41 @@ impl Default for AgentSettings {
         Self {
             liveness_timeout: SignedDuration::from_secs(15),
             probe_tests_per_poll: 4,
+            max_agents_per_token: 16,
         }
     }
 }
 
-/// What an agent says about itself when it registers.
+/// What an agent says about itself when it registers. Not its id: the server mints it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Registration {
-    pub agent_id: AgentId,
     pub name: AgentName,
     pub agent_version: String,
     pub protocol_version: u32,
     pub capabilities: Capabilities,
 }
 
-/// The answer to a registration.
+/// A registration that was recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Registered {
+    /// Minted for this registration; the agent keeps it for the rest of its process.
+    pub agent_id: AgentId,
     pub region: Region,
     pub server_time: Timestamp,
     pub liveness_timeout: SignedDuration,
+}
+
+/// The answer to a registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegisterAnswer {
+    Registered(Registered),
+    /// The token already has `max` live agents: the agent retries later, once one that
+    /// stopped has aged out, or the operator raises the cap.
+    AtCapacity {
+        max: u32,
+    },
+    /// The token was revoked while the request was under way.
+    Revoked,
 }
 
 /// One endpoint as the agent probes it, credential opened.
@@ -167,6 +186,7 @@ pub struct AgentService {
     probe_tests: Arc<dyn ProbeTestRepository>,
     secrets: Arc<ProbeSecrets>,
     clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdGenerator>,
     settings: AgentSettings,
 }
 
@@ -184,6 +204,7 @@ impl AgentService {
         probe_tests: Arc<dyn ProbeTestRepository>,
         secrets: Arc<ProbeSecrets>,
         clock: Arc<dyn Clock>,
+        ids: Arc<dyn IdGenerator>,
         settings: AgentSettings,
     ) -> Self {
         Self {
@@ -191,6 +212,7 @@ impl AgentService {
             probe_tests,
             secrets,
             clock,
+            ids,
             settings,
         }
     }
@@ -199,14 +221,17 @@ impl AgentService {
         self.settings
     }
 
+    /// Records a new agent under the caller's token, with an id minted here: an agent cannot
+    /// pick an id to win the endpoints it wants (rendezvous weights are public), and a token
+    /// can field at most `max_agents_per_token` live agents.
     pub async fn register(
         &self,
         who: &AgentPrincipal,
         registration: Registration,
-    ) -> Result<Registered, AppError> {
+    ) -> Result<RegisterAnswer, AppError> {
         let now = self.clock.now();
         let record = AgentRegistration {
-            id: registration.agent_id,
+            id: AgentId::from_uuid(self.ids.new_id()),
             tenant_id: who.tenant,
             token_id: who.token_id,
             region: who.region.clone(),
@@ -216,18 +241,24 @@ impl AgentService {
             capabilities: registration.capabilities,
             at: now,
         };
-        match self.agents.register(&record).await? {
-            RegisterOutcome::Registered => Ok(Registered {
+        let cap = AgentCap {
+            live_since: now
+                .checked_sub(self.settings.liveness_timeout)
+                .unwrap_or(now),
+            max: self.settings.max_agents_per_token,
+        };
+        Ok(match self.agents.register(&record, cap).await? {
+            RegisterOutcome::Registered => RegisterAnswer::Registered(Registered {
+                agent_id: record.id,
                 region: who.region.clone(),
                 server_time: now,
                 liveness_timeout: self.settings.liveness_timeout,
             }),
-            RegisterOutcome::TokenMismatch => Err(AppError::Conflict(
-                "this agent id is registered under another agent token; restart the agent so \
-                 it picks a new id"
-                    .to_owned(),
-            )),
-        }
+            RegisterOutcome::AtCapacity => RegisterAnswer::AtCapacity {
+                max: self.settings.max_agents_per_token,
+            },
+            RegisterOutcome::Revoked => RegisterAnswer::Revoked,
+        })
     }
 
     /// A heartbeat: a request of the agent's arrived (a poll, a batch, a probe-test result).

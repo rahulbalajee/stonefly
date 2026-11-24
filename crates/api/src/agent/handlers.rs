@@ -7,7 +7,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use jiff::SignedDuration;
 use serde::Deserialize;
-use stonefly_application::agents::Registration;
+use stonefly_application::agents::{RegisterAnswer, Registration};
 use stonefly_application::ingest::BatchInput;
 use stonefly_application::ports::MemoryReset;
 use stonefly_domain::ValidationError;
@@ -40,18 +40,17 @@ pub(super) async fn register(
     if !unknown.is_empty() {
         // A newer agent: it registers with what this server knows.
         tracing::warn!(
-            agent_id = %request.agent_id,
+            token_id = %who.token_id,
+            name = %name,
             unknown = ?unknown,
             "agent advertises kinds this server does not know; ignoring them"
         );
     }
-    let agent_id = AgentId::from_uuid(request.agent_id);
-    let registered = state
+    let answer = state
         .agents
         .register(
             &who,
             Registration {
-                agent_id,
                 name,
                 agent_version: request.agent_version.clone(),
                 protocol_version: request.protocol_version,
@@ -59,14 +58,30 @@ pub(super) async fn register(
             },
         )
         .await?;
+    let registered = match answer {
+        RegisterAnswer::Registered(registered) => registered,
+        RegisterAnswer::AtCapacity { max } => {
+            tracing::warn!(
+                token_id = %who.token_id,
+                max,
+                "agent registration refused: the token has as many live agents as allowed"
+            );
+            return Err(AgentError::TooManyAgents(format!(
+                "this agent token already has {max} live agents, the most allowed \
+                 (STONEFLY_AGENT_MAX_PER_TOKEN); retry after the liveness timeout, once an agent \
+                 that stopped has aged out"
+            )));
+        }
+        RegisterAnswer::Revoked => return Err(AgentError::Unauthenticated),
+    };
     tracing::info!(
-        agent_id = %agent_id,
+        agent_id = %registered.agent_id,
         region = %registered.region,
         agent_version = %request.agent_version,
         "agent registered"
     );
     Ok(Json(protocol::RegisterResponse {
-        agent_id: request.agent_id,
+        agent_id: registered.agent_id.as_uuid(),
         region: registered.region.as_str().to_owned(),
         protocol_version: protocol::PROTOCOL_VERSION,
         server_time: registered.server_time,

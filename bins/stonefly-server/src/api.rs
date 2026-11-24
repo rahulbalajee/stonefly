@@ -158,9 +158,11 @@ fn agent_state(
         Arc::new(PgProbeTestRepository::new(pool.clone())),
         secrets,
         clock.clone(),
+        ids.clone(),
         AgentSettings {
             liveness_timeout: SignedDuration::try_from(args.agent_liveness_timeout)
                 .context("liveness timeout out of range")?,
+            max_agents_per_token: args.agent_max_per_token,
             ..AgentSettings::default()
         },
     ));

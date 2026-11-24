@@ -22,11 +22,11 @@ use stonefly_application::ingest::{
 };
 use stonefly_application::monitoring::ProbeSecrets;
 use stonefly_application::ports::{
-    AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository, AssignmentStore,
-    CompleteOutcome, Expiry, IngestOutcome, IngestStore, IngestUnit, Judgement, MemoryReset,
-    MemoryResetCause, PartitionStore, PollInput, ProbeTest, ProbeTestRepository, ProbeTestStatus,
-    ReadInput, RegisterOutcome, ReportInput, ReportJudge, RollupStore, SampleInput, StaleJudge,
-    StalenessStore, Standing, TokenHash, WriteOutcome,
+    AgentCap, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository,
+    AssignmentStore, CompleteOutcome, Expiry, IngestOutcome, IngestStore, IngestUnit, Judgement,
+    MemoryReset, MemoryResetCause, PartitionStore, PollInput, ProbeTest, ProbeTestRepository,
+    ProbeTestStatus, ReadInput, RegisterOutcome, ReportInput, ReportJudge, RollupStore,
+    SampleInput, StaleJudge, StalenessStore, Standing, TokenHash, WriteOutcome,
 };
 use stonefly_application::ports::{AuthProfileRepository, ChannelRepository, TenantRepository};
 use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
@@ -187,9 +187,17 @@ fn registration(agent: u128, at: Timestamp) -> AgentRegistration {
     }
 }
 
+/// Room for every agent a test registers, all counted live.
+fn roomy() -> AgentCap {
+    AgentCap {
+        live_since: plus(-3600.0),
+        max: 64,
+    }
+}
+
 async fn register(pool: &PgPool, agent: u128, at: Timestamp) {
     let outcome = PgAgentRepository::new(pool.clone())
-        .register(&registration(agent, at))
+        .register(&registration(agent, at), roomy())
         .await
         .unwrap();
     assert_eq!(outcome, RegisterOutcome::Registered);
@@ -440,8 +448,6 @@ async fn an_agent_id_belongs_to_the_token_that_registered_it(pool: PgPool) {
     seed_tenants(&pool).await;
     seed_token(&pool).await;
     let agents = PgAgentRepository::new(pool.clone());
-    register(&pool, AGENT_A, now()).await;
-    // A reconnect updates the row.
     register(&pool, AGENT_A, plus(5.0)).await;
     PgAgentTokenRepository::new(pool.clone())
         .insert(
@@ -451,15 +457,10 @@ async fn an_agent_id_belongs_to_the_token_that_registered_it(pool: PgPool) {
         )
         .await
         .unwrap();
-    let mut stolen = registration(AGENT_A, plus(6.0));
-    stolen.token_id = AgentTokenId::from_uuid(Uuid::from_u128(TOKEN + 1));
-    assert_eq!(
-        agents.register(&stolen).await.unwrap(),
-        RegisterOutcome::TokenMismatch
-    );
+    let other = AgentTokenId::from_uuid(Uuid::from_u128(TOKEN + 1));
     assert!(
         !agents
-            .touch(stolen.token_id, agent_id(AGENT_A), plus(7.0), None)
+            .touch(other, agent_id(AGENT_A), plus(7.0), None)
             .await
             .unwrap()
     );
@@ -486,6 +487,85 @@ async fn an_agent_id_belongs_to_the_token_that_registered_it(pool: PgPool) {
     assert!(agents.list(tenant(OTHER)).await.unwrap().is_empty());
 }
 
+/// A token's live agents are capped, counted under the token row's lock so registrations at
+/// once cannot both take the last place; agents that stopped do not count, and a revoked
+/// token registers none.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_tokens_live_agents_are_capped_even_when_registering_at_once(pool: PgPool) {
+    seed_tenants(&pool).await;
+    seed_token(&pool).await;
+    let agents = PgAgentRepository::new(pool.clone());
+    let cap = AgentCap {
+        live_since: plus(-15.0),
+        max: 3,
+    };
+    // An agent last seen before the cap's window does not count.
+    assert_eq!(
+        agents
+            .register(&registration(AGENT_A, plus(-60.0)), cap)
+            .await
+            .unwrap(),
+        RegisterOutcome::Registered
+    );
+    // Every registration starts while the token row is held, so all of them are under way
+    // at once when it is let go: without the lock on the token row they would each count
+    // the same live agents, and all take a place.
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("select 1 from agent_tokens where id = $1 for update")
+        .bind(Uuid::from_u128(TOKEN))
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    // A connection for each, so none waits for another to finish.
+    let wide = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(10)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let mut racing = tokio::task::JoinSet::new();
+    for n in 0..8_u128 {
+        let agents = PgAgentRepository::new(wide.clone());
+        racing.spawn(async move {
+            agents
+                .register(&registration(AGENT_B + 10 + n, now()), cap)
+                .await
+                .unwrap()
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    gate.commit().await.unwrap();
+    let outcomes = racing.join_all().await;
+    let registered = outcomes
+        .iter()
+        .filter(|outcome| **outcome == RegisterOutcome::Registered)
+        .count();
+    assert_eq!(registered, 3, "{outcomes:?}");
+    assert_eq!(count(&pool, "agents").await, 4);
+
+    PgAgentTokenRepository::new(pool.clone())
+        .revoke(
+            tenant(HOME),
+            AgentTokenId::from_uuid(Uuid::from_u128(TOKEN)),
+            plus(1.0),
+            &audit(202, tenant(HOME), "agent_token.revoked"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        agents
+            .register(
+                &registration(AGENT_B + 30, plus(2.0)),
+                AgentCap {
+                    live_since: plus(1000.0),
+                    max: 3,
+                }
+            )
+            .await
+            .unwrap(),
+        RegisterOutcome::Revoked
+    );
+}
+
 /// A revoked token's agent is refused at its next request, and loses its endpoints at the
 /// engine's next pass however recently it was seen: it is never handed another credential.
 /// A held poll sees the revocation without touching the agent.
@@ -508,7 +588,7 @@ async fn a_revoked_tokens_agent_is_neither_touched_nor_live(pool: PgPool) {
     second.token_id = AgentTokenId::from_uuid(Uuid::from_u128(TOKEN + 1));
     let agents = PgAgentRepository::new(pool.clone());
     assert_eq!(
-        agents.register(&second).await.unwrap(),
+        agents.register(&second, roomy()).await.unwrap(),
         RegisterOutcome::Registered
     );
     let first = AgentTokenId::from_uuid(Uuid::from_u128(TOKEN));
@@ -1129,6 +1209,7 @@ fn server(pool: &PgPool, at: Timestamp) -> Server {
             Arc::new(FakeCipher::default()),
         )),
         clock.clone(),
+        ids.clone(),
         AgentSettings::default(),
     ));
     let store = Arc::new(PgEngineStore::new(pool.clone()));
@@ -1844,7 +1925,7 @@ async fn an_agent_claims_only_the_tests_it_can_run(pool: PgPool) {
     let mut limited = registration(AGENT_A, now());
     limited.capabilities.credential_kinds.clear();
     PgAgentRepository::new(pool.clone())
-        .register(&limited)
+        .register(&limited, roomy())
         .await
         .unwrap();
     let profile = seed_profile(&pool).await;

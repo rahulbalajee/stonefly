@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 /// An RFC 9457 problem document, as the public API sends them, with `code` for machines.
 ///
 /// Codes an agent acts on: `unauthenticated` (401: the token is wrong or revoked; stop and
-/// alert), `unknown_agent` (404: register again), `unsupported_protocol` (400),
+/// alert), `unknown_agent` (404: register again), `too_many_agents` (429: the token already has
+/// as many live agents as the server allows; retry the registration with backoff, as agents
+/// that stopped age out after the liveness timeout), `unsupported_protocol` (400),
 /// `payload_too_large` (413: split the batch), `stale_generation` (409, sent as a
 /// [`StaleGeneration`](crate::StaleGeneration)), `unavailable` (503: retry with backoff).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +50,7 @@ fn title(status: u16) -> &'static str {
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
         503 => "Service Unavailable",
         _ => "Error",
     }

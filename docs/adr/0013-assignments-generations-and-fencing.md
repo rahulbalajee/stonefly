@@ -36,9 +36,16 @@ trufflehog) to flag it in a commit, a log or a paste without false alarms, where
 characters look like any checksum. The agent listener checks the form before the lookup: a
 token without the prefix, of the wrong length or not lowercase hexadecimal gets the same 401
 `unauthenticated` as an unknown one, costs no query, and is never echoed. Revoking a token
-refuses it from the next request on. An agent process picks a random id at start and registers it under
-its token; the id stays bound to that token, so another token's agents cannot take its
+refuses it from the next request on. The server mints an agent's id when it registers, and
+the agent sends it with every request for the rest of its process; on `unknown_agent` it
+registers again and gets a new one. An agent never picks its id: rendezvous weights are
+public, so a chosen id could be ground to win chosen endpoints and collect their credentials.
+The id stays bound to the token that registered it, so another token's agents cannot take its
 assignments over. A restarted process is a new agent: its old id dies and its endpoints move.
+A token may have at most 16 live agents (`STONEFLY_AGENT_MAX_PER_TOKEN`); a registration
+beyond it is refused with 429 `too_many_agents`, which the agent retries with backoff, since
+agents that stopped stop counting after the liveness timeout. Registrations of one token are
+serialised on the token's row, so two at once cannot both take the last place.
 
 **Capabilities.** An agent registers the source kinds, credential kinds and formats it
 supports, by their stable names (`static`, `hls`). Names a server does not know are logged and
@@ -118,7 +125,8 @@ cluster behind a NetworkPolicy; TLS on this path arrives with remote regions in 
 
 **Versioning.** `/agent/v1` speaks protocol version 1. Messages may gain fields with defaults
 but never rename or drop one within a version; receivers ignore unknown fields; frozen v1
-payloads are decoded by `stonefly-protocol`'s tests.
+payloads are decoded by `stonefly-protocol`'s tests. (The register request lost its
+`agent_id` before any v1 agent shipped; an `agent_id` an agent sends anyway is ignored.)
 
 ## Consequences
 

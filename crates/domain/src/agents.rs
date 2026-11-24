@@ -12,9 +12,10 @@ use uuid::Uuid;
 use crate::ValidationError;
 use crate::monitoring::{CredentialKind, EndpointId, SourceKind, StreamFormat};
 
-/// Identifies one agent process. The agent picks it (a random UUID at start), so a restarted
-/// process is a new agent: its old sessions are gone, and its endpoints move with a new
-/// generation instead of being taken for still running.
+/// Identifies one agent process. The server mints it at registration (an agent never picks
+/// it, or it could grind one that wins chosen endpoints), so a restarted process is a new
+/// agent: its old sessions are gone, and its endpoints move with a new generation instead of
+/// being taken for still running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AgentId(Uuid);
 

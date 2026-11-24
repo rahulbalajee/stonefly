@@ -8,7 +8,7 @@ use jiff_sqlx::{Timestamp, ToSqlx};
 use sqlx::PgPool;
 use stonefly_application::audit::AuditEntry;
 use stonefly_application::ports::{
-    AgentRecord, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository,
+    AgentCap, AgentRecord, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository,
     AssignedEndpoint, AssignedProfile, RegisterOutcome, RepoError, Standing, TokenHash,
     WriteOutcome,
 };
@@ -194,25 +194,43 @@ impl AgentRepository for PgAgentRepository {
     async fn register(
         &self,
         registration: &AgentRegistration,
+        cap: AgentCap,
     ) -> Result<RegisterOutcome, RepoError> {
         let capabilities = &registration.capabilities;
-        // A second registration of the same process updates its row, but only under the token
-        // that first registered it: no other token's agents can take over its assignments.
-        let registered = sqlx::query_scalar!(
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // The token row's lock serialises the token's registrations, so two at once cannot
+        // both take the last place under the cap. NO KEY UPDATE: it does not wait for the
+        // key-share locks heartbeats and inserts of other tokens take.
+        let live_token = sqlx::query_scalar!(
+            "select id from agent_tokens
+              where tenant_id = $1 and id = $2 and revoked_at is null
+                for no key update",
+            registration.tenant_id.as_uuid(),
+            registration.token_id.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if live_token.is_none() {
+            return Ok(RegisterOutcome::Revoked);
+        }
+        let live = sqlx::query_scalar!(
+            "select count(*) as \"live!\" from agents
+              where token_id = $1 and last_seen_at >= $2",
+            registration.token_id.as_uuid(),
+            cap.live_since.to_sqlx() as _,
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if live >= i64::from(cap.max) {
+            return Ok(RegisterOutcome::AtCapacity);
+        }
+        sqlx::query!(
             "insert into agents
                 (id, tenant_id, token_id, region, name, agent_version, protocol_version,
                  source_kinds, credential_kinds, formats, registered_at, last_seen_at)
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
-             on conflict (id) do update
-                set name = excluded.name, agent_version = excluded.agent_version,
-                    protocol_version = excluded.protocol_version,
-                    source_kinds = excluded.source_kinds,
-                    credential_kinds = excluded.credential_kinds, formats = excluded.formats,
-                    registered_at = excluded.registered_at,
-                    last_seen_at = greatest(agents.last_seen_at, excluded.last_seen_at)
-              where agents.token_id = excluded.token_id
-                and agents.tenant_id = excluded.tenant_id
-             returning id",
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)",
             registration.id.as_uuid(),
             registration.tenant_id.as_uuid(),
             registration.token_id.as_uuid(),
@@ -225,13 +243,11 @@ impl AgentRepository for PgAgentRepository {
             &names(&capabilities.formats, StreamFormat::as_str),
             registration.at.to_sqlx() as _,
         )
-        .fetch_optional(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        Ok(match registered {
-            Some(_) => RegisterOutcome::Registered,
-            None => RegisterOutcome::TokenMismatch,
-        })
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(RegisterOutcome::Registered)
     }
 
     async fn touch(
