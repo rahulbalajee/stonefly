@@ -2,7 +2,8 @@
 //! kind, static credentials.
 //!
 //! A scheme only adds to a request: headers, cookies and query parameters, through the setters
-//! of [`OutgoingRequest`], which refuse what no credential of any kind may set. It cannot change
+//! of [`OutgoingRequest`], which refuse what no credential of any kind may set. Names follow the
+//! auth-profile grammar of the domain crate, the one copy of it. It cannot change
 //! the host or the path, because a CDN token is bound to the host it was issued for (CloudFront
 //! refuses a token whose edge hostname differs from Host) and re-pointing a request is not a
 //! credential's job. Secret values are held as [`SecretString`], marked sensitive on the wire
@@ -17,9 +18,10 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
+use stonefly_domain::monitoring;
 use url::{Url, form_urlencoded};
 
-use crate::redact::{QUERY_SEPARATORS, Redaction, query_parts};
+use crate::redact::{QUERY_SEPARATORS, Redaction, name_holds_jwt, query_parts};
 
 /// The credential kinds this fetcher can apply. The names are stable: endpoints store them, and
 /// agents advertise the kinds they support.
@@ -93,7 +95,8 @@ impl OutgoingRequest {
 
     /// Sets a header, replacing any earlier value, and marks it sensitive. A header the
     /// fetcher owns is refused (`Host`, `Accept-Encoding`, framing and connection headers), and
-    /// so is `Cookie`, which [`OutgoingRequest::set_cookie`] builds.
+    /// so is `Cookie`, which [`OutgoingRequest::set_cookie`] builds; so is a name outside the
+    /// auth-profile grammar or one that holds a JWT.
     pub fn set_header(
         &mut self,
         name: HeaderName,
@@ -118,8 +121,9 @@ impl OutgoingRequest {
     }
 
     /// Adds a cookie to the request's one `Cookie` header, replacing a cookie of the same
-    /// name. Held to RFC 6265, a token for the name and cookie octets for the value, so a
-    /// value cannot carry cookies of its own.
+    /// name. Held to RFC 6265, a token of the auth-profile grammar for the name and cookie
+    /// octets for the value, so a value cannot carry cookies of its own; a name that holds a
+    /// JWT is refused.
     pub fn set_cookie(&mut self, name: &str, value: &str) -> Result<(), CredentialError> {
         if let Err(error) = check_cookie(name, value) {
             return Err(self.refuse(error));
@@ -151,9 +155,13 @@ impl OutgoingRequest {
     /// `;`, comes before it: the query is cut where redaction cuts it. Every other part keeps
     /// its exact spelling and the separator written after it, because re-encoding could break
     /// a signature computed over them; empty parts are dropped. The new parameter goes last.
+    ///
+    /// The name is held to the auth-profile grammar, which refuses `&`, `=`, `#` and control
+    /// characters, and refused when it holds a JWT: records keep query names as written, so a
+    /// name must not be able to carry a value (`token=<secret>`) or be one.
     pub fn set_query_param(&mut self, name: &str, value: &str) -> Result<(), CredentialError> {
-        if name.is_empty() {
-            return Err(self.refuse(CredentialError::EmptyQueryName));
+        if let Err(error) = check_query_name(name) {
+            return Err(self.refuse(error));
         }
         let mut query = String::new();
         for (part, separator) in query_parts(self.url.query().unwrap_or_default()) {
@@ -274,21 +282,27 @@ impl CredentialSpec {
 }
 
 /// Why a credential configuration, or a scheme's change to a request, was refused. Names the
-/// field, never the value. A name that failed its grammar is not quoted either: it may be
-/// anything, a value written where the name belongs included, and the setter that refused it
-/// kept nothing for the fetcher to scrub.
+/// field, never the value. A name that failed its grammar, or holds a JWT, is not quoted
+/// either: it may be anything, a value written where the name belongs included, and the setter
+/// that refused it kept nothing for the fetcher to scrub.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CredentialError {
-    #[error("a header name is not a valid HTTP token")]
+    #[error("a header name is not an HTTP token of 1 to 128 characters")]
     HeaderName,
     #[error("the header {0} is managed by the fetcher and cannot be set by a credential")]
     ReservedHeader(String),
     #[error("the value of {0} is not valid in an HTTP request")]
     Value(String),
-    #[error("a cookie name is not a valid RFC 6265 token")]
+    #[error("a cookie name is not an RFC 6265 token of 1 to 128 characters")]
     CookieName,
-    #[error("a query parameter needs a name")]
-    EmptyQueryName,
+    #[error(
+        "a query parameter name is empty, longer than 128 characters, or holds '&', '=', '#' \
+         or a control character"
+    )]
+    QueryName,
+    /// The kind of name, never the name: `header`, `cookie` or `query parameter`.
+    #[error("a {0} name holds a JWT, which belongs in a value: records show names as written")]
+    JwtInName(&'static str),
     #[error("the query parameter {0} is set but not declared secret, so a record could show it")]
     UndeclaredQueryName(String),
     #[error("{0} is set twice")]
@@ -349,9 +363,7 @@ impl StaticCredentials {
     }
 
     pub fn query(mut self, name: &str, value: SecretString) -> Result<Self, CredentialError> {
-        if name.is_empty() {
-            return Err(CredentialError::EmptyQueryName);
-        }
+        check_query_name(name)?;
         if self.query.iter().any(|(existing, _)| existing == name) {
             return Err(CredentialError::Duplicate(format!(
                 "query parameter {name}"
@@ -391,19 +403,42 @@ impl StaticCredentials {
     }
 }
 
-/// Refuses a header no credential may set, whichever scheme asks.
+/// Refuses a header no credential may set, whichever scheme asks: a name outside the
+/// auth-profile grammar (`HeaderName` takes up to 64 KiB, the grammar 128 bytes), one that
+/// holds a JWT, and a header the fetcher owns.
 fn check_header_name(name: &HeaderName) -> Result<(), CredentialError> {
+    if monitoring::check_header_name(name.as_str()).is_err() {
+        return Err(CredentialError::HeaderName);
+    }
+    if name_holds_jwt(name.as_str()) {
+        return Err(CredentialError::JwtInName("header"));
+    }
     if RESERVED_HEADERS.contains(&name.as_str()) {
         return Err(CredentialError::ReservedHeader(name.as_str().to_owned()));
     }
     Ok(())
 }
 
-/// RFC 6265: a token for the name, cookie octets for the value, so a cookie cannot break out
-/// of the `Cookie` header or add cookies of its own.
+/// The auth-profile grammar for a query parameter name, and no JWT in it.
+fn check_query_name(name: &str) -> Result<(), CredentialError> {
+    if monitoring::check_query_name(name).is_err() {
+        return Err(CredentialError::QueryName);
+    }
+    if name_holds_jwt(name) {
+        return Err(CredentialError::JwtInName("query parameter"));
+    }
+    Ok(())
+}
+
+/// RFC 6265: a token of the auth-profile grammar for the name, and no JWT in it; cookie octets
+/// for the value, so a cookie cannot break out of the `Cookie` header or add cookies of its
+/// own.
 fn check_cookie(name: &str, value: &str) -> Result<(), CredentialError> {
-    if name.is_empty() || !name.bytes().all(is_token_byte) {
+    if monitoring::check_cookie_name(name).is_err() {
         return Err(CredentialError::CookieName);
+    }
+    if name_holds_jwt(name) {
+        return Err(CredentialError::JwtInName("cookie"));
     }
     if !value.bytes().all(is_cookie_octet) {
         return Err(CredentialError::Value(format!("cookie {name}")));
@@ -597,10 +632,31 @@ mod tests {
             assert!(outgoing.headers().is_empty(), "{name}");
             assert_eq!(outgoing.into_parts(&[]).err(), Some(expected));
         }
+        let long = "n".repeat(129);
         let cases = [
             (
                 request("https://cdn.example.com/a.m3u8?a=1").set_query_param("", "v-secret"),
-                CredentialError::EmptyQueryName,
+                CredentialError::QueryName,
+            ),
+            // A value written where the name belongs, and a name past the grammar's length.
+            (
+                request("https://cdn.example.com/a.m3u8").set_query_param("token=a-secret", ""),
+                CredentialError::QueryName,
+            ),
+            (
+                request("https://cdn.example.com/a.m3u8").set_query_param(&long, "v"),
+                CredentialError::QueryName,
+            ),
+            (
+                request("https://cdn.example.com/").set_cookie(&long, "v"),
+                CredentialError::CookieName,
+            ),
+            (
+                request("https://cdn.example.com/").set_header(
+                    HeaderName::from_bytes(long.as_bytes()).unwrap(),
+                    HeaderValue::from_static("v"),
+                ),
+                CredentialError::HeaderName,
             ),
             (
                 request("https://cdn.example.com/").set_cookie("se;ssion", "v-secret"),
@@ -624,8 +680,132 @@ mod tests {
         assert_eq!(outgoing.url().query(), Some("a=1"));
         assert_eq!(
             outgoing.into_parts(&[]).err(),
-            Some(CredentialError::EmptyQueryName)
+            Some(CredentialError::QueryName)
         );
+    }
+
+    /// Names a credential might be given, none with surrounding whitespace: the auth-profile
+    /// validation trims a name before judging it, and the setters see the stored name.
+    fn candidate_names() -> Vec<String> {
+        let mut names: Vec<String> = [
+            "token",
+            "X-Token",
+            "x_token.v2",
+            "a b",
+            "a;b",
+            "a,b",
+            "a:b",
+            "a/b",
+            "a+b",
+            "a%3Db",
+            "a?b",
+            "a\"b",
+            "(",
+            "!#$%&'*+-.^_`|~",
+            "a&b",
+            "a=b",
+            "a#b",
+            "a\u{0}b",
+            "a\tb",
+            "a\u{7f}b",
+            "a\u{85}b",
+            "\u{fc}",
+            "",
+            "cookie",
+            "host",
+            "authorization",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        names.extend([
+            "n".repeat(128),
+            "n".repeat(129),
+            "\u{fc}".repeat(128),
+            "\u{fc}".repeat(129),
+        ]);
+        names
+    }
+
+    #[test]
+    fn the_setters_take_a_name_exactly_when_an_auth_profile_does() {
+        // One grammar for every name a credential sets, PR 1.3's: a profile saved there never
+        // fails on the agent, and a scheme of another kind cannot put a value where only a
+        // name belongs (`token=<secret>`, `a&sig=<secret>`), which records keep as written.
+        use stonefly_domain::monitoring::StaticCredential;
+        let entry = |name: &str| vec![(name.to_owned(), secret("v"))];
+        for name in candidate_names() {
+            let profile_takes_query =
+                StaticCredential::new(Vec::new(), entry(&name), Vec::new(), None).is_ok();
+            let mut outgoing = request("https://cdn.example.com/a.m3u8?a=1");
+            let takes_query = outgoing.set_query_param(&name, "v").is_ok();
+            assert_eq!(takes_query, profile_takes_query, "query parameter {name:?}");
+            if !takes_query {
+                assert_eq!(outgoing.url().query(), Some("a=1"), "{name:?}");
+            }
+            let profile_takes_cookie =
+                StaticCredential::new(Vec::new(), Vec::new(), entry(&name), None).is_ok();
+            let takes_cookie = request("https://cdn.example.com/")
+                .set_cookie(&name, "v")
+                .is_ok();
+            assert_eq!(takes_cookie, profile_takes_cookie, "cookie {name:?}");
+            let profile_takes_header =
+                StaticCredential::new(entry(&name), Vec::new(), Vec::new(), None).is_ok();
+            let takes_header = HeaderName::from_bytes(name.as_bytes()).is_ok_and(|header| {
+                request("https://cdn.example.com/")
+                    .set_header(header, HeaderValue::from_static("v"))
+                    .is_ok()
+            });
+            assert_eq!(takes_header, profile_takes_header, "header {name:?}");
+        }
+    }
+
+    /// A string shaped like a compact JWS, built here so no tool takes it for a real token.
+    fn jwt_shaped() -> String {
+        format!(
+            "eyJ{}.{}.{}",
+            "a".repeat(12),
+            "b".repeat(12),
+            "c".repeat(12)
+        )
+    }
+
+    #[test]
+    fn no_setter_takes_a_name_that_holds_a_jwt() {
+        // Records show names as written, so a name that redaction would hide as a value is a
+        // credential in the wrong place, written as it is, percent-encoded or in another case
+        // (a header name reaches the setter lowercased).
+        let jwt = jwt_shaped();
+        for name in [
+            jwt.clone(),
+            format!("x_{jwt}"),
+            format!("{jwt}.v2"),
+            jwt.replacen('.', "%2E", 2),
+            jwt.to_ascii_uppercase(),
+        ] {
+            let mut outgoing = request("https://cdn.example.com/a.m3u8");
+            let query = outgoing.set_query_param(&name, "v");
+            let cookie = outgoing.set_cookie(&name, "v");
+            let header = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| CredentialError::HeaderName)
+                .and_then(|header| outgoing.set_header(header, HeaderValue::from_static("v")));
+            for (refused, what) in [
+                (query, "query parameter"),
+                (cookie, "cookie"),
+                (header, "header"),
+            ] {
+                let error = refused.err();
+                assert_eq!(error, Some(CredentialError::JwtInName(what)), "{name}");
+                let shown = error.map(|error| error.to_string()).unwrap_or_default();
+                assert!(!shown.contains("eyJ"), "{shown}");
+            }
+            assert!(outgoing.into_parts(&[name]).is_err());
+        }
+        // A name with `eyJ` in it and fewer than three dotted parts after is no token.
+        let mut outgoing = request("https://cdn.example.com/a.m3u8");
+        for name in ["keyJar", "eyJ.only-two"] {
+            outgoing.set_query_param(name, "v").unwrap();
+            outgoing.set_cookie(name, "v").unwrap();
+        }
     }
 
     #[test]
@@ -736,7 +916,15 @@ mod tests {
             ),
             (
                 StaticCredentials::new().query("", secret("v")),
-                CredentialError::EmptyQueryName,
+                CredentialError::QueryName,
+            ),
+            (
+                StaticCredentials::new().query("token=a-secret", secret("v")),
+                CredentialError::QueryName,
+            ),
+            (
+                StaticCredentials::new().query("eyJa-secret.b.c", secret("v")),
+                CredentialError::JwtInName("query parameter"),
             ),
             (
                 StaticCredentials::new().bearer(secret("")),

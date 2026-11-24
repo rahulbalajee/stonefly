@@ -237,6 +237,14 @@ fn spelling<'a>(decoded: &[(u8, Range<usize>)], raw: &'a str) -> &'a str {
     raw.get(first.start..last.end).unwrap_or_default()
 }
 
+/// Whether a name a credential sets holds a JWT once decoded as a query name is: redaction
+/// would hide such text as a value, but records show names as written. The JWT's `eyJ` is
+/// looked for in any case, because a header name reaches the setter lowercased (`HeaderName`)
+/// and a name has no reason to hold one in any case.
+pub(crate) fn name_holds_jwt(name: &str) -> bool {
+    holds_jwt(&decode_form(name).to_ascii_lowercase().replace("eyj", "eyJ"))
+}
+
 /// Whether a JWT appears anywhere in a decoded query value.
 fn holds_jwt(value: &str) -> bool {
     value

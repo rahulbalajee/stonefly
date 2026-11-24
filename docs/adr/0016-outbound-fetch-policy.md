@@ -280,7 +280,23 @@ may set:
 - a `Cookie` header written by hand: cookies go through `set_cookie`, which holds names and
   values to RFC 6265, so a value cannot carry cookies of its own, and keeps one `Cookie`
   header;
-- a query parameter without a name;
+- a name outside the auth-profile grammar of PR 1.3. The domain crate holds that grammar once
+  (`check_header_name`, `check_cookie_name`, `check_query_name`), and both the auth-profile
+  validation and these setters call it, so every setter takes a name a saved profile holds,
+  and no scheme of another kind can set a name a profile could not hold: header and cookie
+  names are RFC 9110 tokens of 1 to 128 bytes, and a query name is 1 to 128 characters with
+  no `&`, `=`, `#` or control character. Records keep query names as written (names are not
+  secret, and the API shows them so an operator can tell profiles apart), so a name that could
+  carry a value (`token=<secret>`, `a&sig=<secret>`) would put the value in the record;
+- a name that holds a JWT, looked for as redaction looks for one in a value (percent-decoded,
+  anywhere in the name) and with its `eyJ` in any case, since a header name reaches the setter
+  lowercased. Such a name is a credential in the wrong place, and the record would show it.
+  The auth-profile validation does not refuse it yet, so a profile holding one is accepted
+  when saved and fails as `Blocked`, naming the kind of name, on its first probe; refusing it
+  when saved changes what PR 1.3 accepts and belongs with a change to that validation. A
+  secret name of no recognisable shape cannot be refused by any grammar: names are not secret
+  by the port's contract, and the scrub does not take them, because the names a scheme sets
+  (`token`, `session`) are ordinary words it would hide from every record;
 - a query parameter the scheme does not list in `secret_query_names`. Redaction knows only the
   listed names, so a server that echoed an unlisted parameter in a redirect would have its
   value recorded on an endpoint that keeps query values. The check runs where the fetcher
@@ -290,8 +306,8 @@ A refused setter hands the error to the scheme, which passes it on from `apply`,
 request remembers it too, so a scheme that ignores the error still has its request refused.
 Either way nothing is sent and the fetch fails as `Blocked`, with a detail that names the
 scheme's kind and the refused field, never a value: a request the scheme did not mean to make
-would otherwise read as a stream fault, such as a 403 for a missing header. A header or cookie
-name that fails its grammar is not quoted either, only its kind: it may be anything, a value
+would otherwise read as a stream fault, such as a 403 for a missing header. A name that fails
+its grammar or holds a JWT is not quoted either, only its kind: it may be anything, a value
 written where the name belongs included (`session=<token>` passed as a cookie name), and the
 setter that refused it kept nothing for the scrub to find. A query credential replaces every
 parameter of its name, after an `&` or a `;`: the setter and redaction cut the query with one
@@ -326,6 +342,11 @@ the proxy must see no connection, and a refused HTTP/2 stream must reach the ori
 downgrade guard, the proxy setting, the retry setting, the IPv6 rule, the reserved-header
 check, the request's memory of a refusal, the declared-name check, the configured NAT64
 prefixes and the u-octet skip were each removed in turn and their tests seen to fail. The
+setters are tested to take a name exactly when an auth profile does, over names at and past
+each length limit and the characters the grammars treat apart, and to refuse a name holding a
+JWT as written, after a prefix, percent-encoded and upper-cased; the shared grammar at each of
+the three setters, the JWT check at each, and its search in any case were each removed in turn
+and their tests seen to fail. The
 policy's NAT64 tests take their vectors from RFC 6052's own examples and cover every prefix
 length with private and public addresses embedded. Redaction's JWT scan is tested with
 prefixes, long suffixes, several tokens in one segment, ordinary file names and a half-megabyte

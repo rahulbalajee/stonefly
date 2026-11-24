@@ -491,3 +491,55 @@ async fn a_refusal_never_quotes_the_name_it_refused() {
     );
     assert!(log.lock().unwrap().is_empty(), "nothing may be sent");
 }
+
+/// Writes its token into a query parameter's name, which records keep as written, and declares
+/// that name, so only the name grammar stands in the way.
+struct NamedAfterItsToken(String);
+
+impl CredentialScheme for NamedAfterItsToken {
+    fn kind(&self) -> CredentialKind {
+        CredentialKind::Static
+    }
+
+    fn apply(&self, request: &mut OutgoingRequest) -> Result<(), CredentialError> {
+        request.set_query_param(&self.0, "1")
+    }
+
+    fn secret_query_names(&self) -> Vec<String> {
+        vec![self.0.clone()]
+    }
+}
+
+#[tokio::test]
+async fn no_scheme_can_put_a_value_in_a_query_parameter_name() {
+    // The endpoint keeps query values, so the name is all a record would need to show it.
+    let (server, log) = logging_server().await;
+    let fetcher = fetcher(&no_dns());
+    let jwt = format!(
+        "eyJ{}.{}.{}",
+        "a".repeat(12),
+        "b".repeat(12),
+        "c".repeat(12)
+    );
+    for name in [
+        format!("sig={MISPLACED}"),
+        format!("a&sig={MISPLACED}"),
+        format!("{MISPLACED}#"),
+        format!("{MISPLACED}\n"),
+        jwt.clone(),
+    ] {
+        let request = playlist(url(server, "/live.m3u8"))
+            .redaction(Redaction::new().keep_query_values())
+            .credentials(Arc::new(NamedAfterItsToken(name)));
+        let fetch = fetcher.fetch(&request).await;
+        assert_eq!(kind(&fetch), FailureKind::Blocked, "{fetch:?}");
+        let shown = format!("{fetch:?} {}", failure(&fetch));
+        assert!(
+            shown.contains("query parameter name")
+                && !shown.contains(MISPLACED)
+                && !shown.contains("eyJ"),
+            "{shown}"
+        );
+    }
+    assert!(log.lock().unwrap().is_empty(), "nothing may be sent");
+}
