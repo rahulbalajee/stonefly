@@ -134,15 +134,23 @@ URIs. The outcome is the body or a domain `FetchFailure`:
 **Redaction.** URLs reach records, failure texts and logs only through `Redaction`, whose
 rules are few so they can be stated and checked:
 
+- Decoding: path segments, query names and query values are percent-decoded until no escape
+  is left, so `%252F` reads as `/`. A server, or a proxy in front of it, may decode more than
+  once, and the text must be judged as the last of them reads it. Nested escapes are undone
+  from the tail as each byte is read, so the work stays linear however deep they go.
 - Query: the query is cut into parts at `&` and `;`. A `name=value` part keeps its name and
   its value becomes `REDACTED`; a part without `=` is a value as a whole (`?<token>`). An
   endpoint may opt in to keeping query values; even then a value is redacted when its name is
-  one the credential scheme sets, or when it holds a JWT (three base64url parts, the first
-  starting with `eyJ`).
-- Path: each segment is percent-decoded and cut into pieces at `:`, `=`, `;`, `~` and `,`. A
-  piece that follows `=` is a path parameter's value and is redacted. A piece that is a JWT is
-  redacted, keeping a file extension after it (`<jwt>.m3u8` shows as `REDACTED.m3u8`). A
-  segment with nothing redacted keeps its exact spelling.
+  one the credential scheme sets, or when a JWT (three base64url parts, the first starting
+  with `eyJ`) appears anywhere in it.
+- Path: each segment is cut into pieces at `:`, `=`, `;`, `~` and `,`. A piece that follows
+  `=` is a path parameter's value and is redacted whole. A JWT anywhere in a piece is
+  redacted, keeping a file extension after it (`<jwt>.m3u8` shows as `REDACTED.m3u8`). A JWT
+  is found as a run of base64url characters and dots, so any other byte ends one: a decoded
+  `/` or `\`, which a server that decodes `%2F` or `%5C` reads as a path separator
+  (`/job%2F<jwt>/` shows as `/job%2FREDACTED/`), a `?`, a space. A decoded `/` does not end a
+  path parameter's value, because base64 values are often written with `%2F` and their tail
+  would show. A segment with nothing redacted keeps its exact spelling.
 - User information and fragments are dropped, and reqwest errors are formatted only after
   `without_url()`.
 

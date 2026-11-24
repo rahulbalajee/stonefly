@@ -8,14 +8,19 @@
 //! query as Edgecast writes it, `?<t>`). So every URL that reaches a record, a failure or a log
 //! goes through here first. The rules are few, so they can be stated and checked:
 //!
+//! - **Decoding.** Path segments, query names and query values are percent-decoded until no
+//!   escape is left, so `%252F` reads as `/`: a server, or a proxy in front of it, may decode
+//!   more than once, and what any of them reads must be what is judged here.
 //! - **Query.** The query is cut into parts at `&` and `;`. A `name=value` part keeps its name
 //!   and its value becomes `REDACTED`; a part without `=` is a value as a whole. An endpoint may
 //!   opt in to keeping values, and even then a value is redacted when its name is one a
-//!   credential scheme sets or when it holds a JWT.
-//! - **Path.** Each segment is percent-decoded and cut into pieces at `:`, `=`, `;`, `~` and
-//!   `,`. A piece that follows `=` is the value of a path parameter and is redacted. A piece that
-//!   is a JWT is redacted, keeping a file extension after it (`<jwt>.m3u8` shows as
-//!   `REDACTED.m3u8`). A segment with nothing redacted keeps its exact spelling.
+//!   credential scheme sets or when a JWT appears anywhere in it.
+//! - **Path.** Each segment is cut into pieces at `:`, `=`, `;`, `~` and `,`. A piece that
+//!   follows `=` is the value of a path parameter and is redacted whole. A JWT anywhere in a
+//!   piece is redacted, keeping a file extension after it (`<jwt>.m3u8` shows as
+//!   `REDACTED.m3u8`). A JWT is a run of base64url characters and dots, so any other byte ends
+//!   one, a decoded `/` or `\` included: `/job%2F<jwt>/` shows as `/job%2FREDACTED/`. A segment
+//!   with nothing redacted keeps its exact spelling.
 //! - User information and the fragment are dropped.
 //!
 //! What these rules cannot see is a secret that is a whole path segment of no recognisable
@@ -29,8 +34,9 @@ use url::Url;
 /// What a redacted value is replaced with.
 pub const REDACTED: &str = "REDACTED";
 
-/// Where a path segment or a query value is cut into pieces. `=` also marks the next piece as
-/// a value. None of these can occur inside a JWT, whose parts are base64url and dots.
+/// Where a path segment is cut into pieces. `=` also marks the next piece as a value. A
+/// decoded `/` is not among them: a path parameter's value runs on across it, because base64
+/// values are often written with `%2F` and their tail would otherwise show.
 const PIECE_DELIMITERS: [u8; 5] = *b":=;~,";
 
 /// The longest file extension kept after a JWT (`m3u8`, `ts`, `mp4`, `vtt`, `m4s`).
@@ -126,45 +132,77 @@ fn redact_segment(raw: &str) -> String {
     let decoded = percent_decode(raw);
     let mut shown = String::with_capacity(raw.len());
     let mut changed = false;
-    let mut start = 0;
     let mut is_value = false;
-    for end in 0..=decoded.len() {
-        let delimiter = decoded
-            .get(end)
-            .filter(|(byte, _)| PIECE_DELIMITERS.contains(byte));
-        if end < decoded.len() && delimiter.is_none() {
-            continue;
-        }
-        let piece = &decoded[start..end];
-        if let (Some(first), Some(last)) = (piece.first(), piece.last()) {
-            let text: Vec<u8> = piece.iter().map(|(byte, _)| *byte).collect();
+    for chunk in decoded.split_inclusive(|(byte, _)| PIECE_DELIMITERS.contains(byte)) {
+        let (piece, delimiter) = match chunk.split_last() {
+            Some((last, piece)) if PIECE_DELIMITERS.contains(&last.0) => (piece, Some(last)),
+            Some(_) | None => (chunk, None),
+        };
+        if !piece.is_empty() {
             let replaced = if is_value {
                 Some(REDACTED.to_owned())
             } else {
-                redact_token(&String::from_utf8_lossy(&text))
+                redact_jwts(piece, raw)
             };
             match replaced {
                 Some(replaced) => {
                     changed = true;
                     shown.push_str(&replaced);
                 }
-                None => shown.push_str(&raw[first.1.start..last.1.end]),
+                None => shown.push_str(spelling(piece, raw)),
             }
         }
-        if let Some((byte, spelled)) = delimiter {
-            shown.push_str(&raw[spelled.clone()]);
-            is_value = *byte == b'=';
+        if let Some(last) = delimiter {
+            shown.push_str(spelling(std::slice::from_ref(last), raw));
+            is_value = last.0 == b'=';
         }
-        start = end + 1;
     }
     if changed { shown } else { raw.to_owned() }
 }
 
-/// Whether a decoded query value holds a JWT, alone or as one of its pieces.
+/// The piece with each JWT in it replaced, or `None` when it holds none. A JWT is looked for
+/// in every run of the bytes it can be written with, so whatever surrounds it, a decoded `/`
+/// or `\` that a server reads as a path separator, a `?` or a space, is a boundary.
+fn redact_jwts(piece: &[(u8, Range<usize>)], raw: &str) -> Option<String> {
+    let mut shown = String::with_capacity(raw.len());
+    let mut found = false;
+    for run in piece.chunk_by(|(a, _), (b, _)| is_jwt_byte(*a) == is_jwt_byte(*b)) {
+        let text: Vec<u8> = run.iter().map(|(byte, _)| *byte).collect();
+        match std::str::from_utf8(&text).ok().and_then(redact_token) {
+            Some(replaced) => {
+                found = true;
+                shown.push_str(&replaced);
+            }
+            None => shown.push_str(spelling(run, raw)),
+        }
+    }
+    found.then_some(shown)
+}
+
+/// How decoded bytes were written in `raw`.
+fn spelling<'a>(decoded: &[(u8, Range<usize>)], raw: &'a str) -> &'a str {
+    let (Some((_, first)), Some((_, last))) = (decoded.first(), decoded.last()) else {
+        return "";
+    };
+    raw.get(first.start..last.end).unwrap_or_default()
+}
+
+/// Whether a JWT appears anywhere in a decoded query value.
 fn holds_jwt(value: &str) -> bool {
     value
-        .split(|c: char| u8::try_from(c).is_ok_and(|byte| PIECE_DELIMITERS.contains(&byte)))
-        .any(|piece| redact_token(piece).is_some())
+        .as_bytes()
+        .split(|byte| !is_jwt_byte(*byte))
+        .any(|run| {
+            std::str::from_utf8(run)
+                .ok()
+                .and_then(redact_token)
+                .is_some()
+        })
+}
+
+/// The bytes a compact JWS is written with: base64url and the dots between its parts.
+fn is_jwt_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
 }
 
 /// The piece with its JWT replaced, or `None` when it is not one. A JWT followed by a short
@@ -181,27 +219,36 @@ fn redact_token(piece: &str) -> Option<String> {
 
 /// Each byte of a percent-decoded string with the span of `raw` it was written as, so a
 /// decision taken on decoded text can keep the original spelling of what it does not replace.
+/// Decoding goes on until no escape is left: `%252F` is `/`, spanning all five bytes. A server
+/// or a proxy may decode more than once, and the text is judged as the last of them reads it.
 /// A `%` not followed by two hex digits stands for itself, as browsers read it.
 fn percent_decode(raw: &str) -> Vec<(u8, Range<usize>)> {
-    let bytes = raw.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
-        let escaped = (byte == b'%')
-            .then(|| Some((hex(*bytes.get(at + 1)?)?, hex(*bytes.get(at + 2)?)?)))
-            .flatten();
-        match escaped {
-            Some((high, low)) => {
-                decoded.push(((high << 4) | low, at..at + 3));
-                at += 3;
-            }
-            None => {
-                decoded.push((byte, at..at + 1));
-                at += 1;
-            }
-        }
+    let mut decoded = Vec::with_capacity(raw.len());
+    for (at, &byte) in raw.as_bytes().iter().enumerate() {
+        decoded.push((byte, at..at + 1));
+        // Only an escape that ends with the newest byte can be new, so checking the tail
+        // after each push finds every escape, nested ones included. Each step removes two
+        // bytes, so the work stays linear however deep the nesting.
+        while decode_trailing_escape(&mut decoded) {}
     }
     decoded
+}
+
+/// Replaces a `%XX` at the end of `decoded` with the byte it stands for; false when there is
+/// none.
+fn decode_trailing_escape(decoded: &mut Vec<(u8, Range<usize>)>) -> bool {
+    let escape = match decoded.as_slice() {
+        [.., (b'%', percent), (high, _), (low, last)] => hex(*high)
+            .zip(hex(*low))
+            .map(|(high, low)| ((high << 4) | low, percent.start..last.end)),
+        _ => None,
+    };
+    let Some(escape) = escape else {
+        return false;
+    };
+    decoded.truncate(decoded.len().saturating_sub(3));
+    decoded.push(escape);
+    true
 }
 
 fn hex(digit: u8) -> Option<u8> {
@@ -390,6 +437,82 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn a_jwt_after_an_encoded_separator_is_still_found() {
+        // A server or proxy that decodes `%2F` or `%5C` reads a separator there, so to it the
+        // token after one stands alone. Decoding repeats until nothing is left to decode, as a
+        // server that decodes twice would read `%252F`.
+        let double_encoded_jwt = JWT.replacen('e', "%2565", 1);
+        for (path, shown) in [
+            (
+                format!("/job%2F{JWT}/playlist.m3u8"),
+                "/job%2FREDACTED/playlist.m3u8".to_owned(),
+            ),
+            (
+                format!("/job%2f{JWT}.m3u8"),
+                "/job%2fREDACTED.m3u8".to_owned(),
+            ),
+            (
+                format!("/job%5C{JWT}/playlist.m3u8"),
+                "/job%5CREDACTED/playlist.m3u8".to_owned(),
+            ),
+            (
+                format!("/job%252F{JWT}/playlist.m3u8"),
+                "/job%252FREDACTED/playlist.m3u8".to_owned(),
+            ),
+            (
+                format!("/job%25252F{JWT}/a.m3u8"),
+                "/job%25252FREDACTED/a.m3u8".to_owned(),
+            ),
+            (
+                format!("/{double_encoded_jwt}/a.m3u8"),
+                "/REDACTED/a.m3u8".to_owned(),
+            ),
+            // Any byte a JWT cannot hold ends one: a decoded `?`, a space.
+            (format!("/a%3F{JWT}/x.ts"), "/a%3FREDACTED/x.ts".to_owned()),
+            (format!("/a%20{JWT}/x.ts"), "/a%20REDACTED/x.ts".to_owned()),
+            // A path parameter's value is still redacted whole across a decoded slash:
+            // base64 values are often written with `%2F`.
+            (
+                "/token=ab%2Fcd%2Bef/x.ts".to_owned(),
+                "/token=REDACTED/x.ts".to_owned(),
+            ),
+        ] {
+            let raw = format!("https://cdn.example.com{path}");
+            assert_eq!(
+                redact(&raw, &Redaction::new()),
+                format!("https://cdn.example.com{shown}"),
+                "{path}"
+            );
+        }
+        // The same in a query value an endpoint keeps.
+        let keep = Redaction::new().keep_query_values();
+        for query in [
+            format!("next=/live/{JWT}/a.m3u8"),
+            format!("next=%2Flive%2F{JWT}"),
+            format!("next=%252Flive%252F{JWT}"),
+            format!("next=a%5C{JWT}"),
+        ] {
+            assert_eq!(
+                redact(&format!("https://cdn.example.com/a.m3u8?{query}"), &keep),
+                "https://cdn.example.com/a.m3u8?next=REDACTED",
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_escapes_decode_to_one_byte_spanning_their_spelling() {
+        let deep = format!("%{}2F", "25".repeat(10_000));
+        assert_eq!(percent_decode(&deep), [(b'/', 0..deep.len())]);
+        // A `%` that starts no escape stands for itself, and may close one later.
+        let decoded: Vec<u8> = percent_decode("%%41%zz%4%41")
+            .into_iter()
+            .map(|(byte, _)| byte)
+            .collect();
+        assert_eq!(decoded, b"%A%zzJ");
     }
 
     #[test]
