@@ -12,6 +12,7 @@ use secrecy::SecretString;
 use stonefly_api::Environment;
 use stonefly_application::identity::ProvisionUser;
 use stonefly_application::ports::Cipher;
+use stonefly_domain::agents::{AgentName, Region};
 use stonefly_domain::identity::{DisplayName, Email, Role, TenantName, TenantSlug};
 use stonefly_infra_crypto::{AesGcmCipher, LocalKey, UnconfiguredCipher};
 use stonefly_infra_postgres::DbConfig;
@@ -29,8 +30,12 @@ pub(crate) struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Serve the public API and the internal operations endpoints.
+    /// Serve the public API, the agent listener and the internal operations endpoints.
     Api(Box<ApiArgs>),
+    /// Run the time-driven work: assignment, staleness, rollups, partitions, probe-test expiry.
+    Engine(Box<EngineArgs>),
+    /// Create, list or revoke the tokens probe agents authenticate with.
+    AgentToken(Box<AgentTokenArgs>),
     /// Apply pending database migrations, then exit.
     Migrate(MigrateArgs),
     /// Print the OpenAPI document to stdout, then exit.
@@ -41,6 +46,8 @@ impl Command {
     pub(crate) fn name(&self) -> &'static str {
         match self {
             Self::Api(_) => "api",
+            Self::Engine(_) => "engine",
+            Self::AgentToken(_) => "agent-token",
             Self::Migrate(_) => "migrate",
             Self::Openapi => "openapi",
         }
@@ -321,6 +328,30 @@ pub(crate) struct ApiArgs {
     /// After a shutdown signal, how long in-flight requests may finish before the process exits.
     #[arg(long, env = "STONEFLY_SHUTDOWN_GRACE", default_value = "25s", value_parser = parse_duration)]
     pub(crate) shutdown_grace: Duration,
+    #[command(flatten)]
+    pub(crate) agent: AgentListenerArgs,
+}
+
+/// The agent listener (`/agent/v1`): probe agents only, never routed by the public gateway.
+#[derive(Debug, Args)]
+pub(crate) struct AgentListenerArgs {
+    /// Address for the agent protocol. Keep it off the public gateway: assignments carry
+    /// opened credentials.
+    #[arg(long, env = "STONEFLY_AGENT_LISTEN", default_value = "0.0.0.0:8081")]
+    pub(crate) agent_listen: SocketAddr,
+    /// The longest an assignments poll is held when nothing changes. A held poll looks again
+    /// every second, and each look is a heartbeat, so the hold may exceed the liveness timeout.
+    #[arg(long, env = "STONEFLY_AGENT_LONG_POLL", default_value = "25s", value_parser = parse_duration)]
+    pub(crate) agent_long_poll: Duration,
+    /// An agent unseen for longer is dead and its endpoints move. The engine reads the same
+    /// setting; keep the two equal.
+    #[arg(long, env = "STONEFLY_AGENT_LIVENESS_TIMEOUT", default_value = "15s", value_parser = parse_duration)]
+    pub(crate) agent_liveness_timeout: Duration,
+    /// Largest accepted agent request body, in bytes: a batch of 500 observations with their
+    /// request records.
+    #[arg(long, env = "STONEFLY_AGENT_BODY_LIMIT_BYTES", default_value_t = 8 * 1024 * 1024,
+          value_parser = clap::value_parser!(u64).range(65_536..=67_108_864))]
+    pub(crate) agent_body_limit_bytes: u64,
 }
 
 impl ApiArgs {
@@ -342,6 +373,13 @@ impl ApiArgs {
                 self.listen
             ));
         }
+        if self.agent.agent_listen == self.listen || self.agent.agent_listen == self.ops_listen {
+            problems.push(format!(
+                "STONEFLY_AGENT_LISTEN must differ from STONEFLY_LISTEN and STONEFLY_OPS_LISTEN \
+                 ({} is taken)",
+                self.agent.agent_listen
+            ));
+        }
         problems.extend(self.secrets.problems(self.environment));
         if problems.is_empty() {
             Ok(())
@@ -349,6 +387,66 @@ impl ApiArgs {
             Err(problems.join("; "))
         }
     }
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct EngineArgs {
+    #[command(flatten)]
+    pub(crate) db: DatabaseArgs,
+    /// Address for /livez, /readyz and /metrics.
+    #[arg(long, env = "STONEFLY_OPS_LISTEN", default_value = "0.0.0.0:9090")]
+    pub(crate) ops_listen: SocketAddr,
+    /// An agent unseen for longer is dead and its endpoints move. The API reads the same
+    /// setting; keep the two equal.
+    #[arg(long, env = "STONEFLY_AGENT_LIVENESS_TIMEOUT", default_value = "15s", value_parser = parse_duration)]
+    pub(crate) agent_liveness_timeout: Duration,
+    /// Longest a readiness dependency check may take.
+    #[arg(long, env = "STONEFLY_READINESS_TIMEOUT", default_value = "2s", value_parser = parse_duration)]
+    pub(crate) readiness_timeout: Duration,
+    /// After a shutdown signal, how long a running loop may finish its turn.
+    #[arg(long, env = "STONEFLY_SHUTDOWN_GRACE", default_value = "25s", value_parser = parse_duration)]
+    pub(crate) shutdown_grace: Duration,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct AgentTokenArgs {
+    #[command(flatten)]
+    pub(crate) db: DatabaseArgs,
+    #[command(subcommand)]
+    pub(crate) action: AgentTokenAction,
+}
+
+fn parse_tenant(raw: &str) -> Result<TenantSlug, String> {
+    TenantSlug::parse(raw).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum AgentTokenAction {
+    /// Create a token and print it once. Only its SHA-256 is stored: it cannot be shown again.
+    Create {
+        /// The tenant whose endpoints the token's agents probe, by slug.
+        #[arg(long, value_parser = parse_tenant)]
+        tenant: TenantSlug,
+        /// A name for people, unique among the tenant's live tokens.
+        #[arg(long, value_parser = |s: &str| AgentName::parse(s).map_err(|e| e.to_string()))]
+        name: AgentName,
+        /// The region every agent using the token probes from (`home`, `us-east`).
+        #[arg(long, value_parser = |s: &str| Region::parse(s).map_err(|e| e.to_string()))]
+        region: Region,
+    },
+    /// List the tenant's tokens, revoked ones included. Never prints a token.
+    List {
+        #[arg(long, value_parser = parse_tenant)]
+        tenant: TenantSlug,
+    },
+    /// Revoke a token. Agents presenting it are refused from their next request on.
+    Revoke {
+        #[arg(long, value_parser = parse_tenant)]
+        tenant: TenantSlug,
+        /// The token's id, as `list` shows it.
+        #[arg(long)]
+        id: uuid::Uuid,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -378,7 +476,10 @@ mod tests {
         argv.extend_from_slice(extra);
         match Cli::try_parse_from(argv)?.command {
             Command::Api(args) => Ok(args),
-            Command::Migrate(_) | Command::Openapi => panic!("parsed the wrong command"),
+            Command::Engine(_)
+            | Command::AgentToken(_)
+            | Command::Migrate(_)
+            | Command::Openapi => panic!("parsed the wrong command"),
         }
     }
 
@@ -511,6 +612,78 @@ mod tests {
         assert_eq!(args.request_timeout, Duration::from_secs(150));
         assert_eq!(args.readiness_timeout, Duration::from_millis(500));
         assert_eq!(args.db.db_statement_timeout, Duration::from_secs(5));
+    }
+
+    // --- the agent listener, the engine and agent tokens ----------------------------------
+
+    #[test]
+    fn the_agent_listener_has_its_own_port_and_limits() {
+        let args = api_args(&["--environment", "local", "--auth", "dev"]).unwrap();
+        assert_eq!(args.agent.agent_listen.port(), 8081);
+        assert_eq!(args.agent.agent_long_poll, Duration::from_secs(25));
+        assert_eq!(args.agent.agent_liveness_timeout, Duration::from_secs(15));
+        assert_eq!(args.agent.agent_body_limit_bytes, 8 * 1024 * 1024);
+        args.validate().unwrap();
+
+        let args = api_args(&[
+            "--environment",
+            "local",
+            "--auth",
+            "dev",
+            "--agent-listen",
+            "0.0.0.0:8080",
+        ])
+        .unwrap();
+        let err = args.validate().unwrap_err();
+        assert!(err.contains("STONEFLY_AGENT_LISTEN"), "{err}");
+    }
+
+    #[test]
+    fn the_engine_and_agent_token_commands_parse() {
+        let engine = Cli::try_parse_from(["stonefly-server", "engine", "--database-url", DB])
+            .unwrap()
+            .command;
+        let Command::Engine(engine) = engine else {
+            panic!("not the engine");
+        };
+        assert_eq!(engine.ops_listen.port(), 9090);
+        assert_eq!(engine.agent_liveness_timeout, Duration::from_secs(15));
+
+        let create = Cli::try_parse_from([
+            "stonefly-server",
+            "agent-token",
+            "--database-url",
+            DB,
+            "create",
+            "--tenant",
+            "default",
+            "--name",
+            "home agents",
+            "--region",
+            "home",
+        ])
+        .unwrap()
+        .command;
+        assert_eq!(create.name(), "agent-token");
+        let Command::AgentToken(args) = create else {
+            panic!("not agent-token");
+        };
+        assert!(matches!(args.action, AgentTokenAction::Create { .. }));
+
+        let bad_region = Cli::try_parse_from([
+            "stonefly-server",
+            "agent-token",
+            "--database-url",
+            DB,
+            "create",
+            "--tenant",
+            "default",
+            "--name",
+            "x",
+            "--region",
+            "Not A Region",
+        ]);
+        assert!(bad_region.is_err());
     }
 
     // --- the secrets key ----------------------------------------------------------------
