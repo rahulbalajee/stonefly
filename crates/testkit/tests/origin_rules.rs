@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::Request;
 use http_body_util::BodyExt;
 use jiff::{SignedDuration, Timestamp};
@@ -28,7 +28,9 @@ use stonefly_domain::probe::{
 use stonefly_infra_media::hls::{self, Playlist};
 use stonefly_infra_media::{Manifest, ManifestFormat, reader_for};
 use stonefly_testkit::FixedClock;
-use stonefly_testkit::origin::{Fault, Origin, OriginConfig, SyntheticSegments};
+use stonefly_testkit::origin::{
+    Fault, Origin, OriginConfig, SegmentError, SegmentRequest, SegmentSource, SyntheticSegments,
+};
 use tower::ServiceExt;
 
 /// The built-in stream's target duration, and its segment duration.
@@ -80,15 +82,21 @@ impl Probe {
     /// A probe that has watched the healthy built-in stream for 150 s, so the production
     /// rate and live-edge windows are full, and found every check ok.
     async fn warmed_up() -> Self {
+        let mut probe = Self::reading(Arc::new(SyntheticSegments));
+        probe.run(secs(150)).await;
+        for kind in CheckKind::ALL {
+            assert_eq!(probe.level(kind), Level::Ok, "{kind} before any fault");
+        }
+        probe.forget();
+        probe
+    }
+
+    /// A probe about to read the built-in stream, its segments from `source`.
+    fn reading(source: Arc<dyn SegmentSource>) -> Self {
         let start: Timestamp = "2026-06-01T00:00:00.3Z".parse().unwrap();
         let clock = Arc::new(FixedClock::at(start));
-        let origin = Origin::new(
-            OriginConfig::builtin().unwrap(),
-            clock.clone(),
-            Arc::new(SyntheticSegments),
-        )
-        .unwrap();
-        let mut probe = Self {
+        let origin = Origin::new(OriginConfig::builtin().unwrap(), clock.clone(), source).unwrap();
+        Self {
             origin,
             clock,
             state: EndpointState::new(),
@@ -108,13 +116,7 @@ impl Probe {
             query: String::new(),
             worst: BTreeMap::new(),
             first_at: BTreeMap::new(),
-        };
-        probe.run(secs(150)).await;
-        for kind in CheckKind::ALL {
-            assert_eq!(probe.level(kind), Level::Ok, "{kind} before any fault");
         }
-        probe.forget();
-        probe
     }
 
     fn now(&self) -> Timestamp {
@@ -541,6 +543,116 @@ async fn a_clock_step_back_reads_as_falling_behind_until_the_growth_window_passe
     let edge = probe.result(CheckKind::LiveEdge);
     assert_eq!(edge.verdict.level, Level::Warn, "{edge:?}");
     assert!(edge.verdict.summary.contains("steady"), "{edge:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_signalled_clock_step_back_reads_measuring_then_a_steady_warning() {
+    // The same step, signalled with EXT-X-DISCONTINUITY on the first segment stamped on the
+    // new clock: the live edge is measured afresh, as after a sequence restart. The step lands
+    // on the segment being produced (complete within 4 s) and is read within a target duration
+    // more, so the live edge reads "measuring" within 10 s. The trend then needs 32 s of the
+    // new timeline (8 segments) and a reload, so the steady warning follows within 50 s of the
+    // step, and holds: never down, all the way past the growth window.
+    let mut probe = Probe::warmed_up().await;
+    let applied = probe.now();
+    probe.fault(json!({"kind": "pdt_skew", "by": "-60s", "discontinuity": true}));
+
+    probe.run(secs(60)).await;
+    let edge = CheckKind::LiveEdge;
+    let measuring = probe.reached_after(edge, Level::Unknown, applied).unwrap();
+    assert!(measuring <= 10.0, "measuring {measuring} s after the step");
+    let steady = probe.reached_after(edge, Level::Warn, applied).unwrap();
+    assert!(
+        measuring < steady && steady <= 50.0,
+        "measuring {measuring} s, steady {steady} s after the step"
+    );
+    let result = probe.result(edge);
+    assert_eq!(result.verdict.level, Level::Warn, "{result:?}");
+    assert!(result.verdict.summary.contains("steady"), "{result:?}");
+
+    probe.run(secs(640)).await;
+    assert_eq!(
+        probe.worst(edge),
+        Level::Warn,
+        "{:?}",
+        probe.worst_result(edge)
+    );
+    assert_eq!(probe.level(edge), Level::Warn);
+    for kind in CheckKind::ALL.into_iter().filter(|kind| *kind != edge) {
+        assert!(
+            probe.worst(kind).severity() <= Level::Ok.severity(),
+            "{kind}: {:?}",
+            probe.worst.get(&kind)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_starve_after_a_signalled_clock_step_still_fails_the_live_edge() {
+    // A failover to a pipeline 60 s behind, which then starves at half speed: the new
+    // timeline's own floor is what the lag outgrows. Measured: down 28 s after the starve
+    // begins, as without the step (`a_timeline_at_half_speed_fails_the_live_edge_without_a_stall`
+    // fails 28 s after the drift too).
+    let mut probe = Probe::warmed_up().await;
+    probe.fault(json!({"kind": "pdt_skew", "by": "-60s", "discontinuity": true}));
+    probe.run(secs(60)).await;
+    assert_eq!(probe.worst(CheckKind::LiveEdge), Level::Warn);
+
+    let starved = probe.now();
+    probe.fault(json!({"kind": "drift", "rate": 0.5}));
+    probe.run(secs(120)).await;
+    let failed = probe
+        .reached_after(CheckKind::LiveEdge, Level::Fail, starved)
+        .unwrap();
+    assert!(failed <= 60.0, "failed {failed} s after the starve began");
+    let edge = probe.result(CheckKind::LiveEdge);
+    assert_eq!(edge.verdict.level, Level::Fail, "{edge:?}");
+    assert!(edge.verdict.summary.contains("falling behind"), "{edge:?}");
+}
+
+/// Media that loops every three segments: the origin marks each wrap with
+/// `EXT-X-DISCONTINUITY` while its program date times run on, as the container image does.
+#[derive(Debug)]
+struct Looping;
+
+impl SegmentSource for Looping {
+    fn kind(&self) -> &'static str {
+        "looping-test"
+    }
+
+    fn loop_length(&self) -> Option<u64> {
+        Some(3)
+    }
+
+    fn check(&self, _config: &OriginConfig) -> Result<(), SegmentError> {
+        Ok(())
+    }
+
+    fn segment(&self, _request: &SegmentRequest<'_>) -> Result<Bytes, SegmentError> {
+        Ok(Bytes::from_static(b"looping"))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wraps_of_looping_media_never_restart_the_live_edge_measurement() {
+    // A wrap is a signalled break whose timestamps run on. With the lag held above three
+    // segments by an unsignalled skew, a measurement started afresh at each wrap (every 12 s,
+    // within the 32 s the trend needs) would read "measuring" for good; measured through, it
+    // settles on a steady warning and stays there.
+    let mut probe = Probe::reading(Arc::new(Looping));
+    probe.fault(json!({"kind": "pdt_skew", "by": "-30s"}));
+    probe.run(secs(60)).await;
+    let edge = probe.result(CheckKind::LiveEdge);
+    assert_eq!(edge.verdict.level, Level::Warn, "{edge:?}");
+    probe.forget();
+    probe.run(secs(120)).await;
+    assert_eq!(probe.worst(CheckKind::LiveEdge), Level::Warn);
+    assert_eq!(
+        probe.reached_after(CheckKind::LiveEdge, Level::Unknown, probe.now()),
+        None,
+        "{:?}",
+        probe.first_at
+    );
 }
 
 #[tokio::test(start_paused = true)]

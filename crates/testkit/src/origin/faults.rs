@@ -1,9 +1,9 @@
 //! The faults the control API injects.
 //!
 //! [`Fault`] is a closed set. What a fault does is decided in exhaustive matches here
-//! (`Fault::contribute`, `Fault::freezes`, `Fault::slot`, `Fault::validate`, `Fault::kind`)
-//! and clippy denies wildcard arms, so a new fault is a new variant and the compiler lists
-//! every place that must decide what it does.
+//! (`Fault::contribute`, `Fault::freezes`, `Fault::signalled_clock`, `Fault::slot`,
+//! `Fault::validate`, `Fault::kind`) and clippy denies wildcard arms, so a new fault is a new
+//! variant and the compiler lists every place that must decide what it does.
 
 use std::fmt;
 
@@ -90,10 +90,27 @@ pub enum Fault {
     SequenceJump { by: i64 },
 
     /// `EXT-X-PROGRAM-DATE-TIME` runs `by` ahead of the timeline (behind when negative): a
-    /// step of the encoder's clock, as when it is set by hand or resynchronised. Every listed
-    /// segment moves at once, in frozen and cached playlists too, and the offset then stays
-    /// constant. At most 24 h either way.
-    PdtSkew { by: SignedDuration },
+    /// step of the encoder's clock, as when it is set by hand or resynchronised. At most 24 h
+    /// either way.
+    ///
+    /// Unsignalled (the default), every listed segment moves at once, in frozen and cached
+    /// playlists too, and the offset then stays constant: nothing in the playlist says the
+    /// clock stepped. Cleared, the timestamps move back at once.
+    ///
+    /// With `discontinuity`, the encoder signals the step as encoders do: the first segment it
+    /// completes after the fault is applied (on the stream's media clock, like a gap) carries
+    /// `EXT-X-DISCONTINUITY` and the new timestamps, while the segments before it keep theirs,
+    /// so no playlist already served changes. Cleared, or replaced by another `pdt_skew`, it
+    /// steps back the same way at the segment then being produced. Those steps are the
+    /// stream's history and stay in it: `EXT-X-DISCONTINUITY-SEQUENCE` counts each once its
+    /// segment leaves the playlist (RFC 8216 section 6.2.2), so unlike every other fault this
+    /// one leaves something behind when cleared, and a restarted origin, which knows nothing of
+    /// it, numbers its discontinuities lower.
+    PdtSkew {
+        by: SignedDuration,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        discontinuity: bool,
+    },
 
     /// The stream's timeline runs at `rate` (between 0 and 1, exclusive) of the wall clock
     /// from now on, while `EXTINF` and the program date times still say real time: an
@@ -448,6 +465,37 @@ impl Fault {
         }
     }
 
+    /// How far a fault puts the encoder's clock off the timeline by signalled steps, for the
+    /// segments produced while it is in force. `None` for faults that step no clock that way;
+    /// with none of those in force the encoder's clock is back on the timeline, so an
+    /// unsignalled skew that replaces a signalled one ends it with a signalled step back
+    /// before it relabels the playlists.
+    pub(crate) fn signalled_clock(&self) -> Option<SignedDuration> {
+        match self {
+            Self::PdtSkew {
+                by,
+                discontinuity: true,
+            } => Some(*by),
+            Self::PdtSkew {
+                discontinuity: false,
+                ..
+            }
+            | Self::Stall { .. }
+            | Self::HttpStatus { .. }
+            | Self::Connection { .. }
+            | Self::SlowSegments { .. }
+            | Self::DropRendition { .. }
+            | Self::EndList {}
+            | Self::SequenceJump { .. }
+            | Self::Drift { .. }
+            | Self::RequireToken { .. }
+            | Self::StaleCache { .. }
+            | Self::Gap { .. }
+            | Self::IrregularCadence { .. }
+            | Self::MalformedPlaylist { .. } => None,
+        }
+    }
+
     /// Which playlists the fault holds still while it is in force.
     pub(crate) fn freezes(&self) -> Freeze<'_> {
         match self {
@@ -557,7 +605,7 @@ impl Fault {
                 }
                 Ok(())
             }
-            Self::PdtSkew { by } => {
+            Self::PdtSkew { by, .. } => {
                 if by.is_zero() || by.abs() > MAX_SKEW {
                     return invalid(format!(
                         "a PDT skew of {by} must be non-zero and at most {MAX_SKEW} either way"
@@ -682,7 +730,16 @@ impl Fault {
             }
             Self::DropRendition { rendition } => effects.dropped.push(rendition),
             Self::SequenceJump { by } => effects.sequence_offset = *by,
-            Self::PdtSkew { by } => effects.pdt_skew = *by,
+            Self::PdtSkew {
+                by,
+                discontinuity: false,
+            } => effects.pdt_skew = *by,
+            // A signalled step is history, not a per-request effect: the segments produced
+            // before it keep their timestamps. See `ClockSteps` and `StreamRuntime`.
+            Self::PdtSkew {
+                discontinuity: true,
+                ..
+            } => {}
             // The media clock is state with a history, not a per-request effect: a view from
             // before a drift was replaced or cleared needs the rate in force then. See
             // `MediaClock` and `StreamRuntime`.
@@ -829,6 +886,14 @@ mod tests {
                 r#"{"kind": "pdt_skew", "by": "-30s"}"#,
                 Fault::PdtSkew {
                     by: SignedDuration::from_secs(-30),
+                    discontinuity: false,
+                },
+            ),
+            (
+                r#"{"kind": "pdt_skew", "by": "-30s", "discontinuity": true}"#,
+                Fault::PdtSkew {
+                    by: SignedDuration::from_secs(-30),
+                    discontinuity: true,
                 },
             ),
             (
@@ -885,6 +950,7 @@ mod tests {
             r#"{"kind": "require_token", "token": "has space"}"#,
             r#"{"kind": "require_token", "token": ""}"#,
             r#"{"kind": "pdt_skew", "by": "soon"}"#,
+            r#"{"kind": "pdt_skew", "by": "1s", "discontinuity": "yes"}"#,
             r#"{"target": "media", "status": 503}"#,
             r#"{"kind": "stale_cache"}"#,
             r#"{"kind": "stale_cache", "every": 2, "behind": 1}"#,
@@ -946,6 +1012,10 @@ mod tests {
             (r#"{"kind": "sequence_jump", "by": 2000000000}"#, "jump"),
             (r#"{"kind": "pdt_skew", "by": "0s"}"#, "skew"),
             (r#"{"kind": "pdt_skew", "by": "25h"}"#, "skew"),
+            (
+                r#"{"kind": "pdt_skew", "by": "0s", "discontinuity": true}"#,
+                "skew",
+            ),
             (r#"{"kind": "drift", "rate": 0}"#, "between 0 and 1"),
             (r#"{"kind": "drift", "rate": 1}"#, "between 0 and 1"),
             (r#"{"kind": "drift", "rate": -0.5}"#, "between 0 and 1"),
@@ -985,6 +1055,7 @@ mod tests {
             r#"{"kind": "slow_segments", "delay": "60s", "mode": "throttle"}"#,
             r#"{"kind": "sequence_jump", "by": -5}"#,
             r#"{"kind": "pdt_skew", "by": "-24h"}"#,
+            r#"{"kind": "pdt_skew", "by": "24h", "discontinuity": true}"#,
             r#"{"kind": "drift", "rate": 0.01}"#,
             r#"{"kind": "drift", "rate": 0.99}"#,
             r#"{"kind": "stale_cache", "ttl": "24s"}"#,
@@ -1115,6 +1186,39 @@ mod tests {
     }
 
     #[test]
+    fn only_a_signalled_skew_steps_the_clock_by_signalled_steps() {
+        let signalled = active(r#"{"kind": "pdt_skew", "by": "-60s", "discontinuity": true}"#);
+        assert_eq!(
+            signalled.fault.signalled_clock(),
+            Some(SignedDuration::from_secs(-60))
+        );
+        // It relabels nothing per request: what it does is the stream's history.
+        let faults = [signalled];
+        assert_eq!(
+            Effects::of(&faults, Request::Media("720p")).pdt_skew,
+            SignedDuration::ZERO
+        );
+        for json in [
+            r#"{"kind": "pdt_skew", "by": "-60s"}"#,
+            r#"{"kind": "sequence_jump", "by": 5}"#,
+            r#"{"kind": "stall"}"#,
+            r#"{"kind": "drift", "rate": 0.5}"#,
+        ] {
+            assert_eq!(fault(json).unwrap().signalled_clock(), None, "{json}");
+        }
+        // Shown as applied, and an unsignalled skew as before the option existed.
+        let shown = |json: &str| serde_json::to_value(fault(json).unwrap()).unwrap();
+        assert_eq!(
+            shown(r#"{"kind": "pdt_skew", "by": "-60s", "discontinuity": true}"#)["discontinuity"],
+            serde_json::Value::Bool(true)
+        );
+        assert_eq!(
+            shown(r#"{"kind": "pdt_skew", "by": "-60s"}"#).get("discontinuity"),
+            None
+        );
+    }
+
+    #[test]
     fn stalls_and_end_list_freeze_what_they_name() {
         let freezes = |json: &str| fault(json).unwrap().freezes() != Freeze::No;
         assert!(freezes(r#"{"kind": "stall"}"#));
@@ -1150,6 +1254,11 @@ mod tests {
         assert_eq!(
             slot(r#"{"kind": "pdt_skew", "by": "1s"}"#).slot(),
             slot(r#"{"kind": "pdt_skew", "by": "9s"}"#).slot()
+        );
+        // A signalled skew replaces an unsignalled one, and the other way round: one clock.
+        assert_eq!(
+            slot(r#"{"kind": "pdt_skew", "by": "1s"}"#).slot(),
+            slot(r#"{"kind": "pdt_skew", "by": "9s", "discontinuity": true}"#).slot()
         );
         assert_ne!(
             slot(r#"{"kind": "stall"}"#).slot(),

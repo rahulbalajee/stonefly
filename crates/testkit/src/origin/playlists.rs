@@ -8,7 +8,7 @@ use stonefly_infra_media::hls::{
 
 use super::config::{Name, StreamConfig};
 use super::faults::{Cadence, Defect};
-use super::timeline::{Discontinuities, Timeline};
+use super::timeline::{ClockSteps, Discontinuities, Timeline};
 
 /// EXTINF with a fractional part needs protocol version 3 (RFC 8216 section 7).
 const VERSION: u64 = 3;
@@ -63,8 +63,12 @@ pub(crate) struct MediaInputs<'a> {
     pub(crate) window: Window,
     pub(crate) end_list: bool,
     pub(crate) sequence_offset: i64,
+    /// An unsignalled skew: every listed segment's timestamp moves by it.
     pub(crate) pdt_skew: SignedDuration,
+    /// The wraps of looping media.
     pub(crate) discontinuities: Discontinuities,
+    /// The signalled steps of the encoder's clock.
+    pub(crate) steps: &'a ClockSteps,
     /// Appended to every URI: empty, or `?token=...` when the token travels in the query.
     pub(crate) query: &'a str,
     /// Segments from this one on carry `EXT-X-GAP`.
@@ -114,6 +118,7 @@ fn media_model(inputs: &MediaInputs<'_>) -> MediaPlaylist {
             let program_date_time = inputs
                 .timeline
                 .start_of(index)
+                .and_then(|start| start.checked_add(inputs.steps.offset(index)).ok())
                 .and_then(|start| start.checked_add(inputs.pdt_skew).ok());
             let duration = inputs
                 .cadence
@@ -122,7 +127,7 @@ fn media_model(inputs: &MediaInputs<'_>) -> MediaPlaylist {
                 uri: format!("{sequence}.ts{}", inputs.query),
                 duration: duration.as_secs_f64(),
                 title: None,
-                discontinuity: inputs.discontinuities.has(index),
+                discontinuity: inputs.steps.tagged(inputs.discontinuities, index),
                 program_date_time,
                 key: None,
                 map: None,
@@ -135,7 +140,9 @@ fn media_model(inputs: &MediaInputs<'_>) -> MediaPlaylist {
         version: Some(VERSION),
         target_duration: inputs.timeline.target_duration(),
         media_sequence: published(inputs.window.first, inputs.sequence_offset).unwrap_or(0),
-        discontinuity_sequence: inputs.discontinuities.before(inputs.window.first),
+        discontinuity_sequence: inputs
+            .steps
+            .sequence(inputs.discontinuities, inputs.window.first),
         skipped_segments: 0,
         playlist_type: None,
         end_list: inputs.end_list,

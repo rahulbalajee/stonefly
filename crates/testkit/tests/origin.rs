@@ -717,6 +717,115 @@ async fn pdt_skew_shifts_program_date_time_either_way() {
     assert_eq!(behind.media_sequence, 994, "skew does not renumber");
 }
 
+/// How far each listed segment's program date time is from where the timeline puts it, in
+/// whole seconds.
+fn skews(media: &MediaPlaylist) -> Vec<i64> {
+    (0..media.segments.len())
+        .map(|index| {
+            let sequence = i64::try_from(media.sequence_of(index)).unwrap();
+            media.segments[index]
+                .program_date_time
+                .unwrap()
+                .duration_since(start_of(sequence))
+                .as_secs()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_signalled_pdt_skew_steps_the_clock_at_the_next_segment_and_says_so() {
+    let harness = Harness::new();
+    let before = harness.get(MEDIA).await.body;
+    let status = harness
+        .fault(json!({"kind": "pdt_skew", "by": "-60s", "discontinuity": true}))
+        .await;
+    assert_eq!(status["faults"][0]["discontinuity"], json!(true));
+    // Segment 1000 is being produced: nothing already listed changes.
+    assert_eq!(harness.get(MEDIA).await.body, before);
+
+    harness.advance(seconds(4));
+    let stepped = harness.media("720p").await;
+    assert_eq!(stepped.media_sequence, 995);
+    assert_eq!(discontinuities(&stepped), [1000]);
+    assert_eq!(skews(&stepped), [0, 0, 0, 0, 0, -60]);
+    assert_eq!(stepped.discontinuity_sequence, 0);
+    for uri in uris(&stepped) {
+        let segment = harness.get(&format!("/live/demo/720p/{uri}")).await;
+        assert_eq!(segment.status, StatusCode::OK, "{uri}");
+    }
+
+    // Once the step leaves the playlist, the discontinuity sequence counts it.
+    harness.advance(seconds(24));
+    let later = harness.media("720p").await;
+    assert_eq!(later.media_sequence, 1001);
+    assert!(discontinuities(&later).is_empty());
+    assert_eq!(later.discontinuity_sequence, 1);
+    assert_eq!(skews(&later), [-60; 6]);
+
+    // Cleared, the encoder steps back the same way at the segment it is producing, 1007.
+    harness.clear().await;
+    harness.advance(seconds(4));
+    let back = harness.media("720p").await;
+    assert_eq!(discontinuities(&back), [1007]);
+    assert_eq!(skews(&back), [-60, -60, -60, -60, -60, 0]);
+    // Both steps stay counted: the one thing a cleared fault leaves behind.
+    harness.advance(seconds(24));
+    let after = harness.media("720p").await;
+    assert_eq!(after.discontinuity_sequence, 2);
+    assert!(discontinuities(&after).is_empty());
+    assert_eq!(skews(&after), [0; 6]);
+}
+
+#[tokio::test]
+async fn a_signalled_skew_replaced_or_undone_steps_back_only_what_it_stamped() {
+    // Undone before its first segment completes, it stamped nothing and leaves nothing.
+    let harness = Harness::new();
+    harness
+        .fault(json!({"kind": "pdt_skew", "by": "-60s", "discontinuity": true}))
+        .await;
+    harness.clear().await;
+    harness.advance(seconds(8));
+    let untouched = harness.media("720p").await;
+    assert!(discontinuities(&untouched).is_empty());
+    assert_eq!(untouched.discontinuity_sequence, 0);
+    assert_eq!(skews(&untouched), [0; 6]);
+
+    // Replaced by an unsignalled skew, it steps back with a discontinuity at the segment being
+    // produced (1001), and the unsignalled skew then relabels every listed segment.
+    let harness = Harness::new();
+    harness
+        .fault(json!({"kind": "pdt_skew", "by": "-60s", "discontinuity": true}))
+        .await;
+    harness.advance(seconds(4));
+    harness
+        .fault(json!({"kind": "pdt_skew", "by": "30s"}))
+        .await;
+    harness.advance(seconds(4));
+    let replaced = harness.media("720p").await;
+    assert_eq!(replaced.media_sequence, 996);
+    assert_eq!(discontinuities(&replaced), [1000, 1001]);
+    assert_eq!(skews(&replaced), [30, 30, 30, 30, -30, 30]);
+}
+
+#[tokio::test]
+async fn a_signalled_step_on_a_wrap_of_looping_media_is_one_discontinuity() {
+    // The loop restarts at multiples of 8, and 1000 is one: the step shares the wrap's tag and
+    // is counted once with it.
+    let harness = Harness::with_source(Arc::new(Looping(8)));
+    harness
+        .fault(json!({"kind": "pdt_skew", "by": "-60s", "discontinuity": true}))
+        .await;
+    harness.advance(seconds(4));
+    let stepped = harness.media("720p").await;
+    assert_eq!(discontinuities(&stepped), [1000]);
+    assert_eq!(skews(&stepped), [0, 0, 0, 0, 0, -60]);
+    harness.advance(seconds(24));
+    let later = harness.media("720p").await;
+    // Wraps at 8, 16, ..., 1000 before 1001: 125, the step among them.
+    assert_eq!(later.discontinuity_sequence, 125);
+    assert!(discontinuities(&later).is_empty());
+}
+
 #[tokio::test]
 async fn require_token_refuses_requests_without_it() {
     let harness = Harness::new();
@@ -1664,6 +1773,7 @@ async fn every_playlist_served_parses_with_zero_diagnostics() {
         vec![json!({"kind": "sequence_jump", "by": 123_456})],
         vec![json!({"kind": "sequence_jump", "by": -990})],
         vec![json!({"kind": "pdt_skew", "by": "-90s"})],
+        vec![json!({"kind": "pdt_skew", "by": "-90s", "discontinuity": true})],
         vec![json!({"kind": "stale_cache", "ttl": "24s"})],
         vec![json!({"kind": "require_token", "token": "tok"})],
         vec![json!({"kind": "stall", "rendition": "540p"})],
@@ -1676,6 +1786,7 @@ async fn every_playlist_served_parses_with_zero_diagnostics() {
             json!({"kind": "end_list"}),
             json!({"kind": "pdt_skew", "by": "1s"}),
             json!({"kind": "stale_cache", "ttl": "4s"}),
+            json!({"kind": "pdt_skew", "by": "-5s", "discontinuity": true}),
             json!({"kind": "drift", "rate": 0.7}),
             json!({"kind": "gap", "rendition": "720p"}),
             json!({"kind": "irregular_cadence", "spread": "0.6s"}),

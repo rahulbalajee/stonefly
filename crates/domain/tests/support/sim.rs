@@ -3,13 +3,17 @@
 //! The origin publishes one segment every `segment` seconds, except while stalled; a stalled
 //! encoder resumes with the next sequence number and a discontinuity, as a real one does. While
 //! the encoder is slow it delivers segments less often than their duration, so the live edge
-//! falls further behind the wall clock with every segment. A CDN cache in front of it serves
+//! falls further behind the wall clock with every segment. The encoder's clock can step, with
+//! or without a discontinuity to say so. Playlists report each discontinuity they list as a
+//! timeline break, with how far the timestamps jump across it. A CDN cache in front of it serves
 //! playlists up to `cache_ttl` seconds old. By default the agent reloads as RFC 8216 6.3.4
 //! prescribes: one target duration after a read that saw a change, half a target duration after
 //! one that did not; [`Pacing`] lists the other cadences an agent might use.
 
 use jiff::{SignedDuration, Timestamp};
-use stonefly_domain::probe::{Observations, ReadOutcome, RenditionRead, RenditionSnapshot};
+use stonefly_domain::probe::{
+    Observations, ReadOutcome, RenditionRead, RenditionSnapshot, TimelineBreak,
+};
 
 use super::{key, plus, secs};
 
@@ -29,7 +33,20 @@ pub struct Origin {
     pub stalls: Vec<(f64, f64)>,
     /// Spans during which the encoder runs slower than real time.
     pub slow: Vec<Slow>,
+    /// Steps of the encoder's clock, in time order.
+    pub steps: Vec<ClockStep>,
     pub window: u32,
+}
+
+/// From `at` seconds after the epoch the encoder stamps every segment it publishes `by`
+/// seconds later (earlier when negative) than before: its clock was set, or a failover landed
+/// on a pipeline whose clock differs. When `signalled`, the first segment it publishes after
+/// the step carries a discontinuity, as encoders that signal their steps do.
+#[derive(Debug, Clone, Copy)]
+pub struct ClockStep {
+    pub at: f64,
+    pub by: f64,
+    pub signalled: bool,
 }
 
 /// From `from` to `until` seconds after the epoch the encoder delivers a segment every
@@ -80,6 +97,9 @@ impl Origin {
         let mut media_end = next - self.latency;
         let mut sequence = 0;
         let mut discontinuity = false;
+        // How far the encoder's clock has stepped, and how many of the steps it has taken.
+        let mut stepped = 0.0;
+        let mut taken = 0;
         while next <= t {
             if let Some(until) = self.stalled_at(next) {
                 next = until + self.segment;
@@ -87,10 +107,15 @@ impl Origin {
                 discontinuity = true;
                 continue;
             }
+            while let Some(step) = self.steps.get(taken).filter(|step| step.at <= next) {
+                stepped += step.by;
+                discontinuity |= step.signalled;
+                taken += 1;
+            }
             out.push(Published {
                 sequence,
                 at: next,
-                start: media_end - self.segment,
+                start: media_end - self.segment + stepped,
                 discontinuity,
             });
             discontinuity = false;
@@ -120,6 +145,23 @@ impl Origin {
                     && !listed.get(index + 1).is_some_and(|next| next.discontinuity)
             })
             .collect();
+        // A break's jump needs the segment before it, which the window may have dropped.
+        let timeline_breaks = listed
+            .iter()
+            .enumerate()
+            .filter(|(_, segment)| segment.discontinuity)
+            .map(|(index, segment)| TimelineBreak {
+                sequence: segment.sequence,
+                timestamp_jump: index
+                    .checked_sub(1)
+                    .and_then(|before| listed.get(before))
+                    .map(|before| secs(segment.start - (before.start + self.segment))),
+            })
+            .collect();
+        // As the HLS reader reports it: from the oldest segment listed, or the one after it
+        // when a break precedes it, whose jump starts in a segment no longer listed.
+        let oldest = listed.first()?;
+        let timeline_breaks_known_from = oldest.sequence + u64::from(oldest.discontinuity);
         Some(RenditionSnapshot {
             target_duration: secs(self.target()),
             newest_sequence: newest.sequence,
@@ -130,6 +172,8 @@ impl Origin {
             cadence_spread: (eligible.len() >= 2).then_some(SignedDuration::ZERO),
             ended: false,
             gaps: None,
+            timeline_breaks,
+            timeline_breaks_known_from,
             spec_warnings: Vec::new(),
         })
     }

@@ -7,7 +7,7 @@ use jiff::{SignedDuration, Timestamp};
 
 use super::{
     FailureKind, FetchFailure, LadderOutcome, LadderRead, ReadOutcome, RenditionKey, RenditionRead,
-    RenditionSnapshot, SampleOutcome, SegmentSample, SpecWarning, Thresholds,
+    RenditionSnapshot, SampleOutcome, SegmentSample, SpecWarning, Thresholds, TimelineBreak,
 };
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -102,6 +102,7 @@ pub struct RenditionHistory {
     failures: Option<FailureRun>,
     progress: VecDeque<Progress>,
     restart: Option<Restart>,
+    timeline_reset: Option<TimelineReset>,
     latest_lag: Option<LagReading>,
     lag_samples: VecDeque<LagSample>,
     segments: SegmentRuns,
@@ -118,6 +119,7 @@ impl RenditionHistory {
             failures: None,
             progress: VecDeque::new(),
             restart: None,
+            timeline_reset: None,
             latest_lag: None,
             lag_samples: VecDeque::new(),
             segments: SegmentRuns::default(),
@@ -163,12 +165,20 @@ impl RenditionHistory {
         self.restart.as_ref()
     }
 
+    /// What last started the live edge's measurement afresh on a read that listed new
+    /// segments, unless a sequence restart did so since.
+    pub fn timeline_reset(&self) -> Option<&TimelineReset> {
+        self.timeline_reset.as_ref()
+    }
+
     pub fn latest_lag(&self) -> Option<&LagReading> {
         self.latest_lag.as_ref()
     }
 
     /// Measured lags, oldest first, ending with the latest one, over the live edge's growth
-    /// window (see [`Thresholds::lag_growth_window_for`]). Cleared on a sequence restart.
+    /// window (see [`Thresholds::lag_growth_window_for`]). Cleared on a sequence restart, and
+    /// on a [`TimelineReset`]: when the playlist signals a timeline break across which its
+    /// timestamps jump, or when a read cannot show whether they jump before a new segment.
     pub fn lag_samples(&self) -> &VecDeque<LagSample> {
         &self.lag_samples
     }
@@ -233,6 +243,19 @@ impl RenditionHistory {
                 self.advanced = true;
                 self.newest_first_seen_at = Some(at);
                 first_listed = true;
+                // The playlist says the timeline broke among the segments this read lists
+                // first, and the clock jumped there: an encoder that stepped its clock or a
+                // failover to another pipeline. Or the read cannot show whether it did, and a
+                // jump it hides would read as falling behind. Either way the lags before may
+                // have measured another timeline, so the live edge is measured afresh, as after
+                // a restart. A step the read shows explains more than segments it cannot.
+                let reset = timeline_step(snapshot, previous, at, thresholds)
+                    .map(TimelineReset::Step)
+                    .or_else(|| unseen_segments(snapshot, previous, at).map(TimelineReset::Unseen));
+                if let Some(reset) = reset {
+                    self.lag_samples.clear();
+                    self.timeline_reset = Some(reset);
+                }
             }
             Some(previous) if sequence < previous => {
                 self.restart = Some(Restart {
@@ -244,6 +267,7 @@ impl RenditionHistory {
                 // A restart or a failover starts a new timeline, whose latency says nothing
                 // about the old one's, so the live edge is measured afresh.
                 self.lag_samples.clear();
+                self.timeline_reset = None;
                 self.advanced = false;
                 self.newest_first_seen_at = Some(at);
             }
@@ -330,6 +354,59 @@ impl RenditionHistory {
     }
 }
 
+/// The break among the segments this read lists first, those after `previous` (the newest
+/// segment of the previous successful read), across which the timestamps jump by more than
+/// the tolerance either way; the newest such break when there are several. Only the read that
+/// first lists the segment after a break may act on it: the playlist keeps listing the break
+/// for as long as its window holds that segment, and the measurement must not start again on
+/// every read. A break whose jump is not known is no evidence of a new timeline; one whose
+/// earlier side this read no longer lists is left to [`unseen_segments`].
+fn timeline_step(
+    snapshot: &RenditionSnapshot,
+    previous: u64,
+    at: Timestamp,
+    thresholds: &Thresholds,
+) -> Option<TimelineStep> {
+    let tolerance = thresholds
+        .timeline_jump_tolerance_for(snapshot.target_duration)
+        .unsigned_abs();
+    snapshot
+        .timeline_breaks
+        .iter()
+        .filter(|signalled| signalled.sequence > previous)
+        .filter_map(
+            |&TimelineBreak {
+                 sequence,
+                 timestamp_jump,
+             }| {
+                let jump = timestamp_jump.filter(|jump| jump.unsigned_abs() > tolerance)?;
+                Some(TimelineStep { at, sequence, jump })
+            },
+        )
+        .next_back()
+}
+
+/// The segments this read lists first (those after `previous`, the newest segment of the
+/// previous successful read) for which it cannot show whether the timestamps jump before them:
+/// those older than [`RenditionSnapshot::timeline_breaks_known_from`]. They reached the
+/// playlist after the previous read and before this one, which no longer lists what came
+/// before them (its window moved past, or an HLS delta update skipped them with their tags).
+/// No read saw them whole, so a break there, however far the clock jumped, is unknown rather
+/// than absent. Reads that keep up never meet this: the previous read's newest segment is
+/// still listed.
+fn unseen_segments(
+    snapshot: &RenditionSnapshot,
+    previous: u64,
+    at: Timestamp,
+) -> Option<UnseenSegments> {
+    let first = previous.checked_add(1)?;
+    let last = snapshot
+        .timeline_breaks_known_from
+        .checked_sub(1)?
+        .min(snapshot.newest_sequence);
+    (first <= last).then_some(UnseenSegments { at, first, last })
+}
+
 /// How long progress points are kept: as far back as the production-rate check looks.
 fn progress_retention(snapshot: &RenditionSnapshot, thresholds: &Thresholds) -> SignedDuration {
     thresholds.rate_horizon_for(snapshot.target_duration)
@@ -400,6 +477,53 @@ pub struct Restart {
     pub at: Timestamp,
     pub from: u64,
     pub to: u64,
+}
+
+/// A timeline break the playlist signalled, across which its timestamps jumped by more than
+/// [`Thresholds::timeline_jump_tolerance_for`]: the live edge's measurement started afresh at
+/// the read that first listed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimelineStep {
+    /// Start of the read that first listed the segment after the break.
+    pub at: Timestamp,
+    /// Sequence number of the first segment after the break.
+    pub sequence: u64,
+    /// How far the timestamps jumped: negative when the clock stepped back.
+    pub jump: SignedDuration,
+}
+
+/// Why the live edge's measurement last started afresh at a read that listed new segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineReset {
+    /// The playlist signalled a timeline break across which its timestamps jumped.
+    Step(TimelineStep),
+    /// The read could not show whether the timestamps jump before some of the segments it
+    /// listed first.
+    Unseen(UnseenSegments),
+}
+
+impl TimelineReset {
+    /// Start of the read that started the measurement afresh.
+    pub fn at(&self) -> Timestamp {
+        match self {
+            Self::Step(step) => step.at,
+            Self::Unseen(unseen) => unseen.at,
+        }
+    }
+}
+
+/// Segments that reached the playlist after one successful read, before which the next one
+/// could not show whether the timestamps jump: it no longer listed what came before them (the
+/// window moved past, or an HLS delta update skipped them). The live edge's measurement
+/// started afresh at that read, since a clock step there cannot be ruled out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnseenSegments {
+    /// Start of the next successful read after they reached the playlist, which started the
+    /// measurement afresh.
+    pub at: Timestamp,
+    /// Sequence numbers of the first and last of them.
+    pub first: u64,
+    pub last: u64,
 }
 
 /// The live-edge lag of one successful read, or why it could not be measured.

@@ -1,7 +1,9 @@
 //! From a parsed playlist to what the probe checks judge.
 
 use jiff::{SignedDuration, Timestamp};
-use stonefly_domain::probe::{RenditionKey, RenditionSnapshot, SegmentGaps, SpecWarning};
+use stonefly_domain::probe::{
+    RenditionKey, RenditionSnapshot, SegmentGaps, SpecWarning, TimelineBreak,
+};
 
 use super::diagnostics::{Diagnostic, Severity};
 use super::model::{MediaPlaylist, MultivariantPlaylist};
@@ -55,6 +57,8 @@ pub fn rendition_snapshot(
         cadence_spread,
         ended: playlist.end_list,
         gaps: declared_gaps(playlist),
+        timeline_breaks: timeline_breaks(playlist),
+        timeline_breaks_known_from: timeline_breaks_known_from(playlist),
         spec_warnings: spec_warnings(diagnostics),
     }
 }
@@ -114,6 +118,52 @@ fn newest_segment_start(playlist: &MediaPlaylist) -> Option<Timestamp> {
         .program_date_time?
         .checked_add(seconds(before_newest))
         .ok()
+}
+
+/// Every `EXT-X-DISCONTINUITY` as a break in the timeline, with how far the program date times
+/// jump across it. The segment after a discontinuity is placed only by its own
+/// `EXT-X-PROGRAM-DATE-TIME` (RFC 8216 4.3.2.6: the chain of durations does not cross one);
+/// the segment before it by its own, or by the latest one before it plus the durations in
+/// between, as long as no discontinuity intervenes. The media sequence of the segment after
+/// the break names it, so the discontinuity sequence adds nothing here.
+fn timeline_breaks(playlist: &MediaPlaylist) -> Vec<TimelineBreak> {
+    let mut breaks = Vec::new();
+    // Where the previous segment ended on the wall clock, while the chain says.
+    let mut previous_end: Option<Timestamp> = None;
+    for (index, segment) in playlist.segments.iter().enumerate() {
+        let start = if segment.discontinuity {
+            let start = segment.program_date_time;
+            breaks.push(TimelineBreak {
+                sequence: playlist.sequence_of(index),
+                timestamp_jump: start
+                    .zip(previous_end)
+                    .map(|(start, end)| start.duration_since(end)),
+            });
+            start
+        } else {
+            segment.program_date_time.or(previous_end)
+        };
+        previous_end = start.and_then(|start| start.checked_add(seconds(segment.duration)).ok());
+    }
+    breaks
+}
+
+/// The oldest segment for which [`timeline_breaks`] holds everything there is to know: the
+/// oldest one the playlist lists, which follows the skipped range in a delta update (RFC
+/// 8216bis 4.4.5.2: `EXT-X-SKIP` replaces the skipped segments together with their tags,
+/// `EXT-X-DISCONTINUITY` included), or the one after it when a discontinuity precedes it,
+/// since the jump into it starts in a segment the playlist does not list.
+fn timeline_breaks_known_from(playlist: &MediaPlaylist) -> u64 {
+    let oldest = playlist.sequence_of(0);
+    let jump_unseen = playlist
+        .segments
+        .first()
+        .is_some_and(|segment| segment.discontinuity);
+    if jump_unseen {
+        oldest.saturating_add(1)
+    } else {
+        oldest
+    }
 }
 
 /// The renditions a ladder lists, as keys: each variant's URI, then each alternative

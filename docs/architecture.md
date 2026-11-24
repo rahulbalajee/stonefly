@@ -48,7 +48,8 @@ with Phases 1 and 2.
   ADR 0012. A blind monitor reports `unknown`, never `down`.
 - **Formats behind a reader port** (ADR 0011). An agent turns each manifest into
   format-neutral snapshots through a `ManifestReader`; HLS is the first reader, DASH the next,
-  and the checks never see the format.
+  and the checks never see the format. A snapshot says what the checks need in their own terms,
+  such as where the timeline breaks (an HLS discontinuity, later a DASH period).
 - **The engine owns time.** Staleness, "held for N seconds", notification retries,
   schedules, rollups and partition upkeep, each loop claiming work with `SKIP LOCKED`.
 - **PostgreSQL only** (ADR 0002), until a measurement says otherwise.

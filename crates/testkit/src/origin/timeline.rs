@@ -1,9 +1,10 @@
 //! Where a stream's segments fall on the wall clock, and where its discontinuities are.
 //!
-//! Both are pure functions of the clock. Segment `n` covers
-//! `[epoch + n * d, epoch + (n + 1) * d)` and is listed once it is complete, and the only
-//! discontinuities are the wraps of looping media, so a restarted origin serves the same
-//! playlist at the same moment.
+//! Segment `n` covers `[epoch + n * d, epoch + (n + 1) * d)` and is listed once it is
+//! complete, and the wraps of looping media are discontinuities: pure functions of the clock,
+//! so a restarted origin serves the same playlist at the same moment. The one other kind of
+//! discontinuity is a signalled step of the encoder's clock ([`ClockSteps`]), which is fault
+//! history and lives in process memory with the faults.
 
 use jiff::{SignedDuration, Timestamp};
 
@@ -60,10 +61,72 @@ impl Timeline {
 
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 
-/// The segments that carry `EXT-X-DISCONTINUITY`: every wrap of looping media, whose
-/// timestamps restart there. Nothing else: faults never leave a seam behind, because a seam
-/// kept in memory would be lost on a restart and the next playlist would show a lower
-/// `EXT-X-DISCONTINUITY-SEQUENCE`, which RFC 8216 section 6.2.2 forbids.
+/// The steps of the encoder's clock that signalled `pdt_skew` faults made, oldest first: from
+/// segment `from` on, timestamps run `offset` off the timeline (until the next step), and
+/// segment `from` carries `EXT-X-DISCONTINUITY`. Kept for as long as the origin runs, because
+/// `EXT-X-DISCONTINUITY-SEQUENCE` counts every step a playlist has left behind; each takes a
+/// few bytes and only a control API call makes one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ClockSteps {
+    steps: Vec<ClockStep>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClockStep {
+    from: u64,
+    offset: SignedDuration,
+}
+
+impl ClockSteps {
+    /// The encoder's clock runs `offset` off the timeline from segment `from` on: the segment
+    /// being produced when the change is made, which never goes back, so every segment a
+    /// playlist has listed keeps its timestamp. A change back to the offset already in force is
+    /// no step. Two changes while one segment is produced make one step, the later offset
+    /// winning; one that undoes the other leaves none, since no segment was produced on the
+    /// stepped clock.
+    pub(crate) fn step(&mut self, from: u64, offset: SignedDuration) {
+        while self.steps.last().is_some_and(|last| last.from >= from) {
+            self.steps.pop();
+        }
+        if self.offset(from) != offset {
+            self.steps.push(ClockStep { from, offset });
+        }
+    }
+
+    /// How far segment `index` is stamped off the timeline.
+    pub(crate) fn offset(&self, index: u64) -> SignedDuration {
+        self.steps
+            .iter()
+            .rev()
+            .find(|step| step.from <= index)
+            .map_or(SignedDuration::ZERO, |step| step.offset)
+    }
+
+    /// Whether segment `index` carries `EXT-X-DISCONTINUITY`: a wrap of looping media or the
+    /// first segment of a step.
+    pub(crate) fn tagged(&self, wraps: Discontinuities, index: u64) -> bool {
+        wraps.has(index) || self.steps.iter().any(|step| step.from == index)
+    }
+
+    /// `EXT-X-DISCONTINUITY-SEQUENCE` of a playlist whose first segment is `first`: the wraps
+    /// and the steps on segments before it, a step on a wrap counted once, as its one tag is.
+    pub(crate) fn sequence(&self, wraps: Discontinuities, first: u64) -> u64 {
+        let steps = self
+            .steps
+            .iter()
+            .filter(|step| step.from < first && !wraps.has(step.from))
+            .count();
+        wraps
+            .before(first)
+            .saturating_add(u64::try_from(steps).unwrap_or(u64::MAX))
+    }
+}
+
+/// The wraps of looping media, whose timestamps restart there: segments that carry
+/// `EXT-X-DISCONTINUITY` whatever faults do. Faults leave no seam behind, because a seam kept
+/// in memory would be lost on a restart and the next playlist would show a lower
+/// `EXT-X-DISCONTINUITY-SEQUENCE`, which RFC 8216 section 6.2.2 forbids. The exception is the
+/// fault that exists to make one, a signalled clock step ([`ClockSteps`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Discontinuities {
     /// Media that repeats every `loop_length` segments restarts its timestamps there.
@@ -200,6 +263,54 @@ mod tests {
         // counted yet; it is once the segment slides out.
         let sequence: Vec<u64> = (0..8).map(|first| looping.before(first)).collect();
         assert_eq!(sequence, [0, 0, 0, 0, 1, 1, 1, 2]);
+    }
+
+    #[test]
+    fn a_clock_step_tags_its_first_segment_and_moves_the_ones_after_it() {
+        let back = SignedDuration::from_secs(-60);
+        let mut steps = ClockSteps::default();
+        steps.step(10, back);
+        steps.step(20, SignedDuration::ZERO);
+        let offsets: Vec<i64> = [9, 10, 19, 20]
+            .into_iter()
+            .map(|index| steps.offset(index).as_secs())
+            .collect();
+        assert_eq!(offsets, [0, -60, -60, 0]);
+        let none = Discontinuities::new(None);
+        let tagged: Vec<u64> = (0..30).filter(|index| steps.tagged(none, *index)).collect();
+        assert_eq!(tagged, [10, 20]);
+        let sequence: Vec<u64> = [10, 11, 20, 21]
+            .into_iter()
+            .map(|first| steps.sequence(none, first))
+            .collect();
+        assert_eq!(sequence, [0, 1, 1, 2]);
+    }
+
+    #[test]
+    fn a_step_on_a_wrap_is_one_discontinuity() {
+        let looping = Discontinuities::new(Some(8));
+        let mut steps = ClockSteps::default();
+        steps.step(16, SignedDuration::from_secs(5));
+        assert!(steps.tagged(looping, 16));
+        assert_eq!(steps.sequence(looping, 17), looping.before(17));
+        assert_eq!(steps.sequence(looping, 17), 2);
+    }
+
+    #[test]
+    fn changes_while_one_segment_is_produced_make_at_most_one_step() {
+        let mut steps = ClockSteps::default();
+        steps.step(10, SignedDuration::from_secs(-60));
+        steps.step(10, SignedDuration::from_secs(-30));
+        assert_eq!(steps.offset(10), SignedDuration::from_secs(-30));
+        // Undone before the segment completes: no segment was stamped on the stepped clock.
+        steps.step(10, SignedDuration::ZERO);
+        assert_eq!(steps, ClockSteps::default());
+        // The offset already in force is no step either.
+        steps.step(12, SignedDuration::ZERO);
+        assert_eq!(steps, ClockSteps::default());
+        steps.step(12, SignedDuration::from_secs(7));
+        steps.step(15, SignedDuration::from_secs(7));
+        assert_eq!(steps.sequence(Discontinuities::new(None), 100), 1);
     }
 
     #[test]

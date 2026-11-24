@@ -5,7 +5,7 @@ use jiff::{SignedDuration, Timestamp};
 use super::{per_rendition, secs};
 use crate::probe::{
     Check, CheckKind, EndpointHistory, LagReading, LagSample, RenditionSnapshot, Thresholds,
-    Verdict,
+    TimelineReset, Verdict,
 };
 
 /// How far the live edge (the end of the newest segment) sits behind the wall clock, and
@@ -17,6 +17,13 @@ use crate::probe::{
 /// explain (the origin receives segments slower than real time); a steady lag above 6 segment
 /// durations warns. Ported from the NOC console's egress rule and `live-stream-health.py`, with
 /// growth measured differently (see [`Growth`] and ADR 0012).
+///
+/// A new timeline is measured afresh: after a sequence restart, and after a timeline break the
+/// playlist signals across which its timestamps jump by more than the growth margin (an encoder
+/// stepping its clock, a failover). A jump the playlist does not signal is still judged as
+/// growth: nothing tells it from an encoder that fell behind at once. So the measurement also
+/// starts afresh when a read cannot show whether the timestamps jump before segments it lists
+/// first (see [`TimelineReset::Unseen`]): a signal there would be unseen, not absent.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LiveEdge;
 
@@ -52,6 +59,7 @@ impl Check for LiveEdge {
                     *at,
                     secs(*lag),
                     snapshot,
+                    rendition.timeline_reset(),
                     thresholds,
                 ),
             };
@@ -65,6 +73,7 @@ fn judge(
     now: Timestamp,
     lag: f64,
     snapshot: &RenditionSnapshot,
+    reset: Option<&TimelineReset>,
     thresholds: &Thresholds,
 ) -> Verdict {
     let segment = snapshot.segment_seconds();
@@ -89,7 +98,8 @@ fn judge(
     } else if lag > behind && !known {
         Verdict::unknown(format!(
             "live edge {lag:.0} s behind real time; measuring whether it is steady (latency) \
-             or growing (stall)"
+             or growing (stall){}",
+            afresh_since(reset, now, segment, thresholds)
         ))
     } else if lag > thresholds.lag_steady_warn_segments * segment {
         Verdict::warn(format!(
@@ -116,6 +126,51 @@ fn judge(
         Verdict::ok(format!(
             "live edge {lag:.0} s behind real time, tracking it"
         ))
+    }
+}
+
+/// Why the trend starts late, when a timeline reset started it afresh within the trend
+/// window: an operator who sees the live edge unjudged after a clock step should read that the
+/// playlist said so, or that the probe could not see whether it did.
+fn afresh_since(
+    reset: Option<&TimelineReset>,
+    now: Timestamp,
+    segment: f64,
+    thresholds: &Thresholds,
+) -> String {
+    let Some(reset) =
+        reset.filter(|reset| now.duration_since(reset.at()) <= thresholds.lag_window_for(segment))
+    else {
+        return String::new();
+    };
+    match reset {
+        TimelineReset::Step(step) => {
+            let jump = secs(step.jump);
+            let direction = if jump < 0.0 { "back" } else { "ahead" };
+            let by = jump.abs();
+            format!(
+                " afresh since segment {}, where the playlist signalled a timeline break and its \
+                 timestamps stepped {direction} {by:.0} s",
+                step.sequence
+            )
+        }
+        TimelineReset::Unseen(unseen) => {
+            let (segments, them) = if unseen.first == unseen.last {
+                (format!("segment {}", unseen.first), "it")
+            } else {
+                (
+                    format!("segments {} to {}", unseen.first, unseen.last),
+                    "them",
+                )
+            };
+            format!(
+                " afresh since segment {}: the next successful read after {segments} reached \
+                 the playlist could not show whether the timestamps jump before {them} (it no \
+                 longer listed what came before, or a delta update skipped it), so a clock step \
+                 there cannot be ruled out",
+                unseen.first
+            )
+        }
     }
 }
 

@@ -57,6 +57,7 @@ fn origin(segment: f64, latency: f64, cache_ttl: f64, cache_phase: f64) -> Origi
         cache_phase,
         stalls: Vec::new(),
         slow: Vec::new(),
+        steps: Vec::new(),
         window: 5,
     }
 }

@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
 use jiff::{SignedDuration, Timestamp};
-use stonefly_domain::probe::SegmentGaps;
+use stonefly_domain::probe::{SegmentGaps, TimelineBreak};
 use stonefly_infra_media::hls::{Playlist, ladder_keys, parse, rendition_snapshot};
 
 fn snapshot(text: &str) -> stonefly_domain::probe::RenditionSnapshot {
@@ -70,6 +70,140 @@ fn cadence_leaves_out_segments_next_to_a_discontinuity_and_gaps() {
          #EXT-X-DISCONTINUITY\n#EXTINF:3.1,\nc.ts\n#EXTINF:6,\nd.ts\n#EXT-X-GAP\n#EXTINF:1,\ne.ts\n#EXTINF:6,\nf.ts\n",
     );
     assert_eq!(snap.cadence_spread, Some(SignedDuration::ZERO));
+}
+
+#[test]
+fn signalled_breaks_reach_the_snapshot_with_how_far_the_timestamps_jump() {
+    // 101 follows a clock step back of 60 s, 103 a loop of the same media whose timestamps run
+    // on, and 104 a step ahead of 30 s. 102 carries no timestamp of its own: it continues
+    // 101's. The discontinuity sequence counts breaks that already left the playlist and
+    // changes nothing here.
+    let snap = snapshot(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:100\n\
+         #EXT-X-DISCONTINUITY-SEQUENCE:3\n\
+         #EXT-X-PROGRAM-DATE-TIME:2026-11-23T10:00:00Z\n#EXTINF:6,\na.ts\n\
+         #EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:2026-11-23T09:59:06Z\n#EXTINF:6,\nb.ts\n\
+         #EXTINF:6,\nc.ts\n\
+         #EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:2026-11-23T09:59:18Z\n#EXTINF:6,\nd.ts\n\
+         #EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:2026-11-23T09:59:54Z\n#EXTINF:6,\ne.ts\n",
+    );
+    assert_eq!(
+        snap.timeline_breaks,
+        [
+            TimelineBreak {
+                sequence: 101,
+                timestamp_jump: Some(SignedDuration::from_secs(-60)),
+            },
+            TimelineBreak {
+                sequence: 103,
+                timestamp_jump: Some(SignedDuration::ZERO),
+            },
+            TimelineBreak {
+                sequence: 104,
+                timestamp_jump: Some(SignedDuration::from_secs(30)),
+            },
+        ]
+    );
+    // The live edge is on the newest timeline, as before.
+    assert_eq!(snap.newest_segment_start, Some(at("2026-11-23T09:59:54Z")));
+
+    let continuous = snapshot(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-PROGRAM-DATE-TIME:2026-11-23T10:00:00Z\n\
+         #EXTINF:6,\na.ts\n#EXTINF:6,\nb.ts\n",
+    );
+    assert!(continuous.timeline_breaks.is_empty());
+}
+
+#[test]
+fn a_break_without_timestamps_on_both_sides_has_no_jump() {
+    let unknown = |sequence| TimelineBreak {
+        sequence,
+        timestamp_jump: None,
+    };
+    // The segment before the break has left the playlist.
+    let first = snapshot(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-DISCONTINUITY\n\
+         #EXT-X-PROGRAM-DATE-TIME:2026-11-23T10:00:00Z\n#EXTINF:6,\na.ts\n#EXTINF:6,\nb.ts\n",
+    );
+    assert_eq!(first.timeline_breaks, [unknown(7)]);
+    // Nothing timestamps the segment after the break, so the chain ends there; nor the one
+    // after the next break, whose predecessor is then unplaced too.
+    let unstamped = snapshot(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-PROGRAM-DATE-TIME:2026-11-23T10:00:00Z\n\
+         #EXTINF:6,\na.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:6,\nb.ts\n#EXT-X-DISCONTINUITY\n\
+         #EXT-X-PROGRAM-DATE-TIME:2026-11-23T10:01:00Z\n#EXTINF:6,\nc.ts\n",
+    );
+    assert_eq!(unstamped.timeline_breaks, [unknown(1), unknown(2)]);
+    // Nothing timestamps the segment before it.
+    let before = snapshot(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\na.ts\n#EXT-X-DISCONTINUITY\n\
+         #EXT-X-PROGRAM-DATE-TIME:2026-11-23T10:00:00Z\n#EXTINF:6,\nb.ts\n",
+    );
+    assert_eq!(before.timeline_breaks, [unknown(1)]);
+}
+
+#[test]
+fn a_delta_update_knows_its_timeline_breaks_from_the_first_segment_it_lists() {
+    // Ten segments skipped from 100: the listing starts at 110. The break before 112 is
+    // listed with its jump; any break before 110 went with the skipped tags (RFC 8216bis
+    // 4.4.5.2), so the breaks are known from 110 only. Numbering counts the skipped segments.
+    let head = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:6\n\
+                #EXT-X-SERVER-CONTROL:CAN-SKIP-UNTIL=36\n#EXT-X-MEDIA-SEQUENCE:100\n\
+                #EXT-X-SKIP:SKIPPED-SEGMENTS=10\n";
+    let delta = snapshot(&format!(
+        "{head}#EXT-X-PROGRAM-DATE-TIME:2026-11-23T10:01:00Z\n#EXTINF:6,\nk.ts\n#EXTINF:6,\nl.ts\n\
+         #EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:2026-11-23T10:00:12Z\n#EXTINF:6,\nm.ts\n\
+         #EXT-X-GAP\n#EXTINF:6,\nn.ts\n"
+    ));
+    assert!(delta.spec_warnings.is_empty(), "{:?}", delta.spec_warnings);
+    assert_eq!(delta.newest_sequence, 113);
+    assert_eq!(delta.segment_count, 4);
+    assert_eq!(delta.timeline_breaks_known_from, 110);
+    assert_eq!(
+        delta.timeline_breaks,
+        [TimelineBreak {
+            sequence: 112,
+            timestamp_jump: Some(SignedDuration::from_secs(-60)),
+        }]
+    );
+    assert_eq!(
+        delta.gaps,
+        Some(SegmentGaps {
+            newest_sequence: 113,
+            count: 1,
+        })
+    );
+
+    // The first segment listed follows a break: whether one precedes it is listed, but the
+    // jump into it starts in a skipped segment, so the breaks are fully known from 111.
+    let broken_first = snapshot(&format!(
+        "{head}#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:2026-11-23T10:00:00Z\n\
+         #EXTINF:6,\nk.ts\n#EXTINF:6,\nl.ts\n"
+    ));
+    assert_eq!(
+        broken_first.timeline_breaks,
+        [TimelineBreak {
+            sequence: 110,
+            timestamp_jump: None,
+        }]
+    );
+    assert_eq!(broken_first.timeline_breaks_known_from, 111);
+}
+
+#[test]
+fn a_whole_playlist_knows_its_timeline_breaks_from_the_oldest_segment_it_lists() {
+    // Segments before 100 have left the window, so a break among them is not listed.
+    let whole = snapshot(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:100\n\
+         #EXT-X-PROGRAM-DATE-TIME:2026-11-23T10:00:00Z\n#EXTINF:6,\na.ts\n#EXTINF:6,\nb.ts\n",
+    );
+    assert_eq!(whole.timeline_breaks_known_from, 100);
+    // The oldest segment listed follows a break whose jump starts in a segment that left.
+    let broken_oldest = snapshot(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:100\n#EXT-X-DISCONTINUITY\n\
+         #EXT-X-PROGRAM-DATE-TIME:2026-11-23T10:00:00Z\n#EXTINF:6,\na.ts\n#EXTINF:6,\nb.ts\n",
+    );
+    assert_eq!(broken_oldest.timeline_breaks_known_from, 101);
 }
 
 #[test]

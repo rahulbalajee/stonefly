@@ -8,6 +8,9 @@
 //!   recovers when it resumes.
 //! - An encoder running at 0.85x to 0.97x real time takes the stream down within the bound
 //!   stated on [`slow_encoder_deadline`].
+//! - An encoder clock step the playlist signals never takes a healthy stream down, however far
+//!   either way, and an encoder that starves after one is still caught within that bound,
+//!   counted from the first read that could see the step.
 //! - How reports are batched never changes a transition or the verdict.
 //! - No input panics, and the status always agrees with the check results.
 //!
@@ -32,7 +35,7 @@ use stonefly_domain::probe::{
     CheckSet, EndpointState, FailureKind, FetchFailure, Level, Observations, ReadOutcome,
     RenditionRead, RenditionSnapshot, Status, StatusChange, Thresholds,
 };
-use support::sim::{Origin, Pacing, Slow, agent_reads, agent_reads_paced, batches};
+use support::sim::{ClockStep, Origin, Pacing, Slow, agent_reads, agent_reads_paced, batches};
 use support::{key, plus, secs, ts};
 
 fn epoch() -> Timestamp {
@@ -78,6 +81,7 @@ fn origin(segment: f64, latency: f64, cache_ttl: f64, cache_phase: f64) -> Origi
         cache_phase,
         stalls: Vec::new(),
         slow: Vec::new(),
+        steps: Vec::new(),
         window: 5,
     }
 }
@@ -179,6 +183,49 @@ fn slow_encoder_deadline(
     start + growth.max(behind) / (1.0 - rate) + 2.0 * (segment / rate + origin.cache_ttl + reload)
 }
 
+/// A step of the encoder's clock, in target durations: within the growth margin either way
+/// (which the live edge measures through), or anywhere up to 30 either way.
+fn clock_step() -> impl Strategy<Value = f64> {
+    prop_oneof![
+        1 => -0.25..=0.25_f64,
+        3 => -30.0..30.0_f64,
+    ]
+}
+
+/// How long after a change of the stream at `at` a read first shows a segment published after
+/// it: the next segment (`interval` seconds apart), a cache's age and a reload.
+fn first_sight(origin: &Origin, pacing: Pacing, interval: f64, read_time: f64) -> f64 {
+    interval + origin.cache_ttl + longest_reload(pacing, origin) + read_time
+}
+
+/// When an encoder that steps its clock by `by` seconds with a signalled break at `start`, and
+/// turns `rate` times real time there, must have taken the stream down. The measurement starts
+/// afresh at the first read that lists a segment from after the step, so the lag built before
+/// that read does not count: from there, [`slow_encoder_deadline`] with the latency the new
+/// timeline has. And the trend must be known again before anything fails: its minimum span
+/// from that read, then the next new segment read. With short segments a fast starve outruns
+/// that span, which is the "measuring" time the owner accepted after a restart.
+fn starve_after_step_deadline(
+    origin: &Origin,
+    pacing: Pacing,
+    rate: f64,
+    start: f64,
+    by: f64,
+    read_time: f64,
+) -> f64 {
+    let sight = first_sight(origin, pacing, origin.segment / rate, read_time);
+    let seen = start + sight;
+    let stepped = Origin {
+        latency: origin.latency - by,
+        ..origin.clone()
+    };
+    let growing = slow_encoder_deadline(&stepped, pacing, rate, seen, read_time);
+    let span = Thresholds::default()
+        .lag_trend_min_span_for(origin.segment)
+        .as_secs_f64();
+    growing.max(seen + span + sight)
+}
+
 proptest! {
     #![proptest_config(config(256))]
 
@@ -261,6 +308,75 @@ proptest! {
     }
 
     #[test]
+    fn a_signalled_clock_step_never_takes_a_healthy_stream_down(
+        (mut origin, read_time, batch_every) in field_stream(),
+        cache_segments in 0.0..2.5_f64,
+        phase_share in 0.0..1.0_f64,
+        cadence in cadence(),
+        step_targets in clock_step(),
+    ) {
+        // A step back beyond the margin, unsignalled, would read as falling behind for up to
+        // the growth window (ADR 0012). Signalled, the live edge is measured afresh; within
+        // the margin, it is measured through and the margin absorbs the jump.
+        origin.cache_ttl = origin.segment * cache_segments;
+        origin.cache_phase = origin.cache_ttl * phase_share;
+        let by = step_targets * origin.target();
+        origin.steps.push(ClockStep { at: 300.0, by, signalled: true });
+        let pacing = cadence.pacing(&origin);
+        let reads = agent_reads_paced(&origin, "v.m3u8", origin.segment * 2.0, 900.0, read_time, pacing);
+        let reports = batches(epoch(), reads, batch_every, SignedDuration::ZERO);
+        let (_, changes) = run(&reports);
+        for change in &changes {
+            prop_assert!(
+                change.to != Status::Down,
+                "healthy stream whose clock stepped {by:.1} s read with {:?} went down at {}: {}",
+                pacing,
+                change.at,
+                change.reason
+            );
+        }
+    }
+
+    #[test]
+    fn a_starve_after_a_signalled_clock_step_is_still_caught(
+        (mut origin, read_time, batch_every) in field_stream(),
+        cache_segments in 0.0..2.5_f64,
+        phase_share in 0.0..1.0_f64,
+        rate in 0.85..0.97_f64,
+        cadence in cadence(),
+        step_targets in -30.0..2.0_f64,
+    ) {
+        // A failover to a pipeline whose clock differs, which then starves.
+        origin.cache_ttl = origin.segment * cache_segments;
+        origin.cache_phase = origin.cache_ttl * phase_share;
+        let start = 300.0;
+        let by = step_targets * origin.target();
+        origin.steps.push(ClockStep { at: start, by, signalled: true });
+        origin.slow.push(Slow { from: start, until: f64::INFINITY, rate });
+        let pacing = cadence.pacing(&origin);
+        let deadline = starve_after_step_deadline(&origin, pacing, rate, start, by, read_time);
+        let reads = agent_reads_paced(&origin, "v.m3u8", origin.segment * 2.0, deadline + 1.0, read_time, pacing);
+        let reports = batches(epoch(), reads, batch_every, SignedDuration::ZERO);
+        let (_, changes) = run(&reports);
+
+        let started = plus(epoch(), start);
+        let early: Vec<_> = changes
+            .iter()
+            .filter(|change| change.at < started && change.to == Status::Down)
+            .collect();
+        prop_assert!(early.is_empty(), "down while still healthy: {early:?}");
+        let down = changes.iter().find(|change| change.to == Status::Down);
+        prop_assert!(
+            down.is_some_and(|down| down.at <= plus(epoch(), deadline)),
+            "{rate:.3}x after a {by:.1} s step read with {pacing:?} not down {:.0} s after it turned slow: {:?}",
+            deadline - start,
+            changes.last()
+        );
+        let reason = &down.unwrap().reason;
+        prop_assert!(reason.contains("live_edge") && reason.contains("falling behind"), "{reason}");
+    }
+
+    #[test]
     fn a_stalled_encoder_takes_the_stream_down_and_back_up(
         (mut origin, read_time, batch_every) in field_stream(),
         stall_targets in 7.0..12.0_f64,
@@ -303,9 +419,14 @@ proptest! {
         large in 10.0..60.0_f64,
         stalled in any::<bool>(),
         slowed in any::<bool>(),
+        stepped in any::<bool>(),
     ) {
         if stalled {
             origin.stalls.push((200.0, 200.0 + origin.target() * 6.0));
+        }
+        if stepped {
+            // A signalled step back, which starts the live edge's measurement afresh.
+            origin.steps.push(ClockStep { at: 150.0, by: -10.0 * origin.target(), signalled: true });
         }
         if slowed {
             // Fast enough to fall behind within the run, so the failing path is covered too.
@@ -379,6 +500,41 @@ fn a_cache_ttl_beating_against_the_reload_cadence_is_not_falling_behind() {
     );
 }
 
+/// Pinned from the first soak of `a_starve_after_a_signalled_clock_step_is_still_caught`: with
+/// 1 s segments a 0.85x encoder outgrows the staleness bound in about 21 s, but after the
+/// signalled step the trend needs its 30 s minimum span again before the live edge can fail.
+#[test]
+fn a_starve_right_after_a_signalled_step_waits_for_the_trend() {
+    let mut origin = origin(1.0, 0.0, 0.169_512_906_376_297_96, 0.0);
+    let (start, rate, by) = (300.0, 0.85, -18.742_516_869_034_84);
+    origin.steps.push(ClockStep {
+        at: start,
+        by,
+        signalled: true,
+    });
+    origin.slow.push(Slow {
+        from: start,
+        until: f64::INFINITY,
+        rate,
+    });
+    let pacing = Pacing::Every(origin.cache_ttl * 2.0);
+    let deadline = starve_after_step_deadline(&origin, pacing, rate, start, by, 0.02);
+    let reads = agent_reads_paced(&origin, "v.m3u8", 2.0, deadline + 1.0, 0.02, pacing);
+    let (_, changes) = run(&batches(epoch(), reads, 1.0, SignedDuration::ZERO));
+    let down = changes
+        .iter()
+        .find(|change| change.to == Status::Down)
+        .unwrap();
+    let after = down.at.duration_since(plus(epoch(), start)).as_secs_f64();
+    // Down once the trend is known again: more than its 30 s span after the step, and within
+    // the deadline.
+    assert!(
+        after > 30.0 && down.at <= plus(epoch(), deadline),
+        "{after} s: {down:?}"
+    );
+    assert!(down.reason.contains("falling behind"), "{}", down.reason);
+}
+
 fn arbitrary_report() -> impl Strategy<Value = Observations> {
     let read = (
         prop::sample::select(vec!["a.m3u8", "b.m3u8"]),
@@ -434,6 +590,8 @@ fn arbitrary_snapshot() -> impl Strategy<Value = RenditionSnapshot> {
                 cadence_spread: spread.map(secs),
                 ended,
                 gaps: None,
+                timeline_breaks: Vec::new(),
+                timeline_breaks_known_from: sequence.saturating_sub(4),
                 spec_warnings: Vec::new(),
             },
         )

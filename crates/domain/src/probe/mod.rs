@@ -29,12 +29,12 @@ pub use checks::{
 };
 pub use history::{
     EndpointHistory, FailureRun, LadderGap, LadderHistory, LagReading, LagSample, MissingSegment,
-    Progress, RenditionHistory, Restart, SegmentRuns,
+    Progress, RenditionHistory, Restart, SegmentRuns, TimelineReset, TimelineStep, UnseenSegments,
 };
 pub use observation::{
     FailureKind, FetchFailure, LadderOutcome, LadderRead, LadderSnapshot, Observations,
     ReadOutcome, RenditionRead, RenditionSnapshot, SampleOutcome, SegmentGaps, SegmentSample,
-    SpecWarning,
+    SpecWarning, TimelineBreak,
 };
 pub use profile::{ProbeProfile, ProfileKind, RenditionSelection, SegmentSampling, Thresholds};
 pub use rendition::RenditionKey;
