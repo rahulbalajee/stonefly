@@ -47,6 +47,12 @@
         "repository": { "type": "string", "minLength": 1 }
       }
     },
+    "secretKeyName": {
+      "type": "string",
+      "pattern": "^[-._a-zA-Z0-9]+$",
+      "maxLength": 253,
+      "description": "A key (entry) of a Kubernetes Secret. It also names the mounted file, so it cannot hold a slash."
+    },
     "pdb": {
       "type": "object",
       "additionalProperties": false,
@@ -114,6 +120,7 @@
         "auth",
         "log",
         "database",
+        "secretsKey",
         "http",
         "shutdownGraceSeconds",
         "terminationGracePeriodSeconds",
@@ -145,6 +152,21 @@
             "maxConnections": { "type": "integer", "minimum": 1, "maximum": 500 }
           }
         },
+        "secretsKey": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["existingSecret", "activeKey", "retiredKeys"],
+          "description": "The Secret holding the key that encrypts auth profile credentials (ADR 0014). Required in production; empty means no key, which only a local server accepts.",
+          "properties": {
+            "existingSecret": { "type": "string" },
+            "activeKey": { "$ref": "#/$defs/secretKeyName" },
+            "retiredKeys": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/secretKeyName" }
+            }
+          }
+        },
         "http": {
           "type": "object",
           "additionalProperties": false,
@@ -171,6 +193,14 @@
         "nodeSelector": { "$ref": "#/$defs/scheduling/nodeSelector" },
         "tolerations": { "$ref": "#/$defs/scheduling/tolerations" },
         "affinity": { "$ref": "#/$defs/scheduling/affinity" }
+      },
+      "if": {
+        "required": ["environment"],
+        "properties": { "environment": { "const": "production" } }
+      },
+      "then": {
+        "$comment": "A production server refuses to start without its secrets key.",
+        "properties": { "secretsKey": { "properties": { "existingSecret": { "minLength": 1 } } } }
       }
     },
     "web": {

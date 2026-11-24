@@ -342,7 +342,7 @@ helm-check:
 
 # STONEFLY_KIND_CLUSTER and STONEFLY_KIND_HOST_PORT (defaults stonefly and 8088) run a second
 # cluster beside the usual one; kind-smoke and kind-down read them too.
-# Create the kind cluster, build and load the images, install the chart.
+# Create the kind cluster, build and load the images, create the secrets key, install the chart.
 kind-up: images
     deploy/kind/up.sh
 

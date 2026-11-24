@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end check of a running kind stack (`just kind-up`): the route, the API backed by
-# PostgreSQL, the console's security headers, readiness, and the browser flow with the real
-# API and the real web server.
+# PostgreSQL, the console's security headers, readiness, the secrets key, the NetworkPolicies,
+# and the browser flow with the real API and the real web server.
 # STONEFLY_KIND_CLUSTER and STONEFLY_KIND_HOST_PORT pick another cluster, as for up.sh.
 set -euo pipefail
 
@@ -14,6 +14,15 @@ failures=0
 
 pass() { printf '  ok    %s\n' "$*"; }
 fail() { printf '  FAIL  %s\n' "$*" >&2; failures=$((failures + 1)); }
+
+# Pods matching a label selector that are not on their way out. Right after an upgrade the
+# previous pods terminate for up to their grace period, and their logs and readiness describe
+# the release being replaced.
+current_pods() {
+  kubectl --context "$CONTEXT" -n stonefly get pods -l "$1" --field-selector=status.phase=Running \
+    -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.deletionTimestamp}{"\n"}{end}' \
+    | awk 'NF == 1 { print $1 }'
+}
 
 echo "Smoke test against ${BASE} (cluster ${CLUSTER})"
 
@@ -71,6 +80,56 @@ else
   fail "no applied migrations found"
 fi
 
+# The server runs in the environment its Deployment sets, with the secrets key the chart mounts
+# from the Secret up.sh created (ADR 0014). Each server pod's start log says both, and sealing
+# a credential proves the key works: without one, creating an auth profile answers 503.
+environment="$(kubectl --context "$CONTEXT" -n stonefly get deployment/stonefly-server \
+  -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="STONEFLY_ENVIRONMENT")].value}')"
+server_pods="$(current_pods app.kubernetes.io/component=server)"
+for pod in $server_pods; do
+  # The start lines come first; a long-lived pod's request log does not matter here.
+  start_log="$(kubectl --context "$CONTEXT" -n stonefly logs "$pod" -c server 2>/dev/null \
+    | head -n 50 || true)"
+  if [ -n "$environment" ] && printf '%s\n' "$start_log" | grep '"message":"serving"' \
+    | grep -qi "\"environment\":\"${environment}\""; then
+    pass "${pod} runs in its configured environment (${environment})"
+  else
+    fail "${pod}: the start log does not show environment '${environment:-unset}'"
+  fi
+  key_line="$(printf '%s\n' "$start_log" | grep '"message":"secrets key loaded"' | tail -n1 || true)"
+  if [ -z "$key_line" ] || printf '%s\n' "$start_log" | grep -q 'no secrets key'; then
+    fail "${pod} did not load a secrets key"
+    continue
+  fi
+  key_id="$(printf '%s' "$key_line" | sed -nE 's/.*"key_id":"([^"]+)".*/\1/p')"
+  pass "${pod} loaded the mounted secrets key (key id ${key_id:-unknown})"
+  # The chart asks for mode 0400 and Kubernetes adds group read for the pod's fsGroup (the
+  # server's own group), so the server notes mode 440 at start. A key that others can read
+  # must never happen.
+  key_mode="$(printf '%s\n' "$start_log" | grep 'secrets key file is readable' \
+    | sed -nE 's/.*"mode":"([0-7]+)".*/\1/p' | tail -n1 || true)"
+  case "$key_mode" in
+    "") pass "${pod}: the secrets key file is readable by its owner only" ;;
+    *0) pass "${pod}: the secrets key file is closed to others (mode ${key_mode}: owner and the pod's fsGroup)" ;;
+    *) fail "${pod}: the secrets key file is readable by others (mode ${key_mode})" ;;
+  esac
+done
+[ -n "$server_pods" ] || fail "no running server pod"
+profile_name="kind-smoke-$(date +%s)-$$"
+created="$(curl -sS -w '\n%{http_code}' -H 'content-type: application/json' \
+  -d "{\"name\":\"${profile_name}\",\"allowed_hosts\":[\"cdn.example.com\"],\"credential\":{\"kind\":\"static\",\"headers\":{\"X-Smoke\":\"smoke-value\"}}}" \
+  "${BASE}/api/v1/auth-profiles" || true)"
+status="$(printf '%s\n' "$created" | tail -n1)"
+profile_id="$(printf '%s\n' "$created" | sed -nE 's/.*"id":"([0-9a-f-]{36})".*/\1/p' | head -n1)"
+if [ "$status" = "201" ] && [ -n "$profile_id" ]; then
+  pass "an auth profile's credential is sealed with the key (201)"
+  deleted="$(curl -s -o /dev/null -w '%{http_code}' -X DELETE \
+    "${BASE}/api/v1/auth-profiles/${profile_id}?version=1")"
+  [ "$deleted" = "204" ] || fail "deleting the smoke auth profile returned ${deleted}"
+else
+  fail "creating an auth profile returned ${status:-no response}"
+fi
+
 nonroot="$(kubectl --context "$CONTEXT" -n stonefly get pods \
   -o jsonpath='{range .items[*]}{.metadata.name}={.spec.securityContext.runAsNonRoot}{"\n"}{end}')"
 if printf '%s\n' "$nonroot" | grep -v '=true$' | grep -q .; then
@@ -99,9 +158,11 @@ fi
 
 # Kubelet probes come from the node, which the policies do not list. Ready pods with no
 # restarts mean the CNI lets them through.
+# Pods still terminating after an upgrade are not ready by design, so they are left out.
 unready="$(kubectl --context "$CONTEXT" -n stonefly get pods -l app.kubernetes.io/part-of=stonefly \
   --field-selector=status.phase=Running \
-  -o jsonpath='{range .items[*]}{.metadata.name} ready={.status.containerStatuses[0].ready} restarts={.status.containerStatuses[0].restartCount}{"\n"}{end}')"
+  -o jsonpath='{range .items[*]}{.metadata.name} ready={.status.containerStatuses[0].ready} restarts={.status.containerStatuses[0].restartCount} {.metadata.deletionTimestamp}{"\n"}{end}' \
+  | awk 'NF == 3')"
 if printf '%s\n' "$unready" | grep -q 'ready=true restarts=0' \
   && ! printf '%s\n' "$unready" | grep -qv 'ready=true restarts=0'; then
   pass "kubelet probes pass under the NetworkPolicies"

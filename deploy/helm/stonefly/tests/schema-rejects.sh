@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # The values schema must reject bad input before anything reaches the cluster. Each case
 # below is a mistake someone could plausibly make; `helm template` must fail on every one.
+# Cases marked "template guard" skip the schema, to prove the templates refuse the same
+# input on their own when a schema is bypassed or loosened.
 set -euo pipefail
 
 chart="$(cd "$(dirname "$0")/.." && pwd)"
+kind_values="$chart/../../kind/values.yaml"
 failures=0
 
 expect_rejected() {
@@ -26,7 +29,27 @@ expect_accepted() {
   fi
 }
 
+# Renders with the given arguments and checks whether the output has a line matching an
+# extended regular expression: `yes` when it must, `no` when it must not.
+expect_rendered() {
+  local description="$1" want="$2" pattern="$3" rendered found
+  shift 3
+  if ! rendered="$(helm template stonefly "$chart" "$@" 2>&1)"; then
+    echo "RENDER FAILED: $description: $rendered" >&2
+    failures=$((failures + 1))
+    return
+  fi
+  if printf '%s\n' "$rendered" | grep -Eq -- "$pattern"; then found=yes; else found=no; fi
+  if [ "$found" = "$want" ]; then
+    echo "rendered as expected: $description"
+  else
+    echo "WRONG RENDER: $description (pattern '$pattern' found: $found)" >&2
+    failures=$((failures + 1))
+  fi
+}
+
 expect_accepted "the defaults"
+expect_accepted "the kind values" -f "$kind_values"
 expect_rejected "an unknown top-level key" --set unknownKey=1
 expect_rejected "a misspelled server key" --set server.replica=3
 expect_rejected "zero replicas" --set server.replicas=0
@@ -41,6 +64,27 @@ expect_rejected "an extra env var outside the STONEFLY_ namespace" \
 expect_rejected "a Gateway route with no parent" --set gateway.enabled=true
 expect_rejected "a shutdown grace longer than the pod's termination budget" \
   --set server.shutdownGraceSeconds=40
+
+# --- the secrets key (ADR 0014) --------------------------------------------------------------
+# A production server refuses to start without it, so the chart refuses to render that first.
+expect_rejected "production without a secrets key Secret" --set server.secretsKey.existingSecret=
+expect_rejected "production without a secrets key Secret (template guard)" \
+  --skip-schema-validation --set server.secretsKey.existingSecret=
+expect_accepted "a local server without a secrets key (auth profiles answer 503)" \
+  --set server.environment=local --set server.secretsKey.existingSecret=
+expect_rejected "an empty active key entry" --set server.secretsKey.activeKey=
+expect_rejected "a key entry name that is not a Secret key" --set server.secretsKey.activeKey=keys/active
+expect_rejected "the same retired key twice" --set-json 'server.secretsKey.retiredKeys=["old","old"]'
+expect_rejected "the active key listed as retired too" --set-json 'server.secretsKey.retiredKeys=["key"]'
+expect_rendered "production mounts the key file and names it" yes \
+  '^ +value: "/var/run/secrets/stonefly/key"$'
+expect_rendered "the key volume is readable by its owner only (0400)" yes '^ +defaultMode: 256$'
+expect_rendered "retired keys become a comma-separated list of files" yes \
+  '^ +value: "/var/run/secrets/stonefly/old-1,/var/run/secrets/stonefly/old-2"$' \
+  --set-json 'server.secretsKey.retiredKeys=["old-1","old-2"]'
+expect_rendered "no key file without a Secret" no 'STONEFLY_SECRETS_KEY_FILE' \
+  --set server.environment=local --set server.secretsKey.existingSecret=
+
 # An empty peer list in a NetworkPolicy admits every source, including outside the cluster.
 expect_rejected "an empty ingressFrom" --set-json 'networkPolicy.ingressFrom=[]'
 expect_rejected "an empty metricsFrom" --set-json 'networkPolicy.metricsFrom=[]'

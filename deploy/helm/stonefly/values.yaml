@@ -27,6 +27,23 @@ server:
     existingSecret: stonefly-database
     urlKey: url
     maxConnections: 10
+  # The key that encrypts auth profile credentials at rest (ADR 0014), mounted as files from a
+  # Secret created outside the chart (External Secrets in AWS, deploy/kind/up.sh on kind), so
+  # the chart never sees key material. Required when environment is production: the schema
+  # refuses to render without it and the server refuses to start. A local server may leave
+  # existingSecret empty; it then runs without a key and auth profiles answer 503.
+  #
+  # Rotation: add the new key to the Secret under a new entry, make that entry activeKey and
+  # move the old one to retiredKeys, so the values it sealed still open. Changing either list
+  # rolls the pods, which read the keys only at start. Losing a key loses every credential it
+  # sealed, so back the Secret up apart from the database.
+  secretsKey:
+    existingSecret: stonefly-secrets-key
+    # Entry of that Secret holding the active key: 64 hexadecimal characters, as written by
+    # `openssl rand -hex 32`.
+    activeKey: key
+    # Entries holding earlier keys. They open what they sealed and seal nothing new.
+    retiredKeys: []
   http:
     requestTimeout: 30s
     bodyLimitBytes: 1048576

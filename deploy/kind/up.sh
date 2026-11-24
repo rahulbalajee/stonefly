@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Creates (or reuses) the kind cluster, installs the Gateway and PostgreSQL, loads the locally
-# built images and installs the chart. Safe to re-run: every step converges.
+# Creates (or reuses) the kind cluster, installs the Gateway and PostgreSQL, creates the
+# secrets key, loads the locally built images and installs the chart. Safe to re-run: every
+# step converges.
 #
 # STONEFLY_KIND_CLUSTER and STONEFLY_KIND_HOST_PORT (defaults stonefly and 8088) run a second
 # cluster beside the usual one, for example to try a branch without touching it:
@@ -15,6 +16,10 @@ CLUSTER="${STONEFLY_KIND_CLUSTER:-stonefly}"
 HOST_PORT="${STONEFLY_KIND_HOST_PORT:-8088}"
 CONTEXT="kind-${CLUSTER}"
 ENVOY_GATEWAY_VERSION=v1.10.0
+# The Secret and entry the chart reads the secrets key from by default
+# (server.secretsKey.existingSecret and activeKey).
+SECRETS_KEY_SECRET=stonefly-secrets-key
+SECRETS_KEY_ENTRY=key
 
 step() { printf '\n==> %s\n' "$*"; }
 
@@ -51,6 +56,21 @@ kubectl --context "$CONTEXT" apply -f deploy/kind/gateway.yaml
 step "PostgreSQL"
 kubectl --context "$CONTEXT" apply -f deploy/kind/postgres.yaml
 kubectl --context "$CONTEXT" -n stonefly-deps rollout status deployment/postgres --timeout 180s
+
+step "Secrets key"
+# The key that encrypts auth profile credentials at rest (ADR 0014): 32 random bytes per
+# cluster, written as the 64 hexadecimal characters the server reads. Created once and never
+# replaced, since a new key would leave every stored credential unreadable. The key goes from
+# openssl into the Secret through a pipe: never a file, a shell variable, an argument or the
+# terminal. `create`, not `apply`, which would copy it into an annotation.
+existing="$(kubectl --context "$CONTEXT" -n stonefly get secret "$SECRETS_KEY_SECRET" \
+  --ignore-not-found -o name)"
+if [ -n "$existing" ]; then
+  echo "Secret ${SECRETS_KEY_SECRET} already exists; keeping its key"
+else
+  openssl rand -hex 32 | kubectl --context "$CONTEXT" -n stonefly create secret generic \
+    "$SECRETS_KEY_SECRET" --from-file="${SECRETS_KEY_ENTRY}=/dev/stdin"
+fi
 
 step "Images"
 # Tag by content, so a rebuilt image always rolls the pods and an unchanged one never does.
