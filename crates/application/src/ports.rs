@@ -9,7 +9,10 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use secrecy::SecretSlice;
 use stonefly_domain::identity::{Email, Tenant, TenantId, TenantSlug, User, UserId};
-use stonefly_domain::monitoring::AuthProfileId;
+use stonefly_domain::monitoring::{
+    AuthProfile, AuthProfileId, Channel, ChannelId, Endpoint, EndpointId, LabelSelector,
+    NamedProbeProfile, ProbeProfileId,
+};
 use uuid::Uuid;
 
 use crate::audit::AuditEntry;
@@ -81,6 +84,205 @@ pub trait DependencyCheck: Send + Sync {
     fn name(&self) -> &'static str;
 
     async fn check(&self) -> Result<(), RepoError>;
+}
+
+// --- monitoring configuration -----------------------------------------------------------------
+
+/// Which page of a list to read. Lists are in id order, and ids are UUIDv7, so that is creation
+/// order and stays stable while rows are added: a cursor never skips or repeats an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageRequest {
+    /// Start after this id; `None` for the first page.
+    pub after: Option<Uuid>,
+    /// At most this many items. The caller bounds it.
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    /// The id to continue after when more items follow; `None` on the last page.
+    pub next_after: Option<Uuid>,
+}
+
+/// A row another one refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reference {
+    Channel,
+    AuthProfile,
+    ProbeProfile,
+}
+
+/// What a guarded write did. Refusals the caller expects are values, not errors, so the service
+/// decides what each one means for its caller; nothing is written when the outcome is not
+/// `Written`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    Written,
+    /// No live row with this id in the tenant.
+    NotFound,
+    /// The row changed since the caller read it.
+    VersionConflict {
+        current: i64,
+    },
+    /// Another live row already has this name: in the tenant for channels and auth profiles,
+    /// in the channel for endpoints. Names compare without case.
+    NameTaken,
+    /// The row refers to one that does not exist, belongs to another tenant, or was deleted.
+    MissingReference(Reference),
+    /// The row is still used by this many live endpoints and cannot be deleted.
+    InUse {
+        endpoints: i64,
+    },
+}
+
+/// Which endpoints a list returns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EndpointFilter {
+    pub channel: Option<ChannelId>,
+    pub labels: LabelSelector,
+}
+
+/// Channels. Every write stores its audit entries in the same transaction. Deletes are soft:
+/// the row stays, so history that names it keeps its target, but it no longer appears or
+/// counts for name uniqueness.
+#[async_trait]
+pub trait ChannelRepository: Send + Sync {
+    async fn get(&self, tenant: TenantId, id: ChannelId) -> Result<Option<Channel>, RepoError>;
+
+    async fn list(
+        &self,
+        tenant: TenantId,
+        labels: &LabelSelector,
+        page: PageRequest,
+    ) -> Result<Page<Channel>, RepoError>;
+
+    /// Stores a new channel with its first endpoints, all or nothing. `NameTaken` or
+    /// `MissingReference` (an endpoint's auth or probe profile) refuse the whole write.
+    async fn insert(
+        &self,
+        channel: &Channel,
+        endpoints: &[Endpoint],
+        audit: &[AuditEntry],
+    ) -> Result<WriteOutcome, RepoError>;
+
+    /// Stores `channel`, whose version the caller already advanced, if the stored version is
+    /// still `expected_version`.
+    async fn update(
+        &self,
+        channel: &Channel,
+        expected_version: i64,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError>;
+
+    /// Deletes the channel and its endpoints if the stored version is `expected_version`.
+    async fn delete(
+        &self,
+        tenant: TenantId,
+        id: ChannelId,
+        expected_version: i64,
+        at: Timestamp,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError>;
+}
+
+/// Endpoints, with the same transaction, version and soft-delete rules as channels. A write
+/// that names a channel or an auth profile holds it for the length of the transaction, so a
+/// concurrent delete of either cannot leave the endpoint pointing at a deleted row.
+#[async_trait]
+pub trait EndpointRepository: Send + Sync {
+    async fn get(&self, tenant: TenantId, id: EndpointId) -> Result<Option<Endpoint>, RepoError>;
+
+    async fn list(
+        &self,
+        tenant: TenantId,
+        filter: &EndpointFilter,
+        page: PageRequest,
+    ) -> Result<Page<Endpoint>, RepoError>;
+
+    async fn insert(
+        &self,
+        endpoint: &Endpoint,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError>;
+
+    async fn update(
+        &self,
+        endpoint: &Endpoint,
+        expected_version: i64,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError>;
+
+    async fn delete(
+        &self,
+        tenant: TenantId,
+        id: EndpointId,
+        expected_version: i64,
+        at: Timestamp,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError>;
+}
+
+/// Auth profiles and their sealed credentials. Reads return the profile without its secret;
+/// only [`AuthProfileRepository::sealed_credential`] hands out the ciphertext.
+#[async_trait]
+pub trait AuthProfileRepository: Send + Sync {
+    async fn get(
+        &self,
+        tenant: TenantId,
+        id: AuthProfileId,
+    ) -> Result<Option<AuthProfile>, RepoError>;
+
+    async fn list(
+        &self,
+        tenant: TenantId,
+        page: PageRequest,
+    ) -> Result<Page<AuthProfile>, RepoError>;
+
+    async fn insert(
+        &self,
+        profile: &AuthProfile,
+        credential: &SealedSecret,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError>;
+
+    /// `credential: None` keeps the stored ciphertext.
+    async fn update(
+        &self,
+        profile: &AuthProfile,
+        credential: Option<&SealedSecret>,
+        expected_version: i64,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError>;
+
+    /// Refused with `InUse` while a live endpoint refers to the profile. A deleted profile's
+    /// ciphertext is erased, not kept behind a flag.
+    async fn delete(
+        &self,
+        tenant: TenantId,
+        id: AuthProfileId,
+        expected_version: i64,
+        at: Timestamp,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError>;
+
+    async fn sealed_credential(
+        &self,
+        tenant: TenantId,
+        id: AuthProfileId,
+    ) -> Result<Option<SealedSecret>, RepoError>;
+}
+
+/// The probe profiles a tenant can choose from: the built-ins, which every tenant shares.
+#[async_trait]
+pub trait ProbeProfileRepository: Send + Sync {
+    async fn list(&self, tenant: TenantId) -> Result<Vec<NamedProbeProfile>, RepoError>;
+
+    async fn get(
+        &self,
+        tenant: TenantId,
+        id: ProbeProfileId,
+    ) -> Result<Option<NamedProbeProfile>, RepoError>;
 }
 
 // --- secrets ----------------------------------------------------------------------------------

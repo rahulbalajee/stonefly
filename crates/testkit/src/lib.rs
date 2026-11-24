@@ -3,6 +3,9 @@
 //! Every fake is deterministic and in memory. Tests that need a real database use the
 //! PostgreSQL adapters against a disposable database instead.
 
+mod cipher;
+mod monitoring;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -15,6 +18,9 @@ use stonefly_application::ports::{
 };
 use stonefly_domain::identity::{Email, Tenant, TenantId, TenantSlug, User, UserId};
 use uuid::Uuid;
+
+pub use cipher::FakeCipher;
+pub use monitoring::InMemoryMonitoringStore;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)

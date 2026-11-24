@@ -53,6 +53,24 @@
   },
   "components": {
     "schemas": {
+      "FieldError": {
+        "type": "object",
+        "description": "One rejected input of a `validation_failed` problem.",
+        "required": [
+          "field",
+          "reason"
+        ],
+        "properties": {
+          "field": {
+            "type": "string",
+            "description": "The input, as a dotted path into the request (`name`, `source.url`,\n`credential.headers`)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "The rule it broke, in words an operator can act on. Never echoes a secret."
+          }
+        }
+      },
       "Me": {
         "type": "object",
         "description": "The signed-in user.",
@@ -123,7 +141,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "Stable machine-readable error kind, for example `not_found` or `validation_failed`."
+            "description": "Stable machine-readable error kind, for example `not_found`, `validation_failed` or\n`version_conflict`."
           },
           "detail": {
             "type": [
@@ -131,6 +149,13 @@
               "null"
             ],
             "description": "What went wrong in this occurrence, safe to show to the caller."
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FieldError"
+            },
+            "description": "Every rejected input of a `validation_failed` problem, so a form can mark each field at\nonce. Absent on other problems."
           },
           "status": {
             "type": "integer",

@@ -25,6 +25,16 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description One rejected input of a `validation_failed` problem. */
+        FieldError: {
+            /**
+             * @description The input, as a dotted path into the request (`name`, `source.url`,
+             *     `credential.headers`).
+             */
+            field: string;
+            /** @description The rule it broke, in words an operator can act on. Never echoes a secret. */
+            reason: string;
+        };
         /** @description The signed-in user. */
         Me: {
             /**
@@ -52,10 +62,18 @@ export interface components {
         Permission: "view_monitoring" | "manage_monitoring" | "manage_alerting" | "administer" | "channels:read" | "channels:write" | "auth_profiles:read" | "auth_profiles:write";
         /** @description An RFC 9457 problem document, the body of every error response. */
         Problem: {
-            /** @description Stable machine-readable error kind, for example `not_found` or `validation_failed`. */
+            /**
+             * @description Stable machine-readable error kind, for example `not_found`, `validation_failed` or
+             *     `version_conflict`.
+             */
             code: string;
             /** @description What went wrong in this occurrence, safe to show to the caller. */
             detail?: string | null;
+            /**
+             * @description Every rejected input of a `validation_failed` problem, so a form can mark each field at
+             *     once. Absent on other problems.
+             */
+            errors?: components["schemas"]["FieldError"][];
             /** Format: int32 */
             status: number;
             /** @description Short summary of the status, the same for every occurrence. */

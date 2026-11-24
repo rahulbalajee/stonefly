@@ -1,0 +1,972 @@
+//! Monitoring configuration services against in-memory fakes: permissions, versions, names,
+//! references, audit entries and secret handling.
+
+#![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
+
+use std::sync::Arc;
+
+use jiff::SignedDuration;
+use secrecy::{ExposeSecret, SecretString};
+use stonefly_application::AppError;
+use stonefly_application::monitoring::{
+    AuthProfileService, ChannelService, CreateAuthProfile, CreateChannel, EndpointService,
+    EndpointSpec, ProbeProfileService, UpdateAuthProfile, UpdateChannel, UpdateEndpoint,
+};
+use stonefly_application::ports::{
+    AuthProfileRepository, CipherError, EndpointFilter, PageRequest, SecretContext,
+};
+use stonefly_domain::identity::{Actor, Forbidden, Permission, Role, TenantId, UserId};
+use stonefly_domain::monitoring::{
+    AuthProfileId, AuthProfileName, ChannelChanges, ChannelId, ChannelName, Credential,
+    CredentialSummary, EndpointChanges, EndpointName, EndpointSource, LabelSelector, Labels,
+    PlaybackUrl, ProbeProfileId, StaticCredential, StreamFormat,
+};
+use stonefly_testkit::{FakeCipher, FixedClock, InMemoryMonitoringStore, SequentialIds};
+use uuid::Uuid;
+
+struct Harness {
+    store: Arc<InMemoryMonitoringStore>,
+    cipher: Arc<FakeCipher>,
+    clock: Arc<FixedClock>,
+    channels: ChannelService,
+    endpoints: EndpointService,
+    auth: AuthProfileService,
+    probes: ProbeProfileService,
+}
+
+fn harness() -> Harness {
+    let store = Arc::new(InMemoryMonitoringStore::default());
+    let cipher = Arc::new(FakeCipher::default());
+    let clock = Arc::new(FixedClock::default_start());
+    let ids = Arc::new(SequentialIds::default());
+    Harness {
+        channels: ChannelService::new(store.clone(), clock.clone(), ids.clone()),
+        endpoints: EndpointService::new(store.clone(), clock.clone(), ids.clone()),
+        auth: AuthProfileService::new(store.clone(), cipher.clone(), clock.clone(), ids),
+        probes: ProbeProfileService::new(store.clone()),
+        store,
+        cipher,
+        clock,
+    }
+}
+
+fn actor_in(tenant: u128, role: Role) -> Actor {
+    Actor::new(
+        TenantId::from_uuid(Uuid::from_u128(tenant)),
+        UserId::from_uuid(Uuid::from_u128(tenant + 1)),
+        role,
+    )
+}
+
+fn operator() -> Actor {
+    actor_in(1000, Role::Operator)
+}
+
+fn viewer() -> Actor {
+    actor_in(1000, Role::Viewer)
+}
+
+fn labels(raw: &[(&str, &str)]) -> Labels {
+    Labels::parse(raw.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))).unwrap()
+}
+
+fn spec(name: &str, url: &str) -> EndpointSpec {
+    EndpointSpec {
+        name: EndpointName::parse(name).unwrap(),
+        labels: Labels::default(),
+        format: StreamFormat::Hls,
+        source: EndpointSource::Static {
+            url: PlaybackUrl::parse(url).unwrap(),
+        },
+        auth_profile_id: None,
+        probe_profile_id: None,
+        enabled: true,
+    }
+}
+
+fn create_channel(name: &str, endpoints: Vec<EndpointSpec>) -> CreateChannel {
+    CreateChannel {
+        name: ChannelName::parse(name).unwrap(),
+        labels: labels(&[("customer", "Example Sports"), ("tier", "premium")]),
+        endpoints,
+    }
+}
+
+const SECRET_VALUE: &str = "header-secret-value";
+
+fn credential(header_value: &str) -> Credential {
+    Credential::Static(
+        StaticCredential::new(
+            vec![("X-Token".to_owned(), SecretString::from(header_value))],
+            Vec::new(),
+            Vec::new(),
+            Some(SecretString::from("bearer.secret.value")),
+        )
+        .unwrap(),
+    )
+}
+
+fn first_page() -> PageRequest {
+    PageRequest {
+        after: None,
+        limit: 50,
+    }
+}
+
+fn assert_forbidden<T: std::fmt::Debug>(result: Result<T, AppError>, permission: Permission) {
+    match result {
+        Err(AppError::Forbidden(Forbidden(p))) => assert_eq!(p, permission),
+        other => panic!("expected forbidden {permission}, got {other:?}"),
+    }
+}
+
+// --- permissions ------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_viewer_reads_configuration_but_cannot_change_it() {
+    let h = harness();
+    let channel = h
+        .channels
+        .create(
+            &operator(),
+            create_channel(
+                "Sports 1",
+                vec![spec("primary", "https://cdn.example.com/a.m3u8")],
+            ),
+        )
+        .await
+        .unwrap();
+    let profile = h
+        .auth
+        .create(
+            &operator(),
+            CreateAuthProfile {
+                name: AuthProfileName::parse("CDN token").unwrap(),
+                credential: credential(SECRET_VALUE),
+            },
+        )
+        .await
+        .unwrap();
+    let endpoint_id = h
+        .endpoints
+        .list(&viewer(), &EndpointFilter::default(), first_page())
+        .await
+        .unwrap()
+        .items[0]
+        .id();
+
+    h.channels.get(&viewer(), channel.id()).await.unwrap();
+    h.auth.get(&viewer(), profile.id()).await.unwrap();
+    h.probes.list(&viewer()).await.unwrap();
+
+    assert_forbidden(
+        h.channels
+            .create(&viewer(), create_channel("Sports 2", Vec::new()))
+            .await,
+        Permission::ChannelsWrite,
+    );
+    assert_forbidden(
+        h.channels.delete(&viewer(), channel.id(), 1).await,
+        Permission::ChannelsWrite,
+    );
+    assert_forbidden(
+        h.endpoints
+            .create(
+                &viewer(),
+                channel.id(),
+                spec("backup", "https://cdn-b.example.com/a.m3u8"),
+            )
+            .await,
+        Permission::ChannelsWrite,
+    );
+    assert_forbidden(
+        h.endpoints
+            .update(
+                &viewer(),
+                endpoint_id,
+                UpdateEndpoint {
+                    version: 1,
+                    changes: EndpointChanges {
+                        enabled: Some(false),
+                        ..EndpointChanges::default()
+                    },
+                },
+            )
+            .await,
+        Permission::ChannelsWrite,
+    );
+    assert_forbidden(
+        h.auth
+            .create(
+                &viewer(),
+                CreateAuthProfile {
+                    name: AuthProfileName::parse("Other").unwrap(),
+                    credential: credential(SECRET_VALUE),
+                },
+            )
+            .await,
+        Permission::AuthProfilesWrite,
+    );
+    assert_forbidden(
+        h.auth.delete(&viewer(), profile.id(), 1).await,
+        Permission::AuthProfilesWrite,
+    );
+}
+
+#[tokio::test]
+async fn another_tenant_sees_nothing() {
+    let h = harness();
+    let channel = h
+        .channels
+        .create(&operator(), create_channel("Sports 1", Vec::new()))
+        .await
+        .unwrap();
+    let stranger = actor_in(5000, Role::Admin);
+
+    let err = h.channels.get(&stranger, channel.id()).await.unwrap_err();
+    assert!(
+        matches!(err, AppError::NotFound { entity: "channel" }),
+        "{err:?}"
+    );
+    let page = h
+        .channels
+        .list(&stranger, &LabelSelector::default(), first_page())
+        .await
+        .unwrap();
+    assert!(page.items.is_empty());
+}
+
+// --- channels ---------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn creating_a_channel_stores_it_with_its_endpoints_and_an_audit_entry_each() {
+    let h = harness();
+
+    let channel = h
+        .channels
+        .create(
+            &operator(),
+            create_channel(
+                "Sports 1",
+                vec![
+                    spec("primary", "https://cdn.example.com/a.m3u8"),
+                    spec("backup", "https://cdn-b.example.com/a.m3u8"),
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(channel.version(), 1);
+    let endpoints = h
+        .endpoints
+        .list(
+            &operator(),
+            &EndpointFilter {
+                channel: Some(channel.id()),
+                labels: LabelSelector::default(),
+            },
+            first_page(),
+        )
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(endpoints.len(), 2);
+    assert!(endpoints.iter().all(|e| e.channel_id() == channel.id()));
+    assert!(
+        endpoints
+            .iter()
+            .all(|e| e.probe_profile_id() == ProbeProfileId::STANDARD),
+        "the standard profile is the default"
+    );
+    let audit = h.store.audit_entries();
+    let actions: Vec<_> = audit.iter().map(|e| e.action).collect();
+    assert_eq!(
+        actions,
+        ["channel.created", "endpoint.created", "endpoint.created"]
+    );
+    assert_eq!(audit[0].details["labels"]["tier"], "premium");
+    assert_eq!(audit[1].details["source"]["host"], "cdn.example.com");
+    let audit_text = serde_json::to_string(&audit[1].details).unwrap();
+    assert!(
+        !audit_text.contains("a.m3u8"),
+        "the URL path stays out of the audit: {audit_text}"
+    );
+}
+
+#[tokio::test]
+async fn inline_endpoints_with_the_same_name_are_refused_before_anything_is_written() {
+    let h = harness();
+
+    let err = h
+        .channels
+        .create(
+            &operator(),
+            create_channel(
+                "Sports 1",
+                vec![
+                    spec("primary", "https://cdn.example.com/a.m3u8"),
+                    spec("PRIMARY", "https://cdn-b.example.com/a.m3u8"),
+                ],
+            ),
+        )
+        .await
+        .unwrap_err();
+
+    let AppError::Validation(errors) = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(errors.as_slice()[0].field, "endpoints.name");
+    assert!(h.store.audit_entries().is_empty());
+}
+
+#[tokio::test]
+async fn a_channel_name_is_unique_in_its_tenant_ignoring_case() {
+    let h = harness();
+    h.channels
+        .create(&operator(), create_channel("Sports 1", Vec::new()))
+        .await
+        .unwrap();
+
+    let err = h
+        .channels
+        .create(&operator(), create_channel("SPORTS 1", Vec::new()))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&err, AppError::Conflict(what) if what.contains("SPORTS 1")),
+        "{err:?}"
+    );
+    h.channels
+        .create(
+            &actor_in(5000, Role::Operator),
+            create_channel("Sports 1", Vec::new()),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn updating_with_a_stale_version_is_a_version_conflict() {
+    let h = harness();
+    let channel = h
+        .channels
+        .create(&operator(), create_channel("Sports 1", Vec::new()))
+        .await
+        .unwrap();
+    let rename = |version, name: &str| UpdateChannel {
+        version,
+        changes: ChannelChanges {
+            name: Some(ChannelName::parse(name).unwrap()),
+            labels: None,
+        },
+    };
+    h.clock.advance(SignedDuration::from_secs(5));
+    let updated = h
+        .channels
+        .update(&operator(), channel.id(), rename(1, "Sports One"))
+        .await
+        .unwrap();
+    assert_eq!(updated.version(), 2);
+    assert_eq!(updated.updated_at(), h.clock_now());
+
+    let err = h
+        .channels
+        .update(&operator(), channel.id(), rename(1, "Sports Uno"))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            AppError::VersionConflict {
+                entity: "channel",
+                current: 2
+            }
+        ),
+        "{err:?}"
+    );
+    let audit = h.store.audit_entries();
+    let last = audit.last().unwrap();
+    assert_eq!(last.action, "channel.updated");
+    assert_eq!(last.details["before"]["name"], "Sports 1");
+    assert_eq!(last.details["after"]["name"], "Sports One");
+}
+
+#[tokio::test]
+async fn an_update_that_changes_nothing_writes_nothing() {
+    let h = harness();
+    let channel = h
+        .channels
+        .create(&operator(), create_channel("Sports 1", Vec::new()))
+        .await
+        .unwrap();
+    let audit_before = h.store.audit_entries().len();
+
+    let same = h
+        .channels
+        .update(
+            &operator(),
+            channel.id(),
+            UpdateChannel {
+                version: 1,
+                changes: ChannelChanges {
+                    name: Some(ChannelName::parse("Sports 1").unwrap()),
+                    labels: Some(channel.labels().clone()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(same, channel);
+    assert_eq!(h.store.audit_entries().len(), audit_before);
+}
+
+#[tokio::test]
+async fn deleting_a_channel_deletes_its_endpoints_and_frees_its_name() {
+    let h = harness();
+    let channel = h
+        .channels
+        .create(
+            &operator(),
+            create_channel(
+                "Sports 1",
+                vec![spec("primary", "https://cdn.example.com/a.m3u8")],
+            ),
+        )
+        .await
+        .unwrap();
+
+    let err = h
+        .channels
+        .delete(&operator(), channel.id(), 7)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AppError::VersionConflict { current: 1, .. }),
+        "{err:?}"
+    );
+
+    h.channels
+        .delete(&operator(), channel.id(), 1)
+        .await
+        .unwrap();
+
+    let err = h.channels.get(&operator(), channel.id()).await.unwrap_err();
+    assert!(matches!(err, AppError::NotFound { .. }), "{err:?}");
+    let endpoints = h
+        .endpoints
+        .list(&operator(), &EndpointFilter::default(), first_page())
+        .await
+        .unwrap();
+    assert!(endpoints.items.is_empty());
+    assert_eq!(
+        h.store.audit_entries().last().unwrap().action,
+        "channel.deleted"
+    );
+    h.channels
+        .create(&operator(), create_channel("Sports 1", Vec::new()))
+        .await
+        .unwrap();
+    let err = h
+        .channels
+        .delete(&operator(), channel.id(), 2)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::NotFound { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn lists_filter_by_labels_and_page_by_cursor() {
+    let h = harness();
+    for (name, tier) in [
+        ("A", "premium"),
+        ("B", "basic"),
+        ("C", "premium"),
+        ("D", "premium"),
+    ] {
+        h.channels
+            .create(
+                &operator(),
+                CreateChannel {
+                    name: ChannelName::parse(name).unwrap(),
+                    labels: labels(&[("tier", tier)]),
+                    endpoints: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let premium = LabelSelector::parse("tier=premium").unwrap();
+
+    let first = h
+        .channels
+        .list(
+            &viewer(),
+            &premium,
+            PageRequest {
+                after: None,
+                limit: 2,
+            },
+        )
+        .await
+        .unwrap();
+    let second = h
+        .channels
+        .list(
+            &viewer(),
+            &premium,
+            PageRequest {
+                after: first.next_after,
+                limit: 2,
+            },
+        )
+        .await
+        .unwrap();
+
+    let names = |page: &stonefly_application::ports::Page<_>| -> Vec<String> {
+        page.items
+            .iter()
+            .map(|c: &stonefly_domain::monitoring::Channel| c.name().as_str().to_owned())
+            .collect()
+    };
+    assert_eq!(names(&first), ["A", "C"]);
+    assert!(first.next_after.is_some());
+    assert_eq!(names(&second), ["D"]);
+    assert_eq!(second.next_after, None);
+}
+
+// --- endpoints --------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_endpoint_must_name_a_live_channel_and_existing_profiles() {
+    let h = harness();
+    let channel = h
+        .channels
+        .create(&operator(), create_channel("Sports 1", Vec::new()))
+        .await
+        .unwrap();
+    let missing_channel = ChannelId::from_uuid(Uuid::from_u128(9999));
+    let with_profile = |auth: Option<AuthProfileId>, probe: Option<ProbeProfileId>| EndpointSpec {
+        auth_profile_id: auth,
+        probe_profile_id: probe,
+        ..spec("primary", "https://cdn.example.com/a.m3u8")
+    };
+
+    let cases = [
+        (missing_channel, with_profile(None, None), "channel_id"),
+        (
+            channel.id(),
+            with_profile(Some(AuthProfileId::from_uuid(Uuid::from_u128(9998))), None),
+            "auth_profile_id",
+        ),
+        (
+            channel.id(),
+            with_profile(None, Some(ProbeProfileId::from_uuid(Uuid::from_u128(9997)))),
+            "probe_profile_id",
+        ),
+    ];
+    for (channel_id, spec, field) in cases {
+        let err = h
+            .endpoints
+            .create(&operator(), channel_id, spec)
+            .await
+            .unwrap_err();
+        let AppError::Validation(errors) = &err else {
+            panic!("{field}: {err:?}")
+        };
+        assert_eq!(errors.as_slice()[0].field, field);
+    }
+
+    let endpoint = h
+        .endpoints
+        .create(
+            &operator(),
+            channel.id(),
+            with_profile(None, Some(ProbeProfileId::FULL)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(endpoint.probe_profile_id(), ProbeProfileId::FULL);
+    let err = h
+        .endpoints
+        .create(
+            &operator(),
+            channel.id(),
+            spec("Primary", "https://cdn-c.example.com/a.m3u8"),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::Conflict(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn an_endpoint_update_is_versioned_and_audited_without_the_url_path() {
+    let h = harness();
+    let channel = h
+        .channels
+        .create(
+            &operator(),
+            create_channel(
+                "Sports 1",
+                vec![spec("primary", "https://cdn.example.com/a.m3u8")],
+            ),
+        )
+        .await
+        .unwrap();
+    let endpoint = h
+        .endpoints
+        .list(&operator(), &EndpointFilter::default(), first_page())
+        .await
+        .unwrap()
+        .items
+        .remove(0);
+    let changes = || EndpointChanges {
+        source: Some(EndpointSource::Static {
+            url: PlaybackUrl::parse("https://cdn-b.example.com/secret-path/b.m3u8").unwrap(),
+        }),
+        enabled: Some(false),
+        ..EndpointChanges::default()
+    };
+
+    let updated = h
+        .endpoints
+        .update(
+            &operator(),
+            endpoint.id(),
+            UpdateEndpoint {
+                version: 1,
+                changes: changes(),
+            },
+        )
+        .await
+        .unwrap();
+    let err = h
+        .endpoints
+        .update(
+            &operator(),
+            endpoint.id(),
+            UpdateEndpoint {
+                version: 1,
+                changes: changes(),
+            },
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(updated.version(), 2);
+    assert!(!updated.enabled());
+    assert_eq!(updated.channel_id(), channel.id());
+    assert!(
+        matches!(
+            err,
+            AppError::VersionConflict {
+                entity: "endpoint",
+                current: 2
+            }
+        ),
+        "{err:?}"
+    );
+    let last = h.store.audit_entries().pop().unwrap();
+    assert_eq!(last.action, "endpoint.updated");
+    assert_eq!(last.details["before"]["source"]["host"], "cdn.example.com");
+    assert_eq!(last.details["after"]["source"]["host"], "cdn-b.example.com");
+    assert_eq!(last.details["after"]["enabled"], false);
+    assert!(!last.details.to_string().contains("secret-path"));
+
+    h.endpoints
+        .delete(&operator(), endpoint.id(), 2)
+        .await
+        .unwrap();
+    let err = h
+        .endpoints
+        .get(&operator(), endpoint.id())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AppError::NotFound { entity: "endpoint" }),
+        "{err:?}"
+    );
+}
+
+// --- auth profiles ----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_auth_profile_is_sealed_for_its_own_context_and_never_audited_with_values() {
+    let h = harness();
+
+    let profile = h
+        .auth
+        .create(
+            &operator(),
+            CreateAuthProfile {
+                name: AuthProfileName::parse("CDN token").unwrap(),
+                credential: credential(SECRET_VALUE),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        profile.summary(),
+        &CredentialSummary::Static {
+            header_names: vec!["x-token".to_owned()],
+            query_parameter_names: Vec::new(),
+            cookie_names: Vec::new(),
+            bearer_token_set: true,
+        }
+    );
+    let sealed = h
+        .store
+        .sealed_credential(profile.tenant_id(), profile.id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sealed.key_id, h.cipher.key_id());
+    assert_eq!(
+        h.cipher.last_context(),
+        Some(SecretContext::auth_profile(
+            profile.tenant_id(),
+            profile.id()
+        ))
+    );
+    let stored = String::from_utf8_lossy(&sealed.ciphertext).into_owned();
+    assert!(!stored.contains(SECRET_VALUE), "plaintext in the store");
+    let audit = h.store.audit_entries();
+    let text =
+        serde_json::to_string(&audit.iter().map(|e| &e.details).collect::<Vec<_>>()).unwrap();
+    assert!(
+        !text.contains(SECRET_VALUE) && !text.contains("bearer.secret"),
+        "{text}"
+    );
+    assert_eq!(audit[0].action, "auth_profile.created");
+    assert_eq!(audit[0].details["credential"]["header_names"][0], "x-token");
+
+    let opened = h
+        .auth
+        .credential(profile.tenant_id(), profile.id())
+        .await
+        .unwrap()
+        .unwrap();
+    let Credential::Static(opened) = opened;
+    let headers: Vec<_> = opened
+        .headers()
+        .map(|(n, v)| (n.to_owned(), v.expose_secret().to_owned()))
+        .collect();
+    assert_eq!(headers, [("x-token".to_owned(), SECRET_VALUE.to_owned())]);
+    assert_eq!(
+        opened.bearer_token().unwrap().expose_secret(),
+        "bearer.secret.value"
+    );
+}
+
+#[tokio::test]
+async fn renaming_keeps_the_sealed_credential_and_replacing_it_reseals() {
+    let h = harness();
+    let profile = h
+        .auth
+        .create(
+            &operator(),
+            CreateAuthProfile {
+                name: AuthProfileName::parse("CDN token").unwrap(),
+                credential: credential(SECRET_VALUE),
+            },
+        )
+        .await
+        .unwrap();
+    let sealed = |h: &Harness| {
+        let store = h.store.clone();
+        let (tenant, id) = (profile.tenant_id(), profile.id());
+        async move { store.sealed_credential(tenant, id).await.unwrap().unwrap() }
+    };
+    let original = sealed(&h).await;
+
+    let renamed = h
+        .auth
+        .update(
+            &operator(),
+            profile.id(),
+            UpdateAuthProfile {
+                version: 1,
+                name: Some(AuthProfileName::parse("CDN token v2").unwrap()),
+                credential: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed.version(), 2);
+    assert_eq!(sealed(&h).await, original);
+
+    let rotated = h
+        .auth
+        .update(
+            &operator(),
+            profile.id(),
+            UpdateAuthProfile {
+                version: 2,
+                name: None,
+                credential: Some(credential("rotated-value")),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotated.version(), 3);
+    assert_ne!(sealed(&h).await, original);
+    let last = h.store.audit_entries().pop().unwrap();
+    assert_eq!(last.action, "auth_profile.updated");
+    assert_eq!(last.details["credential_replaced"], true);
+    assert!(!last.details.to_string().contains("rotated-value"));
+}
+
+#[tokio::test]
+async fn an_auth_profile_in_use_cannot_be_deleted() {
+    let h = harness();
+    let profile = h
+        .auth
+        .create(
+            &operator(),
+            CreateAuthProfile {
+                name: AuthProfileName::parse("CDN token").unwrap(),
+                credential: credential(SECRET_VALUE),
+            },
+        )
+        .await
+        .unwrap();
+    let channel = h
+        .channels
+        .create(
+            &operator(),
+            create_channel(
+                "Sports 1",
+                vec![EndpointSpec {
+                    auth_profile_id: Some(profile.id()),
+                    ..spec("primary", "https://cdn.example.com/a.m3u8")
+                }],
+            ),
+        )
+        .await
+        .unwrap();
+
+    let err = h
+        .auth
+        .delete(&operator(), profile.id(), 1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, AppError::Conflict(what) if what.contains("1 endpoint")),
+        "{err:?}"
+    );
+
+    h.channels
+        .delete(&operator(), channel.id(), 1)
+        .await
+        .unwrap();
+    h.auth.delete(&operator(), profile.id(), 1).await.unwrap();
+    let sealed = h
+        .store
+        .sealed_credential(profile.tenant_id(), profile.id())
+        .await
+        .unwrap();
+    assert_eq!(sealed, None, "a deleted profile keeps no ciphertext");
+}
+
+#[tokio::test]
+async fn without_a_configured_cipher_an_auth_profile_is_refused_and_nothing_is_stored() {
+    let h = harness();
+    h.cipher.set_configured(false);
+
+    let err = h
+        .auth
+        .create(
+            &operator(),
+            CreateAuthProfile {
+                name: AuthProfileName::parse("CDN token").unwrap(),
+                credential: credential(SECRET_VALUE),
+            },
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, AppError::Secrets(CipherError::NotConfigured)),
+        "{err:?}"
+    );
+    assert!(h.store.audit_entries().is_empty());
+}
+
+#[tokio::test]
+async fn a_ciphertext_that_will_not_open_is_an_error_not_an_empty_credential() {
+    let h = harness();
+    let profile = h
+        .auth
+        .create(
+            &operator(),
+            CreateAuthProfile {
+                name: AuthProfileName::parse("CDN token").unwrap(),
+                credential: credential(SECRET_VALUE),
+            },
+        )
+        .await
+        .unwrap();
+    h.cipher.set_configured(false);
+
+    let err = h
+        .auth
+        .credential(profile.tenant_id(), profile.id())
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, AppError::Secrets(_)), "{err:?}");
+    assert!(
+        h.auth
+            .credential(
+                profile.tenant_id(),
+                AuthProfileId::from_uuid(Uuid::from_u128(9999))
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+// --- probe profiles and outages ---------------------------------------------------------------
+
+#[tokio::test]
+async fn the_three_built_in_probe_profiles_are_listed() {
+    let h = harness();
+
+    let profiles = h.probes.list(&viewer()).await.unwrap();
+
+    let ids: Vec<_> = profiles.iter().map(|p| p.id()).collect();
+    assert_eq!(
+        ids,
+        [
+            ProbeProfileId::LIGHT,
+            ProbeProfileId::STANDARD,
+            ProbeProfileId::FULL
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_store_outage_is_unavailable_not_internal() {
+    let h = harness();
+    h.store.set_available(false);
+
+    let err = h
+        .channels
+        .create(&operator(), create_channel("Sports 1", Vec::new()))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, AppError::Unavailable(_)), "{err:?}");
+}
+
+impl Harness {
+    fn clock_now(&self) -> jiff::Timestamp {
+        use stonefly_application::ports::Clock;
+        self.clock.now()
+    }
+}
