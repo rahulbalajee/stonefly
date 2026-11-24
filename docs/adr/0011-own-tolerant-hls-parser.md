@@ -43,6 +43,11 @@ DASH arrives in Phase 6. The checks and the state machine must not change when i
   I/O, no clock, no state.
 - Ladder and rendition snapshots both carry the tolerated breaches, so `ManifestInvalid` can
   warn about either.
+- A rendition snapshot lists where the playlist says its timeline breaks (`TimelineBreak`: the
+  first segment after the break, and how far the timestamps jump across it when both sides are
+  timestamped), which the HLS reader takes from `EXT-X-DISCONTINUITY` and
+  `EXT-X-PROGRAM-DATE-TIME` and a DASH reader will take from period boundaries. The live edge
+  uses it to tell a signalled clock step from a stream falling behind (ADR 0012).
 
 ## Consequences
 

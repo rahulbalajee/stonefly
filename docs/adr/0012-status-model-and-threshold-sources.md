@@ -2,7 +2,8 @@
 
 - Status: accepted
 - Date: 2026-11-23
-- Amended: 2026-11-24 (live edge growth measured against the playlist's staleness)
+- Amended: 2026-11-24 (live edge growth measured against the playlist's staleness; a timeline
+  break the playlist signals, with a timestamp jump, starts the live edge afresh)
 
 ## Context
 
@@ -57,6 +58,7 @@ duration.
 | Production rate | warn outside 0.4x to 2x of real time, judged once reads span 2 TD, over the last 2 min (4 TD when longer) | egress.go |
 | Live edge behind | fail above 3 segdur when it has grown more than staleness explains (next row); warn when steady above 6 segdur | egress.go, live-stream-health.py |
 | Live edge growth | at two reads in a row that each list a new segment, the lag less the time since the previous successful read exceeds the lowest lag of the last 150 TD (never less than the 2 min trend window) by more than 1 segdur plus 0.25 TD. Reads that list no new segment never count as growth, and a sequence restart starts the measurement afresh | ours (below) |
+| Live edge timeline break | a break the playlist signals (HLS `EXT-X-DISCONTINUITY`) across which the timestamps jump by more than 0.25 TD either way starts the measurement afresh, as a restart does, at the read that first lists the segment after it. A smaller or unknown jump, a break already listed, and a jump the playlist does not signal change nothing: the last is still growth | ours, owner decision 2026-11-24 (below) |
 | Live edge trend | judged at all (rather than "measuring") once the 2 min window holds 3 earlier samples spanning the larger of 30 s and 8 segdur | ours |
 | Timestamps ahead | warn more than 1 segdur ahead of the clock | egress.go |
 | Agent clock | the live edge is not judged while the agent's clock is more than 1 s off the server's | ours |
@@ -139,9 +141,10 @@ A fast starve is called up to 30 s later than before at 4 to 6 s segments, and e
 s; slow ones, which the old rule never called at 4 s segments or longer, are caught. In
 exchange, once the lag stops rising the stream stays down until the old floor leaves the
 window, up to about 150 TD, where the old rule cleared within 2 min. The same holds for a lag
-that jumps up and holds without a sequence restart. The window is the one knob between the
-two: at 50 TD the stream clears within about 40 to 50 TD but 0.97x is never caught; 0.97x
-needs at least 100 TD (85 TD failed the property test, 100 TD passed 100,000 cases), which
+that jumps up and holds without a sequence restart or a signalled timeline break (next
+section). The window is the one knob between the two: at 50 TD the stream clears within about
+40 to 50 TD but 0.97x is never caught; 0.97x needs at least 100 TD (85 TD failed the property
+test, 100 TD passed 100,000 cases), which
 clears within about 90 TD. The HTTP `Age` header would remove the cache's share of the bound
 and shorten both times; it is not used yet.
 
@@ -150,9 +153,69 @@ the window stays at 150 TD, so a 0.97x encoder is caught with headroom, and the 
 after a recovery that never catches up is accepted until the `Age` correction lands; fast
 starves going red up to 30 s later are accepted in exchange for no cache false reds; and the
 live edge reading "measuring" after a sequence restart (about 48 s at 6 s segments, while the
-stall and availability checks keep judging) is accepted. The `Age` correction is the next step
-on this rule: the fetcher already records the header (ADR 0016), and the agent (PR 1.5) is
-where a read would carry it.
+stall and availability checks keep judging) is accepted. Also on 2026-11-24 he approved
+measuring the live edge afresh, exactly as after a restart, when the playlist signals a
+timeline break across which the timestamps jump (encoder clock steps and failovers normally
+signal it: HLS `EXT-X-DISCONTINUITY`, later a DASH period), while a jump the playlist does not
+signal still counts as falling behind and a signalled break without a jump (the wraps of
+looping media) resets nothing. The `Age` correction is the next step on this rule: the fetcher
+already records the header (ADR 0016), and the agent (PR 1.5) is where a read would carry it.
+
+#### Signalled timeline breaks
+
+An encoder whose clock is stepped, or a failover to a pipeline whose clock differs, moves the
+timestamps without restarting the sequence. Stepped back, the lag jumps up and holds, which the
+growth rule cannot tell from an encoder that fell behind at once, so the live edge stayed down
+for up to 150 TD (pinned by
+`a_clock_step_back_reads_as_falling_behind_until_the_growth_window_passes` in
+`crates/testkit/tests/origin_rules.rs`). Encoders normally signal such a step: HLS puts
+`EXT-X-DISCONTINUITY` on the first segment of the new timeline (and DASH starts a new period).
+So the rendition snapshot says where the playlist's timeline breaks, in its own terms
+(`TimelineBreak`: the first segment after the break and how far the timestamps jump across it,
+known when both sides are timestamped), and the live edge reads it:
+
+- **A signalled break with a jump starts the measurement afresh**, exactly as a sequence
+  restart does: the lags measured before it are dropped, the trend reads "measuring" until the
+  new timeline spans its minimum (about 8 segdur, at least 30 s), and the verdict names the
+  break while it explains that. Both directions count: stepped back the old floor would read as
+  growth; stepped ahead the old samples say nothing about the new timeline's latency and the
+  trend would span two timelines.
+- **The jump must exceed the growth margin, 0.25 TD, either way.** A step back within the margin
+  cannot pass for growth on its own: a sighting exceeds the floor by at most a segdur plus the
+  step, and the test allows a segdur plus the margin. Breaks whose timestamps run on (a loop of
+  the same media, as the fake origin's rendered media does at every wrap, or a well-made splice)
+  measure zero to within rounding and are measured through. A break whose jump is unknown is
+  no evidence of a new timeline either.
+- **A break acts once**, at the read that first lists the segment after it (the break is named
+  by that segment's sequence number). A playlist keeps listing the break for as long as its
+  window holds the segment, and a reset on every such read would never let the new timeline be
+  judged.
+- **A jump the playlist does not signal is still growth.** Nothing tells it from a starve, and
+  the existing test stays as it is.
+- **Growth after a reset is measured from the new timeline's floor**, so a starve after a
+  failover is still caught. In `origin_rules.rs` a half-speed starve 60 s after a signalled step
+  back of 60 s fails the live edge 28 s after it begins, as the same starve does without the
+  step.
+
+Measured: through the real parser and state machine over the fake origin (4 s segments, RFC
+reload pacing), a signalled step back of 60 s reads "measuring" 2 s after the step and a steady
+warning 34 s after it, and is never down over the 700 s the unsignalled test runs (the
+unsignalled step is still down 500 s after it). In the simulator
+(`crates/domain/tests/properties.rs`, 20,000 cases each in release), a signalled step of up to
+30 TD either way, or one within the margin, never took a healthy stream down at any cache TTL
+up to 2.5 segments or reload cadence, and an encoder turning 0.85x to 0.97x at a signalled step
+of up to 30 TD back or 2 TD ahead was caught within the slow-encoder bound counted from the
+first read that could see the step, or the trend's minimum span after it when that is longer
+(with 1 s segments a 0.85x starve outruns the 30 s span, pinned as
+`a_starve_right_after_a_signalled_step_waits_for_the_trend`).
+
+The price is the restart's: about 8 segdur (at least 30 s) of "measuring" after each signalled
+step, while the stall and availability checks keep judging, and the growth evidence from before
+it is dropped, so a stream whose playlist signals a jump more often than a slow fall behind
+takes to show never has that fall caught by the live edge (the production rate and stall checks
+still judge it). Rebasing the old lags by the jump instead of dropping them would keep that
+evidence, but a failover's jump is a clock difference, not a change of latency, so the rebase
+would be wrong there; it is not done.
 
 Not ported: the MediaPackage active-input switch, which needs platform signals (Phase 8).
 
@@ -164,5 +227,7 @@ a cache goes down after 4 TD (24 s at 6 s segments) rather than the console's 16
 failed read no longer pages. A frozen playlist is judged by the stall rule alone: the live
 edge only counts growth that new segments show, so a freeze shorter than 4 TD no longer turns
 red through the live edge either. A stream that fell behind stays down for up to the growth
-window after its lag stops rising. Revisit a threshold when an incident shows it too slow or
-too eager, and record the incident here.
+window after its lag stops rising. A clock step or failover the playlist signals reads
+"measuring" for about 8 segdur instead, as a restart does; one it does not signal reads as
+falling behind for up to the growth window. Revisit a threshold when an incident shows it too
+slow or too eager, and record the incident here.
