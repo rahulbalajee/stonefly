@@ -170,12 +170,26 @@ rules are few so they can be stated and checked:
   redacted.
 - Path: each segment is cut into pieces at `:`, `=`, `;`, `~` and `,`. A piece that follows
   `=` is a path parameter's value and is redacted whole. A JWT anywhere in a piece is
-  redacted, keeping a file extension after it (`<jwt>.m3u8` shows as `REDACTED.m3u8`). A JWT
-  is found as a run of base64url characters and dots, so any other byte ends one: a decoded
-  `/` or `\`, which a server that decodes `%2F` or `%5C` reads as a path separator
+  redacted, keeping a file extension after it (`<jwt>.m3u8` shows as `REDACTED.m3u8`). JWTs
+  are looked for in runs of base64url characters and dots, so any other byte ends a run: a
+  decoded `/` or `\`, which a server that decodes `%2F` or `%5C` reads as a path separator
   (`/job%2F<jwt>/` shows as `/job%2FREDACTED/`), a `?`, a space. A decoded `/` does not end a
   path parameter's value, because base64 values are often written with `%2F` and their tail
   would show. A segment with nothing redacted keeps its exact spelling.
+- JWTs inside a run: text of the same bytes can sit against a token (`/_<jwt>/`,
+  `/<jwt>.playlist/`, two tokens joined by `_` or `.`), so the whole run is never what is
+  judged. Every stretch shaped like a JWT is redacted: from the first `eyJ` of a dot-separated
+  part to the end of the part two dots on, when the part between is not empty. A header may
+  follow other text in its part, and a signature cannot be told from base64url text after it,
+  hence those bounds. Every part with an `eyJ` and two parts after it starts a stretch,
+  payloads included (a payload is a JSON object too and starts the same way), and overlapping
+  stretches merge, so neither a false start before a token nor a second token joined to it
+  can leave part of one showing. The one exception keeps records readable: a last part of at
+  most five letters and digits after a complete JWT is its file extension, because no real
+  signature is that short (HMAC-SHA-256 takes 43 characters). Each part is searched once, so
+  the work stays linear in the segment. The cost is the other way: a word with `eyJ` inside
+  it followed by two dotted parts (`keyJar.v2.tar`) is redacted too, and a run such as
+  `<jwt>.playlist` loses its suffix along with the token.
 - User information and fragments are dropped, and reqwest errors are formatted only after
   `without_url()`.
 
@@ -296,8 +310,11 @@ downgrade guard, the proxy setting, the retry setting, the IPv6 rule, the reserv
 check, the request's memory of a refusal, the declared-name check, the configured NAT64
 prefixes and the u-octet skip were each removed in turn and their tests seen to fail. The
 policy's NAT64 tests take their vectors from RFC 6052's own examples and cover every prefix
-length with private and public addresses embedded. The crate holds a 90% line-coverage floor
-in CI, as the rule crates do.
+length with private and public addresses embedded. Redaction's JWT scan is tested with
+prefixes, long suffixes, several tokens in one segment, ordinary file names and a half-megabyte
+segment; finding a header after a prefix, merging overlapping stretches, the extension
+exception, its condition and the empty-payload check were each removed in turn and their tests
+seen to fail. The crate holds a 90% line-coverage floor in CI, as the rule crates do.
 
 The secret test of task 1.2.2 here fetches with credentials through success, an error status, a
 refused redirect, a timeout and a network failure, and finds no secret value in any record,

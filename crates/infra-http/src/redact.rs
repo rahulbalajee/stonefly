@@ -18,9 +18,11 @@
 //! - **Path.** Each segment is cut into pieces at `:`, `=`, `;`, `~` and `,`. A piece that
 //!   follows `=` is the value of a path parameter and is redacted whole. A JWT anywhere in a
 //!   piece is redacted, keeping a file extension after it (`<jwt>.m3u8` shows as
-//!   `REDACTED.m3u8`). A JWT is a run of base64url characters and dots, so any other byte ends
-//!   one, a decoded `/` or `\` included: `/job%2F<jwt>/` shows as `/job%2FREDACTED/`. A segment
-//!   with nothing redacted keeps its exact spelling.
+//!   `REDACTED.m3u8`). JWTs are looked for in runs of base64url characters and dots, so any
+//!   other byte ends a run, a decoded `/` or `\` included: `/job%2F<jwt>/` shows as
+//!   `/job%2FREDACTED/`. Within a run every stretch shaped like a JWT is redacted, so text of
+//!   those same bytes against a token (`_<jwt>`, `<jwt>.playlist`, a second token) cannot hide
+//!   it. A segment with nothing redacted keeps its exact spelling.
 //! - User information and the fragment are dropped.
 //!
 //! What these rules hide in a URL the fetcher sends is handed on as well: a server may echo it
@@ -189,10 +191,12 @@ fn redact_segment(raw: &str, hidden: &mut Vec<SecretString>) -> String {
     if changed { shown } else { raw.to_owned() }
 }
 
-/// The piece with each JWT in it replaced, or `None` when it holds none. A JWT is looked for
-/// in every run of the bytes it can be written with, so whatever surrounds it, a decoded `/`
-/// or `\` that a server reads as a path separator, a `?` or a space, is a boundary. Each JWT
-/// replaced goes to `hidden`.
+/// The piece with each JWT in it replaced, or `None` when it holds none. JWTs are looked for
+/// in every run of the bytes they can be written with, so whatever surrounds a run, a decoded
+/// `/` or `\` that a server reads as a path separator, a `?` or a space, is a boundary; and
+/// within a run, every stretch shaped like a JWT is replaced, so text of those same bytes
+/// against a token (`_<jwt>`, `<jwt>.playlist`, a second token) cannot hide it. Each stretch
+/// replaced goes to `hidden`; the rest keeps its spelling.
 fn redact_jwts(
     piece: &[(u8, Range<usize>)],
     raw: &str,
@@ -201,16 +205,19 @@ fn redact_jwts(
     let mut shown = String::with_capacity(raw.len());
     let mut found = false;
     for run in piece.chunk_by(|(a, _), (b, _)| is_jwt_byte(*a) == is_jwt_byte(*b)) {
-        let run_text = text(run);
-        match jwt_in(&run_text) {
-            Some((token, extension)) => {
-                found = true;
-                hidden.push(SecretString::from(token));
-                shown.push_str(REDACTED);
-                shown.push_str(extension);
-            }
-            None => shown.push_str(spelling(run, raw)),
+        let bytes: Vec<u8> = run.iter().map(|(byte, _)| *byte).collect();
+        let mut shown_to = 0;
+        for span in jwt_spans(&bytes) {
+            found = true;
+            let before = run.get(shown_to..span.start).unwrap_or_default();
+            shown.push_str(spelling(before, raw));
+            hidden.push(SecretString::from(text(
+                run.get(span.clone()).unwrap_or_default(),
+            )));
+            shown.push_str(REDACTED);
+            shown_to = span.end;
         }
+        shown.push_str(spelling(run.get(shown_to..).unwrap_or_default(), raw));
     }
     found.then_some(shown)
 }
@@ -235,7 +242,7 @@ fn holds_jwt(value: &str) -> bool {
     value
         .as_bytes()
         .split(|byte| !is_jwt_byte(*byte))
-        .any(|run| std::str::from_utf8(run).ok().and_then(jwt_in).is_some())
+        .any(|run| !jwt_spans(run).is_empty())
 }
 
 /// The bytes a compact JWS is written with: base64url and the dots between its parts.
@@ -243,17 +250,62 @@ fn is_jwt_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
 }
 
-/// The JWT a piece is, and what follows it, or `None` when it is not one. A JWT followed by a
-/// short file extension keeps the extension, so the record still says what was fetched.
-fn jwt_in(piece: &str) -> Option<(&str, &str)> {
-    if looks_like_jwt(piece) {
-        return Some((piece, ""));
+/// The stretches of a run of JWT bytes that are shaped like a compact JWS, in order and merged
+/// where they overlap. A compact JWS is three base64url parts separated by dots, the first a
+/// JSON header, which in base64url always starts with `eyJ` (`{"`); the signature may be empty
+/// (`alg: none`). Within a run, a token's header may follow other base64url text in its part
+/// (`_eyJ...`), and its signature cannot be told from base64url text after it, so a stretch
+/// runs from the first `eyJ` of a part to the end of the part two dots on. Every part with an
+/// `eyJ` and two more parts after it starts one, payloads included (they are JSON objects too),
+/// so a token cannot hide behind a false start or another token, and the union covers them all.
+/// One exception keeps records readable: a last part of a few letters and digits after a
+/// complete JWT is its file extension (`<jwt>.m3u8`), since no real signature is that short.
+/// Each part is searched once, so the time is linear in the run.
+fn jwt_spans(run: &[u8]) -> Vec<Range<usize>> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (at, _) in run.iter().enumerate().filter(|(_, byte)| **byte == b'.') {
+        parts.push(start..at);
+        start = at + 1;
     }
-    let (token, extension) = piece.rsplit_once('.')?;
-    let is_extension = (1..=MAX_EXTENSION).contains(&extension.len())
-        && extension.bytes().all(|b| b.is_ascii_alphanumeric());
-    let rest = piece.get(token.len()..).unwrap_or_default();
-    (is_extension && looks_like_jwt(token)).then_some((token, rest))
+    parts.push(start..run.len());
+    let considered = match parts.as_slice() {
+        [.., header, payload, _, extension]
+            if is_extension(run.get(extension.clone()).unwrap_or_default())
+                && header_start(run, header).is_some()
+                && !payload.is_empty() =>
+        {
+            parts.len() - 1
+        }
+        _ => parts.len(),
+    };
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    for window in parts.get(..considered).unwrap_or_default().windows(3) {
+        let [header, payload, signature] = window else {
+            continue;
+        };
+        let Some(start) = header_start(run, header).filter(|_| !payload.is_empty()) else {
+            continue;
+        };
+        match spans.last_mut() {
+            Some(last) if start <= last.end => last.end = last.end.max(signature.end),
+            Some(_) | None => spans.push(start..signature.end),
+        }
+    }
+    spans
+}
+
+/// Where a JWT header could start in a part of a run: at the part's first `eyJ`.
+fn header_start(run: &[u8], part: &Range<usize>) -> Option<usize> {
+    run.get(part.clone())?
+        .windows(3)
+        .position(|window| window == b"eyJ")
+        .map(|at| part.start + at)
+}
+
+/// A short file extension (`m3u8`, `ts`, `mp4`, `vtt`, `m4s`).
+fn is_extension(part: &[u8]) -> bool {
+    (1..=MAX_EXTENSION).contains(&part.len()) && part.iter().all(u8::is_ascii_alphanumeric)
 }
 
 /// Each byte of a percent-decoded string with the span of `raw` it was written as, so a
@@ -328,26 +380,6 @@ impl fmt::Display for RedactedUrl {
     }
 }
 
-/// A compact JWS: three base64url parts separated by dots, the first one a JSON header, which
-/// in base64url always starts with `eyJ` (`{"`). The signature may be empty (`alg: none`).
-fn looks_like_jwt(raw: &str) -> bool {
-    let parts: Vec<&str> = raw.split('.').collect();
-    let base64url = |part: &str| {
-        part.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    };
-    match parts.as_slice() {
-        [header, payload, signature] => {
-            header.starts_with("eyJ")
-                && !payload.is_empty()
-                && base64url(header)
-                && base64url(payload)
-                && base64url(signature)
-        }
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use secrecy::ExposeSecret;
@@ -355,6 +387,14 @@ mod tests {
     use super::*;
 
     const JWT: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGljLXNpZ25hdHVyZQ";
+
+    /// The JWT stretches of a run, as `(start, end)` pairs.
+    fn spans(run: &[u8]) -> Vec<(usize, usize)> {
+        jwt_spans(run)
+            .into_iter()
+            .map(|span| (span.start, span.end))
+            .collect()
+    }
 
     fn redact(raw: &str, redaction: &Redaction) -> String {
         let url = Url::parse(raw).unwrap();
@@ -551,6 +591,101 @@ mod tests {
     }
 
     #[test]
+    fn a_jwt_is_found_inside_a_longer_run_of_the_bytes_it_is_written_with() {
+        // Bytes a JWT can hold (letters, digits, `-`, `_`, `.`) may sit right against one: a
+        // prefix, a long suffix, another token. Every JWT-shaped stretch is hidden, whatever
+        // surrounds it, and a short file extension after the last is still kept.
+        for (path, shown) in [
+            // Prefixes, in the same piece.
+            (format!("/_{JWT}/x.ts"), "/_REDACTED/x.ts"),
+            (format!("/job_{JWT}.m3u8"), "/job_REDACTED.m3u8"),
+            (format!("/v2.{JWT}/x.ts"), "/v2.REDACTED/x.ts"),
+            (format!("/a-{JWT}.m3u8"), "/a-REDACTED.m3u8"),
+            // Suffixes: a signature cannot be told from what follows it without a dot, and a
+            // long word after a dot is not taken for an extension.
+            (format!("/{JWT}_/x.ts"), "/REDACTED/x.ts"),
+            (format!("/{JWT}.playlist/x.ts"), "/REDACTED/x.ts"),
+            (format!("/{JWT}.playlist.m3u8"), "/REDACTED.m3u8"),
+            (format!("/_{JWT}-v2.m3u8"), "/_REDACTED.m3u8"),
+            // Several tokens in one segment, joined by a dot or by a byte a JWT can hold.
+            (format!("/{JWT}.{JWT}/x.ts"), "/REDACTED/x.ts"),
+            (format!("/{JWT}_{JWT}.m3u8"), "/REDACTED.m3u8"),
+            (format!("/x{JWT}-{JWT}y/x.ts"), "/xREDACTED/x.ts"),
+            (
+                format!("/{JWT}%2F_{JWT}/x.ts"),
+                "/REDACTED%2F_REDACTED/x.ts",
+            ),
+        ] {
+            let raw = format!("https://cdn.example.com{path}");
+            assert_eq!(
+                redact(&raw, &Redaction::new()),
+                format!("https://cdn.example.com{shown}"),
+                "{path}"
+            );
+        }
+        // The same in a query value an endpoint keeps.
+        let keep = Redaction::new().keep_query_values();
+        for query in [
+            format!("next=_{JWT}"),
+            format!("next={JWT}.playlist"),
+            format!("next=a.{JWT}_{JWT}"),
+        ] {
+            assert_eq!(
+                redact(&format!("https://cdn.example.com/a.m3u8?{query}"), &keep),
+                "https://cdn.example.com/a.m3u8?next=REDACTED",
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_file_names_are_not_taken_for_jwts() {
+        let keep = Redaction::new().keep_query_values();
+        for name in [
+            "index.m3u8",
+            "segment_00012.ts",
+            "rendition_1.m3u8",
+            "chunk-stream0-00001.m4s",
+            "init.mp4",
+            "media_b2000000_1.ts",
+            "v1.2.3.tar.gz",
+            "abc.def.ghi",
+            "keyJar.ts",
+            "eyJ.only-two",
+            "master.eyJ.m3u8",
+            "eyJ..c",
+            ".eyJ.a",
+        ] {
+            let raw = format!("https://cdn.example.com/live/{name}?f={name}");
+            assert_eq!(redact(&raw, &keep), raw, "{name}");
+        }
+        // The price of finding a header after any prefix: a word with `eyJ` inside it and two
+        // dotted parts after reads as a token. Hiding too much is the safe side.
+        assert_eq!(
+            redact("https://cdn.example.com/keyJar.v2.tar", &keep),
+            "https://cdn.example.com/kREDACTED"
+        );
+    }
+
+    #[test]
+    fn looking_for_jwts_stays_linear_however_many_parts_a_run_has() {
+        // A run of many short parts, each starting like a header, and one long part: both are
+        // scanned once, so a large segment cannot stall the record.
+        let parts = "eyJa.".repeat(100_000);
+        let long = format!("{}.b.c", "eyJ".repeat(100_000));
+        for segment in [parts, long] {
+            let raw = format!("https://cdn.example.com/{segment}/x.ts");
+            let shown = redact(&raw, &Redaction::new());
+            assert!(
+                shown == "https://cdn.example.com/REDACTED/x.ts",
+                "{} bytes shown, starting {:?}",
+                shown.len(),
+                shown.get(..60)
+            );
+        }
+    }
+
+    #[test]
     fn nested_escapes_decode_to_one_byte_spanning_their_spelling() {
         let deep = format!("%{}2F", "25".repeat(10_000));
         assert_eq!(percent_decode(&deep), [(b'/', 0..deep.len())]);
@@ -609,28 +744,35 @@ mod tests {
     }
 
     #[test]
-    fn only_jwt_shaped_segments_count_as_tokens() {
+    fn only_jwt_shaped_stretches_count_as_tokens() {
         for token in [
             JWT,
             "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.",
             "eyJ.e.s",
             "eyJ-_.abc_-.x",
         ] {
-            assert!(looks_like_jwt(token), "{token}");
+            assert_eq!(spans(token.as_bytes()), [(0, token.len())], "{token}");
         }
         for plain in [
             "index.m3u8",
             "segment_00012.ts",
             "eyJ.only-two",
-            "eyJ.a.b.c",
             "abc.def.ghi",
             ".eyJ.a",
-            "eyJ.a+b.c",
             "eyJ..c",
             "",
         ] {
-            assert!(!looks_like_jwt(plain), "{plain}");
+            assert_eq!(spans(plain.as_bytes()), [], "{plain}");
         }
+        // A short last part after a JWT is its extension, and a byte a JWT cannot hold ends a
+        // run, so `+` leaves no three-part token here.
+        assert_eq!(spans(b"eyJ.a.b.c"), [(0, 7)]);
+        assert_eq!(spans(b"eyJ.eyJ.b.cdef"), [(0, 9)]);
+        // A longer last part may be a signature: a payload, which starts like a header, reaches it.
+        assert_eq!(spans(b"eyJ.eyJ.b.cdefgh"), [(0, 16)]);
+        // And so is a short one when no JWT ends before it.
+        assert_eq!(spans(b"a.eyJ.b.c"), [(2, 9)]);
+        assert!(!holds_jwt("eyJ.a+b.c"));
     }
 
     #[test]
