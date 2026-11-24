@@ -145,6 +145,15 @@ needs at least 100 TD (85 TD failed the property test, 100 TD passed 100,000 cas
 clears within about 90 TD. The HTTP `Age` header would remove the cache's share of the bound
 and shorten both times; it is not used yet.
 
+The owner chose these trade-offs on 2026-11-24, with the measurements above in front of him:
+the window stays at 150 TD, so a 0.97x encoder is caught with headroom, and the longer red
+after a recovery that never catches up is accepted until the `Age` correction lands; fast
+starves going red up to 30 s later are accepted in exchange for no cache false reds; and the
+live edge reading "measuring" after a sequence restart (about 48 s at 6 s segments, while the
+stall and availability checks keep judging) is accepted. The `Age` correction is the next step
+on this rule: the fetcher already records the header (ADR 0016), and the agent (PR 1.5) is
+where a read would carry it.
+
 Not ported: the MediaPackage active-input switch, which needs platform signals (Phase 8).
 
 ## Consequences
