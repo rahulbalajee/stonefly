@@ -4,8 +4,8 @@ use jiff::{SignedDuration, Timestamp};
 
 use super::{per_rendition, secs};
 use crate::probe::{
-    Check, CheckKind, EndpointHistory, LagReading, LagSample, RenditionSnapshot, Thresholds,
-    TimelineReset, Verdict,
+    Check, CheckKind, EndpointHistory, LagReading, LagSample, RenditionHistory, RenditionSnapshot,
+    Thresholds, TimelineReset, Verdict,
 };
 
 /// How far the live edge (the end of the newest segment) sits behind the wall clock, and
@@ -24,6 +24,10 @@ use crate::probe::{
 /// growth: nothing tells it from an encoder that fell behind at once. So the measurement also
 /// starts afresh when a read cannot show whether the timestamps jump before segments it lists
 /// first (see [`TimelineReset::Unseen`]): a signal there would be unseen, not absent.
+///
+/// The check says only what the lags show. A lag that rises because the playlist has stood
+/// still past the stall warning is named as such and left to `playlist_stalled`: no new
+/// segment shows whether segments flow.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LiveEdge;
 
@@ -60,6 +64,7 @@ impl Check for LiveEdge {
                     secs(*lag),
                     snapshot,
                     rendition.timeline_reset(),
+                    standing_still(rendition, snapshot, thresholds),
                     thresholds,
                 ),
             };
@@ -68,12 +73,30 @@ impl Check for LiveEdge {
     }
 }
 
+/// How long the newest segment has been the newest, from the read that first listed it to the
+/// latest successful read, when that is past the stall warning: a lag that rises only because
+/// nothing new arrives is the stall `playlist_stalled` judges, not latency, and nothing in it
+/// shows whether segments flow.
+fn standing_still(
+    rendition: &RenditionHistory,
+    snapshot: &RenditionSnapshot,
+    thresholds: &Thresholds,
+) -> Option<f64> {
+    let still = secs(
+        rendition
+            .last_ok_at()?
+            .duration_since(rendition.newest_first_seen_at()?),
+    );
+    (still > thresholds.stall_warn_factor * secs(snapshot.target_duration)).then_some(still)
+}
+
 fn judge(
     samples: &VecDeque<LagSample>,
     now: Timestamp,
     lag: f64,
     snapshot: &RenditionSnapshot,
     reset: Option<&TimelineReset>,
+    still: Option<f64>,
     thresholds: &Thresholds,
 ) -> Verdict {
     let segment = snapshot.segment_seconds();
@@ -102,15 +125,25 @@ fn judge(
             afresh_since(reset, now, segment, thresholds)
         ))
     } else if lag > thresholds.lag_steady_warn_segments * segment {
-        Verdict::warn(format!(
-            "live edge {lag:.0} s behind real time and steady ({min:.0} to {max:.0} s over the \
-             last {span:.0} s): unusually high but constant latency on the contribution path, \
-             segments flow at the right rate, not a stall"
-        ))
+        Verdict::warn(match still {
+            Some(still) => format!(
+                "live edge {lag:.0} s behind real time and rising: the playlist has listed no \
+                 new segment for {still:.0} s (judged by playlist_stalled)"
+            ),
+            None => format!(
+                "live edge {lag:.0} s behind real time and steady ({min:.0} to {max:.0} s over \
+                 the last {span:.0} s): unusually high latency on the contribution path, not \
+                 seen growing at new segments"
+            ),
+        })
     } else if lag > behind {
-        Verdict::ok(format!(
-            "live edge {lag:.0} s behind real time, steady: pipeline latency, not a stall"
-        ))
+        Verdict::ok(match still {
+            Some(still) => format!(
+                "live edge {lag:.0} s behind real time while the playlist has listed no new \
+                 segment for {still:.0} s (judged by playlist_stalled)"
+            ),
+            None => format!("live edge {lag:.0} s behind real time, steady: pipeline latency"),
+        })
     } else if lag < -(thresholds.lag_ahead_segments * segment) {
         let ahead = -lag;
         Verdict::warn(format!(

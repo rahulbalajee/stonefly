@@ -699,6 +699,34 @@ mod live_edge {
         );
         assert_eq!(probe.status(), Status::Degraded);
     }
+    #[test]
+    fn a_stall_is_never_called_steady_latency() {
+        // The newest segment stops at 119 for 51 s: the lag climbs with the clock, through
+        // the 3 segments above which it counts as behind and the 6 above which it warns. No
+        // new segment arrives, so the live edge cannot know whether segments flow or at what
+        // rate: it must not say so, and it names the stall it sees instead.
+        let mut probe = Probe::default();
+        steady_lag(&mut probe, 0.0, 100, 25.0);
+        for step in 1..=17_u32 {
+            let offset = 114.0 + 3.0 * f64::from(step);
+            probe.read(lagging(offset, 119, 25.0 + 3.0 * f64::from(step)));
+            let verdict = probe.verdict(CheckKind::LiveEdge);
+            for claim in ["not a stall", "segments flow", "right rate"] {
+                assert!(!verdict.summary.contains(claim), "{offset}: {verdict:?}");
+            }
+            // Past the stall warning (2.5 target durations) nothing calls the lag steady.
+            if offset - 114.0 > 15.0 {
+                assert!(!verdict.summary.contains("steady"), "{offset}: {verdict:?}");
+            }
+        }
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Warn,
+            "live edge 76 s behind real time and rising: the playlist has listed no new segment \
+             for 51 s (judged by playlist_stalled)",
+        );
+        assert_eq!(probe.verdict(CheckKind::PlaylistStalled).level, Level::Fail);
+    }
 }
 
 mod segments {

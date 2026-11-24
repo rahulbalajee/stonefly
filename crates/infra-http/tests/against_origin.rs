@@ -673,6 +673,16 @@ async fn a_stall_fails_playlist_stalled_once_the_playlist_stood_still_past_4_tar
         result.verdict.summary.contains("no new segment"),
         "{result:?}"
     );
+    // Nothing new arrives, so the live edge cannot say segments flow, nor that this is not a
+    // stall: neither its latest nor its worst verdict may.
+    for edge in [
+        probe.result(CheckKind::LiveEdge),
+        &probe.worst[&CheckKind::LiveEdge],
+    ] {
+        for claim in ["not a stall", "segments flow"] {
+            assert!(!edge.verdict.summary.contains(claim), "{edge:?}");
+        }
+    }
 
     // Each level lands on the first read past its factor. A playlist that stands still is
     // reloaded every half target duration, so that read comes at most half of one later.
