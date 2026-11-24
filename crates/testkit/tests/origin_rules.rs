@@ -9,7 +9,7 @@
 //! come from tokio's paused clock, which jumps over every delay the origin injects.
 //!
 //! This is the fast, network-free precursor of task 1.2.5, which runs the same rules against
-//! the origin over HTTP with the real fetcher.
+//! the origin over HTTP with the real fetcher (`crates/infra-http/tests/against_origin.rs`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
