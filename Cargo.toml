@@ -47,12 +47,17 @@ clap = { version = "4.6.9", features = ["derive", "env"] }
 # Test only: builds compression bombs for the fetcher's decompression cap.
 flate2 = "1.1.11"
 futures-util = { version = "0.3.34", default-features = false }
+# Test only: an HTTP/2 origin that refuses streams, to prove the fetcher never retries.
+h2 = "0.4.20"
 http-body-util = "0.1.5"
 insta = { version = "1.49.0", features = ["json"] }
 ipnet = "2.12.2"
 jiff = { version = "1.0.2", features = ["serde"] }
 jiff-sqlx = { version = "1.0.0", features = ["postgres"] }
 proptest = "1.12.0"
+# Test only: a throwaway certificate authority for the fetcher's TLS origin. aws-lc-rs, the
+# provider rustls already uses here, instead of the default ring.
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 # One client per agent. rustls with the platform verifier; no proxy from the environment, no
 # implicit retries (the fetcher turns them off), decompression with a cap applied while reading.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "gzip", "brotli", "deflate", "zstd"] }
@@ -66,6 +71,8 @@ sha2 = "0.11.1"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "uuid", "json"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
+# Test only: serves TLS from the fetcher's test origin.
+tokio-rustls = "0.26.6"
 tokio-util = "0.7.20"
 tower = { version = "0.5.3", features = ["timeout", "util"] }
 tower-http = { version = "0.7.1", features = ["request-id", "trace", "catch-panic"] }

@@ -22,10 +22,21 @@ tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
 
+[features]
+# Test only. Lets this crate's own tests make a fetcher trust exactly one root, so they can
+# serve TLS from a self-signed origin. Only the dev-dependency below turns it on; nothing
+# that ships may enable it.
+test-tls-root = []
+
 [dev-dependencies]
+# This crate again, with the test-only TLS hook, for the integration tests.
+stonefly-infra-http = { path = ".", features = ["test-tls-root"] }
 stonefly-testkit.workspace = true
 axum.workspace = true
 flate2.workspace = true
+h2.workspace = true
+rcgen.workspace = true
+tokio-rustls.workspace = true
 # Raw TCP servers in the tests write malformed and trickled responses byte by byte.
 tokio = { workspace = true, features = ["io-util"] }
 

@@ -138,6 +138,8 @@ pub struct FetcherBuilder {
     clock: Arc<dyn Clock>,
     limits: Limits,
     user_agent: String,
+    #[cfg(feature = "test-tls-root")]
+    test_root: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for FetcherBuilder {
@@ -178,6 +180,18 @@ impl FetcherBuilder {
         self
     }
 
+    /// Test only, behind the `test-tls-root` feature: trust this one root certificate (DER)
+    /// and nothing else, so a test can serve TLS from a throwaway authority. It replaces the
+    /// platform's roots instead of adding to it, so a build that enabled the feature by
+    /// mistake could not widen what the fetcher trusts: every real host would fail instead.
+    #[cfg(feature = "test-tls-root")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn trust_only_test_root(mut self, der: Vec<u8>) -> Self {
+        self.test_root = Some(der);
+        self
+    }
+
     pub fn build(self) -> Result<Fetcher, BuildError> {
         self.limits.validate()?;
         let user_agent = HeaderValue::from_str(&self.user_agent)
@@ -187,8 +201,9 @@ impl FetcherBuilder {
             // A proxy from the environment would make the connection, and so the address
             // check, someone else's.
             .no_proxy()
-            // reqwest retries some failed requests by default. A monitor must see every
-            // failure, and a hidden retry would also skew the timings.
+            // reqwest retries some failed requests by default (an HTTP/2 stream the server
+            // refused, a graceful GOAWAY). A monitor must see every failure, and a hidden
+            // retry would also skew the timings.
             .retry(reqwest::retry::never())
             // Redirects are followed by hand, so every hop is checked before it is requested.
             .redirect(reqwest::redirect::Policy::none())
@@ -196,7 +211,14 @@ impl FetcherBuilder {
             .dns_resolver(resolver)
             // Covers DNS, TCP and TLS together; the resolver has its own, shorter limit inside.
             .connect_timeout(self.limits.connect)
-            .user_agent(user_agent)
+            .user_agent(user_agent);
+        #[cfg(feature = "test-tls-root")]
+        let client = match &self.test_root {
+            Some(der) => client.tls_certs_only([reqwest::Certificate::from_der(der)
+                .map_err(|error| BuildError::Client(describe(&error)))?]),
+            None => client,
+        };
+        let client = client
             .build()
             .map_err(|error| BuildError::Client(describe(&error.without_url())))?;
         Ok(Fetcher {
@@ -234,6 +256,8 @@ impl Fetcher {
             clock: Arc::new(SystemClock),
             limits: Limits::default(),
             user_agent: DEFAULT_USER_AGENT.to_owned(),
+            #[cfg(feature = "test-tls-root")]
+            test_root: None,
         }
     }
 
