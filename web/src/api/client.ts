@@ -1,10 +1,31 @@
 import createClient, { type Client } from "openapi-fetch";
 import type { components, paths } from "./schema.gen";
 
-export type Problem = components["schemas"]["Problem"];
-export type Me = components["schemas"]["Me"];
-export type Permission = components["schemas"]["Permission"];
-export type Role = components["schemas"]["Role"];
+type Schemas = components["schemas"];
+
+export type Problem = Schemas["Problem"];
+export type FieldError = Schemas["FieldError"];
+export type Me = Schemas["Me"];
+export type Permission = Schemas["Permission"];
+export type Role = Schemas["Role"];
+
+export type Channel = Schemas["Channel"];
+export type ChannelPage = Schemas["ChannelPage"];
+export type CreateChannel = Schemas["CreateChannel"];
+export type UpdateChannel = Schemas["UpdateChannel"];
+export type Endpoint = Schemas["Endpoint"];
+export type EndpointPage = Schemas["EndpointPage"];
+export type NewEndpoint = Schemas["NewEndpoint"];
+export type CreateEndpoint = Schemas["CreateEndpoint"];
+export type UpdateEndpoint = Schemas["UpdateEndpoint"];
+export type EndpointSource = Schemas["EndpointSource"];
+export type AuthProfile = Schemas["AuthProfile"];
+export type AuthProfilePage = Schemas["AuthProfilePage"];
+export type CreateAuthProfile = Schemas["CreateAuthProfile"];
+export type UpdateAuthProfile = Schemas["UpdateAuthProfile"];
+export type CredentialInput = Schemas["CredentialInput"];
+export type CredentialSummary = Schemas["CredentialSummary"];
+export type ProbeProfile = Schemas["ProbeProfile"];
 
 export type ApiClient = Client<paths>;
 
@@ -31,6 +52,8 @@ export class ApiError extends Error {
   readonly code: string;
   readonly detail: string | undefined;
   readonly requestId: string | undefined;
+  /** Each rejected input of a `validation_failed` problem; empty for every other problem. */
+  readonly fieldErrors: readonly FieldError[];
 
   constructor(response: Response, body: unknown) {
     const problem = isProblem(body) ? body : undefined;
@@ -41,11 +64,17 @@ export class ApiError extends Error {
     this.code = problem?.code ?? "unexpected_response";
     this.detail = detail;
     this.requestId = response.headers.get("x-request-id") ?? undefined;
+    this.fieldErrors = Array.isArray(problem?.errors) ? problem.errors.filter(isFieldError) : [];
   }
 
   /** Worth retrying: the server or a dependency was unavailable, not the request itself. */
   get isTransient(): boolean {
     return this.status >= 500 || this.status === 429;
+  }
+
+  /** Someone saved the resource after it was read: reload it before trying again. */
+  get isVersionConflict(): boolean {
+    return this.status === 409 && this.code === "version_conflict";
   }
 }
 
@@ -55,6 +84,15 @@ function isProblem(body: unknown): body is Problem {
     body !== null &&
     typeof (body as Record<string, unknown>)["code"] === "string" &&
     typeof (body as Record<string, unknown>)["status"] === "number"
+  );
+}
+
+function isFieldError(entry: unknown): entry is FieldError {
+  return (
+    typeof entry === "object" &&
+    entry !== null &&
+    typeof (entry as Record<string, unknown>)["field"] === "string" &&
+    typeof (entry as Record<string, unknown>)["reason"] === "string"
   );
 }
 

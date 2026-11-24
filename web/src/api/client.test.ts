@@ -65,6 +65,81 @@ describe("unwrap", () => {
     }
   });
 
+  it("keeps the field errors of a validation problem", async () => {
+    const api = clientReturning(
+      new Response(
+        JSON.stringify({
+          type: "about:blank",
+          title: "Unprocessable Entity",
+          status: 422,
+          code: "validation_failed",
+          detail: "name: must be 1 to 200 characters long",
+          errors: [
+            { field: "name", reason: "must be 1 to 200 characters long" },
+            { field: "endpoints.source.url", reason: "endpoint 2: must use http or https" },
+          ],
+        }),
+        { status: 422, headers: { "content-type": "application/problem+json" } },
+      ),
+    );
+    try {
+      unwrap(await api.GET("/api/v1/me"));
+      expect.unreachable();
+    } catch (caught) {
+      const apiError = caught as ApiError;
+      expect(apiError.code).toBe("validation_failed");
+      expect(apiError.fieldErrors).toEqual([
+        { field: "name", reason: "must be 1 to 200 characters long" },
+        { field: "endpoints.source.url", reason: "endpoint 2: must use http or https" },
+      ]);
+      expect(apiError.isVersionConflict).toBe(false);
+    }
+  });
+
+  it("recognises a version conflict and has no field errors for it", async () => {
+    const api = clientReturning(
+      new Response(
+        JSON.stringify({
+          type: "about:blank",
+          title: "Conflict",
+          status: 409,
+          code: "version_conflict",
+          detail: "the channel was changed since you read it (version 2 is current)",
+        }),
+        { status: 409, headers: { "content-type": "application/problem+json" } },
+      ),
+    );
+    try {
+      unwrap(await api.GET("/api/v1/me"));
+      expect.unreachable();
+    } catch (caught) {
+      const apiError = caught as ApiError;
+      expect(apiError.isVersionConflict).toBe(true);
+      expect(apiError.fieldErrors).toEqual([]);
+    }
+  });
+
+  it("ignores malformed field errors instead of failing on them", async () => {
+    const api = clientReturning(
+      new Response(
+        JSON.stringify({
+          type: "about:blank",
+          title: "Unprocessable Entity",
+          status: 422,
+          code: "validation_failed",
+          errors: [{ field: "name" }, "oops", { field: "labels", reason: "too many" }],
+        }),
+        { status: 422, headers: { "content-type": "application/problem+json" } },
+      ),
+    );
+    try {
+      unwrap(await api.GET("/api/v1/me"));
+      expect.unreachable();
+    } catch (caught) {
+      expect((caught as ApiError).fieldErrors).toEqual([{ field: "labels", reason: "too many" }]);
+    }
+  });
+
   it("does not treat a client error as transient", async () => {
     const api = clientReturning(
       new Response(

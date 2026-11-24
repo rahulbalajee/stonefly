@@ -6,9 +6,24 @@ import { defineConfig, devices } from "@playwright/test";
  *   test itself. Runs anywhere, including CI, with no backend.
  * - STONEFLY_E2E_BASE_URL set: runs against a deployed stack (for example the kind cluster)
  *   with the real API.
+ *
+ * STONEFLY_E2E_PORT moves the preview server off 4173, so several checkouts (git worktrees)
+ * can run their browser tests at once. Locally an existing server on the port is reused, so
+ * each checkout needs its own port, or it tests another checkout's build.
  */
 const externalBaseUrl = process.env["STONEFLY_E2E_BASE_URL"];
-const port = 4173;
+const port = previewPort(process.env["STONEFLY_E2E_PORT"]);
+
+function previewPort(raw: string | undefined): number {
+  if (raw === undefined || raw === "") {
+    return 4173;
+  }
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) {
+    throw new Error(`STONEFLY_E2E_PORT must be a port number from 1024 to 65535, not ${raw}`);
+  }
+  return parsed;
+}
 
 export default defineConfig({
   testDir: "./e2e",

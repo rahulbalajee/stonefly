@@ -10,33 +10,136 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as SettingsRouteImport } from './routes/settings'
+import { Route as SettingsIndexRouteImport } from './routes/settings.index'
+import { Route as StreamsIdRouteImport } from './routes/streams.$id'
+import { Route as StreamsNewRouteImport } from './routes/streams.new'
+import { Route as SettingsAuthProfilesIndexRouteImport } from './routes/settings.auth-profiles.index'
+import { Route as SettingsAuthProfilesIdRouteImport } from './routes/settings.auth-profiles.$id'
+import { Route as SettingsAuthProfilesNewRouteImport } from './routes/settings.auth-profiles.new'
+import { Route as StreamsIdEditRouteImport } from './routes/streams.$id_.edit'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
+const SettingsRoute = SettingsRouteImport.update({
+  id: '/settings',
+  path: '/settings',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SettingsIndexRoute = SettingsIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => SettingsRoute,
+} as any)
+const StreamsIdRoute = StreamsIdRouteImport.update({
+  id: '/streams/$id',
+  path: '/streams/$id',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const StreamsNewRoute = StreamsNewRouteImport.update({
+  id: '/streams/new',
+  path: '/streams/new',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SettingsAuthProfilesIndexRoute =
+  SettingsAuthProfilesIndexRouteImport.update({
+    id: '/auth-profiles/',
+    path: '/auth-profiles/',
+    getParentRoute: () => SettingsRoute,
+  } as any)
+const SettingsAuthProfilesIdRoute = SettingsAuthProfilesIdRouteImport.update({
+  id: '/auth-profiles/$id',
+  path: '/auth-profiles/$id',
+  getParentRoute: () => SettingsRoute,
+} as any)
+const SettingsAuthProfilesNewRoute = SettingsAuthProfilesNewRouteImport.update({
+  id: '/auth-profiles/new',
+  path: '/auth-profiles/new',
+  getParentRoute: () => SettingsRoute,
+} as any)
+const StreamsIdEditRoute = StreamsIdEditRouteImport.update({
+  id: '/streams/$id_/edit',
+  path: '/streams/$id/edit',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/settings': typeof SettingsRouteWithChildren
+  '/streams/$id': typeof StreamsIdRoute
+  '/streams/new': typeof StreamsNewRoute
+  '/settings/': typeof SettingsIndexRoute
+  '/settings/auth-profiles/$id': typeof SettingsAuthProfilesIdRoute
+  '/settings/auth-profiles/new': typeof SettingsAuthProfilesNewRoute
+  '/streams/$id/edit': typeof StreamsIdEditRoute
+  '/settings/auth-profiles/': typeof SettingsAuthProfilesIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/streams/$id': typeof StreamsIdRoute
+  '/streams/new': typeof StreamsNewRoute
+  '/settings': typeof SettingsIndexRoute
+  '/settings/auth-profiles/$id': typeof SettingsAuthProfilesIdRoute
+  '/settings/auth-profiles/new': typeof SettingsAuthProfilesNewRoute
+  '/streams/$id/edit': typeof StreamsIdEditRoute
+  '/settings/auth-profiles': typeof SettingsAuthProfilesIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/settings': typeof SettingsRouteWithChildren
+  '/streams/$id': typeof StreamsIdRoute
+  '/streams/new': typeof StreamsNewRoute
+  '/settings/': typeof SettingsIndexRoute
+  '/settings/auth-profiles/$id': typeof SettingsAuthProfilesIdRoute
+  '/settings/auth-profiles/new': typeof SettingsAuthProfilesNewRoute
+  '/streams/$id_/edit': typeof StreamsIdEditRoute
+  '/settings/auth-profiles/': typeof SettingsAuthProfilesIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/'
+  fullPaths:
+    | '/'
+    | '/settings'
+    | '/streams/$id'
+    | '/streams/new'
+    | '/settings/'
+    | '/settings/auth-profiles/$id'
+    | '/settings/auth-profiles/new'
+    | '/streams/$id/edit'
+    | '/settings/auth-profiles/'
   fileRoutesByTo: FileRoutesByTo
-  to: '/'
-  id: '__root__' | '/'
+  to:
+    | '/'
+    | '/streams/$id'
+    | '/streams/new'
+    | '/settings'
+    | '/settings/auth-profiles/$id'
+    | '/settings/auth-profiles/new'
+    | '/streams/$id/edit'
+    | '/settings/auth-profiles'
+  id:
+    | '__root__'
+    | '/'
+    | '/settings'
+    | '/streams/$id'
+    | '/streams/new'
+    | '/settings/'
+    | '/settings/auth-profiles/$id'
+    | '/settings/auth-profiles/new'
+    | '/streams/$id_/edit'
+    | '/settings/auth-profiles/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  SettingsRoute: typeof SettingsRouteWithChildren
+  StreamsIdRoute: typeof StreamsIdRoute
+  StreamsNewRoute: typeof StreamsNewRoute
+  StreamsIdEditRoute: typeof StreamsIdEditRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -48,11 +151,89 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/settings': {
+      id: '/settings'
+      path: '/settings'
+      fullPath: '/settings'
+      preLoaderRoute: typeof SettingsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/settings/': {
+      id: '/settings/'
+      path: '/'
+      fullPath: '/settings/'
+      preLoaderRoute: typeof SettingsIndexRouteImport
+      parentRoute: typeof SettingsRoute
+    }
+    '/streams/$id': {
+      id: '/streams/$id'
+      path: '/streams/$id'
+      fullPath: '/streams/$id'
+      preLoaderRoute: typeof StreamsIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/streams/new': {
+      id: '/streams/new'
+      path: '/streams/new'
+      fullPath: '/streams/new'
+      preLoaderRoute: typeof StreamsNewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/settings/auth-profiles/': {
+      id: '/settings/auth-profiles/'
+      path: '/auth-profiles'
+      fullPath: '/settings/auth-profiles/'
+      preLoaderRoute: typeof SettingsAuthProfilesIndexRouteImport
+      parentRoute: typeof SettingsRoute
+    }
+    '/settings/auth-profiles/$id': {
+      id: '/settings/auth-profiles/$id'
+      path: '/auth-profiles/$id'
+      fullPath: '/settings/auth-profiles/$id'
+      preLoaderRoute: typeof SettingsAuthProfilesIdRouteImport
+      parentRoute: typeof SettingsRoute
+    }
+    '/settings/auth-profiles/new': {
+      id: '/settings/auth-profiles/new'
+      path: '/auth-profiles/new'
+      fullPath: '/settings/auth-profiles/new'
+      preLoaderRoute: typeof SettingsAuthProfilesNewRouteImport
+      parentRoute: typeof SettingsRoute
+    }
+    '/streams/$id_/edit': {
+      id: '/streams/$id_/edit'
+      path: '/streams/$id/edit'
+      fullPath: '/streams/$id/edit'
+      preLoaderRoute: typeof StreamsIdEditRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
+interface SettingsRouteChildren {
+  SettingsIndexRoute: typeof SettingsIndexRoute
+  SettingsAuthProfilesIdRoute: typeof SettingsAuthProfilesIdRoute
+  SettingsAuthProfilesNewRoute: typeof SettingsAuthProfilesNewRoute
+  SettingsAuthProfilesIndexRoute: typeof SettingsAuthProfilesIndexRoute
+}
+
+const SettingsRouteChildren: SettingsRouteChildren = {
+  SettingsIndexRoute: SettingsIndexRoute,
+  SettingsAuthProfilesIdRoute: SettingsAuthProfilesIdRoute,
+  SettingsAuthProfilesNewRoute: SettingsAuthProfilesNewRoute,
+  SettingsAuthProfilesIndexRoute: SettingsAuthProfilesIndexRoute,
+}
+
+const SettingsRouteWithChildren = SettingsRoute._addFileChildren(
+  SettingsRouteChildren,
+)
+
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  SettingsRoute: SettingsRouteWithChildren,
+  StreamsIdRoute: StreamsIdRoute,
+  StreamsNewRoute: StreamsNewRoute,
+  StreamsIdEditRoute: StreamsIdEditRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)
