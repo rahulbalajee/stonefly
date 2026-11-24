@@ -259,14 +259,19 @@ A refused setter hands the error to the scheme, which passes it on from `apply`,
 request remembers it too, so a scheme that ignores the error still has its request refused.
 Either way nothing is sent and the fetch fails as `Blocked`, with a detail that names the
 scheme's kind and the refused field, never a value: a request the scheme did not mean to make
-would otherwise read as a stream fault, such as a 403 for a missing header. A query credential
-replaces every parameter of its name, after an `&` or a `;`: the setter and redaction cut the
-query with one splitter, so a stale token after a `;` cannot be sent beside the new one. Every
-other part keeps its bytes and the separator written after it, so a CDN signature over them
-survives; empty parts are dropped, and the new parameter goes last. Values are marked
-sensitive on the wire, and `Debug` shows names only. Credentials are sent while the redirect
-chain stays on the endpoint's origin; once it leaves, they are not sent again for the rest of
-the chain, even if it comes back.
+would otherwise read as a stream fault, such as a 403 for a missing header. A header or cookie
+name that fails its grammar is not quoted either, only its kind: it may be anything, a value
+written where the name belongs included (`session=<token>` passed as a cookie name), and the
+setter that refused it kept nothing for the scrub to find. A query credential replaces every
+parameter of its name, after an `&` or a `;`: the setter and redaction cut the query with one
+splitter, so a stale token after a `;` cannot be sent beside the new one. Every other part
+keeps its bytes and the separator written after it, so a CDN signature over them survives;
+empty parts are dropped, and the new parameter goes last. Values are marked sensitive on the
+wire, and `Debug` shows names only. `CredentialScheme` is deliberately not `Debug`: a scheme of
+another kind could derive its `Debug` over the secrets it holds, so nothing can format a scheme
+object, and a request shows its scheme by `kind()` alone. Credentials are sent while the
+redirect chain stays on the endpoint's origin; once it leaves, they are not sent again for the
+rest of the chain, even if it comes back.
 
 **Trusting a test origin.** The TLS tests need the fetcher to trust a throwaway certificate
 authority. `FetcherBuilder::trust_only_test_root` exists only under the crate's
@@ -294,22 +299,23 @@ policy's NAT64 tests take their vectors from RFC 6052's own examples and cover e
 length with private and public addresses embedded. The crate holds a 90% line-coverage floor
 in CI, as the rule crates do.
 
-The secret test of task 1.2.2 here fetches with credentials through success, an error status,
-a refused redirect, a timeout and a network failure, and finds no secret value in any record,
-failure, `Debug` output or request. A reflecting origin then echoes every credential value, as
-sent, percent-encoded, form-encoded and encoded twice, into recorded headers (one across the
-cut), a redirect's path and query, a host name that does not resolve and a refused redirect,
-and a path JWT and a path parameter's value into a header; none reaches the record or the
-failure. The same holds for six-character header, query, cookie and bearer values and a
-two-character cookie. Scrubbing itself, the scrub before the header cut, keeping the values
-redaction hides, the final pass over the record and the failure, the absence of a minimum for
-scheme values, the minimum for values redaction hides, the merge with an earlier `REDACTED` and
-the second cut were each removed in turn and their tests seen to fail. The other half of task
-1.2.2, that a serialized observation never holds a secret, lands with PR 1.4, which defines
-the observation. Records and `RedactedUrl` will need serde then, and the rule that only
-`Redaction` makes a `RedactedUrl` must survive it: a `Deserialize` implementation would be a
-second way to make one. PR 1.4 decides whether the type deserializes at all or only
-serializes.
+The secret test of task 1.2.2 here fetches with credentials through success, an error status, a
+refused redirect, a timeout and a network failure, and finds no secret value in any record,
+failure, `Debug` output or request, nor does a scheme whose own `Debug` prints its token, or
+one that writes its token where a cookie name belongs. A reflecting origin then echoes every
+credential value, as sent, percent-encoded, form-encoded and encoded twice, into recorded
+headers (one across the cut), a redirect's path and query, a host name that does not resolve
+and a refused redirect, and a path JWT and a path parameter's value into a header; none reaches
+the record or the failure. The same holds for six-character header, query, cookie and bearer
+values and a two-character cookie. Scrubbing itself, the scrub before the header cut, keeping
+the values redaction hides, the final pass over the record and the failure, the absence of a
+minimum for scheme values, the minimum for values redaction hides, the merge with an earlier
+`REDACTED`, the second cut, showing a scheme by its kind and leaving a refused name unquoted
+were each removed in turn and their tests seen to fail. The other half of task 1.2.2, that a
+serialized observation never holds a secret, lands with PR 1.4, which defines the observation.
+Records and `RedactedUrl` will need serde then, and the rule that only `Redaction` makes a
+`RedactedUrl` must survive it: a `Deserialize` implementation would be a second way to make
+one. PR 1.4 decides whether the type deserializes at all or only serializes.
 
 With no retries, a single reset connection is recorded as a failed read. The checks already
 wait for two failures in a row before warning (ADR 0012), which is where that tolerance

@@ -232,7 +232,11 @@ impl fmt::Debug for OutgoingRequest {
 
 /// Adds credentials to requests. Built once per endpoint from its auth profile, applied to
 /// every request of that endpoint while the request stays on the endpoint's origin.
-pub trait CredentialScheme: fmt::Debug + Send + Sync {
+///
+/// Deliberately not `Debug`: a scheme holds secrets, and one of another kind could derive its
+/// `Debug` over them. Nothing can format a `dyn CredentialScheme`, so whatever holds one shows
+/// its [`CredentialScheme::kind`] instead.
+pub trait CredentialScheme: Send + Sync {
     fn kind(&self) -> CredentialKind;
 
     /// Adds this scheme's credentials to one request. A scheme checks its configuration when
@@ -270,17 +274,19 @@ impl CredentialSpec {
 }
 
 /// Why a credential configuration, or a scheme's change to a request, was refused. Names the
-/// field, never the value.
+/// field, never the value. A name that failed its grammar is not quoted either: it may be
+/// anything, a value written where the name belongs included, and the setter that refused it
+/// kept nothing for the fetcher to scrub.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CredentialError {
-    #[error("{0:?} is not a valid header name")]
-    HeaderName(String),
+    #[error("a header name is not a valid HTTP token")]
+    HeaderName,
     #[error("the header {0} is managed by the fetcher and cannot be set by a credential")]
     ReservedHeader(String),
     #[error("the value of {0} is not valid in an HTTP request")]
     Value(String),
-    #[error("{0:?} is not a valid cookie name")]
-    CookieName(String),
+    #[error("a cookie name is not a valid RFC 6265 token")]
+    CookieName,
     #[error("a query parameter needs a name")]
     EmptyQueryName,
     #[error("the query parameter {0} is set but not declared secret, so a record could show it")]
@@ -326,8 +332,8 @@ impl StaticCredentials {
     }
 
     pub fn header(mut self, name: &str, value: SecretString) -> Result<Self, CredentialError> {
-        let name = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| CredentialError::HeaderName(name.to_owned()))?;
+        let name =
+            HeaderName::from_bytes(name.as_bytes()).map_err(|_| CredentialError::HeaderName)?;
         check_header_name(&name)?;
         let field = format!("header {name}");
         let taken = self.headers.iter().any(|(existing, _)| *existing == name)
@@ -397,7 +403,7 @@ fn check_header_name(name: &HeaderName) -> Result<(), CredentialError> {
 /// of the `Cookie` header or add cookies of its own.
 fn check_cookie(name: &str, value: &str) -> Result<(), CredentialError> {
     if name.is_empty() || !name.bytes().all(is_token_byte) {
-        return Err(CredentialError::CookieName(name.to_owned()));
+        return Err(CredentialError::CookieName);
     }
     if !value.bytes().all(is_cookie_octet) {
         return Err(CredentialError::Value(format!("cookie {name}")));
@@ -598,7 +604,7 @@ mod tests {
             ),
             (
                 request("https://cdn.example.com/").set_cookie("se;ssion", "v-secret"),
-                CredentialError::CookieName("se;ssion".to_owned()),
+                CredentialError::CookieName,
             ),
             (
                 request("https://cdn.example.com/").set_cookie("session", "a-secret; admin=1"),
@@ -697,7 +703,7 @@ mod tests {
         let cases = [
             (
                 StaticCredentials::new().header("bad header", secret("v")),
-                CredentialError::HeaderName("bad header".to_owned()),
+                CredentialError::HeaderName,
             ),
             (
                 StaticCredentials::new().header("Host", secret("evil.example.com")),
@@ -713,7 +719,16 @@ mod tests {
             ),
             (
                 StaticCredentials::new().cookie("se;ssion", secret("v")),
-                CredentialError::CookieName("se;ssion".to_owned()),
+                CredentialError::CookieName,
+            ),
+            // A value written where the name belongs is not quoted back.
+            (
+                StaticCredentials::new().cookie("session=a-secret", secret("v")),
+                CredentialError::CookieName,
+            ),
+            (
+                StaticCredentials::new().header("x-token: a-secret", secret("v")),
+                CredentialError::HeaderName,
             ),
             (
                 StaticCredentials::new().cookie("session", secret("semi;colon-secret")),

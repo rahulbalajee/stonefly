@@ -104,11 +104,14 @@ impl FetchRequest {
 
 impl fmt::Debug for FetchRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The scheme by its kind only: a scheme is not `Debug`, so its own formatting, which
+        // a scheme of another kind could derive over its secrets, never reaches a log.
+        let credentials = self.credentials.as_deref().map(CredentialScheme::kind);
         f.debug_struct("FetchRequest")
             .field("url", &self.shown_by().url(&self.url))
             .field("kind", &self.kind)
             .field("total", &self.total)
-            .field("credentials", &self.credentials)
+            .field("credentials", &credentials)
             .finish()
     }
 }

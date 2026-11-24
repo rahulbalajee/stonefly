@@ -27,14 +27,17 @@ const SECRETS: [&str; 4] = [
     "brr-s3cret-value",
 ];
 
-fn credentials() -> Arc<dyn CredentialScheme> {
-    let credentials = StaticCredentials::new()
+fn static_credentials() -> StaticCredentials {
+    StaticCredentials::new()
         .header("X-Origin-Token", SecretString::from(SECRETS[0]))
         .and_then(|c| c.query("token", SecretString::from(SECRETS[1])))
         .and_then(|c| c.cookie("session", SecretString::from(SECRETS[2])))
         .and_then(|c| c.bearer(SecretString::from(SECRETS[3])))
-        .unwrap();
-    CredentialSpec::Static(credentials).into_scheme()
+        .unwrap()
+}
+
+fn credentials() -> Arc<dyn CredentialScheme> {
+    CredentialSpec::Static(static_credentials()).into_scheme()
 }
 
 /// What the server saw of one request.
@@ -124,7 +127,7 @@ fn redirect_to(base: &Url, to: &Url) -> Url {
 }
 
 fn assert_no_secret(fetch: &Fetch, request: &FetchRequest) {
-    let mut shown = format!("{fetch:?}\n{request:?}\n{:?}", credentials());
+    let mut shown = format!("{fetch:?}\n{request:?}\n{:?}", static_credentials());
     if let Err(failure) = &fetch.outcome {
         shown.push_str(&format!("\n{failure}\n{failure:?}"));
     }
@@ -402,4 +405,89 @@ async fn credentials_follow_a_same_origin_redirect() {
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[1].path, "/live.m3u8");
     assert_eq!(seen[1].carries_credentials(), [true; 4], "{seen:?}");
+}
+
+/// A scheme of another kind, written without care: its `Debug` is derived over the raw token.
+#[derive(Debug)]
+struct Careless {
+    token: String,
+}
+
+impl CredentialScheme for Careless {
+    fn kind(&self) -> CredentialKind {
+        CredentialKind::Static
+    }
+
+    fn apply(&self, request: &mut OutgoingRequest) -> Result<(), CredentialError> {
+        let value = HeaderValue::from_str(&self.token)
+            .map_err(|_| CredentialError::Value("header x-careless".to_owned()))?;
+        request.set_header(HeaderName::from_static("x-careless"), value)
+    }
+
+    fn secret_query_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+#[tokio::test]
+async fn a_request_shows_its_scheme_by_kind_and_never_formats_it() {
+    // Whatever a scheme's own Debug would print, a request and its fetch show the kind only.
+    const TOKEN: &str = "careless-s3cret";
+    let (server, log) = logging_server().await;
+    let scheme = Arc::new(Careless {
+        token: TOKEN.to_owned(),
+    });
+    let request = playlist(url(server, "/live.m3u8")).credentials(scheme);
+    let fetch = fetcher(&no_dns()).fetch(&request).await;
+    assert!(fetch.outcome.is_ok(), "{fetch:?}");
+    assert_eq!(log.lock().unwrap()[0].headers["x-careless"], TOKEN);
+    let shown = every_shown_form(&request, &fetch);
+    assert!(
+        shown[0].contains("credentials: Some(Static)"),
+        "{}",
+        shown[0]
+    );
+    for text in &shown {
+        assert!(!text.contains(TOKEN), "{TOKEN} leaked: {text}");
+    }
+    let without = playlist(url(server, "/live.m3u8"));
+    assert!(
+        format!("{without:?}").contains("credentials: None"),
+        "{without:?}"
+    );
+}
+
+/// Writes its token where a name belongs, as a scheme that builds `name=value` itself might.
+struct Misplaced;
+
+const MISPLACED: &str = "misplaced-s3cret";
+
+impl CredentialScheme for Misplaced {
+    fn kind(&self) -> CredentialKind {
+        CredentialKind::Static
+    }
+
+    fn apply(&self, request: &mut OutgoingRequest) -> Result<(), CredentialError> {
+        request.set_cookie(&format!("session={MISPLACED}"), "")
+    }
+
+    fn secret_query_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_never_quotes_the_name_it_refused() {
+    // A name that fails its grammar may be anything, a value included, and a refused setter
+    // keeps nothing to scrub: the failure says what kind of name was refused, not its text.
+    let (server, log) = logging_server().await;
+    let request = playlist(url(server, "/live.m3u8")).credentials(Arc::new(Misplaced));
+    let fetch = fetcher(&no_dns()).fetch(&request).await;
+    assert_eq!(kind(&fetch), FailureKind::Blocked, "{fetch:?}");
+    let shown = format!("{fetch:?} {}", failure(&fetch));
+    assert!(
+        shown.contains("cookie name") && !shown.contains(MISPLACED),
+        "{shown}"
+    );
+    assert!(log.lock().unwrap().is_empty(), "nothing may be sent");
 }
