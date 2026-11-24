@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end check of a running kind stack (`just kind-up`): the route, the API backed by
-# PostgreSQL, the console's security headers, readiness, the secrets key, the NetworkPolicies,
-# and the browser flow with the real API and the real web server.
+# PostgreSQL, the console's security headers, readiness, the secrets key, the fake origin,
+# the NetworkPolicies, and the browser flow with the real API and the real web server.
 # STONEFLY_KIND_CLUSTER and STONEFLY_KIND_HOST_PORT pick another cluster, as for up.sh.
 set -euo pipefail
 
@@ -24,7 +24,19 @@ current_pods() {
     | awk 'NF == 1 { print $1 }'
 }
 
+forward=""
+cleanup() {
+  if [ -n "$forward" ]; then kill "$forward" 2>/dev/null || true; fi
+  kubectl --context "$CONTEXT" delete -f deploy/kind/smoke-clients.yaml \
+    --ignore-not-found --wait=false >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
 echo "Smoke test against ${BASE} (cluster ${CLUSTER})"
+
+# Client pods for the in-cluster checks further down; created first so their image pull
+# overlaps the checks before them.
+kubectl --context "$CONTEXT" apply -f deploy/kind/smoke-clients.yaml >/dev/null
 
 # Retry briefly: right after install the Gateway may still be programming its routes.
 for _ in $(seq 1 30); do
@@ -63,7 +75,6 @@ fi
 # Readiness is on the operations port, which the Gateway never exposes.
 kubectl --context "$CONTEXT" -n stonefly port-forward svc/stonefly-server-ops 19090:9090 >/dev/null 2>&1 &
 forward=$!
-trap 'kill "$forward" 2>/dev/null || true' EXIT
 sleep 2
 ready="$(curl -fsS http://127.0.0.1:19090/readyz || true)"
 if printf '%s' "$ready" | grep -q '"postgres":"ok"'; then
@@ -154,6 +165,48 @@ if probe_from_other_namespace http://stonefly-server-ops.stonefly.svc.cluster.lo
   pass "cluster pods still reach the operations port"
 else
   fail "cluster pods cannot reach the operations port"
+fi
+
+# The fake origin, from inside the cluster. Both client pods sit in the stonefly namespace and
+# differ only in the label the origin's NetworkPolicy admits to its control port.
+if kubectl --context "$CONTEXT" -n stonefly wait --for=condition=Ready \
+  pod/kind-smoke-runner pod/kind-smoke-stranger --timeout 120s >/dev/null; then
+  in_pod() {
+    local pod="$1" url="$2"
+    kubectl --context "$CONTEXT" -n stonefly exec "$pod" -- wget -q -T 3 -O - "$url" 2>/dev/null
+  }
+  media=http://stonefly-testorigin.stonefly.svc.cluster.local:8080
+  control=http://stonefly-testorigin-control.stonefly.svc.cluster.local:8081
+  playlist="${media}/live/demo/720p/index.m3u8"
+  sequence() { printf '%s\n' "$1" | sed -nE 's/^#EXT-X-MEDIA-SEQUENCE:([0-9]+).*/\1/p'; }
+  first="$(in_pod kind-smoke-stranger "$playlist" || true)"
+  # One segment lasts 4 s, so a live playlist has moved on 6 s later.
+  sleep 6
+  second="$(in_pod kind-smoke-stranger "$playlist" || true)"
+  before="$(sequence "$first")"
+  after="$(sequence "$second")"
+  if [ -n "$before" ] && [ -n "$after" ] && [ "$after" -gt "$before" ] \
+    && ! printf '%s\n' "$second" | grep -q '^#EXT-X-ENDLIST'; then
+    pass "the fake origin serves a live playlist in the cluster (media sequence ${before} then ${after})"
+  else
+    fail "no live playlist from the fake origin (media sequence '${before}' then '${after}')"
+  fi
+  if in_pod kind-smoke-runner "${control}/control/streams" | grep -q '"demo"'; then
+    pass "a test-runner pod reaches the fake origin's control API"
+  else
+    fail "a test-runner pod cannot reach the fake origin's control API"
+  fi
+  # The refusal only means something if the same pod reaches the media port, which it just
+  # did for the playlist.
+  if [ -z "$before" ]; then
+    fail "cannot judge the control port: the unlabelled pod could not read the media port either"
+  elif in_pod kind-smoke-stranger "${control}/control/streams" >/dev/null; then
+    fail "a pod without the test-runner label reached the fake origin's control API"
+  else
+    pass "a pod without the test-runner label is refused on the control port, yet reads the media port"
+  fi
+else
+  fail "the smoke client pods did not start"
 fi
 
 # Kubelet probes come from the node, which the policies do not list. Ready pods with no

@@ -85,6 +85,26 @@ expect_rendered "retired keys become a comma-separated list of files" yes \
 expect_rendered "no key file without a Secret" no 'STONEFLY_SECRETS_KEY_FILE' \
   --set server.environment=local --set server.secretsKey.existingSecret=
 
+# --- the fake origin: kind and CI only ---------------------------------------------------------
+expect_rendered "the defaults deploy no fake origin" no 'stonefly-testorigin'
+expect_rejected "the fake origin in production" --set testorigin.enabled=true
+expect_rejected "the fake origin in production (template guard)" \
+  --skip-schema-validation --set testorigin.enabled=true
+expect_accepted "the fake origin with a local server" \
+  --set testorigin.enabled=true --set server.environment=local
+# Faults live in the process's memory: a second replica would answer differently.
+expect_rejected "a replica count for the fake origin" -f "$kind_values" --set testorigin.replicas=2
+expect_rendered "the fake origin runs exactly one replica" yes '^  replicas: 1$' \
+  -f "$kind_values" --show-only templates/testorigin.yaml
+expect_rendered "the fake origin's control API listens on the pod network" yes \
+  '^ +value: "0.0.0.0:8081"$' -f "$kind_values" --show-only templates/testorigin.yaml
+expect_rejected "an unknown segment source" -f "$kind_values" --set testorigin.segments=real
+expect_rejected "an unknown fake origin key" -f "$kind_values" --set testorigin.port=9000
+# Its control API listens on the pod network; only the NetworkPolicy keeps it to test runners.
+expect_rejected "the fake origin without NetworkPolicies" -f "$kind_values" --set networkPolicy.enabled=false
+expect_rejected "the fake origin without NetworkPolicies (template guard)" \
+  -f "$kind_values" --skip-schema-validation --set networkPolicy.enabled=false
+
 # --- NetworkPolicy peers -----------------------------------------------------------------------
 # An empty peer list in a NetworkPolicy rule matches every address, inside or outside the
 # cluster: every source for ingress, every destination for egress.
@@ -98,6 +118,12 @@ expect_rejected "an empty databaseTo" --set-json 'networkPolicy.databaseTo=[]'
 expect_rejected "an empty databaseTo (template guard)" \
   --skip-schema-validation --set-json 'networkPolicy.databaseTo=[]'
 expect_rejected "database port 0" --set networkPolicy.databasePort=0
+expect_rejected "an empty fake origin mediaFrom" \
+  -f "$kind_values" --set-json 'networkPolicy.testorigin.mediaFrom=[]'
+expect_rejected "an empty fake origin controlFrom" \
+  -f "$kind_values" --set-json 'networkPolicy.testorigin.controlFrom=[]'
+expect_rejected "an empty fake origin controlFrom (template guard)" \
+  -f "$kind_values" --skip-schema-validation --set-json 'networkPolicy.testorigin.controlFrom=[]'
 expect_accepted "a peer narrowed to one namespace" \
   --set-json 'networkPolicy.ingressFrom=[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"gw"}}}]'
 expect_rendered "the server's egress is limited" yes '^  policyTypes: \["Ingress", "Egress"\]$' \

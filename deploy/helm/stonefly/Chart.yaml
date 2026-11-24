@@ -1,6 +1,6 @@
 apiVersion: v2
 name: stonefly
-description: Stonefly live stream monitor. Control-plane API, console and database migrations.
+description: Stonefly live stream monitor. Control-plane API, console, database migrations and, for kind and CI only, the fake live origin.
 type: application
 version: 0.1.0
 appVersion: "0.1.0"

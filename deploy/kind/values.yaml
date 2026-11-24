@@ -21,6 +21,13 @@ web:
     enabled: false
     maxUnavailable: 1
 
+# The fake live origin, which kind and CI exist to exercise; up.sh loads its image. Its peers
+# are the chart's defaults (networkPolicy.testorigin): any pod may read streams, and only pods
+# labelled app.kubernetes.io/component=test-runner in the stonefly namespace may inject faults.
+# kind-smoke checks that a pod without the label is refused on the control port.
+testorigin:
+  enabled: true
+
 gateway:
   enabled: true
   parentRefs:

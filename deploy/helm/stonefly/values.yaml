@@ -86,6 +86,32 @@ web:
   tolerations: []
   affinity: {}
 
+# The fake live origin (stonefly-testorigin): synthetic live HLS streams with fault injection,
+# for kind and CI only. Never in a deployed environment: whoever reaches its control port can
+# break the streams it serves, so the schema refuses it unless server.environment is local.
+# It always runs one replica, because faults live in the process's memory and two replicas
+# would answer the same request differently; there is no replicas setting.
+testorigin:
+  enabled: false
+  image:
+    repository: stonefly-testorigin
+  # Where segment bytes come from: `media` serves the 64 s loop of real MPEG-TS rendered into
+  # the image; `synthetic` serves null packets of the right size, for any segment duration.
+  segments: media
+  log:
+    format: json
+    filter: info
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 128Mi
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
 migrations:
   # Runs `stonefly-server migrate` before every install and upgrade.
   enabled: true
@@ -143,3 +169,16 @@ networkPolicy:
   databaseTo:
     - namespaceSelector: {}
   databasePort: 5432
+  #
+  # The fake origin (testorigin.enabled), whose two ports have their own peers.
+  testorigin:
+    # Playlists, segments and /healthz (8080): what agents and test runners read.
+    mediaFrom:
+      - namespaceSelector: {}
+    # The fault-injection control API (8081). Whoever reaches it can break the streams, so
+    # only test-runner pods of the release's namespace: a podSelector without a
+    # namespaceSelector matches in the policy's own namespace only.
+    controlFrom:
+      - podSelector:
+          matchLabels:
+            app.kubernetes.io/component: test-runner

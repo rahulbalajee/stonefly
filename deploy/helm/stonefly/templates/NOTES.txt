@@ -5,3 +5,7 @@ Routed through the Gateway {{ range .Values.gateway.parentRefs }}{{ .name }} {{ 
 No Gateway route (gateway.enabled=false). Reach it with a port-forward:
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "stonefly.component" (dict "root" . "component" "web") }} 8080:8080
 {{- end }}
+{{- if .Values.testorigin.enabled }}
+The fake live origin (kind and CI only): http://{{ include "stonefly.component" (dict "root" . "component" "testorigin") }}.{{ .Release.Namespace }}.svc.cluster.local:8080/live/demo/master.m3u8
+Its control API admits only the peers in networkPolicy.testorigin.controlFrom.
+{{- end }}

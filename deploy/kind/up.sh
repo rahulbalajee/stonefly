@@ -74,12 +74,18 @@ fi
 
 step "Images"
 # Tag by content, so a rebuilt image always rolls the pods and an unchanged one never does.
-server_id="$(docker image inspect stonefly-server:dev --format '{{.Id}}')"
-web_id="$(docker image inspect stonefly-web:dev --format '{{.Id}}')"
-tag="dev-$(printf '%s %s' "$server_id" "$web_id" | shasum -a 256 | cut -c1-12)"
-docker tag stonefly-server:dev "stonefly-server:${tag}"
-docker tag stonefly-web:dev "stonefly-web:${tag}"
-kind load docker-image --name "$CLUSTER" "stonefly-server:${tag}" "stonefly-web:${tag}"
+images=(stonefly-server stonefly-web stonefly-testorigin)
+ids=()
+for image in "${images[@]}"; do
+  ids+=("$(docker image inspect "${image}:dev" --format '{{.Id}}')")
+done
+tag="dev-$(printf '%s ' "${ids[@]}" | shasum -a 256 | cut -c1-12)"
+tagged=()
+for image in "${images[@]}"; do
+  docker tag "${image}:dev" "${image}:${tag}"
+  tagged+=("${image}:${tag}")
+done
+kind load docker-image --name "$CLUSTER" "${tagged[@]}"
 echo "loaded tag ${tag}"
 
 step "Stonefly chart"
@@ -99,6 +105,8 @@ Stonefly is running on kind (cluster ${CLUSTER}).
   Console    http://localhost:${HOST_PORT}/
   API        http://localhost:${HOST_PORT}/api/v1/me
   API docs   http://localhost:${HOST_PORT}/api/docs
+  Fake origin, in the cluster:
+             http://stonefly-testorigin.stonefly.svc.cluster.local:8080/live/demo/master.m3u8
 Check it:    just kind-smoke
 Remove it:   just kind-down
 EOF
