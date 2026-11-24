@@ -6,6 +6,7 @@ members = [
     "crates/infra-postgres",
     "crates/infra-media",
     "crates/infra-crypto",
+    "crates/infra-http",
     "crates/api",
     "crates/telemetry",
     "crates/testkit",
@@ -31,6 +32,8 @@ stonefly-infra-media = { path = "crates/infra-media" }
 stonefly-api = { path = "crates/api" }
 stonefly-telemetry = { path = "crates/telemetry" }
 stonefly-testkit = { path = "crates/testkit" }
+stonefly-infra-media = { path = "crates/infra-media" }
+stonefly-infra-http = { path = "crates/infra-http" }
 
 # External crates. Versions checked against crates.io on 2026-11-23.
 # url 2.5.9, aes-gcm 0.11.1, sha2 0.11.1 and insta 1.49.0 checked on 2026-11-24 (ADR 0014 for
@@ -39,13 +42,18 @@ aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 anyhow = "1.0.105"
 async-trait = "0.1.92"
 axum = "0.8.9"
+bytes = "1.12.2"
 clap = { version = "4.6.9", features = ["derive", "env"] }
 futures-util = { version = "0.3.34", default-features = false }
 http-body-util = "0.1.5"
 insta = { version = "1.49.0", features = ["json"] }
+ipnet = "2.12.2"
 jiff = { version = "1.0.2", features = ["serde"] }
 jiff-sqlx = { version = "1.0.0", features = ["postgres"] }
 proptest = "1.12.0"
+# One client per agent. rustls with the platform verifier; no proxy from the environment, no
+# implicit retries (the fetcher turns them off), decompression with a cap applied while reading.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "gzip", "brotli", "deflate", "zstd"] }
 metrics = "0.24.6"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 secrecy = "0.10.3"

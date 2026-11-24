@@ -1,0 +1,29 @@
+[package]
+name = "stonefly-infra-http"
+description = "The hardened outbound fetcher: address policy after DNS, redirects, limits, timings, credentials and redaction."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+stonefly-domain.workspace = true
+bytes.workspace = true
+ipnet.workspace = true
+jiff.workspace = true
+reqwest.workspace = true
+secrecy.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+stonefly-infra-media.workspace = true
+stonefly-testkit.workspace = true
+axum.workspace = true
+flate2 = "1.1.11"
+
+[lints]
+workspace = true
