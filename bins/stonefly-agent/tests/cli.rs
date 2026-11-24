@@ -86,6 +86,25 @@ fn a_token_in_the_environment_is_never_shown() {
     assert!(log.contains("STONEFLY_AGENT_TOKEN_FILE"), "{log}");
 }
 
+#[test]
+fn an_empty_fetch_list_means_none() {
+    // Deployment templates often render an unused list as an empty variable. The start then
+    // fails later, at the malformed token, not at the list.
+    for empty in ["", " ", ",", " , "] {
+        let (ok, log) = output(
+            agent()
+                .env("STONEFLY_AGENT_CONTROL_PLANE_URL", "http://127.0.0.1:1")
+                .env("STONEFLY_AGENT_TOKEN", "sfa_malformed")
+                .env("STONEFLY_AGENT_FETCH_ALLOW_CIDR", empty)
+                .env("STONEFLY_AGENT_FETCH_DENY_CIDR", empty)
+                .env("STONEFLY_AGENT_FETCH_NAT64_PREFIX", empty),
+        );
+        assert!(!ok);
+        assert!(log.contains("sfa_ followed by 64"), "{empty:?}: {log}");
+        assert!(!log.contains("CIDR"), "{empty:?}: {log}");
+    }
+}
+
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
