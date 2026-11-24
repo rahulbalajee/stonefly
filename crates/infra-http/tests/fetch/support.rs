@@ -41,7 +41,8 @@ pub(crate) fn loopback_policy() -> AddressPolicy {
 }
 
 /// Scripted DNS. Each host has a queue of answers, one per lookup; the last one repeats.
-/// `slow.test` never answers. Unknown hosts fail like NXDOMAIN.
+/// `slow.test` never answers, `busy.test` is refused as the bounded system resolver refuses a
+/// lookup past its limit, and unknown hosts fail like NXDOMAIN.
 #[derive(Debug, Default)]
 pub(crate) struct FakeResolver {
     answers: Mutex<HashMap<String, VecDeque<Vec<IpAddr>>>>,
@@ -72,6 +73,12 @@ impl HostResolver for FakeResolver {
         self.lookups.fetch_add(1, Ordering::SeqCst);
         if host == "slow.test" {
             tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+        if host == "busy.test" {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "too many DNS lookups in flight",
+            ));
         }
         let mut answers = self.answers.lock().unwrap();
         let queue = answers

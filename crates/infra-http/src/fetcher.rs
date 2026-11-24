@@ -179,7 +179,7 @@ impl Fetcher {
     pub fn builder(policy: AddressPolicy) -> FetcherBuilder {
         FetcherBuilder {
             policy,
-            resolver: Arc::new(SystemResolver),
+            resolver: Arc::new(SystemResolver::default()),
             limits: Limits::default(),
             user_agent: DEFAULT_USER_AGENT.to_owned(),
         }
@@ -415,7 +415,7 @@ impl Attempt<'_> {
         if let Some(resolve) = find_source::<ResolveError>(&error) {
             let kind = match resolve {
                 ResolveError::Refused { .. } => FailureKind::Blocked,
-                ResolveError::TimedOut { .. } => FailureKind::Timeout,
+                ResolveError::TimedOut { .. } | ResolveError::GaveUp { .. } => FailureKind::Timeout,
                 ResolveError::Failed { .. } | ResolveError::NoAddress { .. } => {
                     FailureKind::Network
                 }

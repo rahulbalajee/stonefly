@@ -201,6 +201,18 @@ async fn a_slow_dns_answer_is_a_timeout() {
 }
 
 #[tokio::test]
+async fn a_resolver_with_too_many_lookups_in_flight_is_a_timeout() {
+    let fetch = fetcher(&no_dns())
+        .fetch(&playlist(named("busy.test", closed_port(), "/live.m3u8")))
+        .await;
+    assert_eq!(kind(&fetch), FailureKind::Timeout, "{fetch:?}");
+    assert_eq!(
+        failure(&fetch).detail,
+        "DNS lookup of busy.test timed out: too many DNS lookups in flight"
+    );
+}
+
+#[tokio::test]
 async fn an_unknown_host_and_a_closed_port_are_network_failures() {
     let fetcher = fetcher(&no_dns());
     let unknown = fetcher
