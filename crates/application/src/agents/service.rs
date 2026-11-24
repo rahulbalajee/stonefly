@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use jiff::{SignedDuration, Timestamp};
-use serde_json::Value;
+use serde_json::{Value, json};
 use stonefly_domain::agents::{AgentId, AgentName, Capabilities, Region};
-use stonefly_domain::monitoring::{AllowedHosts, Credential, Endpoint, EndpointId};
+use stonefly_domain::monitoring::{AllowedHosts, AuthProfileId, Credential, Endpoint, EndpointId};
 use stonefly_domain::probe::ProbeProfile;
 use uuid::Uuid;
 
@@ -14,8 +14,8 @@ use super::{AgentPrincipal, digest};
 use crate::AppError;
 use crate::monitoring::ProbeSecrets;
 use crate::ports::{
-    AgentRegistration, AgentRepository, AssignedEndpoint, AssignedProfile, Clock, CompleteOutcome,
-    ProbeTest, ProbeTestRepository, RegisterOutcome,
+    AgentRegistration, AgentRepository, AssignedEndpoint, AssignedProfile, CipherError, Clock,
+    CompleteOutcome, ProbeTest, ProbeTestRepository, RegisterOutcome, RepoError,
 };
 
 /// Settings of the agent protocol that the server decides.
@@ -81,10 +81,78 @@ pub struct PollView {
     pub server_time: Timestamp,
     /// The whole set when it differs from the version the agent knows; `None` when unchanged.
     pub assignments: Option<Vec<AgentAssignment>>,
-    /// Assigned endpoints left out because their credential could not be opened, with why. The
-    /// endpoint turns unknown once its reports stop; the transport logs these loudly.
+    /// Assigned endpoints left out because their credential could not be opened (a sealed
+    /// value this server's keys do not open, or that does not decode), with why, never the
+    /// value. The endpoint turns unknown once its reports stop; the transport logs and counts
+    /// these. They are tried again at the agent's next poll: the version says some were left
+    /// out, so the agent never holds a version that claims the whole set.
     pub withheld: Vec<(EndpointId, String)>,
     pub probe_tests: Vec<ProbeTestJobView>,
+    /// Probe tests claimed but not handed out because their credential could not be opened:
+    /// each is completed as failed with the reason, for the console, and listed here for the
+    /// transport to log and count.
+    pub failed_probe_tests: Vec<FailedProbeTest>,
+}
+
+/// A claimed probe test that was failed instead of run, because its credential could not be
+/// opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedProbeTest {
+    pub id: Uuid,
+    pub auth_profile: Option<AuthProfileId>,
+    pub reason: String,
+}
+
+/// Which look at the assignments this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// A poll that just arrived: everything is opened afresh, withheld assignments included.
+    Arrival,
+    /// A held poll looking again: a set that differs from the agent's only by what was
+    /// withheld is not opened again until the agent's next poll, so a lasting failure costs
+    /// one attempt per poll, not one per recheck.
+    Recheck,
+}
+
+/// Why a credential was not opened.
+enum Unopened {
+    /// The stored value cannot be opened or decoded by this server (no key for it, another
+    /// key, tampering, a stored form it does not read), or the profile went between the
+    /// assignment's read and the opening. Retrying soon will not help; the rest of the set is
+    /// still served.
+    Withheld(String),
+    /// A dependency could not answer (the database, the key source). Retrying may help, so
+    /// the poll fails with 503 and the agent retries it, instead of being served a set
+    /// without the endpoint.
+    Unavailable(AppError),
+}
+
+impl Unopened {
+    fn of(err: AppError) -> Self {
+        match err {
+            AppError::Unavailable(_) | AppError::Secrets(CipherError::Unavailable(_)) => {
+                Self::Unavailable(err)
+            }
+            // A storage error that is not a broken row: answered as unavailable, as the
+            // database's own outages are.
+            AppError::Internal(err @ (RepoError::Other(_) | RepoError::Unavailable(_))) => {
+                Self::Unavailable(AppError::Unavailable(err))
+            }
+            AppError::Internal(RepoError::Conflict(_) | RepoError::Corrupt(_))
+            | AppError::Secrets(
+                CipherError::NotConfigured
+                | CipherError::UnknownKey(_)
+                | CipherError::Open
+                | CipherError::Malformed(_)
+                | CipherError::Seal,
+            )
+            | AppError::NotFound { .. }
+            | AppError::Validation(_)
+            | AppError::Forbidden(_)
+            | AppError::VersionConflict { .. }
+            | AppError::Conflict(_) => Self::Withheld(err.to_string()),
+        }
+    }
 }
 
 impl PollView {
@@ -181,8 +249,9 @@ impl AgentService {
         }
     }
 
-    /// One look at the agent's assignments, after a heartbeat: the full set (credentials
-    /// opened) when it differs from `known_version`, and any probe tests it can claim now.
+    /// A poll as it arrives: a heartbeat, then one look at the agent's assignments: the full
+    /// set (credentials opened) when it differs from `known_version`, and any probe tests it
+    /// can claim now.
     pub async fn poll(
         &self,
         who: &AgentPrincipal,
@@ -191,11 +260,39 @@ impl AgentService {
         clock_offset: Option<SignedDuration>,
     ) -> Result<PollView, AppError> {
         self.heartbeat(who, agent, clock_offset).await?;
+        self.look(who, agent, known_version, Look::Arrival).await
+    }
+
+    /// A held poll looking again. Not a heartbeat: only a request's arrival is one, so a held
+    /// poll cannot keep a frozen or partitioned agent alive (ADR 0013). A set that differs
+    /// from the agent's only by the endpoints withheld from it is left for its next poll.
+    pub async fn recheck(
+        &self,
+        who: &AgentPrincipal,
+        agent: AgentId,
+        known_version: Option<&str>,
+    ) -> Result<PollView, AppError> {
+        self.look(who, agent, known_version, Look::Recheck).await
+    }
+
+    async fn look(
+        &self,
+        who: &AgentPrincipal,
+        agent: AgentId,
+        known_version: Option<&str>,
+        look: Look,
+    ) -> Result<PollView, AppError> {
         let assigned = self.agents.assignments(who.tenant, agent).await?;
-        let version = set_version(&assigned);
+        let whole = set_version(&assigned);
+        // The agent holds the set less what was withheld when it knows `<whole>+<withheld>`.
+        let lacks_withheld = known_version
+            .and_then(|known| known.strip_prefix(whole.as_str()))
+            .is_some_and(|rest| rest.starts_with('+'));
+        let unchanged =
+            known_version == Some(whole.as_str()) || (look == Look::Recheck && lacks_withheld);
         let mut withheld = Vec::new();
-        let assignments = if known_version == Some(version.as_str()) {
-            None
+        let (version, assignments) = if unchanged {
+            (known_version.unwrap_or(&whole).to_owned(), None)
         } else {
             let mut out = Vec::with_capacity(assigned.len());
             for assignment in assigned {
@@ -211,12 +308,22 @@ impl AgentService {
                         credential,
                         endpoint: assignment.endpoint,
                     }),
-                    Err(err) => withheld.push((assignment.endpoint.id(), err.to_string())),
+                    Err(Unopened::Withheld(reason)) => {
+                        withheld.push((assignment.endpoint.id(), reason));
+                    }
+                    Err(Unopened::Unavailable(err)) => return Err(err),
                 }
             }
-            Some(out)
+            let version = withheld_version(&whole, &withheld);
+            // The same set less the same withheld endpoints: nothing new for the agent.
+            if known_version == Some(version.as_str()) {
+                (version, None)
+            } else {
+                (version, Some(out))
+            }
         };
         let mut probe_tests = Vec::new();
+        let mut failed_probe_tests = Vec::new();
         let claimed = self
             .probe_tests
             .claim(
@@ -227,18 +334,43 @@ impl AgentService {
             )
             .await?;
         for claimed in claimed {
-            // A test whose credential cannot be opened is still handed out without it: the
-            // agent reports what the URL answers, which is what the operator needs to see.
-            let credential = self
-                .open(who, claimed.auth_profile.as_ref())
-                .await
-                .ok()
-                .flatten();
-            probe_tests.push(ProbeTestJobView {
-                allowed_hosts: claimed.auth_profile.map(|profile| profile.allowed_hosts),
-                credential,
-                test: claimed.test,
-            });
+            let opened = match self.open(who, claimed.auth_profile.as_ref()).await {
+                Ok(credential) => Ok(credential),
+                Err(Unopened::Withheld(reason)) => Err(format!(
+                    "not run: the server could not open the auth profile's credential \
+                     ({reason}), so the URL was not fetched"
+                )),
+                Err(Unopened::Unavailable(err)) => Err(format!(
+                    "not run: the auth profile's credential could not be read just now \
+                     ({err}); run the test again"
+                )),
+            };
+            match opened {
+                Ok(credential) => probe_tests.push(ProbeTestJobView {
+                    allowed_hosts: claimed.auth_profile.map(|profile| profile.allowed_hosts),
+                    credential,
+                    test: claimed.test,
+                }),
+                Err(reason) => {
+                    // Never handed out without its credential: the test would report what the
+                    // URL answers to a request the operator did not ask for.
+                    let now = self.clock.now();
+                    self.probe_tests
+                        .complete(
+                            who.tenant,
+                            claimed.test.id,
+                            agent,
+                            &failed_result(now, &reason),
+                            now,
+                        )
+                        .await?;
+                    failed_probe_tests.push(FailedProbeTest {
+                        id: claimed.test.id,
+                        auth_profile: claimed.test.auth_profile_id,
+                        reason,
+                    });
+                }
+            }
         }
         Ok(PollView {
             version,
@@ -246,10 +378,13 @@ impl AgentService {
             assignments,
             withheld,
             probe_tests,
+            failed_probe_tests,
         })
     }
 
-    /// Stores a probe test's result from the agent that claimed it.
+    /// Stores a probe test's result from the agent that claimed it. The result is a request of
+    /// the agent's, so it is a heartbeat, and the agent must be registered under the token
+    /// that presents it: another token's agents cannot complete its tests.
     pub async fn complete_probe_test(
         &self,
         who: &AgentPrincipal,
@@ -257,6 +392,7 @@ impl AgentService {
         test: Uuid,
         result: &Value,
     ) -> Result<(), AppError> {
+        self.heartbeat(who, agent, None).await?;
         let now = self.clock.now();
         match self
             .probe_tests
@@ -278,17 +414,42 @@ impl AgentService {
         &self,
         who: &AgentPrincipal,
         profile: Option<&AssignedProfile>,
-    ) -> Result<Option<Credential>, AppError> {
-        match profile {
-            None => Ok(None),
-            Some(profile) => match self.secrets.credential(who.tenant, profile.id).await? {
-                Some(credential) => Ok(Some(credential)),
-                None => Err(AppError::NotFound {
-                    entity: "auth profile",
-                }),
-            },
+    ) -> Result<Option<Credential>, Unopened> {
+        let Some(profile) = profile else {
+            return Ok(None);
+        };
+        match self.secrets.credential(who.tenant, profile.id).await {
+            Ok(Some(credential)) => Ok(Some(credential)),
+            // Deleted between the assignment's read and now: the next look sends the endpoint
+            // without it.
+            Ok(None) => Err(Unopened::Withheld(
+                "the auth profile no longer exists".to_owned(),
+            )),
+            Err(err) => Err(Unopened::of(err)),
         }
     }
+}
+
+/// A probe test's result when the server failed it before an agent ran it, in the agent
+/// protocol's form (`ProbeTestResult` with a `blocked` failure: nothing was sent).
+fn failed_result(at: Timestamp, reason: &str) -> Value {
+    json!({
+        "started_at": at,
+        "requests": [],
+        "outcome": { "failed": { "kind": "blocked", "detail": reason } },
+    })
+}
+
+/// The version of a set some of which was withheld: the whole set's version and a digest of
+/// what was left out. It differs from the whole set's, so the agent's next poll is answered
+/// with the set again, and the withheld endpoints are tried again then.
+fn withheld_version(whole: &str, withheld: &[(EndpointId, String)]) -> String {
+    if withheld.is_empty() {
+        return whole.to_owned();
+    }
+    let mut ids: Vec<String> = withheld.iter().map(|(id, _)| id.to_string()).collect();
+    ids.sort();
+    format!("{whole}+{}", digest(ids))
 }
 
 /// What shapes an endpoint's session: its own version (URL, format, profiles chosen), its

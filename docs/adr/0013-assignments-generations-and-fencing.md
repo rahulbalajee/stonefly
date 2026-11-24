@@ -90,10 +90,18 @@ compare an agent's times only with each other.
 
 **Credentials.** An assignment carries its endpoint's opened credential and the auth profile's
 `allowed_hosts`, for the agent to re-check every request, redirects included. They are opened
-only by the agent listener's services (`ProbeSecrets`), never logged or audited. An assignment
-whose credential cannot be opened is withheld (logged with the reason, never the value) rather
-than sent without it. In kind the listener is plain HTTP inside the cluster behind a
-NetworkPolicy; TLS on this path arrives with remote regions in Phase 7.
+only by the agent listener's services (`ProbeSecrets`), never logged or audited. A credential
+that cannot be read just now (the database or the key source down) fails the poll with 503
+`unavailable`, which the agent retries; the set is never served short of it. One this server
+cannot open (no key for it, another key, a stored form it does not read) is withheld rather
+than sent without it: logged with the reason, never the value, and counted in
+`stonefly_agent_credentials_withheld_total{kind="assignment"}`. The set's version then carries
+a digest of what was withheld, so the agent never holds a version that claims the whole set and
+the next poll opens the withheld ones again; a held poll does not reopen them on each recheck,
+and a set still lacking the same ones is not news. A probe test whose credential cannot be
+opened is never handed out without it: the server completes it as failed (`blocked`, "not
+run: ...") and counts it (`kind="probe_test"`). In kind the listener is plain HTTP inside the
+cluster behind a NetworkPolicy; TLS on this path arrives with remote regions in Phase 7.
 
 **Versioning.** `/agent/v1` speaks protocol version 1. Messages may gain fields with defaults
 but never rename or drop one within a version; receivers ignore unknown fields; frozen v1

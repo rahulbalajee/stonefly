@@ -118,13 +118,26 @@ pub(super) async fn assignments(
         tokio::time::sleep(state.long_poll.recheck).await;
     };
     for (endpoint, reason) in &view.withheld {
-        // The endpoint turns unknown once its reports stop; this says why.
+        // The endpoint turns unknown once its reports stop; this says why. Never the value.
         tracing::warn!(
             agent_id = %agent,
             endpoint_id = %endpoint,
             reason,
             "assignment withheld: its credential could not be opened"
         );
+        metrics::counter!("stonefly_agent_credentials_withheld_total", "kind" => "assignment")
+            .increment(1);
+    }
+    for failed in &view.failed_probe_tests {
+        tracing::warn!(
+            agent_id = %agent,
+            probe_test_id = %failed.id,
+            auth_profile_id = ?failed.auth_profile.map(|id| id.as_uuid()),
+            reason = %failed.reason,
+            "probe test failed: its credential could not be opened"
+        );
+        metrics::counter!("stonefly_agent_credentials_withheld_total", "kind" => "probe_test")
+            .increment(1);
     }
     Ok(Json(protocol::AssignmentsResponse {
         version: view.version,

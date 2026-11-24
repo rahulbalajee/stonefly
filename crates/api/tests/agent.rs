@@ -51,6 +51,8 @@ const SECRET_VALUE: &str = "header-secret-for-the-agent";
 
 struct Listener {
     store: Arc<InMemoryAgentStore>,
+    monitoring: Arc<InMemoryMonitoringStore>,
+    cipher: Arc<FakeCipher>,
     clock: Arc<FixedClock>,
     tokens: Arc<AgentTokenService>,
     tests: ProbeTestService,
@@ -113,8 +115,10 @@ async fn listener(long_poll: LongPoll) -> Listener {
             ids.clone(),
             ProbeTestService::DEFAULT_TTL,
         ),
-        auth: AuthProfileService::new(monitoring, cipher, clock.clone(), ids),
+        auth: AuthProfileService::new(monitoring.clone(), cipher.clone(), clock.clone(), ids),
         token: created.secret.expose_secret().to_owned(),
+        monitoring,
+        cipher,
         store,
         clock,
         tokens,
@@ -508,6 +512,188 @@ async fn a_probe_test_ends_the_hold_and_its_result_is_taken_once() {
     let (status, _, body) = send(&l.app, post(&path, Some(&l.token), &result)).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["code"], "conflict");
+}
+
+async fn profile_with_secret(l: &Listener) -> AssignedProfile {
+    let profile = l
+        .auth
+        .create(
+            &Actor::new(
+                tenant(),
+                UserId::from_uuid(Uuid::from_u128(0xbbbb)),
+                Role::Admin,
+            ),
+            CreateAuthProfile {
+                name: AuthProfileName::parse("CDN token").unwrap(),
+                allowed_hosts: AllowedHosts::parse(&["cdn.example.com"]).unwrap(),
+                credential: Credential::Static(
+                    StaticCredential::new(
+                        vec![("X-Token".to_owned(), SecretString::from(SECRET_VALUE))],
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            },
+        )
+        .await
+        .unwrap();
+    AssignedProfile {
+        id: profile.id(),
+        allowed_hosts: profile.allowed_hosts().clone(),
+        version: profile.version(),
+    }
+}
+
+fn counted(rendered: &str, name: &str, label: &str) -> Vec<String> {
+    rendered
+        .lines()
+        .filter(|line| line.starts_with(&format!("{name}{{")) && line.contains(label))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// An assignment whose credential cannot be opened is withheld, logged and counted; one whose
+/// credential cannot be read just now answers 503, which the agent retries.
+#[tokio::test]
+async fn a_credential_that_cannot_be_opened_is_withheld_and_one_unreadable_now_is_503() {
+    let metrics = metrics();
+    let l = registered(quick()).await;
+    let profile = profile_with_secret(&l).await;
+    l.store.assign(
+        endpoint(20, Some(profile.id)),
+        Some(agent()),
+        1,
+        Some(profile),
+    );
+    l.store.assign(endpoint(21, None), Some(agent()), 1, None);
+    l.cipher.set_configured(false);
+    let (status, _, body) = send(&l.app, get(&assignments_path(None), &l.token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["assignments"].as_array().unwrap().len(), 1);
+    let rendered = metrics.render();
+    let withheld = counted(
+        &rendered,
+        "stonefly_agent_credentials_withheld_total",
+        r#"kind="assignment""#,
+    );
+    assert_eq!(withheld.len(), 1, "{rendered}");
+    assert!(withheld[0].ends_with(" 1"), "{rendered}");
+
+    l.cipher.set_configured(true);
+    l.monitoring.set_available(false);
+    let (status, content_type, body) = send(&l.app, get(&assignments_path(None), &l.token)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(content_type, "application/problem+json");
+    assert_eq!(body["code"], "unavailable");
+}
+
+/// A probe test whose credential cannot be opened is failed by the server with a result in the
+/// protocol's own form, which the console reads like an agent's, and counted.
+#[tokio::test]
+async fn a_probe_test_whose_credential_cannot_be_opened_is_failed_in_the_protocols_form() {
+    let metrics = metrics();
+    let l = registered(quick()).await;
+    let profile = profile_with_secret(&l).await;
+    let test = l
+        .tests
+        .create(
+            &Actor::new(
+                tenant(),
+                UserId::from_uuid(Uuid::from_u128(0xbbbb)),
+                Role::Operator,
+            ),
+            NewProbeTest {
+                format: StreamFormat::Hls,
+                source: EndpointSource::Static {
+                    url: PlaybackUrl::parse("https://cdn.example.com/live/master.m3u8").unwrap(),
+                },
+                auth_profile_id: Some(profile.id),
+            },
+        )
+        .await
+        .unwrap();
+    l.cipher.set_configured(false);
+    let (status, _, body) = send(&l.app, get(&assignments_path(None), &l.token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["probe_tests"], json!([]));
+    let stored =
+        stonefly_application::ports::ProbeTestRepository::get(l.store.as_ref(), tenant(), test.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+    let result: stonefly_protocol::ProbeTestResult = serde_json::from_value(stored).unwrap();
+    let stonefly_protocol::ProbeTestOutcome::Failed(failure) = result.outcome else {
+        panic!("not failed");
+    };
+    assert_eq!(failure.kind, stonefly_protocol::FailureKind::Blocked);
+    assert!(failure.detail.starts_with("not run:"), "{}", failure.detail);
+    let rendered = metrics.render();
+    assert_eq!(
+        counted(
+            &rendered,
+            "stonefly_agent_credentials_withheld_total",
+            r#"kind="probe_test""#
+        )
+        .len(),
+        1,
+        "{rendered}"
+    );
+}
+
+/// A probe test's result is taken only from the agent that claimed it, under the token it
+/// registered with: another token naming that agent is told it does not know the agent.
+#[tokio::test]
+async fn a_probe_test_result_from_another_token_is_404_unknown_agent() {
+    let l = registered(quick()).await;
+    let test = l
+        .tests
+        .create(
+            &Actor::new(
+                tenant(),
+                UserId::from_uuid(Uuid::from_u128(0xbbbb)),
+                Role::Operator,
+            ),
+            NewProbeTest {
+                format: StreamFormat::Hls,
+                source: EndpointSource::Static {
+                    url: PlaybackUrl::parse("https://cdn.example.com/live/master.m3u8").unwrap(),
+                },
+                auth_profile_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let (_, _, polled) = send(&l.app, get(&assignments_path(None), &l.token)).await;
+    assert_eq!(polled["probe_tests"][0]["id"], test.id.to_string());
+    let other = l
+        .tokens
+        .create(
+            tenant(),
+            AgentName::parse("second").unwrap(),
+            Region::parse("home").unwrap(),
+        )
+        .await
+        .unwrap();
+    let path = format!(
+        "/agent/v1/probe-tests/{}/result?agent_id={}",
+        test.id,
+        Uuid::from_u128(AGENT)
+    );
+    let result = json!({
+        "started_at": now(&l).to_string(),
+        "outcome": { "ok": { "manifest": "ladder" } }
+    });
+    let (status, _, body) = send(
+        &l.app,
+        post(&path, Some(other.secret.expose_secret()), &result),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "unknown_agent");
 }
 
 // --- observations -----------------------------------------------------------------------------

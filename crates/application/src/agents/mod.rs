@@ -14,8 +14,8 @@ mod tokens;
 pub use directory::AgentDirectory;
 pub use probe_tests::{NewProbeTest, ProbeTestService};
 pub use service::{
-    AgentAssignment, AgentService, AgentSettings, PollView, ProbeTestJobView, Registered,
-    Registration,
+    AgentAssignment, AgentService, AgentSettings, FailedProbeTest, PollView, ProbeTestJobView,
+    Registered, Registration,
 };
 pub use tokens::{AgentTokenService, CreatedToken};
 

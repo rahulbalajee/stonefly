@@ -19,7 +19,7 @@ use stonefly_application::ports::{
 };
 use stonefly_domain::agents::{AgentId, AgentTokenId, Requirements};
 use stonefly_domain::identity::TenantId;
-use stonefly_domain::monitoring::{Endpoint, EndpointId};
+use stonefly_domain::monitoring::{AllowedHosts, Endpoint, EndpointId};
 use stonefly_domain::probe::{EndpointState, ProfileKind, StatusChange};
 use uuid::Uuid;
 
@@ -363,9 +363,16 @@ impl ProbeTestRepository for InMemoryAgentStore {
                 test.status = ProbeTestStatus::Running;
                 test.agent_id = Some(agent);
                 test.claimed_at = Some(now);
+                // This store holds no auth profiles: a test's profile allows the test's own
+                // host, as one the configuration API accepted would.
+                let auth_profile = test.auth_profile_id.map(|id| AssignedProfile {
+                    id,
+                    allowed_hosts: AllowedHosts::restore(vec![test.source.host().to_owned()]),
+                    version: 1,
+                });
                 claimed.push(ClaimedProbeTest {
                     test: test.clone(),
-                    auth_profile: None,
+                    auth_profile,
                 });
             }
         }

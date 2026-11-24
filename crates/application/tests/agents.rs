@@ -44,6 +44,7 @@ const SECRET_VALUE: &str = "header-secret-value";
 struct Harness {
     agents: Arc<InMemoryAgentStore>,
     monitoring: Arc<InMemoryMonitoringStore>,
+    cipher: Arc<FakeCipher>,
     clock: Arc<FixedClock>,
     tokens: AgentTokenService,
     service: Arc<AgentService>,
@@ -92,7 +93,8 @@ fn harness() -> Harness {
             clock.clone(),
             SignedDuration::from_secs(15),
         ),
-        auth: AuthProfileService::new(monitoring.clone(), cipher, clock.clone(), ids),
+        auth: AuthProfileService::new(monitoring.clone(), cipher.clone(), clock.clone(), ids),
+        cipher,
         service,
         agents,
         monitoring,
@@ -424,6 +426,165 @@ async fn credentials_are_opened_for_the_agent_with_their_allowed_hosts() {
             .iter()
             .all(|entry| !entry.details.to_string().contains(SECRET_VALUE))
     );
+}
+
+async fn profile_with_secret(h: &Harness) -> AssignedProfile {
+    let profile = h
+        .auth
+        .create(
+            &actor(Role::Admin),
+            CreateAuthProfile {
+                name: AuthProfileName::parse("CDN token").unwrap(),
+                allowed_hosts: AllowedHosts::parse(&["cdn.example.com"]).unwrap(),
+                credential: Credential::Static(
+                    StaticCredential::new(
+                        vec![("X-Token".to_owned(), SecretString::from(SECRET_VALUE))],
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            },
+        )
+        .await
+        .unwrap();
+    AssignedProfile {
+        id: profile.id(),
+        allowed_hosts: profile.allowed_hosts().clone(),
+        version: profile.version(),
+    }
+}
+
+/// An assignment whose credential this server cannot open is withheld, and the version the
+/// agent is given says so: its next poll is answered with the set again, so the endpoint is
+/// sent once the credential opens. A held poll does not open it again on every recheck, and a
+/// set still lacking the same endpoint is not news, so a lasting failure never makes the agent
+/// poll in a loop.
+#[tokio::test]
+async fn a_withheld_assignment_is_sent_once_its_credential_opens() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service
+        .register(&who, registration(agent()))
+        .await
+        .unwrap();
+    let profile = profile_with_secret(&h).await;
+    h.agents.assign(
+        endpoint(20, Some(profile.id)),
+        Some(agent()),
+        1,
+        Some(profile.clone()),
+    );
+    h.agents.assign(endpoint(21, None), Some(agent()), 1, None);
+
+    // The key that sealed it is not loaded (a rotation gone wrong, a missing key file).
+    h.cipher.set_configured(false);
+    let first = h.service.poll(&who, agent(), None, None).await.unwrap();
+    assert_eq!(first.assignments.as_ref().map(Vec::len), Some(1));
+    assert_eq!(
+        first.withheld.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [EndpointId::from_uuid(Uuid::from_u128(20))]
+    );
+    // Still failing: neither a recheck nor the next poll has news for the agent.
+    let held = h
+        .service
+        .recheck(&who, agent(), Some(&first.version))
+        .await
+        .unwrap();
+    assert!(!held.has_news() && held.withheld.is_empty());
+    let next = h
+        .service
+        .poll(&who, agent(), Some(&first.version), None)
+        .await
+        .unwrap();
+    assert!(!next.has_news());
+    assert_eq!(next.withheld.len(), 1);
+
+    // The key is back: a recheck still waits for the next poll, which sends the whole set.
+    h.cipher.set_configured(true);
+    let held = h
+        .service
+        .recheck(&who, agent(), Some(&first.version))
+        .await
+        .unwrap();
+    assert!(!held.has_news());
+    let healed = h
+        .service
+        .poll(&who, agent(), Some(&first.version), None)
+        .await
+        .unwrap();
+    assert!(healed.withheld.is_empty());
+    let set = healed.assignments.unwrap();
+    assert_eq!(set.len(), 2);
+    assert!(set.iter().any(|a| a.credential.is_some()));
+    assert_ne!(healed.version, first.version);
+    assert!(!healed.version.contains('+'));
+}
+
+/// A credential that cannot be read because a dependency is down is not withheld: the poll
+/// fails with an error the agent retries, rather than serving a set without the endpoint.
+#[tokio::test]
+async fn a_credential_that_cannot_be_read_just_now_fails_the_poll_for_a_retry() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service
+        .register(&who, registration(agent()))
+        .await
+        .unwrap();
+    let profile = profile_with_secret(&h).await;
+    h.agents.assign(
+        endpoint(20, Some(profile.id)),
+        Some(agent()),
+        1,
+        Some(profile),
+    );
+    h.monitoring.set_available(false);
+    let refused = h.service.poll(&who, agent(), None, None).await;
+    assert!(
+        matches!(refused, Err(AppError::Unavailable(_))),
+        "{refused:?}"
+    );
+    h.monitoring.set_available(true);
+    let view = h.service.poll(&who, agent(), None, None).await.unwrap();
+    assert_eq!(view.assignments.unwrap().len(), 1);
+}
+
+/// A probe test whose credential cannot be opened is never handed out without it: it is
+/// completed as failed, with a reason the console can show, and reported for the log.
+#[tokio::test]
+async fn a_probe_test_whose_credential_cannot_be_opened_is_failed_with_its_reason() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service
+        .register(&who, registration(agent()))
+        .await
+        .unwrap();
+    let profile = profile_with_secret(&h).await;
+    let test = h
+        .tests
+        .create(
+            &actor(Role::Operator),
+            NewProbeTest {
+                auth_profile_id: Some(profile.id),
+                ..new_test()
+            },
+        )
+        .await
+        .unwrap();
+    h.cipher.set_configured(false);
+    let view = h.service.poll(&who, agent(), None, None).await.unwrap();
+    assert!(view.probe_tests.is_empty());
+    assert_eq!(view.failed_probe_tests.len(), 1);
+    assert_eq!(view.failed_probe_tests[0].id, test.id);
+    assert_eq!(view.failed_probe_tests[0].auth_profile, Some(profile.id));
+    let done = h.tests.get(&actor(Role::Operator), test.id).await.unwrap();
+    assert_eq!(done.status, ProbeTestStatus::Completed);
+    let result = done.result.unwrap();
+    assert_eq!(result["outcome"]["failed"]["kind"], "blocked");
+    let detail = result["outcome"]["failed"]["detail"].as_str().unwrap();
+    assert!(detail.starts_with("not run:"), "{detail}");
+    assert!(!result.to_string().contains(SECRET_VALUE));
 }
 
 // --- ingestion --------------------------------------------------------------------------------
@@ -786,6 +947,60 @@ async fn probe_tests_need_their_permission_and_reach_one_agent() {
     let done = h.tests.get(&actor(Role::Operator), test.id).await.unwrap();
     assert_eq!(done.status, ProbeTestStatus::Completed);
     assert_eq!(done.result, Some(result));
+}
+
+/// A probe test's result is taken only from the agent that claimed it, presented with the
+/// token that agent registered under: another token's caller naming that agent is refused as an
+/// unknown agent, and the test keeps running.
+#[tokio::test]
+async fn a_probe_test_result_needs_the_agents_own_token() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service
+        .register(&who, registration(agent()))
+        .await
+        .unwrap();
+    let test = h
+        .tests
+        .create(&actor(Role::Operator), new_test())
+        .await
+        .unwrap();
+    assert_eq!(
+        h.service
+            .poll(&who, agent(), None, None)
+            .await
+            .unwrap()
+            .probe_tests
+            .len(),
+        1
+    );
+    let other = h
+        .tokens
+        .create(
+            tenant(),
+            AgentName::parse("second").unwrap(),
+            Region::parse("home").unwrap(),
+        )
+        .await
+        .unwrap();
+    let thief = h
+        .tokens
+        .authenticate(other.secret.expose_secret())
+        .await
+        .unwrap()
+        .unwrap();
+    let result = json!({ "outcome": "forged" });
+    let refused = h
+        .service
+        .complete_probe_test(&thief, agent(), test.id, &result)
+        .await;
+    assert!(
+        matches!(refused, Err(AppError::NotFound { entity: "agent" })),
+        "{refused:?}"
+    );
+    let still = h.tests.get(&actor(Role::Operator), test.id).await.unwrap();
+    assert_eq!(still.status, ProbeTestStatus::Running);
+    assert_eq!(still.result, None);
 }
 
 #[tokio::test]
