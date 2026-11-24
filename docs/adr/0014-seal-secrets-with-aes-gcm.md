@@ -20,10 +20,25 @@ What we defend against:
 - a revoked credential put back: an older ciphertext of the same profile (from a backup or a
   dump) copied over the current one must not open;
 - leaks through side channels we control: API responses, audit rows, logs, error messages;
-- key mix-ups during a rotation or a change of key source.
+- key mix-ups during a rotation or a change of key source;
+- a credential sent somewhere it is not meant for: an endpoint pointed at another host while
+  keeping its profile (see "Where a credential may be sent").
 
 The local key now has to become a KMS-wrapped data key in AWS (Phase 3) without rewriting
 stored values or the services that use them.
+
+What this does not defend, and is accepted for now: **stream URLs are credentials too, and they
+are stored in clear.** A standard BLIVE playback URL carries a pathmap JWT with no `exp` (Phase
+1 plan D4), so whoever holds the URL can play the stream for as long as the job exists; a
+forensic-watermark (NAGRA) URL carries a `/wmt:<jwt>/` token that grants playback until it
+expires. Endpoints keep their URL in clear in `endpoints.source_config`, and every endpoint
+response returns it in full to anyone with `channels:read`, viewers included. Audit rows keep
+only the host and which parts changed. The owner accepted this on 2026-11-24 only while
+Stonefly is internal-only. It must be revisited before any customer-facing tenant exists:
+sealing URLs at rest with this cipher (purpose `endpoint_url`, bound to the tenant, the
+endpoint and a generation), keeping in clear only what listing and audit need (scheme, host, a
+display form without the query), and returning the full URL only through a reveal route behind
+its own permission, with an audit row per reveal. The Phase 1 plan carries it as a follow-up.
 
 ## Decision
 
@@ -133,6 +148,25 @@ whose host is only known once a resolver has answered.
 - **AES-GCM-SIV** (nonce-misuse resistant) was considered. At our write rate random nonces are
   safe, and AES-GCM is what KMS envelope encryption pairs with, so one algorithm serves both
   key sources.
+
+### Scope notes (recorded in the PR 1.3 review)
+
+- **`credential_kind` lives on `auth_profiles`, behind a reference.** The Phase 1 plan (4.0
+  and task 1.3.1) has endpoints store `credential_kind` and an encrypted secret. They store an
+  `auth_profile_id` instead, and the kind, the summary and the sealed secret live on the
+  profile. A deliberate deviation: one credential is shared by many endpoints (a CDN token for
+  every stream of a customer), so it is rotated in one place; every secret lives in one table
+  under one sealing context and one write-only API resource with its own permission
+  (`auth_profiles:write`); and endpoints, which viewers read, hold nothing secret. The registry
+  of kinds is unchanged: a new credential kind is a new variant and a widened check constraint.
+- **`probe_tests:run` and `agents:read`** (plan 4.8) arrive with the routes that need them in
+  PR 1.4; no route in PR 1.3 would check them.
+- **Endpoint role (origin or CDN) and regions** are deferred to Phase 7, with remote probe
+  regions. Labels (`cdn=...`) carry the distinction until then.
+- **`endpoints.probe_profile_id`** references `probe_profiles (id)` without a tenant: the
+  built-ins belong to no tenant, and the repository checks that a profile is a built-in or the
+  endpoint's tenant's own. When tenants can own probe profiles, that rule needs to be in the
+  schema too (a tenant-scoped reference or a trigger), as channels and auth profiles have.
 
 ## Consequences
 
