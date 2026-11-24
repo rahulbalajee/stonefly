@@ -208,10 +208,126 @@ web-dev:
 
 revision := `git rev-parse --short=12 HEAD 2>/dev/null || echo dev`
 
-# Build both images for the local architecture.
-images:
+# Build the images for the local architecture: server, console, and the fake origin.
+images: testorigin-image
     docker build -f Dockerfile.server --build-arg STONEFLY_BUILD_REVISION={{ revision }} -t stonefly-server:dev .
     docker build -f Dockerfile.web -t stonefly-web:dev .
+
+# Build the fake origin's image for the local architecture.
+testorigin-image:
+    docker build -f Dockerfile.testorigin --build-arg STONEFLY_BUILD_REVISION={{ revision }} -t stonefly-testorigin:dev .
+
+# Builds the image, runs it, follows the live playlist with ffprobe (and ffmpeg, which reports
+# non-monotonic timestamps) for 30 s across a wrap of the media loop, and fails on any error,
+# corrupt packet or a process running as root. Removes its containers however it ends.
+# The fake origin image's acceptance check (task 1.2.4), repeatable.
+testorigin-smoke: testorigin-image
+    #!/usr/bin/env bash
+    set -euo pipefail
+    image=stonefly-testorigin:dev
+    rendition=720p
+    follow=30
+    work="$(mktemp -d)"
+    containers=()
+    cleanup() {
+        for container in "${containers[@]}"; do docker rm -f "$container" >/dev/null 2>&1 || true; done
+        rm -rf "$work"
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT TERM
+    fail() {
+        echo "FAIL: $*" >&2
+        for container in "${containers[@]}"; do
+            echo "--- logs of $container" >&2
+            docker logs "$container" >&2 || true
+        done
+        exit 1
+    }
+    # Starts the image with the given arguments and prints its media and control addresses.
+    start() {
+        local name="stonefly-testorigin-smoke-$$-${#containers[@]}"
+        docker run -d --name "$name" -p 127.0.0.1::8080 -p 127.0.0.1::8081 \
+            -e STONEFLY_TESTORIGIN_CONTROL_LISTEN=0.0.0.0:8081 "$image" "$@" >/dev/null
+        containers+=("$name")
+        media="$(docker port "$name" 8080/tcp | head -n1)"
+        control="$(docker port "$name" 8081/tcp | head -n1)"
+        for _ in $(seq 1 50); do
+            curl -fsS --max-time 2 "http://$media/healthz" >/dev/null 2>&1 && return 0
+            sleep 0.2
+        done
+        fail "$name did not answer /healthz"
+    }
+    newest() {
+        curl -fsS --max-time 5 "http://$control/control/streams/demo/faults" \
+            | sed -E 's/.*"newest_sequence":([0-9]+).*/\1/'
+    }
+
+    start
+    container="${containers[0]}"
+    docker logs "$container" 2>&1 | grep -q '"segments":"media-directory"' \
+        || fail "the image did not serve its rendered media"
+
+    # Non-root: the image's configured user and the process actually running.
+    user="$(docker inspect --format '{{{{.Config.User}}' "$container")"
+    uid="$(docker top "$container" -o pid,uid | awk 'NR == 2 { print $2 }')"
+    [ "$user" = "65532:65532" ] || fail "image user is '$user', expected 65532:65532"
+    [ "$uid" = "65532" ] || fail "the process runs as uid '$uid', expected 65532"
+    echo "ok: runs as $user (process uid $uid)"
+
+    # Start following when the loop's next wrap (every 16 segments) is 1 to 6 segments past
+    # the live edge: the demuxer starts 3 segments back, so the wrap falls inside the window.
+    for _ in $(seq 1 80); do
+        distance=$(( (16 - $(newest) % 16) % 16 ))
+        [ "$distance" -ge 1 ] && [ "$distance" -le 6 ] && break
+        sleep 1
+    done
+    url="http://$media/live/demo/$rendition/index.m3u8"
+    ffprobe -v warning -hide_banner -show_entries packet=stream_index,pts_time,flags \
+        -of csv=p=0 "$url" >"$work/packets.csv" 2>"$work/ffprobe.log" &
+    probe=$!
+    ffmpeg -v warning -hide_banner -nostdin -i "$url" -map 0 -c copy -f null - \
+        2>"$work/ffmpeg.log" &
+    remux=$!
+    sleep "$follow"
+    # TERM, not INT: a non-interactive shell starts background jobs with SIGINT ignored. Twice:
+    # ffmpeg takes the first as "finish up" and only a second one ends a read that is waiting
+    # for the next segment. KILL if either is still there after that.
+    for signal in TERM TERM KILL; do
+        alive=()
+        for pid in "$probe" "$remux"; do kill -0 "$pid" 2>/dev/null && alive+=("$pid"); done
+        [ "${#alive[@]}" -eq 0 ] && break
+        kill -"$signal" "${alive[@]}" 2>/dev/null || true
+        sleep 1
+    done
+    wait "$probe" "$remux" 2>/dev/null || true
+
+    packets=$(wc -l <"$work/packets.csv" | tr -d ' ')
+    corrupt=$(awk -F, '$3 ~ /C/' "$work/packets.csv" | wc -l | tr -d ' ')
+    # A wrap restarts the timestamps: the video's pts drops by about the loop's 64 s.
+    wraps=$(awk -F, '$1 == 0 && $2 != "N/A" { if (seen && $2 < last - 30) n++; last = $2; seen = 1 } END { print n + 0 }' "$work/packets.csv")
+    # ffmpeg notes each wrap it rebases (the timestamps restart where the playlist marks
+    # EXT-X-DISCONTINUITY); anything else it or ffprobe says is a failure.
+    rebased=$(grep -c 'timestamp discontinuity' "$work/ffmpeg.log" || true)
+    grep -v 'timestamp discontinuity' "$work/ffmpeg.log" >"$work/ffmpeg-other.log" || true
+    [ -s "$work/ffprobe.log" ] && { cat "$work/ffprobe.log" >&2; fail "ffprobe reported problems"; }
+    [ -s "$work/ffmpeg-other.log" ] && { cat "$work/ffmpeg-other.log" >&2; fail "ffmpeg reported problems"; }
+    [ "$packets" -gt 1000 ] || fail "only $packets packets in ${follow} s"
+    [ "$corrupt" -eq 0 ] || fail "$corrupt corrupt packets"
+    [ "$wraps" -ge 1 ] || fail "the ${follow} s window did not cross a wrap of the loop"
+    [ "$rebased" -eq "$wraps" ] || fail "ffmpeg rebased $rebased times for $wraps wrap(s)"
+    echo "ok: followed $url for ${follow} s: $packets packets, $corrupt corrupt, $wraps loop wrap(s); no errors, no non-monotonic timestamps"
+
+    # Synthetic segments, for streams the media was not rendered for.
+    start --segments synthetic
+    synthetic="${containers[1]}"
+    docker logs "$synthetic" 2>&1 | grep -q '"segments":"synthetic"' \
+        || fail "--segments synthetic did not take"
+    curl -fsS --max-time 5 "http://$media/live/demo/$rendition/index.m3u8" >"$work/synthetic.m3u8"
+    segment="$(grep -v '^#' "$work/synthetic.m3u8" | tail -n1)"
+    bytes=$(curl -fsS --max-time 10 "http://$media/live/demo/$rendition/$segment" | wc -c | tr -d ' ')
+    [ "$bytes" -eq 1399848 ] || fail "synthetic segment $segment is $bytes bytes, expected 1399848"
+    echo "ok: --segments synthetic serves $bytes-byte null-packet segments"
+    echo "testorigin-smoke passed"
 
 # Lint the chart and validate the rendered manifests against the Kubernetes schemas.
 helm-check:

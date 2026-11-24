@@ -2163,11 +2163,40 @@ name = "stonefly-testkit"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
+ "futures-util",
+ "http-body-util",
  "jiff",
+ "proptest",
  "secrecy",
+ "serde",
+ "serde_json",
  "stonefly-application",
  "stonefly-domain",
+ "stonefly-infra-media",
+ "stonefly-testkit",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
  "uuid",
+]
+
+[[package]]
+name = "stonefly-testorigin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "jiff",
+ "serde_json",
+ "stonefly-application",
+ "stonefly-telemetry",
+ "stonefly-testkit",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

@@ -1,0 +1,120 @@
+# syntax=docker/dockerfile:1
+#
+# stonefly-testorigin: the fake live origin for kind, demos and the soak test. Three stages:
+# ffmpeg renders a 64 s loop of real media, Rust builds the binary, and the runtime image
+# holds only the binary and that media on a distroless, non-root base: no shell, no ffmpeg.
+#
+# Base images are pinned by digest (the multi-platform index, from
+# `docker buildx imagetools inspect`); Dependabot proposes updates.
+
+# --- media ----------------------------------------------------------------------------------
+# jrottenberg/ffmpeg's Ubuntu 24.04 build: maintained (rebuilt for each FFmpeg release; 9.0.2
+# was published in November 2026) on an LTS base with security support until 2029, built with
+# libx264, with the shell this RUN needs, for amd64 and arm64. Its Alpine variants are still on
+# Alpine 3.20, which reached end of life in April 2026. The alternatives were linuxserver/ffmpeg
+# (about 270 MB) and mwader/static-ffmpeg (no shell, so a second image just to run it).
+#
+# The stage runs on the build machine's own platform: its output is MPEG-TS files, the same for
+# every target architecture, so a cross-platform build never emulates ffmpeg.
+FROM --platform=$BUILDPLATFORM jrottenberg/ffmpeg:9.0.2-ubuntu2404@sha256:8b5df7b02e7b4e2ac2d8a2afd70b7e7e1d53461809e867ff3da91c5dfbb9d8a0 AS media
+
+# One 64 s source, a moving test pattern and a 1 kHz tone, encoded into three renditions cut
+# into 4 s MPEG-TS segments by the segment muxer:
+# - 64 s, not 60: it holds a whole number of AAC frames (3,000 of 1,024 samples at 48 kHz) and
+#   of video frames (1,920 at 30 fps). The AAC encoder puts one frame of priming before the
+#   tone, so the tone is one frame short of 64 s (atrim): the encoded audio is then exactly as
+#   long as the video, and the next loop's first audio packet follows the last one instead of
+#   landing on it, which ffmpeg reports as non-monotonic DTS at every wrap.
+# - The pattern moves, so the frozen-picture checks of Phase 5 stay quiet on a healthy stream.
+# - A keyframe every 4 s and no scene-cut keyframes, so every segment starts on a keyframe
+#   (the origin's playlists say EXT-X-INDEPENDENT-SEGMENTS). segment_time_delta absorbs the
+#   rounding of the forced keyframe times; without it the first segment runs 8 s.
+# - The segment muxer starts each file's MPEG-TS continuity counters afresh, which a demuxer
+#   reading the segments in a row reports as a corrupt packet at every boundary.
+#   initial_discontinuity marks each file's first packet as a declared discontinuity.
+# - Names, sizes and codecs match the origin's built-in configuration
+#   (crates/testkit/src/origin/builtin.json), and each BANDWIDTH there is above the peak
+#   segment bitrate rendered here.
+# The origin serves the 16 segments in a loop and marks a discontinuity at each wrap, where the
+# timestamps restart. manifest.json records how the media was rendered; the origin refuses to
+# serve a stream whose segment duration or renditions differ from it. The last command fails
+# the build if a rendition does not hold exactly 16 segments.
+# Not /media: some base images keep removable-media mount points there.
+WORKDIR /out/media
+RUN set -euf; \
+    seconds=4; length=64; count=$((length / seconds)); \
+    rate=48000; samples=$((length * rate - 1024)); \
+    mkdir 720p 540p 360p; \
+    keyframes="-g $((seconds * 30)) -keyint_min $((seconds * 30)) -sc_threshold 0 -force_key_frames expr:gte(t,n_forced*$seconds)"; \
+    segments="-f segment -segment_time $seconds -segment_time_delta 0.05 -segment_format mpegts -segment_format_options mpegts_flags=+initial_discontinuity"; \
+    ffmpeg -hide_banner -loglevel warning -nostdin \
+      -f lavfi -i "testsrc2=size=1280x720:rate=30:duration=$length" \
+      -f lavfi -i "sine=frequency=1000:sample_rate=$rate:duration=$length" \
+      -filter_complex "[0:v]split=3[v720][s540][s360];[s540]scale=960:540[v540];[s360]scale=640:360[v360];[1:a]atrim=end_sample=$samples,asplit=3[a720][a540][a360]" \
+      -map '[v720]' -map '[a720]' -c:v libx264 -preset veryfast -profile:v high -level:v 3.1 -pix_fmt yuv420p \
+        -b:v 2000k -maxrate 2000k -bufsize 4000k $keyframes -c:a aac -b:a 96k -ac 2 $segments 720p/%03d.ts \
+      -map '[v540]' -map '[a540]' -c:v libx264 -preset veryfast -profile:v high -level:v 3.1 -pix_fmt yuv420p \
+        -b:v 1100k -maxrate 1100k -bufsize 2200k $keyframes -c:a aac -b:a 96k -ac 2 $segments 540p/%03d.ts \
+      -map '[v360]' -map '[a360]' -c:v libx264 -preset veryfast -profile:v main -level:v 3.0 -pix_fmt yuv420p \
+        -b:v 550k -maxrate 550k -bufsize 1100k $keyframes -c:a aac -b:a 64k -ac 2 $segments 360p/%03d.ts; \
+    for rendition in 720p 540p 360p; do \
+      found=$(find "$rendition" -name '*.ts' | wc -l); \
+      [ "$found" -eq "$count" ] || { echo "$rendition has $found segments, expected $count" >&2; exit 1; }; \
+    done; \
+    printf '{"segment_duration": "%ss", "loop_segments": %s, "renditions": [%s, %s, %s]}\n' \
+      "$seconds" "$count" \
+      '{"name": "720p", "resolution": "1280x720"}' \
+      '{"name": "540p", "resolution": "960x540"}' \
+      '{"name": "360p", "resolution": "640x360"}' > manifest.json
+
+# --- binary ---------------------------------------------------------------------------------
+FROM rust:1.100.0-slim-trixie@sha256:6f14b2b4b278ec0d50aa1d69541c304ce0f95e0f6268487aa9924af1c2e9aebe AS chef
+
+# Use the image's toolchain as is. Without this, rust-toolchain.toml would make rustup
+# download the developer components (clippy, rustfmt, llvm-tools) on every cold build.
+ENV RUSTUP_TOOLCHAIN=1.100.0 \
+    CARGO_TERM_COLOR=never \
+    SQLX_OFFLINE=true
+
+# Dependencies compile in their own layer, keyed only on the manifests and Cargo.lock
+# (cargo-chef's recipe), so a code change rebuilds only our crates. Plain layers, not cache
+# mounts: CI's layer cache (GitHub Actions cache) saves layers and drops cache mounts.
+RUN cargo install --locked cargo-chef@0.1.78
+WORKDIR /src
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS build
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --release --locked --recipe-path recipe.json --package stonefly-testorigin
+
+COPY . .
+ARG STONEFLY_BUILD_REVISION=dev
+ENV STONEFLY_BUILD_REVISION=${STONEFLY_BUILD_REVISION}
+RUN cargo build --release --locked -p stonefly-testorigin \
+ && install -D -m 0555 target/release/stonefly-testorigin /out/stonefly-testorigin
+
+# --- runtime --------------------------------------------------------------------------------
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:532c7a94f9e96ba9db75eb9388f4227751131c7cb0a411d1a8521af4096135de
+
+ARG STONEFLY_BUILD_REVISION=dev
+LABEL org.opencontainers.image.title="stonefly-testorigin" \
+      org.opencontainers.image.description="Stonefly fake live HLS origin with fault injection (tests, kind, demos)" \
+      org.opencontainers.image.source="https://github.com/rahulbalajee/stonefly" \
+      org.opencontainers.image.revision="${STONEFLY_BUILD_REVISION}"
+
+COPY --from=build /out/stonefly-testorigin /usr/local/bin/stonefly-testorigin
+# Owned by root and world-readable: the process reads the media and cannot change it.
+COPY --from=media /out/media /usr/share/stonefly-testorigin/media
+# Rendered media by default; `--segments synthetic` serves streams of any segment duration.
+ENV STONEFLY_TESTORIGIN_MEDIA_DIR=/usr/share/stonefly-testorigin/media
+
+# 65532 is distroless's "nonroot". Numeric, so Kubernetes can verify runAsNonRoot.
+USER 65532:65532
+# 8080: playlists, segments and /healthz. 8081: the control API, which listens on loopback
+# unless STONEFLY_TESTORIGIN_CONTROL_LISTEN says otherwise (the chart sets 0.0.0.0:8081 and a
+# NetworkPolicy): whoever reaches it can break the stream.
+EXPOSE 8080 8081
+ENTRYPOINT ["/usr/local/bin/stonefly-testorigin"]

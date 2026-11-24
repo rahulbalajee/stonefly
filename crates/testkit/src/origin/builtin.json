@@ -1,0 +1,30 @@
+{
+  "streams": [
+    {
+      "name": "demo",
+      "segment_duration": "4s",
+      "window": 6,
+      "epoch": "2026-01-01T00:00:00Z",
+      "renditions": [
+        {
+          "name": "720p",
+          "bandwidth": 2800000,
+          "resolution": "1280x720",
+          "codecs": "avc1.64001f,mp4a.40.2"
+        },
+        {
+          "name": "540p",
+          "bandwidth": 1500000,
+          "resolution": "960x540",
+          "codecs": "avc1.64001f,mp4a.40.2"
+        },
+        {
+          "name": "360p",
+          "bandwidth": 800000,
+          "resolution": "640x360",
+          "codecs": "avc1.4d401e,mp4a.40.2"
+        }
+      ]
+    }
+  ]
+}

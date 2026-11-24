@@ -10,6 +10,7 @@ members = [
     "crates/telemetry",
     "crates/testkit",
     "bins/stonefly-server",
+    "bins/stonefly-testorigin",
 ]
 
 [workspace.package]
@@ -26,6 +27,7 @@ stonefly-domain = { path = "crates/domain" }
 stonefly-application = { path = "crates/application" }
 stonefly-infra-postgres = { path = "crates/infra-postgres" }
 stonefly-infra-crypto = { path = "crates/infra-crypto" }
+stonefly-infra-media = { path = "crates/infra-media" }
 stonefly-api = { path = "crates/api" }
 stonefly-telemetry = { path = "crates/telemetry" }
 stonefly-testkit = { path = "crates/testkit" }
@@ -38,6 +40,7 @@ anyhow = "1.0.105"
 async-trait = "0.1.92"
 axum = "0.8.9"
 clap = { version = "4.6.9", features = ["derive", "env"] }
+futures-util = { version = "0.3.34", default-features = false }
 http-body-util = "0.1.5"
 insta = { version = "1.49.0", features = ["json"] }
 jiff = { version = "1.0.2", features = ["serde"] }
