@@ -365,7 +365,8 @@ impl Attempt<'_> {
     ) -> Result<Response, FetchFailure> {
         let (url, headers, sent) = self.prepare(url, with_credentials)?;
         self.sent.extend(sent);
-        self.sent.extend(self.redaction.url_and_hidden(&url).1);
+        self.sent
+            .extend_hidden(self.redaction.url_and_hidden(&url).1);
         let sending = self.fetcher.client.get(url).headers(headers).send();
         let first_byte = self.fetcher.limits.first_byte;
         let first_byte_by = after(Instant::now(), first_byte);

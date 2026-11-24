@@ -73,14 +73,15 @@ impl FetchRecord {
 
     /// Replaces the secrets a fetch sent wherever they appear in the record. Header values
     /// were scrubbed once already, before their cut; doing it again here keeps every field in
-    /// one place, and cannot lengthen them.
+    /// one place. `REDACTED` can be longer than a short secret it replaces, so the values are
+    /// cut again.
     pub(crate) fn scrub(&mut self, secrets: &Secrets) {
         self.url.scrub(secrets);
         for redirect in &mut self.redirects {
             redirect.to.scrub(secrets);
         }
         for header in self.response.iter_mut().flat_map(|r| r.headers.iter_mut()) {
-            header.value = secrets.scrub(&header.value);
+            header.value = truncate(secrets.scrub(&header.value));
         }
     }
 }
@@ -276,6 +277,31 @@ mod tests {
             "https://example.com/REDACTED/b"
         );
         assert_eq!(record.response.unwrap().headers[0].value, "edge REDACTED");
+    }
+
+    #[test]
+    fn scrubbing_a_cut_header_again_keeps_it_within_the_cut() {
+        // A short secret makes `REDACTED` longer than what it replaced, and the cut can leave
+        // a piece of `REDACTED` that a short secret matches: the final pass cuts again.
+        let mut secrets = Secrets::default();
+        secrets.add(&SecretString::from("EDA"));
+        let cut = format!("{}REDA", "a".repeat(MAX_HEADER_VALUE - 4));
+        let url = Redaction::new().url(&Url::parse("https://example.com/").unwrap());
+        let mut record = FetchRecord::new(Timestamp::UNIX_EPOCH, RequestKind::Playlist, url);
+        record.response = Some(ResponseRecord {
+            status: 200,
+            server_ip: None,
+            headers: vec![RecordedHeader {
+                name: "server".to_owned(),
+                value: cut,
+            }],
+            time_to_first_byte: SignedDuration::ZERO,
+            bytes: 0,
+        });
+        record.scrub(&secrets);
+        let value = &record.response.unwrap().headers[0].value;
+        assert_eq!(value.len(), MAX_HEADER_VALUE, "{value}");
+        assert!(!value.contains("EDA"), "{value}");
     }
 
     #[test]

@@ -24,8 +24,11 @@ const HEADER: &str = "hdr s3cret/value+1";
 const QUERY: &str = "qry s3cret/value+2";
 const COOKIE: &str = "cke-s3cret-value3";
 const BEARER: &str = "brr.s3cret-value/4=";
-/// A value too short to tell from ordinary text, so it is not scrubbed.
+/// A value as short as ordinary text. The scheme set it, so it is scrubbed all the same.
 const SHORT: &str = "eu";
+/// Credential values shorter than `REDACTED`, in the same places: a scheme may set them, so
+/// an echo of one must not be recorded either. Lower case, so a host name keeps them as sent.
+const SHORT_VALUES: [&str; 4] = ["hq7xk2", "qq7xk2", "cq7xk2", "bq7xk2"];
 
 /// A synthetic JWT, built from parts so no tool mistakes the source for a real one.
 fn jwt() -> String {
@@ -44,6 +47,18 @@ fn credentials() -> Arc<dyn CredentialScheme> {
         .and_then(|c| c.cookie("session", SecretString::from(COOKIE)))
         .and_then(|c| c.cookie("region", SecretString::from(SHORT)))
         .and_then(|c| c.bearer(SecretString::from(BEARER)))
+        .unwrap();
+    CredentialSpec::Static(credentials).into_scheme()
+}
+
+fn short_credentials() -> Arc<dyn CredentialScheme> {
+    let [header, query, cookie, bearer] = SHORT_VALUES.map(SecretString::from);
+    let credentials = StaticCredentials::new()
+        .header("X-Origin-Token", header)
+        .and_then(|c| c.query("token", query))
+        .and_then(|c| c.cookie("session", cookie))
+        .and_then(|c| c.cookie("region", SecretString::from(SHORT)))
+        .and_then(|c| c.bearer(bearer))
         .unwrap();
     CredentialSpec::Static(credentials).into_scheme()
 }
@@ -201,12 +216,72 @@ async fn credential_values_echoed_in_recorded_headers_are_scrubbed() {
                 &"REDACTED"[..MAX_HEADER_VALUE - 250]
             ),
         ),
-        // A value as short as the region cookie is not scrubbed: it is ordinary text.
-        ("x-amzn-mediapackage-region", "region-eu-west".to_owned()),
+        // Even a value as short as the region cookie: the scheme set it as a credential.
+        (
+            "x-amzn-mediapackage-region",
+            "region-REDACTED-west".to_owned(),
+        ),
     ] {
         assert_eq!(recorded_header(&fetch, name), value, "{name}");
     }
     assert_nothing_echoed(&fetch);
+}
+
+#[tokio::test]
+async fn short_credential_values_echoed_anywhere_are_scrubbed() {
+    // The scrub keeps no minimum length for what a scheme set: a six-character query token
+    // or bearer token is no guess away, and the scheme declared it a credential.
+    let server = reflecting_server().await;
+    let fetcher = fetcher(&no_dns());
+    let keep = Redaction::new().keep_query_values();
+    let reflected = fetcher
+        .fetch(&playlist(url(server, "/reflect")).credentials(short_credentials()))
+        .await;
+    assert!(reflected.outcome.is_ok(), "{reflected:?}");
+    for (name, value) in [
+        ("server", "REDACTED".to_owned()),
+        ("via", "1.1 REDACTED".to_owned()),
+        ("x-cache", "Hit REDACTED".to_owned()),
+        ("x-served-by", "REDACTED".to_owned()),
+        ("x-amz-cf-pop", "REDACTED".to_owned()),
+        ("cf-ray", "REDACTED".to_owned()),
+        // `REDACTED` is longer than the value it replaced: the cut still holds.
+        (
+            "x-amzn-mediapackage-cut",
+            format!("{}REDACT", "a".repeat(250)),
+        ),
+        (
+            "x-amzn-mediapackage-region",
+            "region-REDACTED-west".to_owned(),
+        ),
+    ] {
+        assert_eq!(recorded_header(&reflected, name), value, "{name}");
+    }
+    let redirected = fetcher
+        .fetch(
+            &playlist(url(server, "/reflect-redirect"))
+                .redaction(keep)
+                .credentials(short_credentials()),
+        )
+        .await;
+    assert!(redirected.outcome.is_ok(), "{redirected:?}");
+    assert_eq!(
+        redirected.record.redirects[0].to.as_str(),
+        format!("http://{server}/landing/REDACTED/x.m3u8?seen=REDACTED&q=REDACTED")
+    );
+    let host = fetcher
+        .fetch(&playlist(url(server, "/reflect-host")).credentials(short_credentials()))
+        .await;
+    assert_eq!(
+        host.record.redirects[0].to.as_str(),
+        "http://REDACTED.test/"
+    );
+    for fetch in [&reflected, &redirected, &host] {
+        let shown = shown(fetch);
+        for leak in SHORT_VALUES.iter().chain([&"-eu-"]) {
+            assert!(!shown.contains(leak), "{leak} leaked:\n{shown}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -272,12 +347,18 @@ async fn path_tokens_echoed_in_recorded_headers_are_scrubbed() {
 
 #[tokio::test]
 async fn without_credentials_ordinary_headers_are_kept_as_sent() {
+    // Redaction hides the query value `eu` from the record's URL, but a value it only infers
+    // is secret is not scrubbed from headers when it is that short: it is ordinary text.
     let server = reflecting_server().await;
     let fetch = fetcher(&no_dns())
         .fetch(&playlist(
-            Url::parse(&format!("http://{server}/reflect")).unwrap(),
+            Url::parse(&format!("http://{server}/reflect?region=eu")).unwrap(),
         ))
         .await;
+    assert_eq!(
+        fetch.record.url.as_str(),
+        format!("http://{server}/reflect?region=REDACTED")
+    );
     assert_eq!(
         recorded_header(&fetch, "x-amzn-mediapackage-cut"),
         "a".repeat(250)

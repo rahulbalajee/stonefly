@@ -205,11 +205,24 @@ searched.
   and the reverse. An echo is therefore found as sent, percent-encoded by any encoder, encoded
   twice or form-encoded. The rest of the text keeps its spelling, and overlapping or touching
   occurrences become one `REDACTED`.
-- Minimum length: a value under 8 bytes is not scrubbed. Such values are flags, regions and
-  renditions (`eu`, `720p`, `true`), common inside ordinary header values and URLs, so
-  scrubbing them would garble the diagnostics the record exists for, and a credential that
-  short is a guess away whatever a record shows. At the length of `REDACTED` the minimum also
-  means scrubbing never lengthens a text, so the header cut and the size of records hold.
+- Length: a value a credential scheme set is scrubbed whatever its length (only an empty one
+  is skipped). The scheme declared it a credential, and a six-character query or bearer token
+  is no guess away: a minimum would record it verbatim the moment an allowlisted header
+  echoed it. A value redaction only hid is scrubbed from 8 bytes: redaction hides every query
+  value of an endpoint that keeps none, and most are flags, regions and renditions (`eu`,
+  `720p`, `true`), common inside ordinary header values and URLs, so scrubbing them would
+  garble the diagnostics the record exists for. A short scheme value garbles them the same
+  way (a `region=eu` cookie in an auth profile hides every `eu` in that endpoint's records),
+  which is the price of never showing a credential. `REDACTED` is then longer than what it
+  replaces, so header values are cut after every scrub, the final pass included. And once a
+  text holds a match, every `REDACTED` already in it is hidden with it, so a short value found
+  inside or across one (`ACT` in a redacted query value) leaves one `REDACTED`, never pieces.
+- No minimum at the source either: the `static` builders and the auth-profile validation of
+  PR 1.3 accept any non-empty value. Refusing short values there was considered and left out.
+  It would refuse non-secret companions an auth profile is the only home for (a `region=eu`
+  cookie); it would have to match in both places, or a saved profile would fail on the agent
+  instead of when saved; and it would not bind a scheme of another kind. Every scheme's
+  values reach the scrub, so that is where short values are handled.
 - Not matched: transformed echoes. Base64 is the cheapest to add for a value echoed alone, but
   inside a larger encoded blob it takes every value at three alignments in two alphabets, and
   it would still leave hex, JSON and HTML escapes, hashes and case changes. The recorded
@@ -287,13 +300,16 @@ failure, `Debug` output or request. A reflecting origin then echoes every creden
 sent, percent-encoded, form-encoded and encoded twice, into recorded headers (one across the
 cut), a redirect's path and query, a host name that does not resolve and a refused redirect,
 and a path JWT and a path parameter's value into a header; none reaches the record or the
-failure. Scrubbing itself, the scrub before the header cut, keeping the values redaction hides
-and the final pass over the record and the failure were each removed in turn and their tests
-seen to fail. The other half of task 1.2.2, that a serialized observation never holds a secret,
-lands with PR 1.4, which defines the observation. Records and `RedactedUrl` will need serde
-then, and the rule that only `Redaction` makes a `RedactedUrl` must survive it: a `Deserialize`
-implementation would be a second way to make one. PR 1.4 decides whether the type deserializes
-at all or only serializes.
+failure. The same holds for six-character header, query, cookie and bearer values and a
+two-character cookie. Scrubbing itself, the scrub before the header cut, keeping the values
+redaction hides, the final pass over the record and the failure, the absence of a minimum for
+scheme values, the minimum for values redaction hides, the merge with an earlier `REDACTED` and
+the second cut were each removed in turn and their tests seen to fail. The other half of task
+1.2.2, that a serialized observation never holds a secret, lands with PR 1.4, which defines
+the observation. Records and `RedactedUrl` will need serde then, and the rule that only
+`Redaction` makes a `RedactedUrl` must survive it: a `Deserialize` implementation would be a
+second way to make one. PR 1.4 decides whether the type deserializes at all or only
+serializes.
 
 With no retries, a single reset connection is recorded as a failed read. The checks already
 wait for two failures in a row before warning (ADR 0012), which is where that tolerance
