@@ -588,6 +588,8 @@ pub struct RebalanceSummary {
     /// Assignments whose agent changed (each took a new generation).
     pub moved: u32,
     pub unassigned: u32,
+    /// Agents unseen past the retention and holding nothing, deleted.
+    pub forgotten: u32,
 }
 
 #[async_trait]
@@ -601,6 +603,11 @@ pub trait AssignmentStore: Send + Sync {
         live_since: Timestamp,
         planner: &dyn AssignmentPlanner,
     ) -> Result<Option<RebalanceSummary>, RepoError>;
+
+    /// Deletes the agents last seen before `unseen_since` that hold no assignment and run no
+    /// probe test; the probe tests they finished keep their results and forget who ran them.
+    /// A restarted process is a new agent, so without this the agents table only grows.
+    async fn forget_agents(&self, unseen_since: Timestamp) -> Result<u64, RepoError>;
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -44,6 +44,9 @@ pub struct EngineSettings {
     /// Buckets this far back from the last one done are recomputed every pass, for
     /// observations that arrive late (up to the ingestion window).
     pub rollup_recompute: SignedDuration,
+    /// A dead agent stays listed this long (a day) for people looking into what happened,
+    /// then is forgotten once it holds nothing.
+    pub agent_retention: SignedDuration,
 }
 
 impl Default for EngineSettings {
@@ -53,6 +56,7 @@ impl Default for EngineSettings {
             staleness_batch: 500,
             rollup_settle: SignedDuration::from_mins(2),
             rollup_recompute: SignedDuration::from_mins(5),
+            agent_retention: SignedDuration::from_hours(24),
         }
     }
 }
@@ -106,17 +110,27 @@ impl EngineService {
     }
 
     /// Gives every endpoint to a live agent that can probe it, by rendezvous hashing, and moves
-    /// only what must move. `None` when the other replica took this turn.
+    /// only what must move; then forgets the agents dead past the retention that hold nothing.
+    /// `None` when the other replica took this turn.
     pub async fn rebalance(&self) -> Result<Option<RebalanceSummary>, AppError> {
         let now = self.clock.now();
         let live_since = now
             .checked_sub(self.settings.liveness_timeout)
             .unwrap_or(now);
-        Ok(self
+        let Some(mut summary) = self
             .stores
             .assignments
             .rebalance(now, live_since, &RendezvousPlanner)
-            .await?)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let unseen_since = now
+            .checked_sub(self.settings.agent_retention)
+            .unwrap_or(now);
+        let forgotten = self.stores.assignments.forget_agents(unseen_since).await?;
+        summary.forgotten = u32::try_from(forgotten).unwrap_or(u32::MAX);
+        Ok(Some(summary))
     }
 
     /// Turns every endpoint whose reports stopped unknown, a batch at a time.

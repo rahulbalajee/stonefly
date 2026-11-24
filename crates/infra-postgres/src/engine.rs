@@ -186,6 +186,24 @@ impl AssignmentStore for PgEngineStore {
         tx.commit().await.map_err(map_sqlx)?;
         Ok(Some(summary))
     }
+
+    async fn forget_agents(&self, unseen_since: Timestamp) -> Result<u64, RepoError> {
+        // Under READ COMMITTED a heartbeat that lands meanwhile is seen again before the row
+        // goes (the condition is rechecked on the newest row), so a returning agent is kept.
+        // The probe tests it finished keep their results; their agent_id is set to null.
+        let forgotten = sqlx::query!(
+            "delete from agents g
+              where g.last_seen_at < $1
+                and not exists (select 1 from assignments a where a.agent_id = g.id)
+                and not exists (select 1 from probe_tests t
+                                 where t.agent_id = g.id and t.status = 'running')",
+            unseen_since.to_sqlx() as _,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(forgotten.rows_affected())
+    }
 }
 
 #[async_trait]

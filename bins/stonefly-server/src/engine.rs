@@ -108,15 +108,21 @@ pub(crate) async fn run(args: EngineArgs) -> anyhow::Result<()> {
             move || {
                 let engine = engine.clone();
                 async move {
-                    if let Some(done) = engine.rebalance().await?
-                        && done.moved > 0
-                    {
-                        tracing::info!(
-                            moved = done.moved,
-                            unassigned = done.unassigned,
-                            live_agents = done.live_agents,
-                            "assignments changed"
-                        );
+                    if let Some(done) = engine.rebalance().await? {
+                        if done.moved > 0 {
+                            tracing::info!(
+                                moved = done.moved,
+                                unassigned = done.unassigned,
+                                live_agents = done.live_agents,
+                                "assignments changed"
+                            );
+                        }
+                        if done.forgotten > 0 {
+                            tracing::info!(
+                                forgotten = done.forgotten,
+                                "agents dead past the retention forgotten"
+                            );
+                        }
                     }
                     Ok(())
                 }

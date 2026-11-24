@@ -52,9 +52,14 @@ create table agents (
     clock_offset_ms  bigint,
     unique (tenant_id, id),
     foreign key (tenant_id, token_id) references agent_tokens (tenant_id, id)
-);
+-- Every request of an agent updates its row: room on each page lets those updates stay on the
+-- page (HOT), which needs, too, that no index covers last_seen_at or clock_offset_ms.
+) with (fillfactor = 70);
 
-create index agents_seen on agents (tenant_id, last_seen_at);
+-- The registration cap counts a token's live agents. Nothing indexes last_seen_at: the live
+-- agents query reads every row anyway (a few dozen, since the engine forgets dead agents after
+-- a day), and such an index would make every heartbeat a non-HOT update.
+create index agents_token on agents (token_id);
 
 create table assignments (
     endpoint_id       uuid        primary key,
@@ -163,11 +168,17 @@ create table probe_tests (
     completed_at    timestamptz,
     expires_at      timestamptz not null,
     foreign key (tenant_id, auth_profile_id) references auth_profiles (tenant_id, id),
-    foreign key (tenant_id, agent_id) references agents (tenant_id, id),
+    -- The engine forgets agents dead past a day; a test such an agent finished keeps its
+    -- result and forgets who ran it. A running test keeps its agent.
+    foreign key (tenant_id, agent_id) references agents (tenant_id, id)
+        on delete set null (agent_id),
     check (status <> 'pending' or agent_id is null),
-    check (status not in ('running', 'completed') or agent_id is not null),
+    check (status <> 'running' or agent_id is not null),
     check ((status = 'completed') = (result is not null))
 );
+
+-- For forgetting an agent: the running tests that keep it, and the finished ones to unlink.
+create index probe_tests_agent on probe_tests (agent_id) where agent_id is not null;
 
 create index probe_tests_waiting on probe_tests (tenant_id, created_at) where status = 'pending';
 create index probe_tests_open on probe_tests (expires_at) where status in ('pending', 'running');

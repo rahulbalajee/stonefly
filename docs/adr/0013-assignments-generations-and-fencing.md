@@ -45,7 +45,10 @@ assignments over. A restarted process is a new agent: its old id dies and its en
 A token may have at most 16 live agents (`STONEFLY_AGENT_MAX_PER_TOKEN`); a registration
 beyond it is refused with 429 `too_many_agents`, which the agent retries with backoff, since
 agents that stopped stop counting after the liveness timeout. Registrations of one token are
-serialised on the token's row, so two at once cannot both take the last place.
+serialised on the token's row, so two at once cannot both take the last place. The engine
+forgets an agent unseen for a day that holds no assignment and runs no probe test (the
+console lists dead agents until then); a probe test it finished keeps its result without it.
+Nothing indexes `last_seen_at`, so a heartbeat can update the row in place (HOT).
 
 **Capabilities.** An agent registers the source kinds, credential kinds and formats it
 supports, by their stable names (`static`, `hls`). Names a server does not know are logged and

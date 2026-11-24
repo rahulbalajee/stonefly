@@ -652,6 +652,104 @@ async fn a_revoked_tokens_agent_is_neither_touched_nor_live(pool: PgPool) {
     );
 }
 
+/// No index of `agents` covers a column a heartbeat writes, so heartbeats can stay on their
+/// page (HOT updates) instead of touching every index each second per agent.
+#[sqlx::test(migrations = "../../migrations")]
+async fn no_index_of_agents_covers_what_a_heartbeat_writes(pool: PgPool) {
+    let indexes: Vec<String> =
+        sqlx::query_scalar("select indexdef from pg_indexes where tablename = 'agents'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert!(
+        indexes.iter().any(|def| def.contains("(token_id)")),
+        "{indexes:?}"
+    );
+    for def in &indexes {
+        assert!(
+            !def.contains("last_seen_at") && !def.contains("clock_offset_ms"),
+            "{def}"
+        );
+    }
+}
+
+/// The engine forgets agents dead past the retention that hold nothing, so the table does not
+/// grow with every restart: an agent seen within the retention, or running a probe test, is
+/// kept; a test a forgotten agent finished keeps its result.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_engine_forgets_agents_dead_past_the_retention_that_hold_nothing(pool: PgPool) {
+    seed_tenants(&pool).await;
+    seed_channel(&pool, 4).await;
+    seed_token(&pool).await;
+    let day = 86_400.0;
+    // Long dead: one finished a probe test, one runs one; recently dead; live.
+    register(&pool, AGENT_A, plus(-2.0 * day)).await;
+    register(&pool, AGENT_B, plus(-2.0 * day)).await;
+    register(&pool, AGENT_B + 1, plus(-3600.0)).await;
+    register(&pool, AGENT_B + 2, now()).await;
+    let tests = PgProbeTestRepository::new(pool.clone());
+    let url = "https://cdn.example.com/live/master.m3u8";
+    for (n, agent) in [(601, AGENT_A), (602, AGENT_B)] {
+        tests
+            .insert(&probe_test(n, None, url), &audit(n, tenant(HOME), "x"))
+            .await
+            .unwrap();
+        sqlx::query(
+            "update probe_tests set status = 'running', agent_id = $2, claimed_at = $3::timestamptz
+              where id = $1",
+        )
+        .bind(Uuid::from_u128(n))
+        .bind(Uuid::from_u128(agent))
+        .bind(plus(-2.0 * day).to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        tests
+            .complete(
+                tenant(HOME),
+                Uuid::from_u128(601),
+                agent_id(AGENT_A),
+                &json!({ "outcome": "done" }),
+                plus(-2.0 * day),
+            )
+            .await
+            .unwrap(),
+        CompleteOutcome::Completed
+    );
+
+    let server = server(&pool, now());
+    let summary = server.engine.rebalance().await.unwrap().unwrap();
+    assert_eq!(summary.forgotten, 1);
+    let left: Vec<Uuid> = sqlx::query_scalar("select id from agents order by id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        left,
+        [AGENT_B, AGENT_B + 1, AGENT_B + 2].map(Uuid::from_u128)
+    );
+    // Every endpoint is with the live agent, none with a forgotten one.
+    assert!(
+        owners(&pool)
+            .await
+            .iter()
+            .all(|(_, owner, _)| *owner == Some(Uuid::from_u128(AGENT_B + 2)))
+    );
+    let finished = tests
+        .get(tenant(HOME), Uuid::from_u128(601))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(finished.status, ProbeTestStatus::Completed);
+    assert_eq!(finished.agent_id, None);
+    assert_eq!(finished.result, Some(json!({ "outcome": "done" })));
+    // Nothing more to forget on the next turn.
+    let again = server.engine.rebalance().await.unwrap().unwrap();
+    assert_eq!(again.forgotten, 0);
+}
+
 // --- assignment -------------------------------------------------------------------------------
 
 async fn owners(pool: &PgPool) -> Vec<(Uuid, Option<Uuid>, i64)> {
