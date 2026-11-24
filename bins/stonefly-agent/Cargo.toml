@@ -33,8 +33,15 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+stonefly-api.workspace = true
+stonefly-domain.workspace = true
+stonefly-infra-crypto.workspace = true
+stonefly-infra-postgres.workspace = true
+stonefly-testkit = { workspace = true, features = ["origin"] }
 http-body-util.workspace = true
+sqlx.workspace = true
 tower.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true
