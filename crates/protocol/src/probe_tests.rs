@@ -22,7 +22,7 @@ pub struct ProbeTestJob {
     pub deadline: Timestamp,
 }
 
-/// `POST /agent/v1/probe-tests/{id}/result`.
+/// `POST /agent/v1/probe-tests/{id}/result?agent_id=..`, from the agent that claimed the test.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProbeTestResult {
     pub started_at: Timestamp,

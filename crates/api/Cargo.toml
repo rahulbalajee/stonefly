@@ -11,6 +11,7 @@ repository.workspace = true
 [dependencies]
 stonefly-domain.workspace = true
 stonefly-application.workspace = true
+stonefly-protocol.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 jiff.workspace = true

@@ -1,0 +1,592 @@
+//! Router tests for the agent listener (`/agent/v1`): tokens, registration, the long poll with
+//! credentials, observation batches (413 when too large, 409 when fenced, 422 when invalid)
+//! and probe-test results. In-memory fakes, fixed clock, sequential ids.
+
+#![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use jiff::{SignedDuration, Timestamp};
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::{Value, json};
+use stonefly_api::{AgentState, HttpLimits, LongPoll, agent_router};
+use stonefly_application::agents::{
+    AgentService, AgentSettings, AgentTokenService, NewProbeTest, ProbeTestService,
+};
+use stonefly_application::ingest::{IngestService, IngestWindow};
+use stonefly_application::monitoring::{AuthProfileService, CreateAuthProfile, ProbeSecrets};
+use stonefly_application::ports::{AssignedProfile, Clock};
+use stonefly_domain::agents::{AgentId, AgentName, Region};
+use stonefly_domain::identity::{Actor, Role, TenantId, UserId};
+use stonefly_domain::monitoring::{
+    AllowedHosts, AuthProfileName, ChannelId, Credential, Endpoint, EndpointId, EndpointName,
+    EndpointSource, Labels, NewEndpoint, PlaybackUrl, ProbeProfileId, StaticCredential,
+    StreamFormat,
+};
+use stonefly_testkit::{
+    FakeCipher, FakeTokenMinter, FixedClock, InMemoryAgentStore, InMemoryMonitoringStore,
+    SequentialIds,
+};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const LIMITS: HttpLimits = HttpLimits {
+    request_timeout: Duration::from_secs(5),
+    body_limit_bytes: 4 * 1024 * 1024,
+};
+
+const TENANT: u128 = 0xaaaa;
+const AGENT: u128 = 0xa1;
+const SECRET_VALUE: &str = "header-secret-for-the-agent";
+
+struct Listener {
+    store: Arc<InMemoryAgentStore>,
+    clock: Arc<FixedClock>,
+    tokens: Arc<AgentTokenService>,
+    tests: ProbeTestService,
+    auth: AuthProfileService,
+    app: Router,
+    token: String,
+}
+
+fn tenant() -> TenantId {
+    TenantId::from_uuid(Uuid::from_u128(TENANT))
+}
+
+async fn listener(long_poll: LongPoll) -> Listener {
+    let store = Arc::new(InMemoryAgentStore::default());
+    let monitoring = Arc::new(InMemoryMonitoringStore::default());
+    let cipher = Arc::new(FakeCipher::default());
+    let clock = Arc::new(FixedClock::default_start());
+    let ids = Arc::new(SequentialIds::default());
+    let tokens = Arc::new(AgentTokenService::new(
+        store.clone(),
+        Arc::new(FakeTokenMinter::default()),
+        clock.clone(),
+        ids.clone(),
+    ));
+    let agents = Arc::new(AgentService::new(
+        store.clone(),
+        store.clone(),
+        Arc::new(ProbeSecrets::new(monitoring.clone(), cipher.clone())),
+        clock.clone(),
+        AgentSettings::default(),
+    ));
+    let ingest = Arc::new(IngestService::new(
+        store.clone(),
+        agents.clone(),
+        clock.clone(),
+        ids.clone(),
+        IngestWindow::default(),
+    ));
+    let created = tokens
+        .create(
+            tenant(),
+            AgentName::parse("home agents").unwrap(),
+            Region::parse("home").unwrap(),
+        )
+        .await
+        .unwrap();
+    let app = agent_router(
+        AgentState {
+            tokens: tokens.clone(),
+            agents,
+            ingest,
+            long_poll,
+        },
+        &LIMITS,
+    );
+    Listener {
+        tests: ProbeTestService::new(
+            store.clone(),
+            clock.clone(),
+            ids.clone(),
+            ProbeTestService::DEFAULT_TTL,
+        ),
+        auth: AuthProfileService::new(monitoring, cipher, clock.clone(), ids),
+        token: created.secret.expose_secret().to_owned(),
+        store,
+        clock,
+        tokens,
+        app,
+    }
+}
+
+fn quick() -> LongPoll {
+    LongPoll {
+        hold: Duration::from_millis(300),
+        recheck: Duration::from_millis(50),
+    }
+}
+
+async fn send(app: &Router, request: Request<Body>) -> (StatusCode, String, Value) {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .map(|v| v.to_str().unwrap().to_owned())
+        .unwrap_or_default();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, content_type, body)
+}
+
+fn post(path: &str, token: Option<&str>, body: &Value) -> Request<Body> {
+    let mut request = Request::post(path).header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    request.body(Body::from(body.to_string())).unwrap()
+}
+
+fn get(path: &str, token: &str) -> Request<Body> {
+    Request::get(path)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap()
+}
+
+fn register_body(protocol_version: u32) -> Value {
+    json!({
+        "agent_id": Uuid::from_u128(AGENT),
+        "name": "agent-0",
+        "agent_version": "0.1.0",
+        "protocol_version": protocol_version,
+        "capabilities": {
+            "source_kinds": ["static"],
+            "credential_kinds": ["static", "signed_url_v9"],
+            "formats": ["hls"]
+        }
+    })
+}
+
+async fn registered(long_poll: LongPoll) -> Listener {
+    let l = listener(long_poll).await;
+    let (status, _, _) = send(
+        &l.app,
+        post("/agent/v1/register", Some(&l.token), &register_body(1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    l
+}
+
+fn endpoint(n: u128, auth: Option<stonefly_domain::monitoring::AuthProfileId>) -> Endpoint {
+    Endpoint::new(NewEndpoint {
+        id: EndpointId::from_uuid(Uuid::from_u128(n)),
+        tenant_id: tenant(),
+        channel_id: ChannelId::from_uuid(Uuid::from_u128(10)),
+        name: EndpointName::parse(&format!("cdn {n}")).unwrap(),
+        labels: Labels::default(),
+        format: StreamFormat::Hls,
+        source: EndpointSource::Static {
+            url: PlaybackUrl::parse("https://cdn.example.com/live/master.m3u8").unwrap(),
+        },
+        auth_profile_id: auth,
+        probe_profile_id: ProbeProfileId::STANDARD,
+        enabled: true,
+        now: Timestamp::constant(1_800_000_000, 0),
+    })
+}
+
+fn agent() -> AgentId {
+    AgentId::from_uuid(Uuid::from_u128(AGENT))
+}
+
+fn assignments_path(version: Option<&str>) -> String {
+    let mut path = format!("/agent/v1/assignments?agent_id={}", Uuid::from_u128(AGENT));
+    if let Some(version) = version {
+        path.push_str(&format!("&version={version}"));
+    }
+    path
+}
+
+fn read(at: Timestamp, sequence: u64) -> Value {
+    json!({
+        "rendition": "v.m3u8",
+        "started_at": at.to_string(),
+        "elapsed": "PT0.05S",
+        "outcome": { "ok": {
+            "target_duration": "PT6S",
+            "newest_sequence": sequence,
+            "segment_count": 5,
+            "newest_segment_duration": "PT6S",
+            "mean_segment_duration": "PT6S",
+            "ended": false
+        }},
+        "request": { "url": "https://cdn.example.com/live/v.m3u8", "status": 200,
+                     "elapsed": "PT0.05S", "bytes": 512 }
+    })
+}
+
+fn batch(batch_id: u128, reports: Vec<Value>) -> Value {
+    json!({
+        "agent_id": Uuid::from_u128(AGENT),
+        "batch_id": Uuid::from_u128(batch_id),
+        "reports": Value::Array(reports)
+    })
+}
+
+fn report(endpoint: u128, generation: i64, reads: Vec<Value>) -> Value {
+    json!({
+        "endpoint_id": Uuid::from_u128(endpoint),
+        "generation": generation,
+        "polls": reads.into_iter().map(|r| json!({ "renditions": [r] })).collect::<Vec<_>>()
+    })
+}
+
+fn now(l: &Listener) -> Timestamp {
+    l.clock.now()
+}
+
+// --- authentication ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_missing_wrong_or_revoked_token_is_401() {
+    let l = listener(quick()).await;
+    for token in [None, Some("agent-token-999")] {
+        let (status, content_type, body) =
+            send(&l.app, post("/agent/v1/register", token, &register_body(1))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(content_type, "application/problem+json");
+        assert_eq!(body["code"], "unauthenticated");
+    }
+    let (status, _, _) = send(
+        &l.app,
+        post("/agent/v1/register", Some(&l.token), &register_body(1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let id = l.tokens.list(tenant()).await.unwrap()[0].id;
+    l.tokens.revoke(tenant(), id).await.unwrap();
+    let (status, _, body) = send(&l.app, get(&assignments_path(None), &l.token)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "unauthenticated");
+    // The problem never echoes the token.
+    assert!(!body.to_string().contains(&l.token));
+}
+
+// --- registration -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn registration_returns_the_tokens_region_and_refuses_other_protocols() {
+    let l = listener(quick()).await;
+    let (status, _, body) = send(
+        &l.app,
+        post("/agent/v1/register", Some(&l.token), &register_body(2)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "unsupported_protocol");
+
+    let (status, _, body) = send(
+        &l.app,
+        post("/agent/v1/register", Some(&l.token), &register_body(1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["region"], "home");
+    assert_eq!(body["protocol_version"], 1);
+    assert_eq!(body["liveness_timeout"], "PT15S");
+    assert_eq!(body["server_time"], now(&l).to_string());
+    // The kind it does not know is left out; the ones it knows are kept.
+    let agents = l.store.agents();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].capabilities.credential_kinds.len(), 1);
+}
+
+// --- the long poll ----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_unregistered_agent_is_told_to_register() {
+    let l = listener(quick()).await;
+    let (status, _, body) = send(&l.app, get(&assignments_path(None), &l.token)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "unknown_agent");
+}
+
+#[tokio::test]
+async fn the_first_poll_answers_at_once_with_credentials_and_an_unchanged_set_is_held() {
+    let l = registered(quick()).await;
+    let profile = l
+        .auth
+        .create(
+            &Actor::new(
+                tenant(),
+                UserId::from_uuid(Uuid::from_u128(0xbbbb)),
+                Role::Admin,
+            ),
+            CreateAuthProfile {
+                name: AuthProfileName::parse("CDN token").unwrap(),
+                allowed_hosts: AllowedHosts::parse(&["cdn.example.com"]).unwrap(),
+                credential: Credential::Static(
+                    StaticCredential::new(
+                        vec![("X-Token".to_owned(), SecretString::from(SECRET_VALUE))],
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            },
+        )
+        .await
+        .unwrap();
+    l.store.assign(
+        endpoint(20, Some(profile.id())),
+        Some(agent()),
+        1,
+        Some(AssignedProfile {
+            id: profile.id(),
+            allowed_hosts: profile.allowed_hosts().clone(),
+            version: profile.version(),
+        }),
+    );
+
+    let started = Instant::now();
+    let (status, _, body) = send(&l.app, get(&assignments_path(None), &l.token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(started.elapsed() < Duration::from_millis(250));
+    let assignment = &body["assignments"][0];
+    assert_eq!(assignment["endpoint_id"], Uuid::from_u128(20).to_string());
+    assert_eq!(assignment["generation"], 1);
+    assert_eq!(assignment["format"], "hls");
+    assert_eq!(
+        assignment["source"],
+        json!({ "kind": "static", "url": "https://cdn.example.com/live/master.m3u8" })
+    );
+    // The one place a secret leaves the server: to the agent, over this listener.
+    assert_eq!(
+        assignment["credential"]["headers"],
+        // Header names are stored lowercase, as HTTP/2 sends them.
+        json!([["x-token", SECRET_VALUE]])
+    );
+    assert_eq!(assignment["allowed_hosts"], json!(["cdn.example.com"]));
+    assert_eq!(assignment["probe"]["profile"], "standard");
+
+    // Nothing changed: held for the whole hold, then answered without a set.
+    let version = body["version"].as_str().unwrap().to_owned();
+    let started = Instant::now();
+    let (status, _, body) = send(&l.app, get(&assignments_path(Some(&version)), &l.token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(body["assignments"], Value::Null);
+    assert_eq!(body["version"], version);
+}
+
+#[tokio::test]
+async fn a_probe_test_ends_the_hold_and_its_result_is_taken_once() {
+    let l = registered(LongPoll {
+        hold: Duration::from_secs(4),
+        recheck: Duration::from_millis(50),
+    })
+    .await;
+    let (_, _, first) = send(&l.app, get(&assignments_path(None), &l.token)).await;
+    let version = first["version"].as_str().unwrap().to_owned();
+    let test = l
+        .tests
+        .create(
+            &Actor::new(
+                tenant(),
+                UserId::from_uuid(Uuid::from_u128(0xbbbb)),
+                Role::Operator,
+            ),
+            NewProbeTest {
+                format: StreamFormat::Hls,
+                source: EndpointSource::Static {
+                    url: PlaybackUrl::parse("https://cdn.example.com/live/master.m3u8").unwrap(),
+                },
+                auth_profile_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let (status, _, body) = send(&l.app, get(&assignments_path(Some(&version)), &l.token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(body["probe_tests"][0]["id"], test.id.to_string());
+    assert_eq!(
+        body["probe_tests"][0]["deadline"],
+        test.expires_at.to_string()
+    );
+
+    let result = json!({
+        "started_at": now(&l).to_string(),
+        "outcome": { "ok": { "manifest": "ladder", "live": true } }
+    });
+    let path = format!(
+        "/agent/v1/probe-tests/{}/result?agent_id={}",
+        test.id,
+        Uuid::from_u128(AGENT)
+    );
+    let (status, _, _) = send(&l.app, post(&path, Some(&l.token), &result)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, body) = send(&l.app, post(&path, Some(&l.token), &result)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "conflict");
+}
+
+// --- observations -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_batch_is_judged_and_a_retry_is_recognised() {
+    let l = registered(quick()).await;
+    l.store.assign(endpoint(20, None), Some(agent()), 1, None);
+    let body = batch(1, vec![report(20, 1, vec![read(now(&l), 1)])]);
+    let (status, _, receipt) = send(
+        &l.app,
+        post("/agent/v1/observations", Some(&l.token), &body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["stored"], json!([Uuid::from_u128(20)]));
+    let stored = l
+        .store
+        .stored(EndpointId::from_uuid(Uuid::from_u128(20)))
+        .unwrap();
+    assert_eq!(stored.changes.len(), 1);
+
+    let (status, _, receipt) = send(
+        &l.app,
+        post("/agent/v1/observations", Some(&l.token), &body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt["duplicates"], json!([Uuid::from_u128(20)]));
+    assert_eq!(receipt["stored"], json!([]));
+}
+
+#[tokio::test]
+async fn a_report_from_a_stale_generation_is_409_and_the_rest_is_stored() {
+    let l = registered(quick()).await;
+    l.store.assign(endpoint(20, None), Some(agent()), 1, None);
+    l.store.assign(endpoint(21, None), Some(agent()), 4, None);
+    let body = batch(
+        1,
+        vec![
+            report(20, 1, vec![read(now(&l), 1)]),
+            report(21, 3, vec![read(now(&l), 1)]),
+        ],
+    );
+    let (status, content_type, body) = send(
+        &l.app,
+        post("/agent/v1/observations", Some(&l.token), &body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(content_type, "application/problem+json");
+    assert_eq!(body["code"], "stale_generation");
+    assert_eq!(
+        body["fenced"],
+        json!([{ "endpoint_id": Uuid::from_u128(21), "current_generation": 4 }])
+    );
+    assert_eq!(body["receipt"]["stored"], json!([Uuid::from_u128(20)]));
+    // The agent's own client decodes it.
+    let decoded: stonefly_protocol::StaleGeneration = serde_json::from_value(body).unwrap();
+    assert_eq!(decoded.fenced.len(), 1);
+    assert!(
+        l.store
+            .stored(EndpointId::from_uuid(Uuid::from_u128(21)))
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_batch_over_the_limit_is_413() {
+    let l = registered(quick()).await;
+    let at = now(&l);
+    let reads = (0..501).map(|i| read(at, i)).collect();
+    let (status, _, body) = send(
+        &l.app,
+        post(
+            "/agent/v1/observations",
+            Some(&l.token),
+            &batch(1, vec![report(20, 1, reads)]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["code"], "payload_too_large");
+}
+
+#[tokio::test]
+async fn a_report_that_breaks_a_domain_rule_is_422_naming_its_place() {
+    let l = registered(quick()).await;
+    l.store.assign(endpoint(20, None), Some(agent()), 1, None);
+    let mut bad = read(now(&l), 1);
+    bad["outcome"] = json!({ "failed": { "kind": "http_status", "detail": "no status" } });
+    let (status, _, body) = send(
+        &l.app,
+        post(
+            "/agent/v1/observations",
+            Some(&l.token),
+            &batch(1, vec![report(20, 1, vec![read(now(&l), 1), bad])]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["code"], "invalid_report");
+    let detail = body["detail"].as_str().unwrap();
+    assert!(detail.contains("poll 2, rendition read 1"), "{detail}");
+    // Nothing of the batch was stored.
+    assert!(
+        l.store
+            .stored(EndpointId::from_uuid(Uuid::from_u128(20)))
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn observations_outside_the_window_are_counted_in_the_receipt() {
+    let l = registered(quick()).await;
+    l.store.assign(endpoint(20, None), Some(agent()), 1, None);
+    let old = now(&l).checked_sub(SignedDuration::from_mins(6)).unwrap();
+    let future = now(&l).checked_add(SignedDuration::from_mins(1)).unwrap();
+    let (status, _, receipt) = send(
+        &l.app,
+        post(
+            "/agent/v1/observations",
+            Some(&l.token),
+            &batch(
+                1,
+                vec![report(
+                    20,
+                    1,
+                    vec![read(old, 1), read(future, 2), read(now(&l), 3)],
+                )],
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt["refused_too_old"], 1);
+    assert_eq!(receipt["refused_too_new"], 1);
+    assert_eq!(receipt["stored"], json!([Uuid::from_u128(20)]));
+}
+
+#[tokio::test]
+async fn unknown_routes_are_problem_documents() {
+    let l = listener(quick()).await;
+    let (status, content_type, body) = send(&l.app, get("/agent/v1/nothing", &l.token)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(content_type, "application/problem+json");
+    assert_eq!(body["code"], "not_found");
+    // The public API is not served here.
+    let (status, _, _) = send(&l.app, get("/api/v1/channels", &l.token)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

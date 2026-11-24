@@ -10,7 +10,7 @@
 //! | `POST /agent/v1/register` | [`RegisterRequest`] | [`RegisterResponse`] |
 //! | `GET /agent/v1/assignments?agent_id=&version=&clock_offset_ms=` (long poll, the heartbeat) | | [`AssignmentsResponse`] |
 //! | `POST /agent/v1/observations` | [`ObservationBatch`] | [`BatchReceipt`], or 409 [`StaleGeneration`] |
-//! | `POST /agent/v1/probe-tests/{id}/result` | [`ProbeTestResult`] | 204 |
+//! | `POST /agent/v1/probe-tests/{id}/result?agent_id=` | [`ProbeTestResult`] | 204 |
 //!
 //! Every request carries `Authorization: Bearer <agent token>`. Every error is a [`Problem`]
 //! document.
