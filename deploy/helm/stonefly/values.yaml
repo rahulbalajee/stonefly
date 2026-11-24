@@ -104,7 +104,7 @@ gateway:
 
 networkPolicy:
   enabled: true
-  # Who may connect, as NetworkPolicy peers. Both lists must name at least one peer: an empty
+  # Who may connect, as NetworkPolicy peers. Every list must name at least one peer: an empty
   # list in a NetworkPolicy means every source, including addresses outside the cluster, so
   # the schema refuses it. The default is every pod in the cluster and nothing else.
   #
@@ -123,3 +123,23 @@ networkPolicy:
   # metrics scraper's namespace once one exists.
   metricsFrom:
     - namespaceSelector: {}
+  #
+  # Egress of the server and the migration job: DNS and PostgreSQL, nothing else. The API
+  # never fetches stream URLs (agents do), so it needs no route to the internet. These lists
+  # follow the same rule as the ones above: never empty, because an empty `to` admits every
+  # destination.
+  #
+  # CoreDNS carries the label k8s-app=kube-dns on kind and on EKS alike.
+  dnsTo:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+  # Where PostgreSQL listens, on databasePort. The default is any pod in the cluster; on EKS
+  # the database is RDS, outside the cluster, so that environment lists the database subnets
+  # as an ipBlock instead.
+  databaseTo:
+    - namespaceSelector: {}
+  databasePort: 5432

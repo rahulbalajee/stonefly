@@ -36,3 +36,11 @@ networkPolicy:
           kubernetes.io/metadata.name: envoy-gateway-system
   metricsFrom:
     - namespaceSelector: {}
+  # PostgreSQL is deploy/kind/postgres.yaml; kind-smoke checks the server is ready through it.
+  databaseTo:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: stonefly-deps
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: postgres

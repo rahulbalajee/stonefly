@@ -85,23 +85,39 @@ expect_rendered "retired keys become a comma-separated list of files" yes \
 expect_rendered "no key file without a Secret" no 'STONEFLY_SECRETS_KEY_FILE' \
   --set server.environment=local --set server.secretsKey.existingSecret=
 
-# An empty peer list in a NetworkPolicy admits every source, including outside the cluster.
+# --- NetworkPolicy peers -----------------------------------------------------------------------
+# An empty peer list in a NetworkPolicy rule matches every address, inside or outside the
+# cluster: every source for ingress, every destination for egress.
 expect_rejected "an empty ingressFrom" --set-json 'networkPolicy.ingressFrom=[]'
+expect_rejected "an empty ingressFrom (template guard)" \
+  --skip-schema-validation --set-json 'networkPolicy.ingressFrom=[]'
 expect_rejected "an empty metricsFrom" --set-json 'networkPolicy.metricsFrom=[]'
 expect_rejected "an empty peer object" --set-json 'networkPolicy.ingressFrom=[{}]'
+expect_rejected "an empty dnsTo" --set-json 'networkPolicy.dnsTo=[]'
+expect_rejected "an empty databaseTo" --set-json 'networkPolicy.databaseTo=[]'
+expect_rejected "an empty databaseTo (template guard)" \
+  --skip-schema-validation --set-json 'networkPolicy.databaseTo=[]'
+expect_rejected "database port 0" --set networkPolicy.databasePort=0
 expect_accepted "a peer narrowed to one namespace" \
   --set-json 'networkPolicy.ingressFrom=[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"gw"}}}]'
+expect_rendered "the server's egress is limited" yes '^  policyTypes: \["Ingress", "Egress"\]$' \
+  --show-only templates/networkpolicy.yaml
 
-# Every rendered ingress rule names its peers.
-rendered="$(helm template stonefly "$chart")"
-rules="$(printf '%s\n' "$rendered" | grep -c -- '- ports:' || true)"
-peers="$(printf '%s\n' "$rendered" | grep -c -- '      from:' || true)"
-if [ "$rules" -gt 0 ] && [ "$rules" -eq "$peers" ]; then
-  echo "accepted as expected: all ${rules} ingress rules render an explicit from"
-else
-  echo "INGRESS RULE WITHOUT PEERS: ${rules} rules, ${peers} from blocks" >&2
-  failures=$((failures + 1))
-fi
+# Every rendered NetworkPolicy rule, ingress or egress, names its peers: each rule starts
+# with its ports and carries a `from` or a `to` list.
+for values in defaults kind; do
+  args=()
+  [ "$values" = kind ] && args=(-f "$kind_values")
+  rendered="$(helm template stonefly "$chart" "${args[@]+"${args[@]}"}")"
+  rules="$(printf '%s\n' "$rendered" | grep -Ec '^    - ports:$' || true)"
+  peers="$(printf '%s\n' "$rendered" | grep -Ec '^      (from|to):$' || true)"
+  if [ "$rules" -gt 0 ] && [ "$rules" -eq "$peers" ]; then
+    echo "rendered as expected: all ${rules} NetworkPolicy rules with the ${values} values name their peers"
+  else
+    echo "RULE WITHOUT PEERS with the ${values} values: ${rules} rules, ${peers} peer lists" >&2
+    failures=$((failures + 1))
+  fi
+done
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures schema case(s) failed" >&2

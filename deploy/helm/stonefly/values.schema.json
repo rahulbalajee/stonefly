@@ -87,7 +87,7 @@
           }
         }
       },
-      "description": "NetworkPolicy peers. Never empty: Kubernetes reads an empty or missing peer list as every source, inside or outside the cluster."
+      "description": "NetworkPolicy peers. Never empty: Kubernetes reads an empty or missing peer list as every address, inside or outside the cluster (every source for ingress, every destination for egress)."
     }
   },
   "properties": {
@@ -255,11 +255,21 @@
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled", "ingressFrom", "metricsFrom"],
+      "required": [
+        "enabled",
+        "ingressFrom",
+        "metricsFrom",
+        "dnsTo",
+        "databaseTo",
+        "databasePort"
+      ],
       "properties": {
         "enabled": { "type": "boolean" },
         "ingressFrom": { "$ref": "#/$defs/peers" },
-        "metricsFrom": { "$ref": "#/$defs/peers" }
+        "metricsFrom": { "$ref": "#/$defs/peers" },
+        "dnsTo": { "$ref": "#/$defs/peers" },
+        "databaseTo": { "$ref": "#/$defs/peers" },
+        "databasePort": { "type": "integer", "minimum": 1, "maximum": 65535 }
       }
     }
   }

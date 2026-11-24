@@ -71,15 +71,35 @@ seccompProfile:
 {{- end -}}
 
 {{/*
-NetworkPolicy peers for one ingress rule. Fails instead of rendering an empty list, because
-Kubernetes reads a missing or empty `from` as "every source". The values schema refuses an
-empty list too; this guards a schema that was bypassed or loosened.
+NetworkPolicy peers for one rule. Fails instead of rendering an empty list, because
+Kubernetes reads a missing or empty `from` as "every source" and a missing or empty `to` as
+"every destination". The values schema refuses an empty list too; this guards a schema that
+was bypassed or loosened.
 */}}
 {{- define "stonefly.networkPeers" -}}
 {{- if not .peers -}}
-{{- fail (printf "networkPolicy.%s must list at least one peer; an empty list would admit every source" .name) -}}
+{{- fail (printf "networkPolicy.%s must list at least one peer; an empty list would match every address, inside or outside the cluster" .name) -}}
 {{- end -}}
 {{- toYaml .peers -}}
+{{- end -}}
+
+{{/*
+Egress rules of every process that runs the server image (the API, the migration job, the
+engine): DNS and PostgreSQL, nothing else.
+*/}}
+{{- define "stonefly.serverEgress" -}}
+- ports:
+    - port: 53
+      protocol: UDP
+    - port: 53
+      protocol: TCP
+  to:
+    {{- include "stonefly.networkPeers" (dict "peers" .Values.networkPolicy.dnsTo "name" "dnsTo") | nindent 4 }}
+- ports:
+    - port: {{ .Values.networkPolicy.databasePort }}
+      protocol: TCP
+  to:
+    {{- include "stonefly.networkPeers" (dict "peers" .Values.networkPolicy.databaseTo "name" "databaseTo") | nindent 4 }}
 {{- end -}}
 
 {{/*
