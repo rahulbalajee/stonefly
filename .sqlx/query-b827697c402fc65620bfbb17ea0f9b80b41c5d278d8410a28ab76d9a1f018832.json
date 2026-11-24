@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select id, tenant_id, region, source_kinds, credential_kinds, formats\n               from agents\n              where last_seen_at >= $1",
+  "query": "select g.id, g.tenant_id, g.region, g.source_kinds, g.credential_kinds, g.formats\n               from agents g\n               join agent_tokens t on t.tenant_id = g.tenant_id and t.id = g.token_id\n              where g.last_seen_at >= $1 and t.revoked_at is null",
   "describe": {
     "columns": [
       {
@@ -84,5 +84,5 @@
       false
     ]
   },
-  "hash": "39df3879bf0271156abfa29403d718f41d514d705b4cf85a867dcadbf43fb47b"
+  "hash": "b827697c402fc65620bfbb17ea0f9b80b41c5d278d8410a28ab76d9a1f018832"
 }

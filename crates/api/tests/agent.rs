@@ -37,6 +37,7 @@ use stonefly_testkit::{
     FakeCipher, FakeTokenMinter, FixedClock, InMemoryAgentStore, InMemoryMonitoringStore,
     SequentialIds,
 };
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -50,6 +51,7 @@ const AGENT: u128 = 0xa1;
 const SECRET_VALUE: &str = "header-secret-for-the-agent";
 
 struct Listener {
+    shutdown: CancellationToken,
     store: Arc<InMemoryAgentStore>,
     monitoring: Arc<InMemoryMonitoringStore>,
     cipher: Arc<FakeCipher>,
@@ -99,16 +101,19 @@ async fn listener(long_poll: LongPoll) -> Listener {
         )
         .await
         .unwrap();
+    let shutdown = CancellationToken::new();
     let app = agent_router(
         AgentState {
             tokens: tokens.clone(),
             agents,
             ingest,
             long_poll,
+            shutdown: shutdown.clone(),
         },
         &LIMITS,
     );
     Listener {
+        shutdown,
         tests: ProbeTestService::new(
             store.clone(),
             clock.clone(),
@@ -459,6 +464,109 @@ async fn the_first_poll_answers_at_once_with_credentials_and_an_unchanged_set_is
     );
     assert_eq!(body["assignments"], Value::Null);
     assert_eq!(body["version"], version);
+}
+
+fn last_seen(l: &Listener) -> Timestamp {
+    l.store
+        .agents()
+        .into_iter()
+        .find(|record| record.id == agent())
+        .unwrap()
+        .last_seen_at
+}
+
+/// Only a request's arrival is a heartbeat: a held poll's rechecks are not, so an agent that
+/// froze or lost the network during a hold is dead one liveness timeout after its last request,
+/// not a whole hold later.
+#[tokio::test]
+async fn a_held_poll_is_a_heartbeat_on_arrival_only() {
+    let l = registered(LongPoll {
+        hold: Duration::from_millis(600),
+        recheck: Duration::from_millis(50),
+    })
+    .await;
+    let (_, _, first) = send(&l.app, get(&assignments_path(None), &l.token)).await;
+    let version = first["version"].as_str().unwrap().to_owned();
+    let arrived = l.clock.now();
+    assert_eq!(last_seen(&l), arrived);
+    let held = tokio::spawn({
+        let app = l.app.clone();
+        let request = get(&assignments_path(Some(&version)), &l.token);
+        async move { send(&app, request).await }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    l.clock.advance(SignedDuration::from_secs(10));
+    let (status, _, body) = held.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["version"], version);
+    assert_eq!(last_seen(&l), arrived);
+}
+
+/// A poll held when the process begins to shut down answers at once, with the version it was
+/// given, so the graceful shutdown does not wait out the hold; one arriving after answers at
+/// once too.
+#[tokio::test]
+async fn a_held_poll_answers_at_once_when_the_server_shuts_down() {
+    let l = registered(LongPoll {
+        hold: Duration::from_secs(20),
+        recheck: Duration::from_millis(50),
+    })
+    .await;
+    let (_, _, first) = send(&l.app, get(&assignments_path(None), &l.token)).await;
+    let version = first["version"].as_str().unwrap().to_owned();
+    let held = tokio::spawn({
+        let app = l.app.clone();
+        let request = get(&assignments_path(Some(&version)), &l.token);
+        async move { send(&app, request).await }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let started = Instant::now();
+    l.shutdown.cancel();
+    let (status, _, body) = held.await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["version"], version);
+    assert_eq!(body["assignments"], Value::Null);
+
+    let started = Instant::now();
+    let (status, _, body) = send(&l.app, get(&assignments_path(Some(&version)), &l.token)).await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["version"], version);
+}
+
+/// A token revoked while its agent holds a poll ends the poll with 401, as it refuses every
+/// later request: the agent is not left waiting out the hold, nor handed a credential.
+#[tokio::test]
+async fn a_held_poll_of_a_revoked_token_ends_with_401() {
+    let l = registered(LongPoll {
+        hold: Duration::from_secs(20),
+        recheck: Duration::from_millis(50),
+    })
+    .await;
+    let (_, _, first) = send(&l.app, get(&assignments_path(None), &l.token)).await;
+    let version = first["version"].as_str().unwrap().to_owned();
+    let held = tokio::spawn({
+        let app = l.app.clone();
+        let request = get(&assignments_path(Some(&version)), &l.token);
+        async move { send(&app, request).await }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let started = Instant::now();
+    let token = l.tokens.list(tenant()).await.unwrap()[0].id;
+    l.tokens.revoke(tenant(), token).await.unwrap();
+    let (status, _, body) = held.await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["code"], "unauthenticated");
 }
 
 #[tokio::test]

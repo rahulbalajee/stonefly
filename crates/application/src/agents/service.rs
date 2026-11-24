@@ -15,7 +15,7 @@ use crate::AppError;
 use crate::monitoring::ProbeSecrets;
 use crate::ports::{
     AgentRegistration, AgentRepository, AssignedEndpoint, AssignedProfile, CipherError, Clock,
-    CompleteOutcome, ProbeTest, ProbeTestRepository, RegisterOutcome, RepoError,
+    CompleteOutcome, ProbeTest, ProbeTestRepository, RegisterOutcome, RepoError, Standing,
 };
 
 /// Settings of the agent protocol that the server decides.
@@ -230,7 +230,10 @@ impl AgentService {
         }
     }
 
-    /// A heartbeat. `NotFound` (entity `agent`) when the agent must register first.
+    /// A heartbeat: a request of the agent's arrived (a poll, a batch, a probe-test result).
+    /// Only arrivals count, never a held poll's rechecks, so an agent that stops sending is
+    /// dead one liveness timeout after its last request. `NotFound` (entity `agent`) when the
+    /// agent must register first, or its token was revoked.
     pub async fn heartbeat(
         &self,
         who: &AgentPrincipal,
@@ -266,13 +269,22 @@ impl AgentService {
     /// A held poll looking again. Not a heartbeat: only a request's arrival is one, so a held
     /// poll cannot keep a frozen or partitioned agent alive (ADR 0013). A set that differs
     /// from the agent's only by the endpoints withheld from it is left for its next poll.
+    /// `None` when the agent's token was revoked during the hold: the transport answers 401,
+    /// as it does to any request of that token from now on.
     pub async fn recheck(
         &self,
         who: &AgentPrincipal,
         agent: AgentId,
         known_version: Option<&str>,
-    ) -> Result<PollView, AppError> {
-        self.look(who, agent, known_version, Look::Recheck).await
+    ) -> Result<Option<PollView>, AppError> {
+        match self.agents.standing(who.token_id, agent).await? {
+            Standing::Current => self
+                .look(who, agent, known_version, Look::Recheck)
+                .await
+                .map(Some),
+            Standing::Revoked => Ok(None),
+            Standing::Unknown => Err(AppError::NotFound { entity: "agent" }),
+        }
     }
 
     async fn look(

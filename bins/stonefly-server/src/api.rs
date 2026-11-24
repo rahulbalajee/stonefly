@@ -58,11 +58,12 @@ pub(crate) async fn run(args: ApiArgs) -> anyhow::Result<()> {
         body_limit_bytes: usize::try_from(args.body_limit_bytes)
             .context("body limit does not fit this platform")?,
     };
+    let shutdown = CancellationToken::new();
     let agent = agent_router(
-        agent_state(&pool, cipher.clone(), &args.agent)?,
+        agent_state(&pool, cipher.clone(), &args.agent, shutdown.clone())?,
         &HttpLimits {
             // A held poll plus room for the answer.
-            request_timeout: args.agent.agent_long_poll + Duration::from_secs(10),
+            request_timeout: args.agent.long_poll_hold() + Duration::from_secs(10),
             body_limit_bytes: usize::try_from(args.agent.agent_body_limit_bytes)
                 .context("agent body limit does not fit this platform")?,
         },
@@ -93,7 +94,6 @@ pub(crate) async fn run(args: ApiArgs) -> anyhow::Result<()> {
         "serving"
     );
 
-    let shutdown = CancellationToken::new();
     tokio::spawn({
         let shutdown = shutdown.clone();
         async move {
@@ -144,6 +144,7 @@ fn agent_state(
     pool: &PgPool,
     cipher: Arc<dyn Cipher>,
     args: &AgentListenerArgs,
+    shutdown: CancellationToken,
 ) -> anyhow::Result<AgentState> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let ids: Arc<dyn IdGenerator> = Arc::new(UuidV7Generator);
@@ -179,9 +180,10 @@ fn agent_state(
         )),
         agents,
         long_poll: LongPoll {
-            hold: args.agent_long_poll,
+            hold: args.long_poll_hold(),
             ..LongPoll::default()
         },
+        shutdown,
     })
 }
 

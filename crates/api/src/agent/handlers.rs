@@ -107,16 +107,25 @@ pub(super) async fn assignments(
         .into());
     }
     let started = Instant::now();
-    let view = loop {
-        let view = state
-            .agents
-            .poll(&who, agent, query.version.as_deref(), offset)
-            .await?;
-        if view.has_news() || started.elapsed() + state.long_poll.recheck > state.long_poll.hold {
-            break view;
+    // The arrival is the heartbeat; the rechecks are not (ADR 0013), so an agent that stops
+    // polling is dead one liveness timeout after its last request, however long a hold.
+    let mut view = state
+        .agents
+        .poll(&who, agent, query.version.as_deref(), offset)
+        .await?;
+    while !view.has_news() && started.elapsed() + state.long_poll.recheck <= state.long_poll.hold {
+        tokio::select! {
+            // Shutting down: answer now with the unchanged version, and the agent polls again
+            // (another replica, or this one restarted) instead of holding up the shutdown.
+            () = state.shutdown.cancelled() => break,
+            () = tokio::time::sleep(state.long_poll.recheck) => {}
         }
-        tokio::time::sleep(state.long_poll.recheck).await;
-    };
+        view = state
+            .agents
+            .recheck(&who, agent, query.version.as_deref())
+            .await?
+            .ok_or(AgentError::Unauthenticated)?;
+    }
     for (endpoint, reason) in &view.withheld {
         // The endpoint turns unknown once its reports stop; this says why. Never the value.
         tracing::warn!(

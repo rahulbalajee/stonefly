@@ -65,10 +65,13 @@ impl AssignmentStore for PgEngineStore {
         if !try_lock(&mut tx, REBALANCE_LOCK).await? {
             return Ok(None);
         }
+        // An agent of a revoked token is not live, however recently it was seen: its
+        // endpoints move at once and it is never handed another credential.
         let agents: Vec<LiveAgent> = sqlx::query!(
-            "select id, tenant_id, region, source_kinds, credential_kinds, formats
-               from agents
-              where last_seen_at >= $1",
+            "select g.id, g.tenant_id, g.region, g.source_kinds, g.credential_kinds, g.formats
+               from agents g
+               join agent_tokens t on t.tenant_id = g.tenant_id and t.id = g.token_id
+              where g.last_seen_at >= $1 and t.revoked_at is null",
             live_since.to_sqlx() as _,
         )
         .fetch_all(&mut *tx)

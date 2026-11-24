@@ -45,7 +45,8 @@ create table agents (
     credential_kinds text[]      not null,
     formats          text[]      not null,
     registered_at    timestamptz not null,
-    -- Moved by every poll, and during a long poll; dead after 15 s without one.
+    -- Moved by each request's arrival (a poll, a batch, a probe-test result), never by a
+    -- held poll's rechecks; dead after 15 s without one.
     last_seen_at     timestamptz not null,
     -- The agent's clock minus the server's, as the agent last measured it.
     clock_offset_ms  bigint,

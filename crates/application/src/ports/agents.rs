@@ -157,6 +157,17 @@ pub struct AssignedEndpoint {
     pub probe_profile: ProfileKind,
 }
 
+/// Where an agent stands with the token it registered under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// Registered under the token, which is not revoked.
+    Current,
+    /// Registered under the token, which was revoked: the agent is refused from now on.
+    Revoked,
+    /// No agent with this id belongs to the token.
+    Unknown,
+}
+
 #[async_trait]
 pub trait AgentRepository: Send + Sync {
     /// Records the agent, or updates it when it registers again (a reconnect).
@@ -165,8 +176,8 @@ pub trait AgentRepository: Send + Sync {
         registration: &AgentRegistration,
     ) -> Result<RegisterOutcome, RepoError>;
 
-    /// A heartbeat. `false` when no agent with this id belongs to this token: it must register
-    /// (again).
+    /// A heartbeat. `false` when no agent with this id belongs to this token, or the token was
+    /// revoked: it must register (again), which a revoked token cannot.
     async fn touch(
         &self,
         token: AgentTokenId,
@@ -174,6 +185,10 @@ pub trait AgentRepository: Send + Sync {
         at: Timestamp,
         clock_offset: Option<SignedDuration>,
     ) -> Result<bool, RepoError>;
+
+    /// Whether the agent may still act under the token, without touching it: what a held poll
+    /// checks before each look, since only a request's arrival is a heartbeat.
+    async fn standing(&self, token: AgentTokenId, agent: AgentId) -> Result<Standing, RepoError>;
 
     /// The endpoints assigned to the agent now, in endpoint id order.
     async fn assignments(

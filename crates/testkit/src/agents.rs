@@ -14,8 +14,8 @@ use stonefly_application::ports::{
     AgentRecord, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository,
     AssignedEndpoint, AssignedProfile, ClaimedProbeTest, CompleteOutcome, IdGenerator,
     IngestOutcome, IngestStore, IngestUnit, MemoryReset, MemoryResetCause, ProbeTest,
-    ProbeTestRepository, ProbeTestStatus, RegisterOutcome, RepoError, ReportJudge, TokenHash,
-    WriteOutcome,
+    ProbeTestRepository, ProbeTestStatus, RegisterOutcome, RepoError, ReportJudge, Standing,
+    TokenHash, WriteOutcome,
 };
 use stonefly_domain::agents::{AgentId, AgentTokenId, Requirements};
 use stonefly_domain::identity::TenantId;
@@ -57,6 +57,15 @@ struct State {
     tests: BTreeMap<Uuid, ProbeTest>,
     stored: HashMap<EndpointId, StoredEndpoint>,
     audit: Vec<AuditEntry>,
+}
+
+impl State {
+    /// Whether the token was revoked; an unknown token counts as revoked.
+    fn revoked(&self, token: AgentTokenId) -> bool {
+        self.tokens
+            .get(&token)
+            .is_none_or(|(token, _)| token.revoked_at.is_some())
+    }
 }
 
 #[derive(Debug)]
@@ -249,8 +258,9 @@ impl AgentRepository for InMemoryAgentStore {
     ) -> Result<bool, RepoError> {
         self.check()?;
         let mut state = lock(&self.state);
+        let revoked = state.revoked(token);
         match state.agents.get_mut(&agent) {
-            Some(record) if record.token_id == token => {
+            Some(record) if record.token_id == token && !revoked => {
                 record.last_seen_at = record.last_seen_at.max(at);
                 if clock_offset.is_some() {
                     record.clock_offset = clock_offset;
@@ -259,6 +269,21 @@ impl AgentRepository for InMemoryAgentStore {
             }
             Some(_) | None => Ok(false),
         }
+    }
+
+    async fn standing(&self, token: AgentTokenId, agent: AgentId) -> Result<Standing, RepoError> {
+        self.check()?;
+        let state = lock(&self.state);
+        Ok(match state.agents.get(&agent) {
+            Some(record) if record.token_id == token => {
+                if state.revoked(token) {
+                    Standing::Revoked
+                } else {
+                    Standing::Current
+                }
+            }
+            Some(_) | None => Standing::Unknown,
+        })
     }
 
     async fn assignments(

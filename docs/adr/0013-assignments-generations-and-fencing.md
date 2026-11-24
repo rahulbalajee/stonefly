@@ -46,8 +46,21 @@ ignored, so a newer agent still registers. An endpoint is placed only on an agen
 capabilities cover its requirements; when none does, it is assigned to nobody and the reason
 names the first kind missing ("no agent supports credential kind static").
 
-**Liveness.** Every look at the assignments long poll is a heartbeat; a held poll looks again
-every second. An agent unseen for 15 s (`STONEFLY_AGENT_LIVENESS_TIMEOUT`) is dead.
+**Liveness.** Only a request's arrival is a heartbeat: an assignments poll, an observation
+batch, a probe-test result. A held poll looks for changes every second, but those looks are not
+heartbeats, so a frozen or partitioned agent cannot stay alive on a poll it opened before it
+stopped. An agent unseen for 15 s (`STONEFLY_AGENT_LIVENESS_TIMEOUT`) is dead, and the token it
+registered under must not be revoked: a revoked token's agent is refused at its next request
+(a held poll ends with 401) and is not live for the engine, however recently it was seen. A
+poll is held at most `STONEFLY_AGENT_LONG_POLL`, which defaults to the liveness timeout less
+5 s (10 s) and is refused at any value closer to it, so a healthy agent's next poll always
+arrives in time. At shutdown a held poll answers at once with the version it was given.
+
+The failover bound follows: an agent that stops is dead 15 s after its last request, the
+engine moves its endpoints at its next pass (every 2 s), and the new owner's held poll sees
+them within a second, so a dead agent's endpoints are probed again within about 18 s of its
+last request (it was about 40 s while held polls counted as heartbeats). Its endpoints read
+`unknown` meanwhile once their staleness window passes (ADR 0015), never `down`.
 
 **Rendezvous hashing.** Every 2 s one engine replica (a transaction advisory lock; the other
 skips its turn) places every endpoint on the live, capable agent of its tenant with the highest

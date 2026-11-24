@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update agents g\n                set last_seen_at = greatest(g.last_seen_at, $3),\n                    clock_offset_ms = coalesce($4, g.clock_offset_ms)\n               from agent_tokens t\n              where g.token_id = $1 and g.id = $2\n                and t.tenant_id = g.tenant_id and t.id = g.token_id and t.revoked_at is null",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "995b09369c02a118fc83ca428eb0d96f5b9baa28841861ba5b02a3a541a6a8e9"
+}

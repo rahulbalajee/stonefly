@@ -26,7 +26,7 @@ use stonefly_application::ports::{
     CompleteOutcome, Expiry, IngestOutcome, IngestStore, IngestUnit, Judgement, MemoryReset,
     MemoryResetCause, PartitionStore, PollInput, ProbeTest, ProbeTestRepository, ProbeTestStatus,
     ReadInput, RegisterOutcome, ReportInput, ReportJudge, RollupStore, SampleInput, StaleJudge,
-    StalenessStore, TokenHash, WriteOutcome,
+    StalenessStore, Standing, TokenHash, WriteOutcome,
 };
 use stonefly_application::ports::{AuthProfileRepository, ChannelRepository, TenantRepository};
 use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
@@ -484,6 +484,92 @@ async fn an_agent_id_belongs_to_the_token_that_registered_it(pool: PgPool) {
     );
     assert_eq!(listed[0].capabilities, Capabilities::all());
     assert!(agents.list(tenant(OTHER)).await.unwrap().is_empty());
+}
+
+/// A revoked token's agent is refused at its next request, and loses its endpoints at the
+/// engine's next pass however recently it was seen: it is never handed another credential.
+/// A held poll sees the revocation without touching the agent.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revoked_tokens_agent_is_neither_touched_nor_live(pool: PgPool) {
+    seed_tenants(&pool).await;
+    seed_channel(&pool, 6).await;
+    seed_token(&pool).await;
+    let tokens = PgAgentTokenRepository::new(pool.clone());
+    tokens
+        .insert(
+            &token(TOKEN + 1, HOME, "second"),
+            &hash(8),
+            &audit(201, tenant(HOME), "agent_token.created"),
+        )
+        .await
+        .unwrap();
+    register(&pool, AGENT_A, now()).await;
+    let mut second = registration(AGENT_B, now());
+    second.token_id = AgentTokenId::from_uuid(Uuid::from_u128(TOKEN + 1));
+    let agents = PgAgentRepository::new(pool.clone());
+    assert_eq!(
+        agents.register(&second).await.unwrap(),
+        RegisterOutcome::Registered
+    );
+    let first = AgentTokenId::from_uuid(Uuid::from_u128(TOKEN));
+    assert_eq!(
+        agents.standing(first, agent_id(AGENT_A)).await.unwrap(),
+        Standing::Current
+    );
+    assert_eq!(
+        agents.standing(first, agent_id(AGENT_B)).await.unwrap(),
+        Standing::Unknown
+    );
+    let engine = PgEngineStore::new(pool.clone());
+    engine
+        .rebalance(now(), plus(-15.0), &RendezvousPlanner)
+        .await
+        .unwrap()
+        .unwrap();
+    let held_by_b = |owners: &[(Uuid, Option<Uuid>, i64)]| {
+        owners
+            .iter()
+            .filter(|(_, owner, _)| *owner == Some(Uuid::from_u128(AGENT_B)))
+            .count()
+    };
+    assert!(held_by_b(&owners(&pool).await) > 0);
+
+    tokens
+        .revoke(
+            tenant(HOME),
+            second.token_id,
+            plus(1.0),
+            &audit(202, tenant(HOME), "agent_token.revoked"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !agents
+            .touch(second.token_id, agent_id(AGENT_B), plus(2.0), None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        agents
+            .standing(second.token_id, agent_id(AGENT_B))
+            .await
+            .unwrap(),
+        Standing::Revoked
+    );
+    // Seen a moment ago, yet not live.
+    let summary = engine
+        .rebalance(plus(3.0), plus(-12.0), &RendezvousPlanner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary.live_agents, 1);
+    let after = owners(&pool).await;
+    assert_eq!(held_by_b(&after), 0);
+    assert!(
+        after
+            .iter()
+            .all(|(_, owner, _)| *owner == Some(Uuid::from_u128(AGENT_A)))
+    );
 }
 
 // --- assignment -------------------------------------------------------------------------------

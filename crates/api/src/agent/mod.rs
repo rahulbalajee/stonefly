@@ -22,6 +22,7 @@ use axum::Router;
 use axum::routing::{get, post};
 use stonefly_application::agents::{AgentService, AgentTokenService};
 use stonefly_application::ingest::IngestService;
+use tokio_util::sync::CancellationToken;
 
 use crate::middleware::{HttpLimits, apply_layers};
 
@@ -35,6 +36,9 @@ pub struct AgentState {
     pub agents: Arc<AgentService>,
     pub ingest: Arc<IngestService>,
     pub long_poll: LongPoll,
+    /// Cancelled when the process begins to shut down: a held poll answers at once (nothing
+    /// changed) instead of holding the graceful shutdown for the rest of its hold.
+    pub shutdown: CancellationToken,
 }
 
 impl std::fmt::Debug for AgentState {
@@ -48,18 +52,32 @@ impl std::fmt::Debug for AgentState {
 /// How the assignments long poll waits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LongPoll {
-    /// The longest a poll is held when nothing changes (25 s by default): below the agent's
-    /// own timeout and the listener's request timeout.
+    /// The longest a poll is held when nothing changes (10 s by default). Only a request's
+    /// arrival is a heartbeat, so the agent's next poll must arrive within the liveness
+    /// timeout: the hold stays at least [`LongPoll::MARGIN`] below it (the server's
+    /// configuration refuses anything else), and below the listener's request timeout.
     pub hold: Duration,
-    /// How often a held poll looks again. Each look is also a heartbeat, so it must be well
-    /// under the liveness timeout.
+    /// How often a held poll looks again for a change. Not a heartbeat.
     pub recheck: Duration,
+}
+
+impl LongPoll {
+    /// What a poll's answer and the agent's next poll may take together: the hold is at least
+    /// this much shorter than the liveness timeout, so a healthy agent is never declared dead
+    /// between two polls.
+    pub const MARGIN: Duration = Duration::from_secs(5);
+
+    /// The default hold for a liveness timeout: the timeout less the margin, so a 15 s timeout
+    /// holds 10 s.
+    pub fn hold_for(liveness_timeout: Duration) -> Duration {
+        liveness_timeout.saturating_sub(Self::MARGIN)
+    }
 }
 
 impl Default for LongPoll {
     fn default() -> Self {
         Self {
-            hold: Duration::from_secs(25),
+            hold: Duration::from_secs(10),
             recheck: Duration::from_secs(1),
         }
     }

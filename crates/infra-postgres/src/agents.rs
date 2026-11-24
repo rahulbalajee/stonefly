@@ -9,7 +9,8 @@ use sqlx::PgPool;
 use stonefly_application::audit::AuditEntry;
 use stonefly_application::ports::{
     AgentRecord, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository,
-    AssignedEndpoint, AssignedProfile, RegisterOutcome, RepoError, TokenHash, WriteOutcome,
+    AssignedEndpoint, AssignedProfile, RegisterOutcome, RepoError, Standing, TokenHash,
+    WriteOutcome,
 };
 use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
 use stonefly_domain::identity::TenantId;
@@ -241,11 +242,15 @@ impl AgentRepository for PgAgentRepository {
         clock_offset: Option<SignedDuration>,
     ) -> Result<bool, RepoError> {
         let offset = clock_offset.map(|offset| i64::try_from(offset.as_millis()).unwrap_or(0));
+        // Revocation is checked here too, not only when the request was authenticated: a
+        // token revoked while its agent is live stops it at its next request.
         let touched = sqlx::query!(
-            "update agents
-                set last_seen_at = greatest(last_seen_at, $3),
-                    clock_offset_ms = coalesce($4, clock_offset_ms)
-              where token_id = $1 and id = $2",
+            "update agents g
+                set last_seen_at = greatest(g.last_seen_at, $3),
+                    clock_offset_ms = coalesce($4, g.clock_offset_ms)
+               from agent_tokens t
+              where g.token_id = $1 and g.id = $2
+                and t.tenant_id = g.tenant_id and t.id = g.token_id and t.revoked_at is null",
             token.as_uuid(),
             agent.as_uuid(),
             at.to_sqlx() as _,
@@ -255,6 +260,25 @@ impl AgentRepository for PgAgentRepository {
         .await
         .map_err(map_sqlx)?;
         Ok(touched.rows_affected() == 1)
+    }
+
+    async fn standing(&self, token: AgentTokenId, agent: AgentId) -> Result<Standing, RepoError> {
+        let live = sqlx::query_scalar!(
+            "select t.revoked_at is null as \"live!\"
+               from agents g
+               join agent_tokens t on t.tenant_id = g.tenant_id and t.id = g.token_id
+              where g.token_id = $1 and g.id = $2",
+            token.as_uuid(),
+            agent.as_uuid(),
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(match live {
+            Some(true) => Standing::Current,
+            Some(false) => Standing::Revoked,
+            None => Standing::Unknown,
+        })
     }
 
     async fn assignments(

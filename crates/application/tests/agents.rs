@@ -491,6 +491,7 @@ async fn a_withheld_assignment_is_sent_once_its_credential_opens() {
         .service
         .recheck(&who, agent(), Some(&first.version))
         .await
+        .unwrap()
         .unwrap();
     assert!(!held.has_news() && held.withheld.is_empty());
     let next = h
@@ -507,6 +508,7 @@ async fn a_withheld_assignment_is_sent_once_its_credential_opens() {
         .service
         .recheck(&who, agent(), Some(&first.version))
         .await
+        .unwrap()
         .unwrap();
     assert!(!held.has_news());
     let healed = h

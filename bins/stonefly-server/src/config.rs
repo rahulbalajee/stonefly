@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use secrecy::SecretString;
-use stonefly_api::Environment;
+use stonefly_api::{Environment, LongPoll};
 use stonefly_application::identity::ProvisionUser;
 use stonefly_application::ports::Cipher;
 use stonefly_domain::agents::{AgentName, Region};
@@ -339,10 +339,12 @@ pub(crate) struct AgentListenerArgs {
     /// opened credentials.
     #[arg(long, env = "STONEFLY_AGENT_LISTEN", default_value = "0.0.0.0:8081")]
     pub(crate) agent_listen: SocketAddr,
-    /// The longest an assignments poll is held when nothing changes. A held poll looks again
-    /// every second, and each look is a heartbeat, so the hold may exceed the liveness timeout.
-    #[arg(long, env = "STONEFLY_AGENT_LONG_POLL", default_value = "25s", value_parser = parse_duration)]
-    pub(crate) agent_long_poll: Duration,
+    /// The longest an assignments poll is held when nothing changes. Only a request's arrival
+    /// is a heartbeat, so the agent's next poll must arrive within the liveness timeout: the
+    /// hold must be at least 5 s shorter than STONEFLY_AGENT_LIVENESS_TIMEOUT (refused
+    /// otherwise). Unset, it is the liveness timeout less 5 s (10 s for the default 15 s).
+    #[arg(long, env = "STONEFLY_AGENT_LONG_POLL", value_parser = parse_duration)]
+    pub(crate) agent_long_poll: Option<Duration>,
     /// An agent unseen for longer is dead and its endpoints move. The engine reads the same
     /// setting; keep the two equal.
     #[arg(long, env = "STONEFLY_AGENT_LIVENESS_TIMEOUT", default_value = "15s", value_parser = parse_duration)]
@@ -352,6 +354,14 @@ pub(crate) struct AgentListenerArgs {
     #[arg(long, env = "STONEFLY_AGENT_BODY_LIMIT_BYTES", default_value_t = 8 * 1024 * 1024,
           value_parser = clap::value_parser!(u64).range(65_536..=67_108_864))]
     pub(crate) agent_body_limit_bytes: u64,
+}
+
+impl AgentListenerArgs {
+    /// How long a poll is held: as configured, or the liveness timeout less the margin.
+    pub(crate) fn long_poll_hold(&self) -> Duration {
+        self.agent_long_poll
+            .unwrap_or_else(|| LongPoll::hold_for(self.agent_liveness_timeout))
+    }
 }
 
 impl ApiArgs {
@@ -378,6 +388,26 @@ impl ApiArgs {
                 "STONEFLY_AGENT_LISTEN must differ from STONEFLY_LISTEN and STONEFLY_OPS_LISTEN \
                  ({} is taken)",
                 self.agent.agent_listen
+            ));
+        }
+        if let Some(hold) = self.agent.agent_long_poll {
+            let timeout = self.agent.agent_liveness_timeout;
+            if hold.saturating_add(LongPoll::MARGIN) > timeout {
+                problems.push(format!(
+                    "STONEFLY_AGENT_LONG_POLL must be at least {}s shorter than \
+                     STONEFLY_AGENT_LIVENESS_TIMEOUT ({}s), so an agent's next poll arrives \
+                     before it is declared dead; it is {}s",
+                    LongPoll::MARGIN.as_secs(),
+                    timeout.as_secs_f64(),
+                    hold.as_secs_f64()
+                ));
+            }
+        }
+        if LongPoll::hold_for(self.agent.agent_liveness_timeout).is_zero() {
+            problems.push(format!(
+                "STONEFLY_AGENT_LIVENESS_TIMEOUT must be above {}s, the time a poll's answer and \
+                 the agent's next poll may take",
+                LongPoll::MARGIN.as_secs()
             ));
         }
         problems.extend(self.secrets.problems(self.environment));
@@ -624,7 +654,8 @@ mod tests {
     fn the_agent_listener_has_its_own_port_and_limits() {
         let args = api_args(&["--environment", "local", "--auth", "dev"]).unwrap();
         assert_eq!(args.agent.agent_listen.port(), 8081);
-        assert_eq!(args.agent.agent_long_poll, Duration::from_secs(25));
+        assert_eq!(args.agent.agent_long_poll, None);
+        assert_eq!(args.agent.long_poll_hold(), Duration::from_secs(10));
         assert_eq!(args.agent.agent_liveness_timeout, Duration::from_secs(15));
         assert_eq!(args.agent.agent_body_limit_bytes, 8 * 1024 * 1024);
         args.validate().unwrap();
@@ -640,6 +671,42 @@ mod tests {
         .unwrap();
         let err = args.validate().unwrap_err();
         assert!(err.contains("STONEFLY_AGENT_LISTEN"), "{err}");
+    }
+
+    /// Only a request's arrival is a heartbeat, so a hold that leaves the agent's next poll no
+    /// time to arrive before the liveness timeout would declare healthy agents dead: refused,
+    /// as is a timeout too short to hold at all. The hold follows the timeout when unset.
+    #[test]
+    fn the_long_poll_hold_stays_below_the_liveness_timeout() {
+        let with = |extra: &[&str]| {
+            let mut all = vec!["--environment", "local", "--auth", "dev"];
+            all.extend_from_slice(extra);
+            api_args(&all).unwrap()
+        };
+        with(&["--agent-long-poll", "10s"]).validate().unwrap();
+        let derived = with(&["--agent-liveness-timeout", "30s"]);
+        derived.validate().unwrap();
+        assert_eq!(derived.agent.long_poll_hold(), Duration::from_secs(25));
+        for refused in [
+            &["--agent-long-poll", "11s"][..],
+            &["--agent-long-poll", "25s"],
+            &[
+                "--agent-long-poll",
+                "20s",
+                "--agent-liveness-timeout",
+                "20s",
+            ],
+        ] {
+            let err = with(refused).validate().unwrap_err();
+            assert!(
+                err.contains("STONEFLY_AGENT_LONG_POLL"),
+                "{refused:?}: {err}"
+            );
+        }
+        let err = with(&["--agent-liveness-timeout", "5s"])
+            .validate()
+            .unwrap_err();
+        assert!(err.contains("STONEFLY_AGENT_LIVENESS_TIMEOUT"), "{err}");
     }
 
     #[test]
