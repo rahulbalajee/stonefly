@@ -59,7 +59,8 @@ to it for the API and the console.
   KMS source (`kms:...`) cannot collide with it.
 - **Rotation.** `AesGcmCipher` seals with one active key and opens with it or any retired key,
   chosen by the stored key id. Rotating means adding the new key as active, keeping the old one
-  as retired, re-sealing every value (a job not built yet), then dropping the old key.
+  as retired (`--secrets-retired-key-files`, `STONEFLY_SECRETS_RETIRED_KEY_FILES`), re-sealing
+  every value (a job not built yet), then dropping the old key.
 
 ### Handling around it
 

@@ -2,13 +2,18 @@
 //! variable fallback, documented by `--help`, and validated before anything starts.
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use secrecy::SecretString;
 use stonefly_api::Environment;
 use stonefly_application::identity::ProvisionUser;
+use stonefly_application::ports::Cipher;
 use stonefly_domain::identity::{DisplayName, Email, Role, TenantName, TenantSlug};
+use stonefly_infra_crypto::{AesGcmCipher, LocalKey, UnconfiguredCipher};
 use stonefly_infra_postgres::DbConfig;
 use stonefly_telemetry::{LogConfig, LogFormat};
 
@@ -183,10 +188,85 @@ impl DevUserArgs {
     }
 }
 
+/// The key that encrypts auth profile credentials at rest (ADR 0014).
+#[derive(Debug, Args)]
+pub(crate) struct SecretsArgs {
+    /// File holding the active secrets key: 64 hexadecimal characters, as written by
+    /// `openssl rand -hex 32`. Required in production. A local server runs without one, but
+    /// auth profiles then answer 503. Keep it apart from database backups: losing it loses every
+    /// stored credential, and a copy next to a dump defeats the encryption.
+    #[arg(long, env = "STONEFLY_SECRETS_KEY_FILE")]
+    pub(crate) secrets_key_file: Option<PathBuf>,
+
+    /// Earlier key files, which still open the values they sealed while a rotation re-seals
+    /// them. Comma-separated in the environment variable.
+    #[arg(
+        long,
+        env = "STONEFLY_SECRETS_RETIRED_KEY_FILES",
+        value_delimiter = ','
+    )]
+    pub(crate) secrets_retired_key_files: Vec<PathBuf>,
+}
+
+impl SecretsArgs {
+    fn problems(&self, environment: EnvironmentArg) -> Vec<String> {
+        let mut problems = Vec::new();
+        if self.secrets_key_file.is_none() {
+            match environment {
+                EnvironmentArg::Production => problems.push(
+                    "STONEFLY_SECRETS_KEY_FILE is required when STONEFLY_ENVIRONMENT=production: \
+                     auth profile credentials are encrypted with it"
+                        .to_owned(),
+                ),
+                EnvironmentArg::Local => {}
+            }
+            if !self.secrets_retired_key_files.is_empty() {
+                problems.push(
+                    "STONEFLY_SECRETS_RETIRED_KEY_FILES needs STONEFLY_SECRETS_KEY_FILE: retired \
+                     keys only open old values while an active key seals new ones"
+                        .to_owned(),
+                );
+            }
+        }
+        problems
+    }
+
+    /// Loads the keys. A file that cannot be read or is not a key stops the start, naming the
+    /// file and never its contents.
+    pub(crate) fn cipher(&self) -> anyhow::Result<Arc<dyn Cipher>> {
+        let Some(path) = &self.secrets_key_file else {
+            tracing::warn!(
+                "no secrets key (STONEFLY_SECRETS_KEY_FILE): auth profiles are unavailable; \
+                 `just deps-up` creates a development key"
+            );
+            return Ok(Arc::new(UnconfiguredCipher));
+        };
+        let mut cipher = AesGcmCipher::new(load_key(path)?);
+        for retired in &self.secrets_retired_key_files {
+            cipher = cipher.with_retired(load_key(retired)?);
+        }
+        // Key ids are derived one-way from the key and name it without revealing it.
+        tracing::info!(
+            key_id = cipher.active_key_id(),
+            retired_keys = self.secrets_retired_key_files.len(),
+            "secrets key loaded"
+        );
+        Ok(Arc::new(cipher))
+    }
+}
+
+fn load_key(path: &Path) -> anyhow::Result<LocalKey> {
+    LocalKey::from_file(path)
+        .with_context(|| format!("cannot load the secrets key file {}", path.display()))
+}
+
 #[derive(Debug, Args)]
 pub(crate) struct ApiArgs {
     #[command(flatten)]
     pub(crate) db: DatabaseArgs,
+
+    #[command(flatten)]
+    pub(crate) secrets: SecretsArgs,
 
     /// Where this process runs. Required, so no deployment picks local shortcuts by accident.
     #[arg(long, env = "STONEFLY_ENVIRONMENT", value_enum)]
@@ -226,23 +306,30 @@ pub(crate) struct ApiArgs {
 }
 
 impl ApiArgs {
-    /// Cross-field rules clap cannot express. Runs before any resource is created.
+    /// Cross-field rules clap cannot express. Runs before any resource is created, and reports
+    /// every problem at once so a broken deployment is fixed in one round.
     pub(crate) fn validate(&self) -> Result<(), String> {
+        let mut problems = Vec::new();
         match (self.environment, self.auth) {
-            (EnvironmentArg::Production, AuthArg::Dev) => Err(
+            (EnvironmentArg::Production, AuthArg::Dev) => problems.push(
                 "STONEFLY_AUTH=dev is refused when STONEFLY_ENVIRONMENT=production: \
                  development authentication would leave the API open"
                     .to_owned(),
             ),
-            (EnvironmentArg::Local, AuthArg::Dev) => Ok(()),
-        }?;
+            (EnvironmentArg::Local, AuthArg::Dev) => {}
+        }
         if self.listen == self.ops_listen {
-            return Err(format!(
+            problems.push(format!(
                 "STONEFLY_LISTEN and STONEFLY_OPS_LISTEN must differ (both are {})",
                 self.listen
             ));
         }
-        Ok(())
+        problems.extend(self.secrets.problems(self.environment));
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("; "))
+        }
     }
 }
 
@@ -259,6 +346,10 @@ pub(crate) struct MigrateArgs {
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
+    use secrecy::ExposeSecret;
+    use stonefly_application::ports::{CipherError, SecretContext};
+    use stonefly_domain::identity::TenantId;
+    use stonefly_domain::monitoring::AuthProfileId;
 
     use super::*;
 
@@ -402,5 +493,172 @@ mod tests {
         assert_eq!(args.request_timeout, Duration::from_secs(150));
         assert_eq!(args.readiness_timeout, Duration::from_millis(500));
         assert_eq!(args.db.db_statement_timeout, Duration::from_secs(5));
+    }
+
+    // --- the secrets key ----------------------------------------------------------------
+
+    const KEY_A: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    const KEY_B: &str = "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100";
+
+    /// A directory of key files for one test, removed when the test ends.
+    struct KeyDir(PathBuf);
+
+    impl KeyDir {
+        fn new(test: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("stonefly-server-{test}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn file(&self, name: &str, contents: &str) -> String {
+            let path = self.0.join(name);
+            std::fs::write(&path, contents).unwrap();
+            path.to_str().unwrap().to_owned()
+        }
+    }
+
+    impl Drop for KeyDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn context() -> SecretContext {
+        SecretContext::auth_profile(
+            TenantId::from_uuid(uuid::Uuid::from_u128(1)),
+            AuthProfileId::from_uuid(uuid::Uuid::from_u128(2)),
+        )
+    }
+
+    #[test]
+    fn production_without_a_secrets_key_is_refused() {
+        let args = api_args(&["--environment", "production", "--auth", "dev"]).unwrap();
+
+        let err = args.validate().unwrap_err();
+
+        assert!(
+            err.contains("STONEFLY_SECRETS_KEY_FILE is required"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn production_with_a_secrets_key_has_no_key_complaint() {
+        let args = api_args(&[
+            "--environment",
+            "production",
+            "--auth",
+            "dev",
+            "--secrets-key-file",
+            "/run/secrets/stonefly.key",
+        ])
+        .unwrap();
+
+        let err = args.validate().unwrap_err();
+
+        assert!(!err.contains("SECRETS"), "{err}");
+    }
+
+    #[test]
+    fn retired_keys_without_an_active_key_are_refused() {
+        let args = api_args(&[
+            "--environment",
+            "local",
+            "--auth",
+            "dev",
+            "--secrets-retired-key-files",
+            "/run/secrets/old.key",
+        ])
+        .unwrap();
+
+        let err = args.validate().unwrap_err();
+
+        assert!(err.contains("STONEFLY_SECRETS_RETIRED_KEY_FILES"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn without_a_key_file_a_local_server_runs_without_secrets() {
+        let args = api_args(&["--environment", "local", "--auth", "dev"]).unwrap();
+
+        let cipher = args.secrets.cipher().unwrap();
+
+        let err = cipher.seal(b"value", &context()).await.unwrap_err();
+        assert!(matches!(err, CipherError::NotConfigured), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn the_key_file_seals_and_a_retired_key_still_opens_old_values() {
+        let dir = KeyDir::new("rotation");
+        let old = dir.file("old.key", &format!("{KEY_A}\n"));
+        let new = dir.file("new.key", KEY_B);
+        let before = api_args(&[
+            "--environment",
+            "local",
+            "--auth",
+            "dev",
+            "--secrets-key-file",
+            &old,
+        ])
+        .unwrap()
+        .secrets
+        .cipher()
+        .unwrap();
+        let sealed = before.seal(b"value", &context()).await.unwrap();
+
+        let after = api_args(&[
+            "--environment",
+            "local",
+            "--auth",
+            "dev",
+            "--secrets-key-file",
+            &new,
+            "--secrets-retired-key-files",
+            &old,
+        ])
+        .unwrap()
+        .secrets
+        .cipher()
+        .unwrap();
+
+        let opened = after.open(&sealed, &context()).await.unwrap();
+        assert_eq!(opened.expose_secret(), b"value");
+        let resealed = after.seal(b"value", &context()).await.unwrap();
+        assert!(resealed.key_id.starts_with("local:"), "{}", resealed.key_id);
+        assert_ne!(resealed.key_id, sealed.key_id);
+    }
+
+    #[test]
+    fn a_bad_key_file_names_the_file_but_never_its_contents() {
+        let dir = KeyDir::new("bad");
+        let short = dir.file("short.key", "0011223344556677");
+        let garbage = dir.file(
+            "garbage.key",
+            "this-is-not-hex-but-it-is-secret-material-0123456789",
+        );
+        let missing = dir.0.join("missing.key").to_str().unwrap().to_owned();
+
+        for (path, leaked) in [
+            (&short, "0011223344556677"),
+            (&garbage, "secret-material"),
+            (&missing, "\u{0}"),
+        ] {
+            let err = api_args(&[
+                "--environment",
+                "local",
+                "--auth",
+                "dev",
+                "--secrets-key-file",
+                path,
+            ])
+            .unwrap()
+            .secrets
+            .cipher()
+            .map(|_| ())
+            .unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.contains(path.as_str()), "{text}");
+            assert!(!text.contains(leaked), "{text}");
+        }
     }
 }

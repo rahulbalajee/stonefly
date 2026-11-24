@@ -13,7 +13,6 @@ use stonefly_application::monitoring::{
 };
 use stonefly_application::ports::{Cipher, Clock, IdGenerator};
 use stonefly_application::system::{SystemClock, UuidV7Generator};
-use stonefly_infra_crypto::UnconfiguredCipher;
 use stonefly_infra_postgres::{
     PgAuthProfileRepository, PgChannelRepository, PgEndpointRepository, PgPool,
     PgProbeProfileRepository, PgTenantRepository, PgUserRepository, PostgresCheck, connect_lazy,
@@ -25,6 +24,7 @@ use crate::config::{ApiArgs, AuthArg};
 
 pub(crate) async fn run(args: ApiArgs) -> anyhow::Result<()> {
     args.validate().map_err(anyhow::Error::msg)?;
+    let cipher = args.secrets.cipher()?;
 
     let metrics = stonefly_telemetry::install_metrics()?;
     let pool = connect_lazy(
@@ -51,7 +51,6 @@ pub(crate) async fn run(args: ApiArgs) -> anyhow::Result<()> {
         body_limit_bytes: usize::try_from(args.body_limit_bytes)
             .context("body limit does not fit this platform")?,
     };
-    let cipher: Arc<dyn Cipher> = Arc::new(UnconfiguredCipher);
     let api = router(state(&pool, identity, auth, cipher), &limits);
     let ops_state = OpsState::new(
         vec![Arc::new(PostgresCheck::new(pool.clone()))],

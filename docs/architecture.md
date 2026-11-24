@@ -56,7 +56,7 @@ with Phases 1 and 2.
 ## Code layers
 
 ```
-api, infra-postgres, infra-media, (later infra-http, infra-aws, agent)
+api, infra-postgres, infra-media, infra-crypto, (later infra-http, infra-aws, agent)
         |  implement ports, call use cases
         v
 application   use cases, port traits (repositories, clock, ids, notifier, ...)

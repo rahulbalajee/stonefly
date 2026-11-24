@@ -53,9 +53,22 @@ doctor:
 
 # --- local dependencies -------------------------------------------------------------
 
-# Start PostgreSQL for development and tests, and wait until it accepts connections.
-deps-up:
+# Start PostgreSQL for development and tests, and wait until it accepts connections. Creates
+# the development secrets key on first use.
+deps-up: dev-secrets-key
     {{ compose }} up -d --wait
+
+# Create the git-ignored development secrets key in `.secrets/` if it is missing. Never
+# replaces one: a new key would leave every stored credential unreadable.
+dev-secrets-key:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    key=.secrets/dev.key
+    if [ -s "$key" ]; then exit 0; fi
+    mkdir -p .secrets
+    chmod 700 .secrets
+    (umask 077 && openssl rand -hex 32 > "$key")
+    echo "created the development secrets key $key"
 
 # Stop the dependency containers. Data survives in a named volume.
 deps-down:
@@ -70,8 +83,9 @@ migrate:
     cargo run -q -p stonefly-server -- migrate
 
 # Run the API locally against the dependency containers.
-run-api:
+run-api: dev-secrets-key
     STONEFLY_ENVIRONMENT=local STONEFLY_AUTH=dev STONEFLY_LOG_FORMAT=pretty \
+        STONEFLY_SECRETS_KEY_FILE="${STONEFLY_SECRETS_KEY_FILE:-.secrets/dev.key}" \
         cargo run -p stonefly-server -- api
 
 # --- quality gates --------------------------------------------------------------------
