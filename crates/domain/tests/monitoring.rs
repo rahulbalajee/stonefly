@@ -11,7 +11,7 @@ use stonefly_domain::monitoring::{
     ChannelChanges, ChannelId, ChannelName, Credential, CredentialKind, CredentialSummary,
     Endpoint, EndpointChanges, EndpointId, EndpointName, EndpointSource, LabelSelector, Labels,
     NamedProbeProfile, NewAuthProfile, NewChannel, NewEndpoint, PlaybackUrl, ProbeProfileId,
-    SourceKind, StaticCredential, StoredAuthProfile, StoredEndpoint, StreamFormat,
+    SourceKind, StaticCredential, StoredAuthProfile, StoredEndpoint, StreamFormat, UrlDifferences,
 };
 use stonefly_domain::probe::{ProbeProfile, ProfileKind};
 use uuid::Uuid;
@@ -536,6 +536,19 @@ fn static_credential_limits_each_list() {
         .collect();
     let errors = StaticCredential::new(many, Vec::new(), Vec::new(), None).unwrap_err();
     assert!(errors.to_string().contains("at most 20"), "{errors}");
+
+    let long = "S".repeat(8193);
+    let errors = StaticCredential::new(
+        Vec::new(),
+        Vec::new(),
+        secret_pairs(&[("session", &long)]),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        errors.to_string(),
+        "credential.cookies: cookie 1: value must be at most 8192 bytes"
+    );
 }
 
 #[test]
@@ -557,6 +570,68 @@ fn static_credential_reports_every_bad_part_at_once() {
             "credential.bearer_token"
         ]
     );
+}
+
+// --- stored values ------------------------------------------------------------------------
+
+#[test]
+fn stored_values_are_restored_as_written_even_when_todays_rules_refuse_them() {
+    // Validated when written, trusted when read: a rule tightened later must not reject them.
+    assert_eq!(ChannelName::restore("a\tb".to_owned()).as_str(), "a\tb");
+    assert_eq!(EndpointName::restore(" x ".to_owned()).as_str(), " x ");
+    assert_eq!(AuthProfileName::restore(String::new()).as_str(), "");
+    let labels = Labels::restore([("Old Key".to_owned(), "a,b".to_owned())]);
+    assert_eq!(labels.iter().collect::<Vec<_>>(), [("Old Key", "a,b")]);
+    let url = PlaybackUrl::restore("https://user:pw@cdn.example.com/a.m3u8#frag").unwrap();
+    assert_eq!(url.host(), "cdn.example.com");
+    assert_eq!(
+        PlaybackUrl::restore("not a url").unwrap_err().field,
+        "source.url"
+    );
+    let credential = StaticCredential::restore(
+        secret_pairs(&[("host", "other.example.com")]),
+        secret_pairs(&[("a&b", "v")]),
+        Vec::new(),
+        Some(secret("bearer")),
+    );
+    assert_eq!(credential.headers().count(), 1);
+    assert_eq!(credential.query_parameters().count(), 1);
+    assert!(credential.bearer_token().is_some());
+}
+
+#[test]
+fn url_differences_name_the_parts_that_changed_and_nothing_else() {
+    let url = |raw: &str| PlaybackUrl::parse(raw).unwrap();
+    let base = url("https://cdn.example.com/job/token-a/live.m3u8?sig=1");
+
+    assert_eq!(base.differences(&base), UrlDifferences::default());
+    assert_eq!(
+        base.differences(&url("https://cdn.example.com/job/token-b/live.m3u8?sig=1")),
+        UrlDifferences {
+            path: true,
+            ..UrlDifferences::default()
+        }
+    );
+    assert_eq!(
+        base.differences(&url("http://cdn.example.com:8080/job/token-a/live.m3u8")),
+        UrlDifferences {
+            scheme: true,
+            port: true,
+            query: true,
+            ..UrlDifferences::default()
+        }
+    );
+    assert_eq!(
+        base.differences(&url(
+            "https://cdn.example.com:443/job/token-a/live.m3u8?sig=1"
+        )),
+        UrlDifferences::default(),
+        "the default port is the same port"
+    );
+    let source = EndpointSource::Static {
+        url: url("https://edge.example.net/a.m3u8"),
+    };
+    assert_eq!(source.host(), "edge.example.net");
 }
 
 // --- allowed hosts ------------------------------------------------------------------------
@@ -596,6 +671,7 @@ fn allowed_hosts_are_exact_names_or_wildcards_over_subdomains() {
 
 #[test]
 fn allowed_host_rules_reject_each_bad_entry_by_position() {
+    let long_host = format!("{}.example.com", vec!["a".repeat(60); 4].join("."));
     for (raw, expected) in [
         (vec![], "1 to 50"),
         (vec![""], "host 1: must not be empty"),
@@ -612,6 +688,7 @@ fn allowed_host_rules_reject_each_bad_entry_by_position() {
         (vec!["cdn.example.com."], "letters, digits"),
         (vec!["cdn_a.example.com"], "letters, digits"),
         (vec!["bücher.example"], "ASCII form"),
+        (vec![long_host.as_str()], "at most 253"),
         (
             vec!["ok.example.com", "OK.example.com"],
             "host 2 repeats host 1",

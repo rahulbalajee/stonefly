@@ -105,10 +105,6 @@ impl AllowedHosts {
         self.0.iter().any(|pattern| pattern.permits(host))
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &HostPattern> {
-        self.0.iter()
-    }
-
     /// The entries as written (`*.example.com` for a wildcard).
     pub fn to_strings(&self) -> Vec<String> {
         self.0.iter().map(ToString::to_string).collect()
