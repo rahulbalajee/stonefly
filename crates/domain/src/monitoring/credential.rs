@@ -132,13 +132,65 @@ const RESERVED_HEADERS: [&str; 24] = [
     "x-method-override",
 ];
 
+// The grammar of the names a credential sets, in one copy: the auth-profile validation below
+// and the fetcher's request setters, which every credential scheme writes through, both apply
+// it, so a name one takes the other takes. Each judges a name as given; the validation here
+// trims surrounding whitespace first.
+
+/// The longest name of a header, query parameter or cookie a credential may set.
+pub const MAX_NAME_LEN: usize = 128;
+
+/// How a name a credential sets breaks its grammar. Holds nothing of the name: a refused name
+/// may be a value written where the name belongs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameError {
+    /// Empty, or longer than [`MAX_NAME_LEN`].
+    Length,
+    /// Holds a character its grammar does not allow.
+    Character,
+}
+
+/// The grammar of a header name: an RFC 9110 token of 1 to [`MAX_NAME_LEN`] bytes. Header names
+/// are case-insensitive and the grammar does not depend on case.
+pub fn check_header_name(name: &str) -> Result<(), NameError> {
+    check_token_name(name)
+}
+
+/// The grammar of a cookie name: an RFC 9110 token of 1 to [`MAX_NAME_LEN`] bytes, as RFC 6265
+/// requires, so a name cannot end the cookie or start another.
+pub fn check_cookie_name(name: &str) -> Result<(), NameError> {
+    check_token_name(name)
+}
+
+/// The grammar of a query parameter name: 1 to [`MAX_NAME_LEN`] characters, none of them a
+/// control character, `&`, `=` or `#`, so a name cannot carry a value, another parameter or a
+/// fragment of its own.
+pub fn check_query_name(name: &str) -> Result<(), NameError> {
+    if name.is_empty() || name.chars().count() > MAX_NAME_LEN {
+        return Err(NameError::Length);
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '&' | '=' | '#'))
+    {
+        return Err(NameError::Character);
+    }
+    Ok(())
+}
+
+fn check_token_name(name: &str) -> Result<(), NameError> {
+    if name.is_empty() || name.len() > MAX_NAME_LEN {
+        return Err(NameError::Length);
+    }
+    if !name.chars().all(is_token_char) {
+        return Err(NameError::Character);
+    }
+    Ok(())
+}
+
 /// RFC 9110 `tchar`: what a header or cookie name may contain.
 fn is_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c)
-}
-
-fn is_token(name: &str) -> bool {
-    !name.is_empty() && name.chars().all(is_token_char)
 }
 
 /// RFC 6265 `cookie-octet`: printable ASCII except space, `"`, `,`, `;` and `\`.
@@ -171,7 +223,6 @@ pub struct StaticCredential {
 impl StaticCredential {
     /// Per list. More than this is a configuration mistake, not a credential.
     pub const MAX_ENTRIES: usize = 20;
-    const MAX_NAME_LEN: usize = 128;
     const MAX_VALUE_LEN: usize = 8192;
 
     /// Header names are case-insensitive and stored lowercase; query parameter and cookie names
@@ -351,7 +402,7 @@ fn header_entry(
 ) -> Result<Name, ValidationError> {
     let entry = format!("header {position}");
     let name = raw.trim().to_ascii_lowercase();
-    if !is_token(&name) || name.len() > StaticCredential::MAX_NAME_LEN {
+    if check_header_name(&name).is_err() {
         return Err(ValidationError::new(
             field,
             format!(
@@ -394,23 +445,23 @@ fn query_entry(
 ) -> Result<Name, ValidationError> {
     let entry = format!("query parameter {position}");
     let name = raw.trim();
-    if name.is_empty() || name.chars().count() > StaticCredential::MAX_NAME_LEN {
-        return Err(ValidationError::new(
-            field,
-            format!("{entry}: the name must be 1 to 128 characters long"),
-        ));
-    }
-    if name
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '&' | '=' | '#'))
-    {
-        return Err(ValidationError::new(
-            field,
-            format!(
-                "{entry}: the name must not contain '&', '=' or '#' or control characters \
-                 (send the value separately)"
-            ),
-        ));
+    match check_query_name(name) {
+        Ok(()) => {}
+        Err(NameError::Length) => {
+            return Err(ValidationError::new(
+                field,
+                format!("{entry}: the name must be 1 to 128 characters long"),
+            ));
+        }
+        Err(NameError::Character) => {
+            return Err(ValidationError::new(
+                field,
+                format!(
+                    "{entry}: the name must not contain '&', '=' or '#' or control characters \
+                     (send the value separately)"
+                ),
+            ));
+        }
     }
     check_value(
         field,
@@ -430,7 +481,7 @@ fn cookie_entry(
 ) -> Result<Name, ValidationError> {
     let entry = format!("cookie {position}");
     let name = raw.trim();
-    if !is_token(name) || name.len() > StaticCredential::MAX_NAME_LEN {
+    if check_cookie_name(name).is_err() {
         return Err(ValidationError::new(
             field,
             format!(
