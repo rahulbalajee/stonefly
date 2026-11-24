@@ -17,6 +17,7 @@
 //! Nothing here logs a credential or the agent token: secrets travel as [`secrecy`] types and
 //! [`stonefly_protocol::SecretValue`], which never print.
 
+pub mod agent;
 pub mod assignments;
 pub mod clock;
 pub mod control;

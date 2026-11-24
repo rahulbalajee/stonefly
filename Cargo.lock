@@ -2773,6 +2773,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "stonefly-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "http-body-util",
+ "ipnet",
+ "jiff",
+ "metrics-exporter-prometheus",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "stonefly-agent-core",
+ "stonefly-application",
+ "stonefly-infra-http",
+ "stonefly-protocol",
+ "stonefly-telemetry",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "stonefly-agent-core"
 version = "0.1.0"
 dependencies = [

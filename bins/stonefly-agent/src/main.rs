@@ -1,0 +1,158 @@
+//! `stonefly-agent`: the probe agent binary. This file is the composition root: it parses
+//! configuration, installs telemetry and wires the real adapters (the hardened fetcher, the
+//! control-plane client) into the agent of `stonefly-agent-core`. No probing logic.
+
+mod config;
+mod ops;
+
+use std::io::Write;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use anyhow::Context;
+use clap::Parser;
+use stonefly_agent_core::agent::{Agent, AgentParts, AgentSettings, new_agent_id};
+use stonefly_agent_core::control::HttpControlPlane;
+use stonefly_agent_core::registry::Registries;
+use stonefly_agent_core::uploader::UploaderSettings;
+use stonefly_application::system::SystemClock;
+use stonefly_infra_http::Fetcher;
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::Cli;
+use crate::ops::{OpsState, ops_router};
+
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Source revision the binary was built from. The container build sets it; local builds say
+/// `dev`.
+const REVISION: &str = match option_env!("STONEFLY_BUILD_REVISION") {
+    Some(revision) => revision,
+    None => "dev",
+};
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    if let Err(err) = stonefly_telemetry::init_logging(&cli.log.to_config()) {
+        // Logging is not up yet, so stderr is the only channel left.
+        let _ = writeln!(std::io::stderr(), "stonefly-agent: {err}");
+        return ExitCode::from(2);
+    }
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            tracing::error!(error = %err, "cannot start the async runtime");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match runtime.block_on(run(cli)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            tracing::error!(error = format!("{err:#}"), "exiting with an error");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
+    cli.validate().map_err(anyhow::Error::msg)?;
+    let token = cli.agent_token()?;
+    let policy = cli.address_policy()?;
+    let agent_id = new_agent_id();
+    let name = cli.agent_name();
+    tracing::info!(
+        service = "stonefly-agent",
+        version = VERSION,
+        revision = REVISION,
+        %agent_id,
+        name,
+        control_plane = %cli.control_plane_url,
+        "starting"
+    );
+    // ADR 0016: the lists that widen or narrow the fetch policy are logged at start.
+    tracing::info!(
+        allowed = ?policy.allowed(),
+        denied = ?policy.denied(),
+        nat64_prefixes = ?policy.nat64_prefixes().iter().map(|prefix| prefix.network()).collect::<Vec<_>>(),
+        "outbound fetch policy"
+    );
+
+    let metrics = stonefly_telemetry::install_metrics()?;
+    let clock = Arc::new(SystemClock);
+    let fetcher = Fetcher::builder(policy)
+        .clock(clock.clone())
+        .build()
+        .context("cannot build the stream fetcher")?;
+    let plane = HttpControlPlane::new(
+        cli.control_plane_url.clone(),
+        token,
+        cli.request_timeout,
+        cli.poll_timeout,
+    )
+    .context("cannot build the control-plane client")?;
+    let settings = AgentSettings {
+        uploader: UploaderSettings {
+            max_buffered: usize::try_from(cli.upload_buffer).context("upload buffer too large")?,
+            ..UploaderSettings::default()
+        },
+        probe_tests_at_once: usize::try_from(cli.probe_tests_at_once)
+            .context("probe tests at once too large")?,
+        ..AgentSettings::default()
+    };
+
+    let ops_listener = TcpListener::bind(cli.ops_listen)
+        .await
+        .with_context(|| format!("cannot listen on {}", cli.ops_listen))?;
+    let agent = Agent::start(AgentParts {
+        agent_id,
+        name,
+        plane: Arc::new(plane),
+        http: Arc::new(fetcher),
+        clock,
+        registries: Arc::new(Registries::builtin()),
+        settings,
+    });
+    tracing::info!(ops_listen = %cli.ops_listen, "serving operations endpoints");
+
+    let shutdown = CancellationToken::new();
+    tokio::spawn(stonefly_telemetry::run_metrics_upkeep(
+        metrics.clone(),
+        shutdown.clone().cancelled_owned(),
+    ));
+    let ops = axum::serve(
+        ops_listener,
+        ops_router(OpsState {
+            health: agent.health(),
+            metrics: Some(metrics),
+        }),
+    )
+    .with_graceful_shutdown(shutdown.clone().cancelled_owned());
+    let ops = tokio::spawn(ops.into_future());
+
+    stonefly_telemetry::shutdown_signal().await;
+    tracing::info!("shutdown signal: stopping the agent");
+    // `/readyz` turns not ready at once; the operations port stays up while the agent stops.
+    if tokio::time::timeout(cli.shutdown_grace, agent.stop())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            grace = ?cli.shutdown_grace,
+            "the agent did not stop within the shutdown grace period"
+        );
+    }
+    shutdown.cancel();
+    match ops.await {
+        Ok(result) => result.context("the operations server stopped with an error")?,
+        Err(error) => anyhow::bail!("the operations server failed: {error}"),
+    }
+    tracing::info!("stopped");
+    Ok(())
+}

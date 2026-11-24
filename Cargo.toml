@@ -14,6 +14,7 @@ members = [
     "crates/testkit",
     "bins/stonefly-server",
     "bins/stonefly-testorigin",
+    "bins/stonefly-agent",
 ]
 
 [workspace.package]
@@ -34,6 +35,7 @@ stonefly-infra-media = { path = "crates/infra-media" }
 stonefly-infra-http = { path = "crates/infra-http" }
 stonefly-protocol = { path = "crates/protocol" }
 stonefly-api = { path = "crates/api" }
+stonefly-agent-core = { path = "crates/agent" }
 stonefly-telemetry = { path = "crates/telemetry" }
 stonefly-testkit = { path = "crates/testkit" }
 
