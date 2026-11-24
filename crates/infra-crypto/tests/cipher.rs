@@ -268,3 +268,76 @@ fn a_missing_key_file_names_the_path() {
     assert!(matches!(err, KeyFileError::Read { .. }), "{err:?}");
     assert!(err.to_string().contains("absent.key"), "{err}");
 }
+
+#[test]
+fn an_oversized_key_file_is_refused() {
+    // A valid key padded far past any key file's size: whatever such a file holds, it is not
+    // a key file, and the server must not read an unbounded file into memory at start.
+    let scratch = Scratch::new();
+    let mut contents = KEY_A.as_bytes().to_vec();
+    contents.extend(std::iter::repeat_n(b' ', 8192));
+    let path = scratch.key_file(&contents);
+
+    let err = LocalKey::from_file(&path).unwrap_err();
+
+    assert!(
+        matches!(err, KeyFileError::TooLarge { limit: 4096 }),
+        "{err:?}"
+    );
+}
+
+/// Log lines written while `f` runs.
+fn capture_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
+    let captured = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(captured.clone())
+        .with_ansi(false)
+        .finish();
+    let value = tracing::subscriber::with_default(subscriber, f);
+    let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    (value, text)
+}
+
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_key_file_readable_by_group_or_others_loads_with_a_warning() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new();
+    let path = scratch.key_file(KEY_A.as_bytes());
+    for (mode, warned) in [(0o600, false), (0o400, false), (0o640, true), (0o604, true)] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+
+        let (loaded, log) = capture_logs(|| LocalKey::from_file(&path));
+
+        assert_eq!(loaded.unwrap().id(), key(KEY_A).id(), "{mode:o}");
+        assert_eq!(
+            log.contains("readable by group or others"),
+            warned,
+            "{mode:o}: {log}"
+        );
+        assert!(!log.contains(&KEY_A[..16]), "{log}");
+    }
+}

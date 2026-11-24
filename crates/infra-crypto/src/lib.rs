@@ -17,5 +17,5 @@ mod key;
 mod unconfigured;
 
 pub use gcm::AesGcmCipher;
-pub use key::{KeyFileError, LocalKey};
+pub use key::{KeyFileError, LocalKey, MAX_KEY_FILE_LEN};
 pub use unconfigured::UnconfiguredCipher;

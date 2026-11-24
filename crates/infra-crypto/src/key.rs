@@ -1,6 +1,8 @@
 //! The local key file: 32 random bytes written as 64 hexadecimal characters.
 
 use std::fmt;
+use std::fs::{File, Metadata};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use secrecy::zeroize::Zeroizing;
@@ -12,6 +14,11 @@ pub(crate) const KEY_LEN: usize = 32;
 
 /// Separates key ids from any other use of the same hash.
 const KEY_ID_DOMAIN: &[u8] = b"stonefly/secrets-key-id/v1\0";
+
+/// The most a key file may hold. A key is 64 hexadecimal characters; this leaves room for
+/// whitespace and a trailing newline. A larger file is not a key file (a wrong path pointing at
+/// a log, a device), and reading it whole into memory at start would be a mistake.
+pub const MAX_KEY_FILE_LEN: u64 = 4096;
 
 /// Why a key file was refused. No variant carries key material.
 #[derive(Debug, thiserror::Error)]
@@ -33,6 +40,9 @@ pub enum KeyFileError {
         "the secrets key must be 32 bytes (64 hexadecimal characters); this one is {found} bytes"
     )]
     WrongSize { found: usize },
+
+    #[error("the secrets key file is larger than {limit} bytes, so it is not a key file")]
+    TooLarge { limit: u64 },
 }
 
 /// A 256-bit key from the local key file, and its id.
@@ -64,14 +74,27 @@ fn hex_value(c: u8) -> Option<u8> {
 }
 
 impl LocalKey {
-    /// Reads a key file. Surrounding whitespace (a trailing newline from `openssl rand -hex 32
-    /// > file`) is ignored; anything but 64 hexadecimal characters is refused.
+    /// Reads a key file. Surrounding whitespace (the trailing newline `openssl rand -hex 32`
+    /// writes) is ignored; anything but 64 hexadecimal characters is refused, and so is a file
+    /// over [`MAX_KEY_FILE_LEN`] bytes, read no further than that. A file that group or others
+    /// may read still loads, with a warning in the log.
     pub fn from_file(path: &Path) -> Result<Self, KeyFileError> {
-        let contents =
-            Zeroizing::new(std::fs::read(path).map_err(|source| KeyFileError::Read {
-                path: path.to_owned(),
-                source,
-            })?);
+        let read_error = |source| KeyFileError::Read {
+            path: path.to_owned(),
+            source,
+        };
+        let file = File::open(path).map_err(read_error)?;
+        let metadata = file.metadata().map_err(read_error)?;
+        warn_if_shared(path, &metadata);
+        let mut contents = Zeroizing::new(Vec::new());
+        file.take(MAX_KEY_FILE_LEN + 1)
+            .read_to_end(&mut contents)
+            .map_err(read_error)?;
+        if u64::try_from(contents.len()).unwrap_or(u64::MAX) > MAX_KEY_FILE_LEN {
+            return Err(KeyFileError::TooLarge {
+                limit: MAX_KEY_FILE_LEN,
+            });
+        }
         let text = std::str::from_utf8(&contents).map_err(|_| KeyFileError::Encoding)?;
         Self::from_hex(text)
     }
@@ -117,3 +140,24 @@ impl LocalKey {
         (self.id, self.key)
     }
 }
+
+/// Logs a warning when group or others may read the key file: anyone who can read it can open
+/// every stored credential. Only the mode bits are logged, never the contents.
+#[cfg(unix)]
+fn warn_if_shared(path: &Path, metadata: &Metadata) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        tracing::warn!(
+            path = %path.display(),
+            mode = format!("{mode:o}"),
+            "the secrets key file is readable by group or others; restrict it to its owner \
+             (chmod 600, or defaultMode 0400 on a Kubernetes Secret volume)"
+        );
+    }
+}
+
+/// Other platforms have no group and other bits to check.
+#[cfg(not(unix))]
+fn warn_if_shared(_path: &Path, _metadata: &Metadata) {}

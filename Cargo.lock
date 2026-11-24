@@ -2092,6 +2092,8 @@ dependencies = [
  "stonefly-domain",
  "thiserror",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
