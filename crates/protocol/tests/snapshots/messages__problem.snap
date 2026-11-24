@@ -1,0 +1,11 @@
+---
+source: crates/protocol/tests/messages.rs
+expression: "Problem::new(401, \"unauthenticated\", \"a valid agent token is required\")"
+---
+{
+  "type": "about:blank",
+  "title": "Unauthorized",
+  "status": 401,
+  "detail": "a valid agent token is required",
+  "code": "unauthenticated"
+}

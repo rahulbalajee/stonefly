@@ -1,0 +1,62 @@
+---
+source: crates/protocol/tests/messages.rs
+expression: "AssignmentsResponse\n{\n    version: \"4c1d2e0f9a8b7c6d\".to_owned(), server_time:\n    at(\"2026-11-24T10:00:00Z\"), assignments: Some(vec![assignment()]),\n    probe_tests:\n    vec![ProbeTestJob\n    {\n        id: id(0xf1), format: \"hls\".to_owned(), source: Source::Static\n        { url: \"https://cdn.example.com/live/master.m3u8\".to_owned(), },\n        credential: None, allowed_hosts: Vec::new(), deadline:\n        at(\"2026-11-24T10:00:30Z\"),\n    }],\n}"
+---
+{
+  "version": "4c1d2e0f9a8b7c6d",
+  "server_time": "2026-11-24T10:00:00Z",
+  "assignments": [
+    {
+      "endpoint_id": "00000000-0000-0000-0000-0000000000e1",
+      "channel_id": "00000000-0000-0000-0000-0000000000c1",
+      "generation": 3,
+      "config_version": "7f3a9c",
+      "format": "hls",
+      "source": {
+        "kind": "static",
+        "url": "https://cdn.example.com/live/master.m3u8"
+      },
+      "credential": {
+        "kind": "static",
+        "headers": [
+          [
+            "x-token",
+            "header-secret"
+          ]
+        ],
+        "query_parameters": [
+          [
+            "t",
+            "query-secret"
+          ]
+        ],
+        "cookies": [],
+        "bearer_token": null
+      },
+      "allowed_hosts": [
+        "cdn.example.com"
+      ],
+      "probe": {
+        "profile": "standard",
+        "renditions": "all",
+        "sampling": {
+          "kind": "each_rendition_every",
+          "every": "PT1M"
+        }
+      }
+    }
+  ],
+  "probe_tests": [
+    {
+      "id": "00000000-0000-0000-0000-0000000000f1",
+      "format": "hls",
+      "source": {
+        "kind": "static",
+        "url": "https://cdn.example.com/live/master.m3u8"
+      },
+      "credential": null,
+      "allowed_hosts": [],
+      "deadline": "2026-11-24T10:00:30Z"
+    }
+  ]
+}

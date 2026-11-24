@@ -1,0 +1,48 @@
+{
+  "version": "9b2e41c07d5a3f18",
+  "server_time": "2026-11-24T10:00:00.250Z",
+  "assignments": [
+    {
+      "endpoint_id": "0190f5a2-7c1e-7000-8000-0000000e0001",
+      "channel_id": "0190f5a2-7c1e-7000-8000-0000000c0001",
+      "generation": 3,
+      "config_version": "c41d0a",
+      "format": "hls",
+      "source": { "kind": "static", "url": "https://cdn.example.com/live/master.m3u8" },
+      "credential": {
+        "kind": "static",
+        "headers": [["x-token", "synthetic-header-value"]],
+        "query_parameters": [],
+        "cookies": [["session", "synthetic-cookie-value"]],
+        "bearer_token": null
+      },
+      "allowed_hosts": ["cdn.example.com", "*.example.net"],
+      "probe": {
+        "profile": "light",
+        "renditions": "top_and_bottom",
+        "sampling": { "kind": "lowest_every", "every": "PT1M" }
+      }
+    },
+    {
+      "endpoint_id": "0190f5a2-7c1e-7000-8000-0000000e0002",
+      "channel_id": "0190f5a2-7c1e-7000-8000-0000000c0001",
+      "generation": 1,
+      "config_version": "77e019",
+      "format": "hls",
+      "source": { "kind": "static", "url": "https://origin.example.com/live/master.m3u8" },
+      "probe": {
+        "profile": "full",
+        "renditions": "all",
+        "sampling": { "kind": "every_new_segment" }
+      }
+    }
+  ],
+  "probe_tests": [
+    {
+      "id": "0190f5a2-7c1e-7000-8000-0000000f0001",
+      "format": "hls",
+      "source": { "kind": "static", "url": "https://cdn.example.com/test/master.m3u8" },
+      "deadline": "2026-11-24T10:00:30Z"
+    }
+  ]
+}

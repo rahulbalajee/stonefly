@@ -7,6 +7,7 @@ members = [
     "crates/infra-media",
     "crates/infra-crypto",
     "crates/infra-http",
+    "crates/protocol",
     "crates/api",
     "crates/telemetry",
     "crates/testkit",
@@ -29,6 +30,7 @@ stonefly-application = { path = "crates/application" }
 stonefly-infra-postgres = { path = "crates/infra-postgres" }
 stonefly-infra-crypto = { path = "crates/infra-crypto" }
 stonefly-infra-media = { path = "crates/infra-media" }
+stonefly-protocol = { path = "crates/protocol" }
 stonefly-api = { path = "crates/api" }
 stonefly-telemetry = { path = "crates/telemetry" }
 stonefly-testkit = { path = "crates/testkit" }

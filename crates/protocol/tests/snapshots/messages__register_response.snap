@@ -1,0 +1,11 @@
+---
+source: crates/protocol/tests/messages.rs
+expression: "RegisterResponse\n{\n    agent_id: id(0xa1), region: \"home\".to_owned(), protocol_version:\n    PROTOCOL_VERSION, server_time: at(\"2026-11-24T10:00:00Z\"),\n    liveness_timeout: SignedDuration::from_secs(15),\n}"
+---
+{
+  "agent_id": "00000000-0000-0000-0000-0000000000a1",
+  "region": "home",
+  "protocol_version": 1,
+  "server_time": "2026-11-24T10:00:00Z",
+  "liveness_timeout": "PT15S"
+}

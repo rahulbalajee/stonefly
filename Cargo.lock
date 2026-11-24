@@ -2903,6 +2903,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "stonefly-protocol"
+version = "0.1.0"
+dependencies = [
+ "insta",
+ "jiff",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "stonefly-domain",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "stonefly-server"
 version = "0.1.0"
 dependencies = [

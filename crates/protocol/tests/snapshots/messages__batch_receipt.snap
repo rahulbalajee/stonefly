@@ -1,0 +1,14 @@
+---
+source: crates/protocol/tests/messages.rs
+expression: "BatchReceipt\n{\n    stored: vec![id(0xe1)], duplicates: vec![id(0xe2)], refused_too_old: 2,\n    refused_too_new: 0,\n}"
+---
+{
+  "stored": [
+    "00000000-0000-0000-0000-0000000000e1"
+  ],
+  "duplicates": [
+    "00000000-0000-0000-0000-0000000000e2"
+  ],
+  "refused_too_old": 2,
+  "refused_too_new": 0
+}

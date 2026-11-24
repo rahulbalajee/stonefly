@@ -1,0 +1,25 @@
+---
+source: crates/protocol/tests/messages.rs
+expression: "StaleGeneration::new(vec![FencedEndpoint\n{ endpoint_id: id(0xe3), current_generation: Some(4), }], BatchReceipt\n{\n    stored: vec![id(0xe1)], duplicates: Vec::new(), refused_too_old: 0,\n    refused_too_new: 0,\n},)"
+---
+{
+  "type": "about:blank",
+  "title": "Conflict",
+  "status": 409,
+  "detail": "these endpoints are no longer assigned to this session; stop their sessions. The rest of the batch was stored.",
+  "code": "stale_generation",
+  "fenced": [
+    {
+      "endpoint_id": "00000000-0000-0000-0000-0000000000e3",
+      "current_generation": 4
+    }
+  ],
+  "receipt": {
+    "stored": [
+      "00000000-0000-0000-0000-0000000000e1"
+    ],
+    "duplicates": [],
+    "refused_too_old": 0,
+    "refused_too_new": 0
+  }
+}
