@@ -1,0 +1,99 @@
+# syntax=docker/dockerfile:1
+#
+# stonefly-testorigin: the fake live origin for kind, demos and the soak test. Three stages:
+# ffmpeg renders a 60 s loop of real media, Rust builds the binary, and the runtime image
+# holds only the binary and that media on a distroless, non-root base: no shell, no ffmpeg.
+#
+# Base images are pinned by digest; Dependabot proposes updates.
+
+# --- media ----------------------------------------------------------------------------------
+# jrottenberg/ffmpeg: maintained (rebuilt for each FFmpeg release; 9.0.2 was published in
+# November 2026), built with libx264, published for amd64 (CI and kind) and arm64 (Apple
+# silicon), and Alpine based: about 47 MB to pull, with the shell this RUN needs. Only the
+# rendered files leave the stage. The alternatives were linuxserver/ffmpeg (about 270 MB) and
+# mwader/static-ffmpeg (no shell, so a second image just to run it).
+FROM jrottenberg/ffmpeg:9.0.2-alpine320@sha256:b08f31729373637a142e3fa5c13af5f2659b935ae7d6c34e8f19994ae0da0593 AS media
+
+# One 60 s source, a moving test pattern and a 1 kHz tone, encoded into three renditions cut
+# into 4 s MPEG-TS segments by the segment muxer:
+# - The pattern moves, so the frozen-picture checks of Phase 5 stay quiet on a healthy stream.
+# - A keyframe every 4 s and no scene-cut keyframes, so every segment starts on a keyframe
+#   (the origin's playlists say EXT-X-INDEPENDENT-SEGMENTS). segment_time_delta absorbs the
+#   rounding of the forced keyframe times; without it the first segment runs 8 s.
+# - The segment muxer starts each file's MPEG-TS continuity counters afresh, which a demuxer
+#   reading the segments in a row reports as a corrupt packet at every boundary.
+#   initial_discontinuity marks each file's first packet as a declared discontinuity.
+# - Names, sizes and codecs match the origin's built-in configuration
+#   (crates/testkit/src/origin/builtin.json), and each BANDWIDTH there is above the peak
+#   segment bitrate rendered here.
+# The origin serves the 15 segments in a loop and marks a discontinuity at each wrap, where
+# the timestamps restart. The last command fails the build if the count is not 15.
+# Not /media: Alpine keeps its removable-media mount points there (cdrom, floppy, usb).
+WORKDIR /out/media
+RUN set -euf; \
+    mkdir 720p 540p 360p; \
+    keyframes='-g 120 -keyint_min 120 -sc_threshold 0 -force_key_frames expr:gte(t,n_forced*4)'; \
+    segments='-f segment -segment_time 4 -segment_time_delta 0.05 -segment_format mpegts -segment_format_options mpegts_flags=+initial_discontinuity'; \
+    ffmpeg -hide_banner -loglevel warning -nostdin \
+      -f lavfi -i 'testsrc2=size=1280x720:rate=30:duration=60' \
+      -f lavfi -i 'sine=frequency=1000:sample_rate=48000:duration=60' \
+      -filter_complex '[0:v]split=3[v720][s540][s360];[s540]scale=960:540[v540];[s360]scale=640:360[v360]' \
+      -map '[v720]' -map 1:a -c:v libx264 -preset veryfast -profile:v high -level:v 3.1 -pix_fmt yuv420p \
+        -b:v 2000k -maxrate 2000k -bufsize 4000k $keyframes -c:a aac -b:a 96k -ac 2 $segments 720p/%03d.ts \
+      -map '[v540]' -map 1:a -c:v libx264 -preset veryfast -profile:v high -level:v 3.1 -pix_fmt yuv420p \
+        -b:v 1100k -maxrate 1100k -bufsize 2200k $keyframes -c:a aac -b:a 96k -ac 2 $segments 540p/%03d.ts \
+      -map '[v360]' -map 1:a -c:v libx264 -preset veryfast -profile:v main -level:v 3.0 -pix_fmt yuv420p \
+        -b:v 550k -maxrate 550k -bufsize 1100k $keyframes -c:a aac -b:a 64k -ac 2 $segments 360p/%03d.ts; \
+    for rendition in 720p 540p 360p; do \
+      count=$(find "$rendition" -name '*.ts' | wc -l); \
+      [ "$count" -eq 15 ] || { echo "$rendition has $count segments, expected 15" >&2; exit 1; }; \
+    done
+
+# --- binary ---------------------------------------------------------------------------------
+FROM rust:1.100.0-slim-trixie@sha256:6f14b2b4b278ec0d50aa1d69541c304ce0f95e0f6268487aa9924af1c2e9aebe AS chef
+
+# Use the image's toolchain as is. Without this, rust-toolchain.toml would make rustup
+# download the developer components (clippy, rustfmt, llvm-tools) on every cold build.
+ENV RUSTUP_TOOLCHAIN=1.100.0 \
+    CARGO_TERM_COLOR=never \
+    SQLX_OFFLINE=true
+
+# Dependencies compile in their own layer, keyed only on the manifests and Cargo.lock
+# (cargo-chef's recipe), so a code change rebuilds only our crates. Plain layers, not cache
+# mounts: CI's layer cache (GitHub Actions cache) saves layers and drops cache mounts.
+RUN cargo install --locked cargo-chef@0.1.78
+WORKDIR /src
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS build
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --release --locked --recipe-path recipe.json --package stonefly-testorigin
+
+COPY . .
+ARG STONEFLY_BUILD_REVISION=dev
+ENV STONEFLY_BUILD_REVISION=${STONEFLY_BUILD_REVISION}
+RUN cargo build --release --locked -p stonefly-testorigin \
+ && install -D -m 0555 target/release/stonefly-testorigin /out/stonefly-testorigin
+
+# --- runtime --------------------------------------------------------------------------------
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:532c7a94f9e96ba9db75eb9388f4227751131c7cb0a411d1a8521af4096135de
+
+ARG STONEFLY_BUILD_REVISION=dev
+LABEL org.opencontainers.image.title="stonefly-testorigin" \
+      org.opencontainers.image.description="Stonefly fake live HLS origin with fault injection (tests, kind, demos)" \
+      org.opencontainers.image.source="https://github.com/rahulbalajee/stonefly" \
+      org.opencontainers.image.revision="${STONEFLY_BUILD_REVISION}"
+
+COPY --from=build /out/stonefly-testorigin /usr/local/bin/stonefly-testorigin
+# Owned by root and world-readable: the process reads the media and cannot change it.
+COPY --from=media /out/media /usr/share/stonefly-testorigin/media
+ENV STONEFLY_TESTORIGIN_MEDIA_DIR=/usr/share/stonefly-testorigin/media
+
+# 65532 is distroless's "nonroot". Numeric, so Kubernetes can verify runAsNonRoot.
+USER 65532:65532
+# 8080: playlists, segments and /healthz. 8081: the control API.
+EXPOSE 8080 8081
+ENTRYPOINT ["/usr/local/bin/stonefly-testorigin"]

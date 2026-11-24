@@ -208,10 +208,11 @@ web-dev:
 
 revision := `git rev-parse --short=12 HEAD 2>/dev/null || echo dev`
 
-# Build both images for the local architecture.
+# Build the images for the local architecture: server, console, and the fake origin.
 images:
     docker build -f Dockerfile.server --build-arg STONEFLY_BUILD_REVISION={{ revision }} -t stonefly-server:dev .
     docker build -f Dockerfile.web -t stonefly-web:dev .
+    docker build -f Dockerfile.testorigin --build-arg STONEFLY_BUILD_REVISION={{ revision }} -t stonefly-testorigin:dev .
 
 # Lint the chart and validate the rendered manifests against the Kubernetes schemas.
 helm-check:

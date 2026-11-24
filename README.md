@@ -51,9 +51,10 @@ crates/
   infra-crypto/     the cipher that seals auth profile credentials (ADR 0014)
   api/              HTTP transport: routes, problem documents, middleware, OpenAPI
   telemetry/        logging, metrics, shutdown signals
-  testkit/          fakes for every port
+  testkit/          fakes for every port, and the fake origin (synthetic live HLS with faults)
 bins/
   stonefly-server/  composition root: `api`, `migrate`, `openapi`
+  stonefly-testorigin/  the fake origin as a process, for kind, demos and the soak test
 migrations/         SQL migrations, forward only
 .sqlx/              offline query metadata (`just sqlx-prepare`)
 api/openapi.json    the API contract, generated and committed (`just openapi`)
