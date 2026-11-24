@@ -372,6 +372,24 @@ mod live_edge {
         assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Ok, "tracking");
     }
 
+    /// The offset is the agent's word: the extremes of its type are untrusted like any other
+    /// large offset, never a panic (`SignedDuration::abs` overflows at the minimum).
+    #[test]
+    fn an_absurd_clock_offset_is_untrusted_not_a_panic() {
+        for offset in [SignedDuration::MIN, SignedDuration::MAX] {
+            let mut probe = Probe {
+                clock_offset: Some(offset),
+                ..Probe::default()
+            };
+            probe.read(ok_read(KEY, at(0.0), with_lag(snapshot(1), at(0.1), 5.0)));
+            assert_eq!(
+                probe.verdict(CheckKind::LiveEdge).level,
+                Level::Unknown,
+                "{offset:?}"
+            );
+        }
+    }
+
     #[test]
     fn timestamps_ahead_of_the_clock_warn_beyond_one_segment() {
         let mut probe = Probe::default();
@@ -1808,6 +1826,37 @@ mod state_machine {
             "one read so far",
         );
         assert_eq!(probe.status(), Status::Up);
+    }
+
+    /// A batch delayed past the moment the endpoint went stale (a control-plane outage, a
+    /// retried upload) holds observations older than the change to unknown. Judging them must
+    /// not stamp the change back up before it: ordered by time, the history would end on
+    /// unknown while the endpoint is up, and the status would date from before its own cause.
+    #[test]
+    fn a_batch_delayed_past_staleness_never_records_a_change_before_it() {
+        let mut probe = Probe::default();
+        steady(&mut probe, KEY, 0.0, 3, 1);
+        let thresholds = Thresholds::default();
+        let stale = probe.state.expire(at(31.0), &thresholds).unwrap();
+        assert_eq!((stale.to, stale.at), (Status::Unknown, at(30.1)));
+
+        // Reads made at 18 s and 24 s, before the stamp, reach the state only now.
+        let changes = probe.reads(vec![
+            ok_read(KEY, at(18.0), snapshot(4)),
+            ok_read(KEY, at(24.0), snapshot(5)),
+        ]);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(
+            (changes[0].from, changes[0].to),
+            (Status::Unknown, Status::Up)
+        );
+        assert!(
+            changes[0].at >= stale.at,
+            "{} before {}",
+            changes[0].at,
+            stale.at
+        );
+        assert_eq!(probe.state.status_since(), Some(changes[0].at));
     }
 
     #[test]

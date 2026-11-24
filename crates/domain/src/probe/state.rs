@@ -277,6 +277,10 @@ impl EndpointState {
         }
     }
 
+    /// Moves to `status`, stamped `at` but never before the current status began: a batch
+    /// delayed past a change (staleness stamps the end of its window, which observations made
+    /// earlier can reach only later) records its change at that change instead, so the history
+    /// ordered by time ends on the status in force and `status_since` never moves backwards.
     fn transition(
         &mut self,
         status: Status,
@@ -286,6 +290,7 @@ impl EndpointState {
         if status == self.status {
             return None;
         }
+        let at = self.status_since.map_or(at, |since| since.max(at));
         let change = StatusChange {
             from: self.status,
             to: status,

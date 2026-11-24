@@ -653,8 +653,7 @@ fn measure_lag(
     let Some(edge) = snapshot.live_edge() else {
         return LagReading::NoTimestamps;
     };
-    let trusted = clock_offset.is_some_and(|offset| offset.abs() <= thresholds.clock_offset_max);
-    if !trusted {
+    if !thresholds.trusts_clock_offset(clock_offset) {
         return LagReading::ClockUntrusted {
             offset: clock_offset,
         };

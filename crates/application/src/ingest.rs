@@ -256,9 +256,7 @@ pub fn judge_report(
             .last()
             .map_or(before, |change| change.to)
     };
-    let trusted_clock = report
-        .clock_offset
-        .is_some_and(|offset| offset.abs() <= thresholds.clock_offset_max);
+    let trusted_clock = thresholds.trusts_clock_offset(report.clock_offset);
     let polls = report
         .polls
         .iter()
