@@ -1,4 +1,4 @@
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { json, problem, renderApp } from "@/test/render";
@@ -38,6 +38,18 @@ describe("app shell", () => {
     expect(within(nav).getByRole("link", { name: "Overview" })).toHaveAttribute(
       "aria-current",
       "page",
+    );
+    expect(within(nav).getByRole("link", { name: "Settings" })).not.toHaveAttribute("aria-current");
+  });
+
+  it("marks the Settings section as current on every settings page", async () => {
+    renderApp(shellApi, "/settings/auth-profiles");
+    const nav = await screen.findByRole("navigation", { name: "Main" });
+    await waitFor(() =>
+      expect(within(nav).getByRole("link", { name: "Settings" })).toHaveAttribute(
+        "aria-current",
+        "true",
+      ),
     );
   });
 

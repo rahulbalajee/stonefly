@@ -1,19 +1,25 @@
-import { Link } from "@tanstack/react-router";
-import { LayoutDashboard, type LucideIcon } from "lucide-react";
+import { Link, useLocation } from "@tanstack/react-router";
+import { LayoutDashboard, type LucideIcon, Settings } from "lucide-react";
 import type { ReactNode } from "react";
 import { useMe } from "@/api/queries";
+import { cn } from "@/lib/utils";
 import { DisplayMenu } from "./display-menu";
 import { ErrorPanel } from "./error-panel";
 import { UserBadge } from "./user-badge";
 
 interface NavItem {
-  to: "/";
+  to: "/" | "/settings";
   label: string;
   icon: LucideIcon;
+  /** A section entry stays current on every page below it. */
+  section: boolean;
 }
 
-/** One entry per page. New pages are added here and get a route file under src/routes. */
-const NAV: readonly NavItem[] = [{ to: "/", label: "Overview", icon: LayoutDashboard }];
+/** One entry per page or section. Each gets a route file under src/routes. */
+const NAV: readonly NavItem[] = [
+  { to: "/", label: "Overview", icon: LayoutDashboard, section: false },
+  { to: "/settings", label: "Settings", icon: Settings, section: true },
+];
 
 function Wordmark() {
   return (
@@ -44,6 +50,38 @@ function AccountError() {
   );
 }
 
+/**
+ * The router marks only the exact page as current (`aria-current="page"`). A section entry is
+ * current on every page below it too, as `aria-current="true"`: it is where the operator is,
+ * not the page itself.
+ */
+function MainNav() {
+  const pathname = useLocation({ select: (location) => location.pathname });
+  return (
+    <nav aria-label="Main" className="flex flex-wrap items-center gap-1">
+      {NAV.map(({ to, label, icon: Icon, section }) => {
+        const inSection = section && pathname.startsWith(`${to}/`);
+        return (
+          <Link
+            key={to}
+            to={to}
+            className={cn(
+              "flex h-9 items-center gap-2 rounded-md px-3 text-sm text-muted hover:bg-surface-raised hover:text-foreground",
+              inSection && "bg-surface-raised font-medium text-foreground",
+            )}
+            activeProps={{ className: "bg-surface-raised text-foreground font-medium" }}
+            activeOptions={{ exact: true }}
+            {...(inSection ? { "aria-current": "true" as const } : {})}
+          >
+            <Icon className="size-4" aria-hidden="true" />
+            {label}
+          </Link>
+        );
+      })}
+    </nav>
+  );
+}
+
 export function AppShell({ children }: { children: ReactNode }) {
   return (
     <div className="flex min-h-dvh flex-col">
@@ -55,23 +93,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       </a>
       <header className="sticky top-0 z-40 flex min-h-14 flex-wrap items-center gap-x-4 gap-y-2 border-b border-line bg-surface/95 px-4 py-2 backdrop-blur">
         <Wordmark />
-        <nav aria-label="Main" className="flex flex-wrap items-center gap-1">
-          {NAV.map(({ to, label, icon: Icon }) => (
-            <Link
-              key={to}
-              to={to}
-              className="flex h-9 items-center gap-2 rounded-md px-3 text-sm text-muted hover:bg-surface-raised hover:text-foreground"
-              activeProps={{
-                className: "bg-surface-raised text-foreground font-medium",
-                "aria-current": "page",
-              }}
-              activeOptions={{ exact: true }}
-            >
-              <Icon className="size-4" aria-hidden="true" />
-              {label}
-            </Link>
-          ))}
-        </nav>
+        <MainNav />
         <div className="ml-auto flex items-center gap-2">
           <DisplayMenu />
           <UserBadge />
