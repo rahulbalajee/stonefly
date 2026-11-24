@@ -97,12 +97,11 @@ pub struct RenditionHistory {
     last_read_at: Timestamp,
     latest: Option<RenditionSnapshot>,
     last_ok_at: Option<Timestamp>,
-    /// Start of the successful read before the latest one.
-    ok_before_last_at: Option<Timestamp>,
     /// Whether a read has served a stale copy: the rendition is read through several copies
     /// of the playlist out of step (DNS round robin over CDN edges whose caches refill at
-    /// different times), so a read may come from another copy than the read before it. Kept
-    /// across restarts, since how the endpoint is delivered does not change with the encoder.
+    /// different times), so a read may come from any copy, not only the one that served the
+    /// read before it. Kept across restarts, since how the endpoint is delivered does not
+    /// change with the encoder.
     copies_out_of_step: bool,
     newest_first_seen_at: Option<Timestamp>,
     newest_last_listed_at: Option<Timestamp>,
@@ -126,7 +125,6 @@ impl RenditionHistory {
             last_read_at: first_seen,
             latest: None,
             last_ok_at: None,
-            ok_before_last_at: None,
             copies_out_of_step: false,
             newest_first_seen_at: None,
             newest_last_listed_at: None,
@@ -257,19 +255,19 @@ impl RenditionHistory {
         let at = read.started_at;
         let sequence = snapshot.newest_sequence;
         self.failures = None;
-        let two_back = self.ok_before_last_at;
-        self.ok_before_last_at = self.last_ok_at;
         self.last_ok_at = Some(at);
-        // When the segments this read lists first reached the copy that served it, at the
-        // earliest. Behind one cache, after the latest read that listed the newest segment
-        // seen so far: that copy did not hold them then (a stale copy in between says nothing
-        // of it). Once a stale copy has shown copies out of step, the copy serving this read
-        // may not have served that read: only after the read two before this one too, since
-        // two copies read in turn served one of the latest two reads each, and neither read
-        // listed these segments.
+        // A time after which the copy that served this read last refreshed, when it took the
+        // origin's playlist with the newest segment this read lists. Behind one cache, the
+        // latest read that listed the newest segment seen so far: that copy did not hold this
+        // one then (a stale copy in between says nothing of it), so it refreshed since. Once a
+        // stale copy has shown copies out of step, the copy serving this read may not have
+        // served that read, nor any read since its own refresh: DNS round robin over more
+        // records than two, or a resolver that spreads requests at random, may hand out any
+        // edge for any read. What still bounds its refresh then is how old a copy can be,
+        // which holds whichever edge served the read and however many there are.
         let previously_listed = self.newest_last_listed_at;
         let arrived_after = if self.copies_out_of_step {
-            previously_listed.map(|listed| two_back.map_or(listed, |back| back.min(listed)))
+            previously_listed.and_then(|_| copy_refreshed_after(at, snapshot, thresholds))
         } else {
             previously_listed
         };
@@ -619,6 +617,24 @@ fn unseen_segments(
     (first <= last).then_some(UnseenSegments { at, first, last })
 }
 
+/// A time after which the copy of the playlist that served a read starting `at` last
+/// refreshed, whichever CDN edge served it: no copy on a healthy stream is older than
+/// [`Thresholds::copy_age_max_for`] when it answers, so it refreshed after the read started
+/// less that. `None` when that reaches back past any time there is (an absurd target
+/// duration): then nothing bounds the refresh, as for a first read.
+///
+/// This is where a read's own account of its copy's age belongs: the HTTP `Age` header (ADR
+/// 0012), once the agent carries it on each read, dates the refresh of the copy that answered,
+/// for one edge or many, and replaces the tolerance here.
+fn copy_refreshed_after(
+    at: Timestamp,
+    snapshot: &RenditionSnapshot,
+    thresholds: &Thresholds,
+) -> Option<Timestamp> {
+    at.checked_sub(thresholds.copy_age_max_for(snapshot.target_duration))
+        .ok()
+}
+
 /// How long progress points are kept: as far back as the production-rate check looks.
 fn progress_retention(snapshot: &RenditionSnapshot, thresholds: &Thresholds) -> SignedDuration {
     thresholds.rate_horizon_for(snapshot.target_duration)
@@ -677,22 +693,25 @@ impl FailureRun {
     }
 }
 
-/// A read that first listed its newest segment, and when that segment reached the copy of the
-/// playlist the read came from, as closely as the reads show: after `arrived_after` and by
-/// `arrived_by`. Behind one CDN cache the copy changes only when it refills, so a segment no
-/// earlier read listed came in between; the production rate is judged on these bounds rather
-/// than on when the reads happened to look.
+/// A read that first listed its newest segment, and when the copy of the playlist the read came
+/// from took that segment, as closely as the reads show: the copy last refreshed after
+/// `arrived_after`, taking the origin's playlist with this segment as its newest, so the origin
+/// had not yet completed the next one; and it held the segment by `arrived_by`. Behind one CDN
+/// cache the copy changes only when it refreshes, so it refreshed after an earlier read that
+/// listed an older newest segment. The production rate and the live edge are judged on these
+/// bounds rather than on when the reads happened to look.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Progress {
     /// Start of the read.
     pub at: Timestamp,
     /// Its newest segment.
     pub sequence: u64,
-    /// Start of a read whose copy did not hold this segment yet: the latest read before it that
-    /// listed the newest segment then known, or, once stale copies have shown several copies
-    /// out of step, the read two before it when that is earlier (two copies read in turn
-    /// served one of the latest two reads each). `None` for the first read, whose copy may be
-    /// any age.
+    /// A time after which the copy that served the read last refreshed: the start of the
+    /// latest read before it that listed the newest segment then known, whose copy did not
+    /// hold this one yet; or, once stale copies have shown copies out of step, so that any
+    /// edge may serve any read, the start of this read less the oldest a copy may be
+    /// ([`Thresholds::copy_age_max_for`]). `None` for the first read, whose copy may be any
+    /// age.
     pub arrived_after: Option<Timestamp>,
     /// End of the read.
     pub arrived_by: Timestamp,
@@ -783,11 +802,13 @@ pub enum LagReading {
 pub struct LagSample {
     pub at: Timestamp,
     pub lag: SignedDuration,
-    /// Set when this read was the first to list its newest segment: the time from the start
-    /// of the latest earlier read that listed the newest segment then known (and so not this
-    /// one; a stale copy in between does not count) to the end of this one. Behind one cache
-    /// the segment reached the playlist (and the cache) somewhere in that time, so it bounds
-    /// how much of the lag is the playlist's staleness rather than the stream's.
+    /// Set when this read was the first to list its newest segment: the time from
+    /// [`Progress::arrived_after`] to the end of this read. Behind one cache that starts at
+    /// the latest earlier read that listed the newest segment then known (and so not this
+    /// one; a stale copy in between does not count), and behind copies out of step at the
+    /// oldest a copy may be before this read. The copy read refreshed within it, taking this
+    /// segment as the origin's newest, so it bounds how much of the lag is the playlist's
+    /// staleness rather than the stream's.
     pub first_seen_within: Option<SignedDuration>,
 }
 

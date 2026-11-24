@@ -925,7 +925,7 @@ mod copies {
         // copies would clear the lags at every other read and the live edge would never judge.
         let mut probe = Probe::default();
         warm_up(&mut probe);
-        for index in 0..16_u32 {
+        for index in 0..18_u32 {
             let offset = 120.0 + 7.5 * f64::from(index);
             let newest = 120 + u64::from(index);
             probe.read(read(offset, on_timeline(newest)));
@@ -942,13 +942,67 @@ mod copies {
             .iter()
             .find(|change| change.to == Status::Down)
             .unwrap();
-        // Two copies read in turn: a new segment reached the copy serving it after that copy's
-        // previous read, the read two before, which here is the latest that listed the newest
-        // segment then known: 7.6 s before the end of the read. The lag less that must top
-        // the 25.1 s floor by a segment and the margin (7.5 s) at two new segments in a row:
-        // at the reads 82.5 and 90 s into the starve, when the lag is 41.6 and 43.1 s.
-        assert_eq!(down.at, at(120.0 + 7.5 * 12.0 + READ_TIME));
+        // Copies out of step: any edge may serve any read, so a new segment reached the copy
+        // serving it no earlier than that copy may be old, 2.5 target durations (15 s) before
+        // the read: 15.1 s before its end. The lag less that must top the 25.1 s floor by a
+        // segment and the margin (7.5 s) at two new segments in a row: at the reads 120 and
+        // 127.5 s into the starve, when the lag is 49.1 and 50.6 s.
+        assert_eq!(down.at, at(120.0 + 7.5 * 17.0 + READ_TIME));
         assert!(down.reason.contains("live_edge"), "{}", down.reason);
+    }
+
+    #[test]
+    fn a_new_segment_is_bounded_by_the_age_of_whichever_copy_served_it() {
+        // Three edges take turns once a stale copy has shown the copies out of step. Edge A
+        // lists 120 at 120 s; B and C, refreshed since, list 120 too at 122 and 124 s; A lists
+        // 121 at 126 s. A was last read at 120 s and may have refreshed right after, so 121 can
+        // have reached it any time from then: the read two back, at 122 s, was another edge's.
+        // DNS may hand out any edge for any read, so the bound reaches back as far as a copy may
+        // be old, the stall tolerance (2.5 target durations, 15 s), whichever edge served it.
+        let mut probe = Probe::default();
+        warm_up(&mut probe);
+        probe.read(read(117.0, on_timeline(118)));
+        for (offset, newest) in [(120.0, 120), (122.0, 120), (124.0, 120), (126.0, 121)] {
+            probe.read(read(offset, on_timeline(newest)));
+        }
+        let history = probe.state.history().rendition(&support::key(KEY)).unwrap();
+        assert!(history.stale_copy().is_some());
+        let latest = history.progress().back().unwrap();
+        assert_eq!(latest.sequence, 121);
+        assert!(
+            latest.arrived_after.is_some_and(|after| after <= at(120.0)),
+            "{latest:?}"
+        );
+        assert_eq!(latest.arrived_after, Some(at(126.0 - 15.0)));
+        assert_eq!(
+            history
+                .lag_samples()
+                .back()
+                .and_then(|sample| sample.first_seen_within),
+            Some(SignedDuration::from_secs_f64(15.0 + READ_TIME))
+        );
+    }
+
+    #[test]
+    fn a_copy_age_past_any_time_bounds_no_arrival() {
+        // A target duration so long that the oldest a copy may be reaches back past any time
+        // there is. Once copies are out of step, a new segment's arrival is then bounded by
+        // nothing, as at a first read, and is never taken to be the read itself.
+        let long = |sequence| {
+            let mut listed = snapshot(sequence);
+            listed.target_duration = SignedDuration::from_secs(i64::MAX / 2);
+            listed
+        };
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), long(100)));
+        probe.read(ok_read(KEY, at(6.0), long(101)));
+        probe.read(ok_read(KEY, at(9.0), long(100)));
+        probe.read(ok_read(KEY, at(12.0), long(102)));
+        let history = probe.state.history().rendition(&support::key(KEY)).unwrap();
+        assert!(history.stale_copy().is_some());
+        let latest = history.progress().back().unwrap();
+        assert_eq!(latest.sequence, 102);
+        assert_eq!(latest.arrived_after, None);
     }
 
     #[test]

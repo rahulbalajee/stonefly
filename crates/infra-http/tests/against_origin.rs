@@ -1069,9 +1069,11 @@ async fn a_starving_encoder_behind_edges_whose_copies_never_step_back_goes_down(
 /// restart or failover"); in a sweep the live edge had not failed after 15 minutes in 11 of
 /// 24 runs with TTLs of 4 and 10 s, and in all 24 with 0 and 10 s. A copy that lists what
 /// earlier reads already saw is now a stale copy, not a restart: it neither clears the
-/// measurement nor feeds it. The live edge fails 68 s after the encoder slows behind TTLs of 4
-/// and 10 s (40 steps back) and 90 s behind 0 and 10 s (52), against 38 s behind the edges
-/// above that never step back.
+/// measurement nor feeds it. The live edge fails 92 s after the encoder slows behind TTLs of 4
+/// and 10 s (40 steps back) and 108 s behind 0 and 10 s (52), against 38 s behind the edges
+/// above that never step back: once copies step back, any edge may serve any read, so a new
+/// segment's arrival is bounded by the oldest a copy may be (2.5 target durations) rather
+/// than by the previous read.
 #[tokio::test]
 async fn a_starving_encoder_behind_edges_whose_copies_step_back_goes_down() {
     for ttls in [[secs(4), secs(10)], [SignedDuration::ZERO, secs(10)]] {

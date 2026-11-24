@@ -15,10 +15,14 @@ use crate::probe::{Check, CheckKind, EndpointHistory, Progress, Thresholds, Verd
 /// When the reads happened to look is not when the segments arrived. Behind a CDN cache a
 /// read sees the copy of its last refill, up to a TTL old, so counting from one read to
 /// another made a healthy stream behind a 1.5 target-duration cache look slower than real
-/// time in its first 10 s. A segment a read lists first reached the copy after an earlier read
-/// that did not list it and by the end of this one (see [`Progress`]); the first read's copy
-/// may be any age. So the count is slow only if it is short of the band over the shortest time
-/// those bounds allow between the two segments, which the first read cannot bound.
+/// time in its first 10 s. A segment a read lists first was the origin's newest when the copy
+/// read last refreshed, after an earlier read that did not list it (behind copies out of step,
+/// after the oldest a copy may be before this read), and the copy held it by the end of the
+/// read (see [`Progress`]); the first read's copy may be any age. So the count is slow only if
+/// it is short of the band over the shortest time those bounds allow between the two segments,
+/// which the first read cannot bound. The latest segment may have been completed up to a
+/// segment before that refresh: one segment short of the count, which the 0.4x band absorbs
+/// over the two target durations a count needs.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProductionRate;
 

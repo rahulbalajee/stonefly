@@ -272,14 +272,17 @@ impl Trend {
 ///
 /// - Every lag is at least the stream's latency, so the lowest lag in the growth window, the
 ///   floor, is at least the latency the stream had then.
-/// - A read that first lists a segment saw it within `first_seen_within` of its arrival in
-///   whichever copy served the read: from the earliest that arrival can be (see
-///   [`crate::probe::Progress::arrived_after`]) to the end of this read. That copy's newest
-///   segment is never more than one segment older than the origin's. So such a read's lag
-///   minus `first_seen_within` is at most the latency plus one segment duration, whatever the
-///   cache TTL and the reload cadence. Behind several CDN edges whose copies are out of step,
-///   the earliest arrival moves a read further back, so the proof holds there too, at the cost
-///   of a growth noticed about one reload interval later.
+/// - A read that first lists a segment came from a copy that last refreshed within
+///   `first_seen_within` before the end of the read (see
+///   [`crate::probe::Progress::arrived_after`]), taking the segment as the origin's newest,
+///   which is never more than one segment older than the origin's live edge. So such a read's
+///   lag minus `first_seen_within` is at most the latency plus one segment duration, whatever
+///   the cache TTL and the reload cadence. Behind one cache the span starts at the previous
+///   read that listed the newest segment then known. Behind several CDN edges whose copies are
+///   out of step any edge may serve any read, so it starts as long before the read as a copy
+///   may be old (2.5 target durations, the stall tolerance): the proof then holds for any
+///   number of edges in any order, at the cost of a growth noticed up to about one and a half
+///   target durations of lag later.
 ///
 /// The lag has therefore grown only when, at the two latest reads that each first listed a
 /// segment, the lag minus `first_seen_within` exceeds the floor by more than a segment

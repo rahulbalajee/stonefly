@@ -257,17 +257,30 @@ impl Thresholds {
             .unwrap_or(SignedDuration::MAX)
     }
 
+    /// How old a copy of the playlist a CDN edge may serve on a healthy stream with this target
+    /// duration: the stall tolerance (`stall_warn_factor` target durations). A cache that holds
+    /// the playlist longer hides new segments for longer than `playlist_stalled` tolerates
+    /// behind one edge, and behind several it can trail a fresher copy by more than
+    /// [`Self::stale_copy_reach_for`] lets a stale copy and read as a restart. Once copies out
+    /// of step show that a read may come from any edge, the live edge bounds when a new
+    /// segment reached the copy read by this age, whichever edge served it.
+    pub fn copy_age_max_for(&self, target: SignedDuration) -> SignedDuration {
+        // An absurd target cannot be turned into a duration: then no age is too old.
+        SignedDuration::try_from_secs_f64(target.as_secs_f64() * self.stall_warn_factor)
+            .unwrap_or(SignedDuration::MAX)
+    }
+
     /// How many segments a read's newest segment may trail the newest one already seen and
     /// still be taken for a stale copy of the playlist, from a CDN edge whose cache refilled
-    /// earlier than another's, rather than for a restart or a failover: as many as the stall
-    /// tolerance (`stall_warn_factor` target durations) holds, rounded up, and at least one.
-    /// A cache refilling every `T` seconds serves a copy at most `T` older than a fresher
+    /// earlier than another's, rather than for a restart or a failover: as many as the oldest
+    /// copy holds ([`Self::copy_age_max_for`], the stall tolerance), rounded up, and at least
+    /// one. A cache refilling every `T` seconds serves a copy at most `T` older than a fresher
     /// one's, so at most `T / segment` segments behind, rounded up; and a cache older than the
     /// stall tolerance is a fault `playlist_stalled` warns of even behind one edge. No copy a
     /// healthy edge serves steps back further, while a restart usually restarts the numbering
     /// far below. The playlist's window is no bound: it can hold hours of segments.
     pub fn stale_copy_reach_for(&self, target: SignedDuration, segment: f64) -> u64 {
-        let segments = (target.as_secs_f64() * self.stall_warn_factor / segment).ceil();
+        let segments = (self.copy_age_max_for(target).as_secs_f64() / segment).ceil();
         if segments.is_finite() && segments >= 1.0 {
             #[allow(
                 clippy::cast_possible_truncation,
@@ -425,6 +438,18 @@ mod tests {
             wider.timeline_jump_tolerance_for(SignedDuration::from_secs(6)),
             SignedDuration::from_secs(3)
         );
+    }
+
+    #[test]
+    fn no_copy_is_older_than_the_stall_tolerance() {
+        let thresholds = Thresholds::default();
+        let age = |target: i64| thresholds.copy_age_max_for(SignedDuration::from_secs(target));
+        // 2.5 target durations.
+        assert_eq!(age(4), SignedDuration::from_secs(10));
+        assert_eq!(age(6), SignedDuration::from_secs(15));
+        assert_eq!(age(0), SignedDuration::ZERO);
+        // A target too long to scale leaves no age too old.
+        assert_eq!(age(i64::MAX), SignedDuration::MAX);
     }
 
     #[test]
