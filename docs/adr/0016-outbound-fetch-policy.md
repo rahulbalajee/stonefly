@@ -142,7 +142,12 @@ rules are few so they can be stated and checked:
   its value becomes `REDACTED`; a part without `=` is a value as a whole (`?<token>`). An
   endpoint may opt in to keeping query values; even then a value is redacted when its name is
   one the credential scheme sets, or when a JWT (three base64url parts, the first starting
-  with `eyJ`) appears anywhere in it.
+  with `eyJ`) appears anywhere in it. Which names are secret is decided in one place, the
+  request: its `Debug`, its record and every failure text take the endpoint's setting plus
+  the scheme's names from it, so an old value of the scheme's parameter still written in the
+  stored URL (`?token=old`, replaced on the wire) is hidden in all of them alike.
+  `OutgoingRequest`, which does not know the endpoint's setting, shows every query value
+  redacted.
 - Path: each segment is cut into pieces at `:`, `=`, `;`, `~` and `,`. A piece that follows
   `=` is a path parameter's value and is redacted whole. A JWT anywhere in a piece is
   redacted, keeping a file extension after it (`<jwt>.m3u8` shows as `REDACTED.m3u8`). A JWT

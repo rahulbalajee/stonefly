@@ -84,12 +84,25 @@ impl FetchRequest {
     pub fn total(&self) -> Duration {
         self.total
     }
+
+    /// How every URL of this request is shown: the request's redaction, plus the query names
+    /// its credential scheme declares secret. Debug, the record and failure texts all take it
+    /// from here, so none can show a value the others hide, such as an old value of the
+    /// scheme's parameter still written in the stored URL.
+    fn shown_by(&self) -> Redaction {
+        self.redaction.clone().with_secret_query_names(
+            self.credentials
+                .as_deref()
+                .map(CredentialScheme::secret_query_names)
+                .unwrap_or_default(),
+        )
+    }
 }
 
 impl fmt::Debug for FetchRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FetchRequest")
-            .field("url", &self.redaction.url(&self.url))
+            .field("url", &self.shown_by().url(&self.url))
             .field("kind", &self.kind)
             .field("total", &self.total)
             .field("credentials", &self.credentials)
@@ -275,11 +288,7 @@ impl Fetcher {
         let start = Instant::now();
         let total = request.total.min(self.limits.max_total);
         let scheme = request.credentials.as_deref();
-        let redaction = request.redaction.clone().with_secret_query_names(
-            scheme
-                .map(CredentialScheme::secret_query_names)
-                .unwrap_or_default(),
-        );
+        let redaction = request.shown_by();
         let mut record = FetchRecord::new(started_at, request.kind, redaction.url(&request.url));
         let attempt = Attempt {
             fetcher: self,

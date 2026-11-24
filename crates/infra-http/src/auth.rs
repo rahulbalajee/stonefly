@@ -197,6 +197,8 @@ impl OutgoingRequest {
 
 impl fmt::Debug for OutgoingRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The request does not know whether its endpoint keeps query values, so it shows the
+        // strictest form, every query value redacted, which hides all that a record hides.
         f.debug_struct("OutgoingRequest")
             .field("url", &Redaction::new().url(&self.url))
             .field(

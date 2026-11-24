@@ -9,6 +9,7 @@ use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use jiff::Timestamp;
 use secrecy::SecretString;
 use stonefly_domain::probe::FailureKind;
 use stonefly_infra_http::{
@@ -103,6 +104,15 @@ async fn respond(path: &str, query: &str) -> Response {
             [(header::LOCATION, format!("/landing?{query}&r=1"))],
         )
             .into_response(),
+        // The same, to an address the policy refuses, so the URL ends up in a failure too.
+        "/echo-blocked" => (
+            StatusCode::FOUND,
+            [(
+                header::LOCATION,
+                format!("http://169.254.169.254/landing?{query}"),
+            )],
+        )
+            .into_response(),
         _ => "#EXTM3U\n".into_response(),
     }
 }
@@ -167,6 +177,65 @@ async fn no_secret_value_appears_in_records_failures_or_errors() {
         let request = case.credentials(credentials());
         let fetch = fetcher.fetch(&request).await;
         assert_no_secret(&fetch, &request);
+    }
+}
+
+/// Every way a request and its fetch can be shown, Debug and Display, of every public type
+/// that holds a URL.
+fn every_shown_form(request: &FetchRequest, fetch: &Fetch) -> Vec<String> {
+    let mut outgoing = OutgoingRequest::new(request.url().clone(), Timestamp::UNIX_EPOCH);
+    let mut shown = vec![format!("{request:?}"), format!("{outgoing:?}")];
+    credentials().apply(&mut outgoing).unwrap();
+    shown.extend([
+        format!("{outgoing:?}"),
+        format!("{fetch:?}"),
+        format!("{:?}", fetch.record),
+        format!("{:?}", fetch.record.url),
+        fetch.record.url.to_string(),
+    ]);
+    for redirect in &fetch.record.redirects {
+        shown.extend([format!("{redirect:?}"), redirect.to.to_string()]);
+    }
+    if let Err(failure) = &fetch.outcome {
+        shown.extend([format!("{failure:?}"), failure.to_string()]);
+    }
+    shown
+}
+
+#[tokio::test]
+async fn every_shown_url_hides_the_query_names_the_scheme_declares() {
+    // The stored URL still holds an old value of the scheme's query credential, and the
+    // endpoint keeps query values. The scheme replaces the old value on the wire; nothing
+    // that shows the request or its fetch may show it, whichever order the request was
+    // built in, because they all take the secret names from one place.
+    const STALE: &str = "stale-qry-s3cret";
+    let (server, _log) = logging_server().await;
+    let keep = Redaction::new().keep_query_values();
+    let fetcher = fetcher(&no_dns());
+    for path in ["/echo", "/echo-blocked"] {
+        let target = url(server, &format!("{path}?rendition=720p&token={STALE}"));
+        for request in [
+            playlist(target.clone())
+                .redaction(keep.clone())
+                .credentials(credentials()),
+            playlist(target.clone())
+                .credentials(credentials())
+                .redaction(keep.clone()),
+        ] {
+            let fetch = fetcher.fetch(&request).await;
+            assert!(!fetch.record.redirects.is_empty(), "{fetch:?}");
+            let shown = every_shown_form(&request, &fetch);
+            for text in &shown {
+                for secret in SECRETS.iter().chain([&STALE]) {
+                    assert!(!text.contains(secret), "{secret} leaked: {text}");
+                }
+            }
+            // The opt-in still holds for the parameters the scheme does not own.
+            assert!(
+                shown[0].contains("rendition=720p&token=REDACTED"),
+                "{shown:?}"
+            );
+        }
     }
 }
 
