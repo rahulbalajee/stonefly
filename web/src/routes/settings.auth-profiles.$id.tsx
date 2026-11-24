@@ -6,6 +6,7 @@ import { authProfileFailure } from "@/api/auth-profile-save";
 import { ApiError, type AuthProfile, type UpdateAuthProfile, unwrap } from "@/api/client";
 import { useApiClient } from "@/api/context";
 import { authProfileQuery, monitoringKeys, profileEndpointsQuery, useCan } from "@/api/monitoring";
+import { useVersionedDelete } from "@/api/versioned-delete";
 import { AuthProfileForm } from "@/components/auth-profile-form";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { ConflictNotice, MergedNotice } from "@/components/conflict-notice";
@@ -228,22 +229,25 @@ function DeleteAuthProfile({ profile }: { profile: AuthProfile }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
-  const remove = useMutation({
-    mutationFn: async (version: number) =>
+  // `profile` is what the form read, kept while the operator edits; after a conflict the hook
+  // reads the latest itself instead of resending that version.
+  const remove = useVersionedDelete({
+    shown: profile,
+    readLatest: () =>
+      queryClient.fetchQuery({ ...authProfileQuery(api, profile.id), staleTime: 0 }),
+    remove: async (version) =>
       unwrap(
         await api.DELETE("/api/v1/auth-profiles/{id}", {
           params: { path: { id: profile.id }, query: { version } },
         }),
       ),
-    onSuccess: async () => {
+    onDeleted: async () => {
       queryClient.removeQueries({ queryKey: monitoringKeys.authProfile(profile.id) });
       await queryClient.invalidateQueries({ queryKey: monitoringKeys.authProfiles });
       await navigate({ to: "/settings/auth-profiles" });
     },
-    onError: (error) => {
-      if (error instanceof ApiError && error.isVersionConflict) {
-        void queryClient.invalidateQueries({ queryKey: monitoringKeys.authProfile(profile.id) });
-      }
+    onFailed: (error) => {
+      // In use: refresh the endpoints that block it, which the page lists.
       if (error instanceof ApiError && error.code === "conflict") {
         void queryClient.invalidateQueries({
           queryKey: monitoringKeys.profileEndpoints(profile.id),
@@ -251,7 +255,6 @@ function DeleteAuthProfile({ profile }: { profile: AuthProfile }) {
       }
     },
   });
-  const versionConflict = remove.error instanceof ApiError && remove.error.isVersionConflict;
 
   return (
     <>
@@ -265,19 +268,22 @@ function DeleteAuthProfile({ profile }: { profile: AuthProfile }) {
           setOpen(next);
           if (!next) remove.reset();
         }}
-        title={`Delete ${profile.name}?`}
+        title={`Delete ${remove.target.name}?`}
         description="Its stored credential is erased. A profile in use by an endpoint cannot be deleted."
-        confirmLabel={versionConflict ? "Delete anyway" : "Delete auth profile"}
-        busy={remove.isPending}
-        onConfirm={() => remove.mutate(profile.version)}
+        confirmLabel={remove.conflict ? "Delete anyway" : "Delete auth profile"}
+        busy={remove.deleting || remove.reading}
+        busyLabel={remove.reading ? "Loading the latest version" : "Deleting"}
+        onConfirm={remove.confirm}
         error={
-          remove.isError ? (
+          remove.error === null ? undefined : (
             <p role="alert" className="text-sm text-danger">
-              {versionConflict
-                ? "Someone changed this profile after you opened it. The latest version is loaded; delete again to remove it anyway."
-                : remove.error.message}
+              {!remove.conflict
+                ? remove.error.message
+                : remove.reading
+                  ? "Someone changed this profile after you opened it. Loading the latest version."
+                  : "Someone changed this profile after you opened it. The latest version is loaded; delete again to remove it anyway."}
             </p>
-          ) : undefined
+          )
         }
       />
     </>

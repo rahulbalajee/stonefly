@@ -10,6 +10,8 @@ interface ConfirmDialogProps {
   confirmLabel: string;
   onConfirm: () => void;
   busy: boolean;
+  /** What the confirm button says while busy. */
+  busyLabel?: string;
   /** Why the last attempt failed, shown inside the dialog so the operator can try again. */
   error?: ReactNode;
 }
@@ -23,6 +25,7 @@ export function ConfirmDialog({
   confirmLabel,
   onConfirm,
   busy,
+  busyLabel = "Deleting",
   error,
 }: ConfirmDialogProps) {
   return (
@@ -42,7 +45,7 @@ export function ConfirmDialog({
               Cancel
             </AlertDialog.Close>
             <Button variant="danger" disabled={busy} onClick={onConfirm}>
-              {busy ? "Deleting" : confirmLabel}
+              {busy ? busyLabel : confirmLabel}
             </Button>
           </div>
         </AlertDialog.Popup>

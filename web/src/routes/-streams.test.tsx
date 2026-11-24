@@ -8,6 +8,37 @@ function render(fake: FakeApi, path: string) {
   return renderApp(fetchHandler(fake), path);
 }
 
+/**
+ * The fake behind a network that can hold the answers to one kind of request, to catch what the
+ * page offers while a read is still on its way.
+ */
+function holdingNetwork(fake: FakeApi) {
+  const answer = fetchHandler(fake);
+  let gate: { method: string; path: string; open: Promise<void> } | undefined;
+  return {
+    handler: async (request: Request) => {
+      const held =
+        gate !== undefined &&
+        request.method === gate.method &&
+        new URL(request.url).pathname === gate.path;
+      if (held) await gate?.open;
+      return answer(request);
+    },
+    /** Holds every `method` request to `path` until the returned function is called. */
+    hold(method: string, path: string): () => void {
+      let release = () => {};
+      const open = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      gate = { method, path, open };
+      return () => {
+        gate = undefined;
+        release();
+      };
+    },
+  };
+}
+
 function sent(fake: FakeApi, method: string, path: string) {
   return fake.requests.filter(
     (r) => r.method === method && new URL(r.url, "http://x").pathname === path,
@@ -335,6 +366,34 @@ describe("editing a stream", () => {
     );
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
+
+  it("removes an endpoint someone else changed at their version, once the edits are merged", async () => {
+    const { fake, channel, endpoints } = seeded();
+    const user = userEvent.setup();
+    const { router } = render(fake, `/streams/${channel.id}/edit`);
+
+    await user.click(await screen.findByRole("button", { name: "Remove endpoint 1" }));
+    const kept = screen.getByRole("group", { name: "Endpoint 1" });
+    const url = within(kept).getByRole("textbox", { name: /^URL/ });
+    await user.clear(url);
+    await user.type(url, "https://cdn2.example.com/live/master.m3u8");
+    fake.editEndpoint(endpoints[0]?.id ?? "", { enabled: false });
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+    const notice = await screen.findByRole("alert");
+    await user.click(within(notice).getByRole("button", { name: "Load theirs, keep my edits" }));
+    await screen.findByText("Loaded the latest version with your edits on top.");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() => expect(router.state.location.pathname).toBe(`/streams/${channel.id}`));
+    const versions = sent(fake, "DELETE", `/api/v1/endpoints/${endpoints[0]?.id}`).map((r) =>
+      new URL(r.url, "http://x").searchParams.get("version"),
+    );
+    expect(versions).toEqual(["1", "2"]);
+    expect([...fake.endpoints.values()].map((e) => [e.name, e.source.url])).toEqual([
+      ["cdn-b", "https://cdn2.example.com/live/master.m3u8"],
+    ]);
+  });
 });
 
 describe("deleting a stream", () => {
@@ -372,5 +431,37 @@ describe("deleting a stream", () => {
     await user.click(again);
     await waitFor(() => expect(router.state.location.pathname).toBe("/"));
     expect(fake.channels.size).toBe(0);
+  });
+
+  it("offers to delete anyway only once the latest version is read, and sends that version", async () => {
+    const fake = new FakeApi();
+    const { channel } = fake.addChannel("Example Sports 1");
+    const network = holdingNetwork(fake);
+    const user = userEvent.setup();
+    const { router } = renderApp(network.handler, `/streams/${channel.id}`);
+
+    await user.click(await screen.findByRole("button", { name: "Delete" }));
+    fake.editChannel(channel.id, { labels: { tier: "premium" } });
+    const release = network.hold("GET", `/api/v1/channels/${channel.id}`);
+    const dialog = await screen.findByRole("alertdialog");
+    await user.click(within(dialog).getByRole("button", { name: "Delete stream" }));
+
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "Someone changed this stream after you opened it.",
+    );
+    // Confirming now would send the version that just conflicted.
+    expect(within(dialog).queryByRole("button", { name: "Delete anyway" })).not.toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "Loading the latest version" }),
+    ).toBeDisabled();
+
+    release();
+    await user.click(await within(dialog).findByRole("button", { name: "Delete anyway" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+    expect(fake.channels.size).toBe(0);
+    const versions = sent(fake, "DELETE", `/api/v1/channels/${channel.id}`).map((r) =>
+      new URL(r.url, "http://x").searchParams.get("version"),
+    );
+    expect(versions).toEqual(["1", "2"]);
   });
 });

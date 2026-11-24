@@ -165,6 +165,64 @@ describe("an existing auth profile", () => {
     });
   });
 
+  it("deletes the version someone else saved when asked again after a conflict", async () => {
+    const { fake, profile } = seeded();
+    const user = userEvent.setup();
+    const { router } = render(fake, `/settings/auth-profiles/${profile.id}`);
+
+    await user.click(await screen.findByRole("button", { name: "Delete" }));
+    // Another operator saves the profile after this page read it.
+    fake.authProfiles.set(profile.id, { ...profile, name: "CDN token v2", version: 2 });
+    const dialog = await screen.findByRole("alertdialog");
+    await user.click(within(dialog).getByRole("button", { name: "Delete auth profile" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "Someone changed this profile after you opened it.",
+    );
+
+    await user.click(await within(dialog).findByRole("button", { name: "Delete anyway" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/settings/auth-profiles"));
+    expect(fake.authProfiles.has(profile.id)).toBe(false);
+    const versions = fake.requests
+      .filter((r) => r.method === "DELETE")
+      .map((r) => new URL(r.url, "http://x").searchParams.get("version"));
+    expect(versions).toEqual(["1", "2"]);
+  });
+
+  it("deletes at the version it saved since an earlier delete met a conflict", async () => {
+    const { fake, profile } = seeded();
+    const user = userEvent.setup();
+    const { router } = render(fake, `/settings/auth-profiles/${profile.id}`);
+
+    await user.click(await screen.findByRole("button", { name: "Delete" }));
+    fake.authProfiles.set(profile.id, { ...profile, name: "CDN token v2", version: 2 });
+    const dialog = await screen.findByRole("alertdialog");
+    await user.click(within(dialog).getByRole("button", { name: "Delete auth profile" }));
+    await within(dialog).findByRole("button", { name: "Delete anyway" });
+    // The operator thinks better of it and saves an edit instead, over the latest version.
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    const name = screen.getByRole("textbox", { name: "Name" });
+    await user.clear(name);
+    await user.type(name, "CDN token 3");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    const notice = await screen.findByRole("alert");
+    await user.click(within(notice).getByRole("button", { name: "Load theirs, keep my edits" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(await screen.findByText("Saved.")).toBeInTheDocument();
+    expect(fake.authProfiles.get(profile.id)?.version).toBe(3);
+
+    // What was read after the first conflict is older than what the page now shows.
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    const again = await screen.findByRole("alertdialog", { name: "Delete CDN token 3?" });
+    await user.click(within(again).getByRole("button", { name: "Delete auth profile" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/settings/auth-profiles"));
+    const versions = fake.requests
+      .filter((r) => r.method === "DELETE")
+      .map((r) => new URL(r.url, "http://x").searchParams.get("version"));
+    expect(versions).toEqual(["1", "3"]);
+  });
+
   it("explains why it cannot be deleted while an endpoint uses it", async () => {
     const { fake, profile } = seeded();
     fake.addChannel("Example Sports 1", {}, [

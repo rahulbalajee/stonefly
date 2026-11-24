@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { Pencil, Trash2 } from "lucide-react";
 import { useState } from "react";
@@ -12,6 +12,7 @@ import {
   useCan,
   useProbeProfiles,
 } from "@/api/monitoring";
+import { useVersionedDelete } from "@/api/versioned-delete";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { ErrorPanel } from "@/components/error-panel";
 import { LabelChips } from "@/components/label-chips";
@@ -125,28 +126,23 @@ function DeleteStream({ channel }: { channel: Channel }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
-  const remove = useMutation({
-    mutationFn: async (version: number) =>
+  const remove = useVersionedDelete({
+    shown: channel,
+    readLatest: () => queryClient.fetchQuery({ ...channelQuery(api, channel.id), staleTime: 0 }),
+    remove: async (version) =>
       unwrap(
         await api.DELETE("/api/v1/channels/{id}", {
           params: { path: { id: channel.id }, query: { version } },
         }),
       ),
-    onSuccess: async () => {
+    onDeleted: async () => {
       queryClient.removeQueries({ queryKey: monitoringKeys.channel(channel.id) });
       queryClient.removeQueries({ queryKey: monitoringKeys.channelEndpoints(channel.id) });
       await queryClient.invalidateQueries({ queryKey: monitoringKeys.channels });
       await navigate({ to: "/" });
     },
-    onError: (error) => {
-      // Load the version someone else saved, so confirming again deletes what is now there.
-      if (error instanceof ApiError && error.isVersionConflict) {
-        void queryClient.invalidateQueries({ queryKey: monitoringKeys.channel(channel.id) });
-      }
-    },
   });
 
-  const conflict = remove.error instanceof ApiError && remove.error.isVersionConflict;
   return (
     <>
       <Button variant="danger" onClick={() => setOpen(true)}>
@@ -159,19 +155,22 @@ function DeleteStream({ channel }: { channel: Channel }) {
           setOpen(next);
           if (!next) remove.reset();
         }}
-        title={`Delete ${channel.name}?`}
+        title={`Delete ${remove.target.name}?`}
         description="Its endpoints stop being probed. Their history is kept."
-        confirmLabel={conflict ? "Delete anyway" : "Delete stream"}
-        busy={remove.isPending}
-        onConfirm={() => remove.mutate(channel.version)}
+        confirmLabel={remove.conflict ? "Delete anyway" : "Delete stream"}
+        busy={remove.deleting || remove.reading}
+        busyLabel={remove.reading ? "Loading the latest version" : "Deleting"}
+        onConfirm={remove.confirm}
         error={
-          remove.isError ? (
+          remove.error === null ? undefined : (
             <p role="alert" className="text-sm text-danger">
-              {conflict
-                ? "Someone changed this stream after you opened it. The latest version is loaded; delete again to remove it anyway."
-                : remove.error.message}
+              {!remove.conflict
+                ? remove.error.message
+                : remove.reading
+                  ? "Someone changed this stream after you opened it. Loading the latest version."
+                  : "Someone changed this stream after you opened it. The latest version is loaded; delete again to remove it anyway."}
             </p>
-          ) : undefined
+          )
         }
       />
     </>
