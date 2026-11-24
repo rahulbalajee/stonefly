@@ -1,0 +1,376 @@
+import { screen, waitFor, within } from "@testing-library/react";
+import { userEvent } from "@testing-library/user-event";
+import { describe, expect, it } from "vitest";
+import { FakeApi, FULL_PROFILE_ID, fetchHandler, STANDARD_PROFILE_ID } from "@/test/fake-api";
+import { renderApp } from "@/test/render";
+
+function render(fake: FakeApi, path: string) {
+  return renderApp(fetchHandler(fake), path);
+}
+
+function sent(fake: FakeApi, method: string, path: string) {
+  return fake.requests.filter(
+    (r) => r.method === method && new URL(r.url, "http://x").pathname === path,
+  );
+}
+
+describe("the overview's stream list", () => {
+  it("lists streams a page at a time", async () => {
+    const fake = new FakeApi();
+    fake.pageSize = 2;
+    fake.addChannel("Example Sports 1", { tier: "premium" });
+    fake.addChannel("Example Sports 2", { tier: "standard" });
+    fake.addChannel("Example News", { tier: "premium" });
+    render(fake, "/");
+
+    const table = await screen.findByRole("table", { name: "Streams" });
+    expect(
+      within(table)
+        .getAllByRole("link")
+        .map((l) => l.textContent),
+    ).toEqual(["Example Sports 1", "Example Sports 2"]);
+    expect(screen.getByRole("status")).toHaveTextContent("Showing 2 streams, more to load");
+
+    await userEvent.click(screen.getByRole("button", { name: "Show more" }));
+    await waitFor(() => expect(within(table).getAllByRole("link")).toHaveLength(3));
+    expect(screen.getByRole("status")).toHaveTextContent("Showing 3 streams");
+    expect(screen.queryByRole("button", { name: "Show more" })).not.toBeInTheDocument();
+  });
+
+  it("filters by a label selector kept in the address", async () => {
+    const fake = new FakeApi();
+    fake.addChannel("Example Sports 1", { tier: "premium" });
+    fake.addChannel("Example Sports 2", { tier: "standard" });
+    const { router } = render(fake, "/");
+
+    await screen.findByRole("table", { name: "Streams" });
+    await userEvent.type(screen.getByRole("textbox", { name: "Filter by labels" }), "tier=premium");
+    await userEvent.click(screen.getByRole("button", { name: "Filter" }));
+
+    await waitFor(() => expect(router.state.location.search).toEqual({ labels: "tier=premium" }));
+    const table = await screen.findByRole("table", { name: "Streams" });
+    await waitFor(() =>
+      expect(
+        within(table)
+          .getAllByRole("link")
+          .map((l) => l.textContent),
+      ).toEqual(["Example Sports 1"]),
+    );
+    const last = sent(fake, "GET", "/api/v1/channels").at(-1);
+    expect(new URL(last?.url ?? "", "http://x").searchParams.get("labels")).toBe("tier=premium");
+  });
+
+  it("shows a refused selector at the filter field, not as an outage", async () => {
+    const fake = new FakeApi();
+    render(fake, "/?labels=tier");
+
+    const field = await screen.findByRole("textbox", { name: "Filter by labels" });
+    await waitFor(() => expect(field).toHaveAttribute("aria-invalid", "true"));
+    expect(field).toHaveAccessibleDescription(/every selector term must be key=value/);
+    expect(screen.queryByText("Could not load the streams")).not.toBeInTheDocument();
+  });
+
+  it("invites adding the first stream", async () => {
+    render(new FakeApi(), "/");
+    expect(await screen.findByText("No streams are monitored yet")).toBeInTheDocument();
+    expect(screen.getAllByRole("link", { name: "Add stream" }).length).toBeGreaterThan(0);
+  });
+});
+
+describe("adding a stream", () => {
+  it("creates the stream and both endpoints in one request, then opens it", async () => {
+    const fake = new FakeApi();
+    const profile = fake.addAuthProfile("CDN token", ["*.example.net"]);
+    const user = userEvent.setup();
+    const { router } = render(fake, "/streams/new");
+
+    await user.type(
+      await screen.findByRole("textbox", { name: "Stream name" }),
+      "Example Sports 1",
+    );
+    await user.click(screen.getByRole("button", { name: "Add label" }));
+    await user.type(screen.getByRole("textbox", { name: "Label 1 key" }), "tier");
+    await user.type(screen.getByRole("textbox", { name: "Label 1 value" }), "premium");
+
+    const first = screen.getByRole("group", { name: "Endpoint 1" });
+    expect(within(first).getByRole("textbox", { name: "Name" })).toHaveValue("primary");
+    await user.type(
+      within(first).getByRole("textbox", { name: /^URL/ }),
+      "https://origin.example.com/live/master.m3u8",
+    );
+    // The standard profile is preselected once the profiles load.
+    await waitFor(() =>
+      expect(within(first).getByRole("combobox", { name: "Probe profile" })).toHaveValue(
+        STANDARD_PROFILE_ID,
+      ),
+    );
+
+    await user.click(screen.getByRole("button", { name: "Add endpoint" }));
+    const second = screen.getByRole("group", { name: "Endpoint 2" });
+    await waitFor(() =>
+      expect(within(second).getByRole("textbox", { name: "Name" })).toHaveFocus(),
+    );
+    await user.type(within(second).getByRole("textbox", { name: "Name" }), "cdn-b");
+    await user.type(
+      within(second).getByRole("textbox", { name: /^URL/ }),
+      "https://cdn.example.net/live/master.m3u8",
+    );
+    await user.selectOptions(
+      within(second).getByRole("combobox", { name: "Auth profile" }),
+      "CDN token",
+    );
+    await user.selectOptions(
+      within(second).getByRole("combobox", { name: "Probe profile" }),
+      "Full",
+    );
+
+    await user.click(screen.getByRole("button", { name: "Add stream" }));
+
+    await screen.findByRole("heading", { level: 1, name: "Example Sports 1" });
+    const [create] = sent(fake, "POST", "/api/v1/channels");
+    expect(create?.body).toEqual({
+      name: "Example Sports 1",
+      labels: { tier: "premium" },
+      endpoints: [
+        {
+          name: "primary",
+          labels: {},
+          source: { kind: "static", url: "https://origin.example.com/live/master.m3u8" },
+          auth_profile_id: null,
+          probe_profile_id: STANDARD_PROFILE_ID,
+          enabled: true,
+        },
+        {
+          name: "cdn-b",
+          labels: {},
+          source: { kind: "static", url: "https://cdn.example.net/live/master.m3u8" },
+          auth_profile_id: profile.id,
+          probe_profile_id: FULL_PROFILE_ID,
+          enabled: true,
+        },
+      ],
+    });
+    const [channel] = [...fake.channels.values()];
+    expect(router.state.location.pathname).toBe(`/streams/${channel?.id}`);
+    const endpoints = await screen.findByRole("table", { name: "Endpoints" });
+    expect(within(endpoints).getByRole("rowheader", { name: "primary" })).toBeInTheDocument();
+    expect(within(endpoints).getByRole("rowheader", { name: "cdn-b" })).toBeInTheDocument();
+    expect(within(endpoints).getByText("CDN token")).toBeInTheDocument();
+  });
+
+  it("asks for what is missing without calling the API", async () => {
+    const fake = new FakeApi();
+    const user = userEvent.setup();
+    render(fake, "/streams/new");
+
+    await user.click(await screen.findByRole("button", { name: "Add stream" }));
+
+    const summary = await screen.findByRole("alert");
+    expect(summary).toHaveFocus();
+    expect(
+      within(summary).getByRole("link", { name: "Stream name: Enter a name." }),
+    ).toBeInTheDocument();
+    expect(
+      within(summary).getByRole("link", { name: "Endpoint 1 URL: Enter the playlist URL." }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("textbox", { name: "Stream name", description: /Enter a name/ }),
+    ).toBeInvalid();
+    expect(sent(fake, "POST", "/api/v1/channels")).toHaveLength(0);
+
+    // Each entry of the summary takes the keyboard to its field.
+    await user.click(within(summary).getByRole("link", { name: /Endpoint 1 URL/ }));
+    expect(
+      within(screen.getByRole("group", { name: "Endpoint 1" })).getByRole("textbox", {
+        name: /^URL/,
+      }),
+    ).toHaveFocus();
+  });
+
+  it("puts each of the server's field errors on its field, endpoint 2's on endpoint 2", async () => {
+    const fake = new FakeApi();
+    fake.addChannel("Example Sports 1");
+    const user = userEvent.setup();
+    render(fake, "/streams/new");
+
+    await user.type(await screen.findByRole("textbox", { name: "Stream name" }), "Example News");
+    await user.click(screen.getByRole("button", { name: "Add label" }));
+    await user.type(screen.getByRole("textbox", { name: "Label 1 key" }), "Tier");
+    const first = screen.getByRole("group", { name: "Endpoint 1" });
+    await user.type(
+      within(first).getByRole("textbox", { name: /^URL/ }),
+      "https://origin.example.com/live/master.m3u8",
+    );
+    await user.click(screen.getByRole("button", { name: "Add endpoint" }));
+    const second = screen.getByRole("group", { name: "Endpoint 2" });
+    await user.type(within(second).getByRole("textbox", { name: "Name" }), "cdn-b");
+    await user.type(
+      within(second).getByRole("textbox", { name: /^URL/ }),
+      "https://viewer:secret@cdn.example.com/live/master.m3u8",
+    );
+    await user.click(screen.getByRole("button", { name: "Add stream" }));
+
+    const summary = await screen.findByRole("alert");
+    expect(summary).toHaveFocus();
+    expect(summary).toHaveTextContent(
+      "Endpoint 2 URL: must not carry a user name or password; put credentials in an auth profile",
+    );
+    expect(summary).toHaveTextContent(/Labels: label key "Tier"/);
+    const badUrl = within(second).getByRole("textbox", { name: /^URL/ });
+    expect(badUrl).toBeInvalid();
+    expect(badUrl).toHaveAccessibleDescription(/must not carry a user name or password/);
+    expect(within(first).getByRole("textbox", { name: /^URL/ })).toBeValid();
+    expect(screen.getByRole("group", { name: "Labels" })).toHaveAccessibleDescription(
+      /label key "Tier"/,
+    );
+    expect(fake.channels.size).toBe(1);
+  });
+
+  it("puts a taken name on the name field", async () => {
+    const fake = new FakeApi();
+    fake.addChannel("Example Sports 1");
+    const user = userEvent.setup();
+    render(fake, "/streams/new");
+
+    await user.type(
+      await screen.findByRole("textbox", { name: "Stream name" }),
+      "example sports 1",
+    );
+    await user.type(
+      within(screen.getByRole("group", { name: "Endpoint 1" })).getByRole("textbox", {
+        name: /^URL/,
+      }),
+      "https://origin.example.com/a.m3u8",
+    );
+    await user.click(screen.getByRole("button", { name: "Add stream" }));
+
+    await screen.findByRole("alert");
+    expect(
+      screen.getByRole("textbox", { name: "Stream name", description: /already exists/ }),
+    ).toBeInvalid();
+  });
+});
+
+describe("editing a stream", () => {
+  function seeded() {
+    const fake = new FakeApi();
+    const { channel, endpoints } = fake.addChannel("Example Sports 1", { tier: "premium" }, [
+      { name: "primary", url: "https://origin.example.com/live/master.m3u8" },
+      { name: "cdn-b", url: "https://cdn.example.com/live/master.m3u8" },
+    ]);
+    return { fake, channel, endpoints };
+  }
+
+  it("sends only what changed, endpoint by endpoint, with the versions it read", async () => {
+    const { fake, channel, endpoints } = seeded();
+    const user = userEvent.setup();
+    const { router } = render(fake, `/streams/${channel.id}/edit`);
+
+    const second = await screen.findByRole("group", { name: "Endpoint 2" });
+    const url = within(second).getByRole("textbox", { name: /^URL/ });
+    await user.clear(url);
+    await user.type(url, "https://cdn2.example.com/live/master.m3u8");
+    await user.click(within(second).getByRole("checkbox", { name: "Enabled" }));
+    await user.click(screen.getByRole("button", { name: "Remove endpoint 1" }));
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() => expect(router.state.location.pathname).toBe(`/streams/${channel.id}`));
+    expect(sent(fake, "PATCH", `/api/v1/channels/${channel.id}`)).toHaveLength(0);
+    const [removed] = sent(fake, "DELETE", `/api/v1/endpoints/${endpoints[0]?.id}`);
+    expect(new URL(removed?.url ?? "", "http://x").searchParams.get("version")).toBe("1");
+    expect(sent(fake, "PATCH", `/api/v1/endpoints/${endpoints[1]?.id}`)[0]?.body).toEqual({
+      version: 1,
+      source: { kind: "static", url: "https://cdn2.example.com/live/master.m3u8" },
+      enabled: false,
+    });
+    expect(fake.endpoints.size).toBe(1);
+  });
+
+  it("shows a version conflict and saves the operator's edits over the latest version", async () => {
+    const { fake, channel } = seeded();
+    const user = userEvent.setup();
+    const { router } = render(fake, `/streams/${channel.id}/edit`);
+
+    const name = await screen.findByRole("textbox", { name: "Stream name" });
+    await user.clear(name);
+    await user.type(name, "Example Sports One");
+    // Someone else saves a label change meanwhile.
+    fake.editChannel(channel.id, { labels: { tier: "premium", region: "eu" } });
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+    const notice = await screen.findByRole("alert");
+    expect(notice).toHaveTextContent("Someone else changed this while you were editing");
+    expect(notice).toHaveFocus();
+    expect(router.state.location.pathname).toBe(`/streams/${channel.id}/edit`);
+
+    await user.click(within(notice).getByRole("button", { name: "Load theirs, keep my edits" }));
+    const merged = await screen.findByRole("status", { name: "" });
+    expect(merged).toHaveTextContent("Loaded the latest version with your edits on top.");
+    expect(screen.getByRole("textbox", { name: "Stream name" })).toHaveValue("Example Sports One");
+    expect(screen.getByRole("textbox", { name: "Label 2 key" })).toHaveValue("region");
+
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe(`/streams/${channel.id}`));
+    expect(fake.channels.get(channel.id)).toMatchObject({
+      name: "Example Sports One",
+      labels: { tier: "premium", region: "eu" },
+      version: 3,
+    });
+  });
+
+  it("can drop the operator's edits instead and start from the latest version", async () => {
+    const { fake, channel } = seeded();
+    const user = userEvent.setup();
+    render(fake, `/streams/${channel.id}/edit`);
+
+    const name = await screen.findByRole("textbox", { name: "Stream name" });
+    await user.clear(name);
+    await user.type(name, "Mine");
+    fake.editChannel(channel.id, { name: "Theirs" });
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await user.click(await screen.findByRole("button", { name: "Load theirs, discard my edits" }));
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Stream name" })).toHaveValue("Theirs"),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+});
+
+describe("deleting a stream", () => {
+  it("asks first, deletes with the version read, and returns to the overview", async () => {
+    const fake = new FakeApi();
+    const { channel } = fake.addChannel("Example Sports 1");
+    const user = userEvent.setup();
+    const { router } = render(fake, `/streams/${channel.id}`);
+
+    await user.click(await screen.findByRole("button", { name: "Delete" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Delete Example Sports 1?" });
+    await user.click(within(dialog).getByRole("button", { name: "Delete stream" }));
+
+    await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+    expect(fake.channels.size).toBe(0);
+  });
+
+  it("explains a version conflict in the dialog and deletes the latest version on request", async () => {
+    const fake = new FakeApi();
+    const { channel } = fake.addChannel("Example Sports 1");
+    const user = userEvent.setup();
+    const { router } = render(fake, `/streams/${channel.id}`);
+
+    await user.click(await screen.findByRole("button", { name: "Delete" }));
+    fake.editChannel(channel.id, { labels: { tier: "premium" } });
+    const dialog = await screen.findByRole("alertdialog");
+    await user.click(within(dialog).getByRole("button", { name: "Delete stream" }));
+
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "Someone changed this stream after you opened it.",
+    );
+    const again = await within(dialog).findByRole("button", { name: "Delete anyway" });
+    // The latest version loads behind the dialog before the second try.
+    await waitFor(() => expect(screen.getByText("tier=premium")).toBeInTheDocument());
+    await user.click(again);
+    await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+    expect(fake.channels.size).toBe(0);
+  });
+});

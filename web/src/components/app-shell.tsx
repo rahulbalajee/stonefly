@@ -1,7 +1,9 @@
 import { Link } from "@tanstack/react-router";
 import { LayoutDashboard, type LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
+import { useMe } from "@/api/queries";
 import { DisplayMenu } from "./display-menu";
+import { ErrorPanel } from "./error-panel";
 import { UserBadge } from "./user-badge";
 
 interface NavItem {
@@ -22,6 +24,26 @@ function Wordmark() {
   );
 }
 
+/**
+ * Every page needs the signed-in user (permissions decide which controls show), so a failure
+ * to load it is explained here, above whatever page is open.
+ */
+function AccountError() {
+  const me = useMe();
+  if (!me.isError) {
+    return null;
+  }
+  return (
+    <div className="mb-6">
+      <ErrorPanel
+        title="Could not load your account"
+        error={me.error}
+        onRetry={() => void me.refetch()}
+      />
+    </div>
+  );
+}
+
 export function AppShell({ children }: { children: ReactNode }) {
   return (
     <div className="flex min-h-dvh flex-col">
@@ -31,9 +53,9 @@ export function AppShell({ children }: { children: ReactNode }) {
       >
         Skip to content
       </a>
-      <header className="sticky top-0 z-40 flex h-14 items-center gap-4 border-b border-line bg-surface/95 px-4 backdrop-blur">
+      <header className="sticky top-0 z-40 flex min-h-14 flex-wrap items-center gap-x-4 gap-y-2 border-b border-line bg-surface/95 px-4 py-2 backdrop-blur">
         <Wordmark />
-        <nav aria-label="Main" className="flex items-center gap-1">
+        <nav aria-label="Main" className="flex flex-wrap items-center gap-1">
           {NAV.map(({ to, label, icon: Icon }) => (
             <Link
               key={to}
@@ -56,6 +78,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
       </header>
       <main id="main" tabIndex={-1} className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6">
+        <AccountError />
         {children}
       </main>
     </div>

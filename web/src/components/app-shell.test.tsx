@@ -14,23 +14,26 @@ const DEV_USER = {
   created_at: "2026-11-23T09:01:29.772254Z",
 };
 
+/** The signed-in user, and an empty list for every page that asks for one. */
+function shellApi(request: Request): Response {
+  return new URL(request.url).pathname === "/api/v1/me"
+    ? json(DEV_USER)
+    : json({ items: [], next_cursor: null });
+}
+
 describe("app shell", () => {
   it("shows the signed-in user from GET /api/v1/me", async () => {
-    const { requests } = renderApp(() => json(DEV_USER));
+    const { requests } = renderApp(shellApi);
 
     expect(await screen.findByTestId("user-name")).toHaveTextContent("Developer");
     expect(screen.getByText("Admin")).toBeInTheDocument();
-    expect(
-      await screen.findByRole("heading", { name: "Signed in as Developer" }),
-    ).toBeInTheDocument();
-    const permissions = screen.getByRole("list", { name: "Your permissions" });
-    expect(within(permissions).getAllByRole("listitem")).toHaveLength(4);
-    // Both components share one cached request.
-    expect(requests.map((r) => new URL(r.url).pathname)).toEqual(["/api/v1/me"]);
+    // The header and every permission check share one cached request.
+    await screen.findByRole("heading", { name: "Overview" });
+    expect(requests.filter((r) => new URL(r.url).pathname === "/api/v1/me")).toHaveLength(1);
   });
 
   it("marks the current page in the navigation", async () => {
-    renderApp(() => json(DEV_USER));
+    renderApp(shellApi);
     const nav = await screen.findByRole("navigation", { name: "Main" });
     expect(within(nav).getByRole("link", { name: "Overview" })).toHaveAttribute(
       "aria-current",
@@ -41,11 +44,13 @@ describe("app shell", () => {
   it("explains a server outage with the detail and the request id", async () => {
     renderApp(() => problem(503, "unavailable", "a dependency is unavailable", "req-42"));
 
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Could not load your account");
-    expect(alert).toHaveTextContent("a dependency is unavailable");
-    expect(alert).toHaveTextContent("Request id req-42");
-    expect(within(alert).getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    const alert = await screen.findByText("Could not load your account");
+    const panel = alert.closest("[role=alert]");
+    expect(panel).not.toBeNull();
+    const scoped = within(panel as HTMLElement);
+    expect(scoped.getByText("a dependency is unavailable")).toBeInTheDocument();
+    expect(scoped.getByText("Request id req-42")).toBeInTheDocument();
+    expect(scoped.getByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
 
   it("does not retry a client error", async () => {
@@ -53,14 +58,17 @@ describe("app shell", () => {
       problem(401, "unauthenticated", "authentication required"),
     );
 
-    await screen.findByRole("alert");
-    expect(requests).toHaveLength(1);
+    await screen.findByText("Could not load your account");
+    await screen.findByText("Could not load the streams");
+    const paths = requests.map((r) => new URL(r.url).pathname);
+    expect(paths.filter((p) => p === "/api/v1/me")).toHaveLength(1);
+    expect(paths.filter((p) => p === "/api/v1/channels")).toHaveLength(1);
   });
 
   it("mounts and applies display settings when browser storage is blocked", async () => {
     const restore = blockLocalStorage();
     try {
-      renderApp(() => json(DEV_USER));
+      renderApp(shellApi);
       expect(await screen.findByTestId("user-name")).toHaveTextContent("Developer");
 
       const user = userEvent.setup();
@@ -73,7 +81,7 @@ describe("app shell", () => {
   });
 
   it("shows a not-found page for an unknown address", async () => {
-    renderApp(() => json(DEV_USER), "/no/such/page");
+    renderApp(shellApi, "/no/such/page");
     expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument();
   });
 });
