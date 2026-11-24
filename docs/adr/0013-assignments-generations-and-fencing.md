@@ -1,0 +1,94 @@
+# 0013. Assign endpoints by rendezvous hashing, fence reports by generation
+
+- Status: accepted
+- Date: 2026-11-24
+
+## Context
+
+A probe session holds the state of one stream in memory (ADR 0004), so each endpoint must have
+exactly one agent probing it at a time, and that agent must be replaceable within seconds when
+it dies. Agents reach the control plane only through the agent protocol on its own listener
+(ADR 0003; `/agent/v1`, port 8081, never routed by the gateway), and the control plane is
+stateless: any API replica may receive any report, and two engine replicas run side by side
+without leader election (master plan 4.2).
+
+The hard cases:
+
+- **Handover.** An agent stalls (a long GC pause, a network partition) past the liveness
+  timeout, its endpoints move, and then it wakes and posts what it saw. Two writers must never
+  feed one endpoint's state machine.
+- **Retries.** An agent posts a batch, the answer is lost, and it posts the batch again.
+- **Clocks.** Observations carry the agent's timestamps; a skewed agent clock would make a
+  healthy stream look late, or a stale one look fresh.
+- **Mixed fleets.** Agents of different builds, or regions with different abilities, run at
+  once: an agent must only get endpoints it can probe (a source kind, a credential kind, a
+  format it supports).
+
+## Decision
+
+**Agents and tokens.** An agent token belongs to a tenant and a region. It is 256 random bits,
+shown once by `stonefly-server agent-token create`, and stored as its SHA-256 only: there is
+nothing to guess, so a plain hash suffices and a lookup needs no salt. Revoking a token refuses
+it from the next request on. An agent process picks a random id at start and registers it under
+its token; the id stays bound to that token, so another token's agents cannot take its
+assignments over. A restarted process is a new agent: its old id dies and its endpoints move.
+
+**Capabilities.** An agent registers the source kinds, credential kinds and formats it
+supports, by their stable names (`static`, `hls`). Names a server does not know are logged and
+ignored, so a newer agent still registers. An endpoint is placed only on an agent whose
+capabilities cover its requirements; when none does, it is assigned to nobody and the reason
+names the first kind missing ("no agent supports credential kind static").
+
+**Liveness.** Every look at the assignments long poll is a heartbeat; a held poll looks again
+every second. An agent unseen for 15 s (`STONEFLY_AGENT_LIVENESS_TIMEOUT`) is dead.
+
+**Rendezvous hashing.** Every 2 s one engine replica (a transaction advisory lock; the other
+skips its turn) places every endpoint on the live, capable agent of its tenant with the highest
+weight for (agent, endpoint). The weight is a fixed mix of murmur3's 64-bit finaliser over the
+two UUIDs, pinned by tests, because every replica and every release must agree on an endpoint's
+owner. Only the dead agent's endpoints move when it dies, and a new agent takes about its share
+from each of the others. Phase 1 endpoints have no regions, so every live agent of the tenant is
+a candidate; Phase 7 narrows this to the endpoint's regions.
+
+**Generations and fencing.** `assignments` keeps one row per endpoint for good. Its
+`generation` grows by one on every change of agent, "nobody" included, and never goes back. An
+assignment payload carries it; every report of a session carries it back. Ingestion share-locks
+the assignment row and refuses (409 `stale_generation`) a report whose agent or generation is not
+the current one. The engine's move takes the row exclusively, so it waits for reports being
+written under the old generation, and once it commits, every later report of the old session
+is fenced. The agent stops a fenced session. The rest of a batch is still stored, and the 409
+carries its receipt.
+
+**Idempotent batches.** A batch carries an id the agent keeps when it retries. Each endpoint's
+state row remembers the last 32 batch ids stored for it; a batch seen before is acknowledged as
+a duplicate and nothing is written twice.
+
+**Clock offset.** The agent measures its offset from `server_time` in each poll answer (its clock
+at the request midpoint minus the server's) and reports it with each report and poll. The
+server stores it on the agent and judges live-edge lag only while the offset is within the
+profile's `clock_offset_max`. Observations more than 5 minutes old or more than 30 s in the
+future are dropped and counted in the receipt.
+
+**Credentials.** An assignment carries its endpoint's opened credential and the auth profile's
+`allowed_hosts`, for the agent to re-check every request, redirects included. They are opened
+only by the agent listener's services (`ProbeSecrets`), never logged or audited. An assignment
+whose credential cannot be opened is withheld (logged with the reason, never the value) rather
+than sent without it. In kind the listener is plain HTTP inside the cluster behind a
+NetworkPolicy; TLS on this path arrives with remote regions in Phase 7.
+
+**Versioning.** `/agent/v1` speaks protocol version 1. Messages may gain fields with defaults
+but never rename or drop one within a version; receivers ignore unknown fields; frozen v1
+payloads are decoded by `stonefly-protocol`'s tests.
+
+## Consequences
+
+- A stalled agent cannot corrupt an endpoint it lost, whatever its timing: fencing is decided
+  by row locks in the database, not by clocks.
+- Moving an endpoint loses its session's memory of measurements (the new agent starts fresh),
+  and the endpoint may read `unknown` for up to the staleness window during a handover. The
+  stored state row is not lost: judging continues from it.
+- The engine reads every endpoint every 2 s. At 2,000 endpoints this is one small query; at
+  much larger fleets it moves to incremental placement (only endpoints whose candidates changed).
+- Assignment is per tenant: an agent token never sees another tenant's endpoints.
+- Revisit when endpoints gain regions (Phase 7), or if per-agent load (bytes, renditions)
+  needs weighting beyond an even spread.

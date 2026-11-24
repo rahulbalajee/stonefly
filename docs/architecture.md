@@ -13,7 +13,7 @@ Decisions with lasting effect are recorded in [adr/](adr/).
                         |                                     ^         ^        ^
                  Gateway API (HTTPS)                          |         |        |
                  /                \                           +---------+--------+
-        web (static SPA)        api  <------ HTTPS, agent token ------ agents    |
+        web (static SPA)        api  <---- /agent/v1, agent token ---- agents    |
                                  |  ^                                   |        |
                     SQL          |  | LISTEN/NOTIFY                     |        |
                                  v  |                                   |        |
@@ -24,15 +24,16 @@ Decisions with lasting effect are recorded in [adr/](adr/).
 
 | Component | Binary and role | Scales by | State |
 |---|---|---|---|
-| api | `stonefly-server api` | replicas behind the Gateway | none (PostgreSQL) |
+| api | `stonefly-server api`: public API, and the agent listener (port 8081, never on the Gateway) | replicas behind the Gateway | none (PostgreSQL) |
 | engine | `stonefly-server engine` | 2 replicas; loops claim work with row locks | none (PostgreSQL) |
 | probe agent | `stonefly-agent probe` | replicas per region | in-memory session state |
 | analyze agent | `stonefly-agent analyze` | replicas, CPU bound | in-memory |
 | web | static files on unprivileged nginx | replicas | none |
 | PostgreSQL | RDS in AWS, a container on kind | vertical first | all durable state |
 
-Phase 0 ships `api`, `migrate`, the web console and the chart. The engine and agents arrive
-with Phases 1 and 2.
+Phase 0 ships `api`, `migrate`, the web console and the chart. Phase 1 adds the agent
+listener, the engine and `agent-token` (create, list and revoke the tokens agents use), then the
+probe agent; the analyze agent arrives with Phase 5.
 
 ## Why this shape
 
@@ -42,16 +43,22 @@ with Phases 1 and 2.
   reads, so one agent owns a stream and keeps that state in memory.
 - **Agents use the API, never the database** (ADR 0003). One write path, credentials in one
   place, and the same agent can run in another region or network.
-- **Health is judged at ingestion, in one transaction.** The API locks the endpoint's state
-  row, runs the pure state machine on new observations, and writes observations, state,
-  incidents and outbox rows atomically. Statuses, checks and where each threshold comes from:
-  ADR 0012. A blind monitor reports `unknown`, never `down`.
+- **Health is judged at ingestion, in one transaction** (ADR 0015). The API locks the
+  endpoint's state row, restores the state machine's memory from it, runs the pure state
+  machine on new observations, and writes observations, state and status changes atomically.
+  Statuses, checks and where each threshold comes from: ADR 0012. A blind monitor reports
+  `unknown`, never `down`.
+- **One agent per endpoint, fenced by generation** (ADR 0013). The engine places endpoints on
+  live, capable agents by rendezvous hashing; every move bumps the assignment's generation, and
+  ingestion refuses reports of an older one, so a stalled agent cannot write to an endpoint it
+  lost.
 - **Formats behind a reader port** (ADR 0011). An agent turns each manifest into
   format-neutral snapshots through a `ManifestReader`; HLS is the first reader, DASH the next,
   and the checks never see the format. A snapshot says what the checks need in their own terms,
   such as where the timeline breaks (an HLS discontinuity, later a DASH period).
-- **The engine owns time.** Staleness, "held for N seconds", notification retries,
-  schedules, rollups and partition upkeep, each loop claiming work with `SKIP LOCKED`.
+- **The engine owns time.** Assignment, staleness, "held for N seconds", notification
+  retries, schedules, rollups and partition upkeep, each loop claiming its work with
+  `SKIP LOCKED` or an advisory lock, so two replicas need no leader election.
 - **PostgreSQL only** (ADR 0002), until a measurement says otherwise.
 
 ## Code layers
