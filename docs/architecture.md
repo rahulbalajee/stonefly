@@ -125,8 +125,11 @@ each stream.
 - Permission checks, never role-name checks. Roles: viewer, operator, admin.
 - Audit entry for every mutation, written in the same transaction.
 - Containers run as non-root with a read-only root filesystem, no capabilities and the
-  default seccomp profile, under the restricted Pod Security level. Ingress NetworkPolicies
-  are closed by default.
+  default seccomp profile, under the restricted Pod Security level. NetworkPolicies close
+  ingress by default and admit named peers per port; the server and the migration job reach
+  only DNS and PostgreSQL, and the fake origin (kind and CI only) reaches nothing.
+- The secrets key is mounted from a Kubernetes Secret the chart never creates; the chart
+  refuses a production install without one.
 - The console is served with a strict Content Security Policy (no inline scripts or styles).
 - Pinned toolchain, pinned actions and base-image digests, `cargo deny`, Dependabot.
 
@@ -138,7 +141,8 @@ Structured JSON logs with request ids, Prometheus metrics on a separate operatio
 ## Environments
 
 - **Inner loop:** `just deps-up`, `cargo run`, Vite.
-- **kind:** the full stack from the same chart (`just kind-up`), with Envoy Gateway.
+- **kind:** the full stack from the same chart (`just kind-up`), with Envoy Gateway and the
+  fake live origin (`stonefly-testorigin`) as the stream to probe.
 - **AWS:** Terraform builds EKS in Auto Mode, RDS, S3, KMS and the rest (ADR 0007), applied
   and destroyed by the account owner. Argo CD deploys the chart (ADR 0008).
 
