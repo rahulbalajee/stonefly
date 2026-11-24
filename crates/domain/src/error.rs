@@ -1,19 +1,22 @@
+use std::borrow::Cow;
 use std::fmt;
 
 /// A value that breaks a domain rule.
 ///
-/// `field` names the input that was rejected, `reason` says why in words an operator can act on.
+/// `field` names the input that was rejected, as a dotted path into the request (`source.url`);
+/// `reason` says why in words an operator can act on. Most fields are fixed names; the transport
+/// layer builds paths for errors it finds while reading a body, hence the `Cow`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{field}: {reason}")]
 pub struct ValidationError {
-    pub field: &'static str,
+    pub field: Cow<'static, str>,
     pub reason: String,
 }
 
 impl ValidationError {
-    pub fn new(field: &'static str, reason: impl Into<String>) -> Self {
+    pub fn new(field: impl Into<Cow<'static, str>>, reason: impl Into<String>) -> Self {
         Self {
-            field,
+            field: field.into(),
             reason: reason.into(),
         }
     }
@@ -126,7 +129,7 @@ mod tests {
 
         let errors = v.finish(|| Some((a?, b?))).unwrap_err();
 
-        let fields: Vec<_> = errors.as_slice().iter().map(|e| e.field).collect();
+        let fields: Vec<_> = errors.as_slice().iter().map(|e| e.field.as_ref()).collect();
         assert_eq!(fields, ["a", "b", "c", "d"]);
         assert_eq!(errors.to_string(), "a: bad a; b: bad b; c: bad c; d: bad d");
         assert_eq!(errors.into_vec().len(), 4);

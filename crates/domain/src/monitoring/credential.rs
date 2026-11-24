@@ -1,8 +1,9 @@
 //! What an auth profile adds to every request of the endpoints that use it.
 //!
-//! Values are secrets. They live in [`SecretString`]s, which never print, and every error here
-//! names the rule and the header, parameter or cookie it applies to, never the value. Names are
-//! not secret: the API shows them so an operator can tell profiles apart.
+//! Values are secrets. They live in [`SecretString`]s, which never print. Names are not secret
+//! once accepted (the API shows them so an operator can tell profiles apart), but a rejected one
+//! may be: a pasted `X-Token: value` lands in the name. So every error here names an entry by
+//! its position in the list as sent (`header 2`), never by its name or value.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -99,9 +100,12 @@ const QUERY: &str = "credential.query_parameters";
 const COOKIES: &str = "credential.cookies";
 const BEARER: &str = "credential.bearer_token";
 
-/// Headers the prober sets itself, or that would re-point or corrupt a request. `host` above
-/// all: a credential must never send a request to another site than its URL names.
-const RESERVED_HEADERS: [&str; 12] = [
+/// Headers a credential may not set. Some the prober sets itself or would corrupt the request
+/// (framing, hop-by-hop, encoding). The rest route it: `host` above all, and the forwarding and
+/// rewrite headers some CDNs and origins honour, which could make a request (and the credential
+/// riding on it) reach another site or path than its URL names. The method override headers turn
+/// a GET into something else at origins that honour them.
+const RESERVED_HEADERS: [&str; 24] = [
     "host",
     "content-length",
     "transfer-encoding",
@@ -114,6 +118,18 @@ const RESERVED_HEADERS: [&str; 12] = [
     "proxy-authorization",
     "proxy-connection",
     "accept-encoding",
+    "forwarded",
+    "x-forwarded-host",
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-original-url",
+    "x-original-host",
+    "x-rewrite-url",
+    "x-host",
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
 ];
 
 /// RFC 9110 `tchar`: what a header or cookie name may contain.
@@ -178,15 +194,16 @@ impl StaticCredential {
             .into());
         }
         let mut v = Validator::default();
-        let headers = collect(HEADERS, "headers", headers, header_entry, &mut v);
+        let headers = collect(HEADERS, "header", "headers", headers, header_entry, &mut v);
         let query_parameters = collect(
             QUERY,
+            "query parameter",
             "query parameters",
             query_parameters,
             query_entry,
             &mut v,
         );
-        let cookies = collect(COOKIES, "cookies", cookies, cookie_entry, &mut v);
+        let cookies = collect(COOKIES, "cookie", "cookies", cookies, cookie_entry, &mut v);
         if let Some(token) = &bearer_token {
             let token = token.expose_secret();
             if token.is_empty() {
@@ -232,10 +249,12 @@ impl StaticCredential {
     }
 }
 
-type EntryCheck = fn(&'static str, &str, &SecretString) -> Result<Name, ValidationError>;
+/// Checks one entry: its 1-based position in the list as sent, its name and its value.
+type EntryCheck = fn(&'static str, usize, &str, &SecretString) -> Result<Name, ValidationError>;
 
 fn collect(
     field: &'static str,
+    what: &str,
     plural: &str,
     entries: Vec<(String, SecretString)>,
     check: EntryCheck,
@@ -252,15 +271,21 @@ fn collect(
         ));
         return out;
     }
-    for (raw_name, value) in entries {
-        match check(field, &raw_name, &value) {
-            Ok(name) if out.contains_key(&name) => v.push(ValidationError::new(
-                field,
-                format!("{:?} appears more than once", name.0),
-            )),
-            Ok(name) => {
-                out.insert(name, value);
-            }
+    // Where each accepted name first appeared, to name both positions of a repeat.
+    let mut first_seen: BTreeMap<Name, usize> = BTreeMap::new();
+    for (index, (raw_name, value)) in entries.into_iter().enumerate() {
+        let position = index + 1;
+        match check(field, position, &raw_name, &value) {
+            Ok(name) => match first_seen.get(&name) {
+                Some(first) => v.push(ValidationError::new(
+                    field,
+                    format!("{what} {position} has the same name as {what} {first}"),
+                )),
+                None => {
+                    first_seen.insert(name.clone(), position);
+                    out.insert(name, value);
+                }
+            },
             Err(error) => v.push(error),
         }
     }
@@ -269,7 +294,7 @@ fn collect(
 
 fn check_value(
     field: &'static str,
-    what: &str,
+    entry: &str,
     value: &str,
     allowed: impl Fn(char) -> bool,
     rule: &str,
@@ -277,35 +302,37 @@ fn check_value(
     if value.is_empty() {
         return Err(ValidationError::new(
             field,
-            format!("{what}: value must not be empty"),
+            format!("{entry}: value must not be empty"),
         ));
     }
     if value.len() > StaticCredential::MAX_VALUE_LEN {
         return Err(ValidationError::new(
             field,
             format!(
-                "{what}: value must be at most {} bytes",
+                "{entry}: value must be at most {} bytes",
                 StaticCredential::MAX_VALUE_LEN
             ),
         ));
     }
     if !value.chars().all(allowed) {
-        return Err(ValidationError::new(field, format!("{what}: {rule}")));
+        return Err(ValidationError::new(field, format!("{entry}: {rule}")));
     }
     Ok(())
 }
 
 fn header_entry(
     field: &'static str,
+    position: usize,
     raw: &str,
     value: &SecretString,
 ) -> Result<Name, ValidationError> {
+    let entry = format!("header {position}");
     let name = raw.trim().to_ascii_lowercase();
     if !is_token(&name) || name.len() > StaticCredential::MAX_NAME_LEN {
         return Err(ValidationError::new(
             field,
             format!(
-                "header name {name:?} must be an HTTP token of 1 to 128 letters, digits and \
+                "{entry}: the name must be an HTTP token of 1 to 128 letters, digits and \
                  !#$%&'*+-.^_`|~"
             ),
         ));
@@ -313,21 +340,22 @@ fn header_entry(
     if name == "cookie" {
         return Err(ValidationError::new(
             field,
-            "set cookies in the cookies list, not as a Cookie header",
+            format!("{entry}: set cookies in the cookies list, not as a Cookie header"),
         ));
     }
-    if RESERVED_HEADERS.contains(&name.as_str()) {
+    // The name echoed is our own constant, not the caller's text.
+    if let Some(reserved) = RESERVED_HEADERS.iter().find(|reserved| **reserved == name) {
         return Err(ValidationError::new(
             field,
             format!(
-                "header {name} is managed by the prober and cannot be set (a different Host \
-                 would send the request to another site)"
+                "{entry}: {reserved} is managed by the prober or routes the request, so it \
+                 cannot be set (it could send the request, and the credential, to another site)"
             ),
         ));
     }
     check_value(
         field,
-        &format!("header {name}"),
+        &entry,
         value.expose_secret(),
         |c| c == '\t' || !c.is_control(),
         "value must not contain control characters (a line break would inject headers)",
@@ -337,14 +365,16 @@ fn header_entry(
 
 fn query_entry(
     field: &'static str,
+    position: usize,
     raw: &str,
     value: &SecretString,
 ) -> Result<Name, ValidationError> {
+    let entry = format!("query parameter {position}");
     let name = raw.trim();
     if name.is_empty() || name.chars().count() > StaticCredential::MAX_NAME_LEN {
         return Err(ValidationError::new(
             field,
-            "query parameter names must be 1 to 128 characters long",
+            format!("{entry}: the name must be 1 to 128 characters long"),
         ));
     }
     if name
@@ -354,14 +384,14 @@ fn query_entry(
         return Err(ValidationError::new(
             field,
             format!(
-                "query parameter name {name:?} must not contain '&', '=' or '#' or control \
-                 characters"
+                "{entry}: the name must not contain '&', '=' or '#' or control characters \
+                 (send the value separately)"
             ),
         ));
     }
     check_value(
         field,
-        &format!("query parameter {name}"),
+        &entry,
         value.expose_secret(),
         |c| !c.is_control(),
         "value must not contain control characters",
@@ -371,22 +401,24 @@ fn query_entry(
 
 fn cookie_entry(
     field: &'static str,
+    position: usize,
     raw: &str,
     value: &SecretString,
 ) -> Result<Name, ValidationError> {
+    let entry = format!("cookie {position}");
     let name = raw.trim();
     if !is_token(name) || name.len() > StaticCredential::MAX_NAME_LEN {
         return Err(ValidationError::new(
             field,
             format!(
-                "cookie name {name:?} must be an HTTP token of 1 to 128 letters, digits and \
-                 !#$%&'*+-.^_`|~"
+                "{entry}: the name must be an HTTP token of 1 to 128 letters, digits and \
+                 !#$%&'*+-.^_`|~ (send the value separately)"
             ),
         ));
     }
     check_value(
         field,
-        &format!("cookie {name}"),
+        &entry,
         value.expose_secret(),
         is_cookie_octet,
         "value may contain only cookie value characters (no spaces, quotes, commas, \

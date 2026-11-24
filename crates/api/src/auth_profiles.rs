@@ -1,8 +1,6 @@
 //! `/api/v1/auth-profiles`: credentials for protected streams. Secrets are write-only: they are
 //! accepted on create and update and never returned; responses say which names are set.
 
-use std::collections::BTreeMap;
-
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -27,6 +25,39 @@ use crate::fields::{VersionParam, next_cursor, page_request};
 use crate::problems::{CreateProblems, DeleteProblems, GetProblems, ListProblems, UpdateProblems};
 use crate::state::AppState;
 
+/// A JSON object of names to secret values, kept in the order sent and with every entry,
+/// repeats included. Errors name an entry by its position (a rejected name may be a pasted
+/// secret), so the positions must be the caller's; a map would sort them and drop repeats.
+#[derive(Debug, Default)]
+pub(crate) struct NamedSecrets(Vec<(String, SecretString)>);
+
+impl<'de> Deserialize<'de> for NamedSecrets {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Entries;
+
+        impl<'de> serde::de::Visitor<'de> for Entries {
+            type Value = NamedSecrets;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object of names to string values")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0).min(64));
+                while let Some(entry) = map.next_entry::<String, SecretString>()? {
+                    entries.push(entry);
+                }
+                Ok(NamedSecrets(entries))
+            }
+        }
+
+        deserializer.deserialize_map(Entries)
+    }
+}
+
 /// A credential to store. `kind` picks what it adds to each request. Every value is write-only:
 /// no response ever contains one.
 #[derive(Debug, Deserialize, ToSchema)]
@@ -39,15 +70,15 @@ pub(crate) enum CredentialInputDto {
         /// headers are refused.
         #[serde(default)]
         #[schema(value_type = BTreeMap<String, String>, write_only)]
-        headers: BTreeMap<String, SecretString>,
+        headers: NamedSecrets,
         /// Query parameter name to value, added to every request URL.
         #[serde(default)]
         #[schema(value_type = BTreeMap<String, String>, write_only)]
-        query_parameters: BTreeMap<String, SecretString>,
+        query_parameters: NamedSecrets,
         /// Cookie name to value.
         #[serde(default)]
         #[schema(value_type = BTreeMap<String, String>, write_only)]
-        cookies: BTreeMap<String, SecretString>,
+        cookies: NamedSecrets,
         /// Sent as `Authorization: Bearer <token>`.
         #[serde(default)]
         #[schema(value_type = Option<String>, write_only)]
@@ -63,13 +94,8 @@ impl CredentialInputDto {
                 query_parameters,
                 cookies,
                 bearer_token,
-            } => StaticCredential::new(
-                headers.into_iter().collect(),
-                query_parameters.into_iter().collect(),
-                cookies.into_iter().collect(),
-                bearer_token,
-            )
-            .map(Credential::Static),
+            } => StaticCredential::new(headers.0, query_parameters.0, cookies.0, bearer_token)
+                .map(Credential::Static),
         }
     }
 }

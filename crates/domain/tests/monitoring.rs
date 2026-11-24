@@ -345,7 +345,7 @@ fn static_credential_rules_reject_each_bad_part_and_never_echo_a_value() {
                 None,
             ),
             "credential.headers",
-            "more than once",
+            "header 2 has the same name as header 1",
         ),
         (
             (
@@ -422,6 +422,106 @@ fn static_credential_rules_reject_each_bad_part_and_never_echo_a_value() {
     }
 }
 
+#[test]
+fn routing_and_method_override_headers_are_refused() {
+    // Headers some CDNs and origins honour to pick the site, path or method: a credential that
+    // set one could send its request, and its secrets, somewhere its URL does not name.
+    for name in [
+        "Forwarded",
+        "X-Forwarded-Host",
+        "X-Forwarded-For",
+        "X-Original-URL",
+        "X-Rewrite-URL",
+        "X-Host",
+        "X-HTTP-Method-Override",
+    ] {
+        let errors = StaticCredential::new(
+            secret_pairs(&[(name, "other.example.com")]),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            errors.to_string().contains("cannot be set"),
+            "{name}: {errors}"
+        );
+    }
+}
+
+#[test]
+fn a_rejected_entry_is_named_by_its_position_and_never_echoed() {
+    // A secret pasted where a name belongs ("X-Token: value") must not come back in the error,
+    // so an entry that fails is named by its position in the list as sent.
+    let none = Vec::new;
+    let cases: Vec<(StaticCredentialInput, &str)> = vec![
+        (
+            (
+                secret_pairs(&[("x-ok", "v"), ("X-Token: SUPERSECRET-D", "v")]),
+                none(),
+                none(),
+                None,
+            ),
+            "header 2:",
+        ),
+        (
+            (
+                none(),
+                secret_pairs(&[("token=SUPERSECRET-C", "v")]),
+                none(),
+                None,
+            ),
+            "query parameter 1:",
+        ),
+        (
+            (
+                none(),
+                none(),
+                secret_pairs(&[("session=SUPERSECRET-E", "v")]),
+                None,
+            ),
+            "cookie 1:",
+        ),
+        (
+            (secret_pairs(&[("SUPERSECRET-F", "")]), none(), none(), None),
+            "header 1:",
+        ),
+        (
+            (
+                none(),
+                secret_pairs(&[("SUPERSECRET-G", "a\nb")]),
+                none(),
+                None,
+            ),
+            "query parameter 1:",
+        ),
+        (
+            (
+                none(),
+                none(),
+                secret_pairs(&[("SUPERSECRET-H", "a;b")]),
+                None,
+            ),
+            "cookie 1:",
+        ),
+        (
+            (
+                secret_pairs(&[("x-a", "v"), ("SUPERSECRET-I", "v"), ("supersecret-i", "w")]),
+                none(),
+                none(),
+                None,
+            ),
+            "header 3 has the same name as header 2",
+        ),
+    ];
+    for ((headers, query, cookies, bearer), expected) in cases {
+        let errors = StaticCredential::new(headers, query, cookies, bearer).unwrap_err();
+        let text = errors.to_string();
+        assert!(text.contains(expected), "{expected}: {text}");
+        assert!(!text.to_lowercase().contains("supersecret"), "{text}");
+    }
+}
+
 type StaticCredentialInput = (
     Vec<(String, SecretString)>,
     Vec<(String, SecretString)>,
@@ -447,7 +547,7 @@ fn static_credential_reports_every_bad_part_at_once() {
         Some(secret("bad token")),
     )
     .unwrap_err();
-    let fields: Vec<_> = errors.as_slice().iter().map(|e| e.field).collect();
+    let fields: Vec<_> = errors.as_slice().iter().map(|e| e.field.as_ref()).collect();
     assert_eq!(
         fields,
         [

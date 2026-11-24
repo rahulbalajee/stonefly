@@ -106,7 +106,7 @@ pub(crate) struct CreateChannelRequest {
 /// Errors of an endpoint inside a channel request carry `endpoints.` before their field and
 /// the endpoint's position in their reason.
 fn inline_error(error: &ValidationError, position: usize) -> ValidationError {
-    let field = match error.field {
+    let field = match error.field.as_ref() {
         "name" => "endpoints.name",
         "labels" => "endpoints.labels",
         "format" => "endpoints.format",

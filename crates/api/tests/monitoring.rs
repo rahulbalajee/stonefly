@@ -604,6 +604,182 @@ async fn a_bad_credential_is_422_without_echoing_the_value() {
     assert_eq!(fields, ["credential.headers", "credential.headers"]);
 }
 
+/// Request bodies whose secret sits where the API expects another type or a name. serde's own
+/// message quotes the offending value (`invalid type: string "X-Token: ...", expected a map`),
+/// and a name that fails a rule must not come back either.
+#[tokio::test]
+async fn no_422_ever_echoes_a_secret_from_the_body() {
+    let api = Api::new();
+    let (_, channel) = api
+        .send("POST", "/api/v1/channels", Some(channel_body("Sports 1")))
+        .await;
+    let channel_path = format!("/api/v1/channels/{}", channel["id"].as_str().unwrap());
+    let cases: Vec<(&str, String, Value, &str, &str)> = vec![
+        (
+            "POST",
+            "/api/v1/auth-profiles".to_owned(),
+            json!({
+                "name": "A",
+                "credential": { "kind": "static", "headers": "X-Token: SUPERSECRET-A" }
+            }),
+            "SUPERSECRET-A",
+            "credential",
+        ),
+        (
+            "POST",
+            "/api/v1/auth-profiles".to_owned(),
+            json!({
+                "name": "A",
+                "credential": { "kind": "static", "bearer_token": 8_675_309_123_u64 }
+            }),
+            "8675309123",
+            "credential",
+        ),
+        (
+            "POST",
+            "/api/v1/auth-profiles".to_owned(),
+            json!({
+                "name": "A",
+                "credential": { "kind": "static", "query_parameters": { "token=SUPERSECRET-C": "v" } }
+            }),
+            "SUPERSECRET-C",
+            "credential.query_parameters",
+        ),
+        (
+            "POST",
+            "/api/v1/auth-profiles".to_owned(),
+            json!({
+                "name": "A",
+                "credential": { "kind": "static", "headers": { "X-Token: SUPERSECRET-D": "v" } }
+            }),
+            "SUPERSECRET-D",
+            "credential.headers",
+        ),
+        (
+            "POST",
+            "/api/v1/auth-profiles".to_owned(),
+            json!({
+                "name": "A",
+                "credential": { "kind": "static", "cookies": { "session=SUPERSECRET-E": "v" } }
+            }),
+            "SUPERSECRET-E",
+            "credential.cookies",
+        ),
+        (
+            "POST",
+            "/api/v1/auth-profiles".to_owned(),
+            json!({ "name": "A", "SUPERSECRET-F": 1, "credential": { "kind": "static" } }),
+            "SUPERSECRET-F",
+            "body",
+        ),
+        (
+            "POST",
+            "/api/v1/channels".to_owned(),
+            json!({ "name": "B", "labels": { "tier": 31_337_271_828_u64 } }),
+            "31337271828",
+            "labels",
+        ),
+        (
+            "POST",
+            "/api/v1/endpoints".to_owned(),
+            json!({
+                "channel_id": channel["id"],
+                "name": "x",
+                "source": { "kind": "static", "url": 4_242_424_242_u64 }
+            }),
+            "4242424242",
+            "source",
+        ),
+        (
+            "PATCH",
+            channel_path,
+            json!({ "version": "SUPERSECRET-G" }),
+            "SUPERSECRET-G",
+            "version",
+        ),
+    ];
+    let mut answers = Vec::new();
+    for (method, path, body, secret, field) in cases {
+        let (response, json, text) = api
+            .call(Role::Operator, request(method, &path, Some(body)))
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{secret}: {text}"
+        );
+        assert!(!text.contains(secret), "{secret} came back: {text}");
+        assert_eq!(json["errors"][0]["field"], field, "{secret}: {text}");
+        answers.push(json["errors"].clone());
+    }
+    insta::assert_json_snapshot!("secret_free_field_errors", answers);
+}
+
+#[tokio::test]
+async fn a_body_of_the_wrong_shape_names_the_field_and_the_entry() {
+    let api = Api::new();
+    let mut answers = Vec::new();
+    for body in [
+        json!({ "labels": {} }),
+        json!({ "name": "A", "endpoints": [
+            { "name": "a", "source": { "kind": "static", "url": "https://cdn.example.com/a.m3u8" } },
+            { "name": "b" }
+        ] }),
+        json!({ "name": "A", "endpoints": [
+            { "name": "a", "source": { "kind": "brightcove_playback" } }
+        ] }),
+        json!({ "name": "A", "bearer_token": "x" }),
+    ] {
+        let (response, json, text) = api
+            .call(
+                Role::Operator,
+                request("POST", "/api/v1/channels", Some(body)),
+            )
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{text}"
+        );
+        answers.push(json["errors"].clone());
+    }
+    insta::assert_json_snapshot!("body_shape_errors", answers);
+
+    let (response, json, _) = api
+        .call(
+            Role::Operator,
+            Request::post("/api/v1/channels")
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                .body(Body::from(r#"{"name":"A"} {"SUPERSECRET":1}"#))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{json}");
+    assert!(!json.to_string().contains("SUPERSECRET"), "{json}");
+}
+
+#[tokio::test]
+async fn a_query_string_that_does_not_parse_is_not_echoed() {
+    let api = Api::new();
+    for path in [
+        format!(
+            "/api/v1/channels/{}?version=SUPERSECRET-Q",
+            Uuid::from_u128(1)
+        ),
+        "/api/v1/endpoints?channel_id=SUPERSECRET-R".to_owned(),
+        "/api/v1/channels?limit=SUPERSECRET-S".to_owned(),
+    ] {
+        let method = if path.contains("version") {
+            "DELETE"
+        } else {
+            "GET"
+        };
+        let (response, _, text) = api.call(Role::Operator, request(method, &path, None)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{text}");
+        assert!(!text.contains("SUPERSECRET"), "{text}");
+    }
+}
+
 #[tokio::test]
 async fn without_a_secrets_key_auth_profiles_answer_503() {
     let api = Api::new();

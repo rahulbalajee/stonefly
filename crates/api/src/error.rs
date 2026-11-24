@@ -13,8 +13,9 @@ use utoipa::ToSchema;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct FieldError {
     /// The input, as a dotted path into the request (`name`, `source.url`,
-    /// `credential.headers`).
-    pub field: &'static str,
+    /// `credential.headers`). A path never contains a key the caller chose, such as a header
+    /// name: it stops at the object that holds it.
+    pub field: String,
     /// The rule it broke, in words an operator can act on. Never echoes a secret.
     pub reason: String,
 }
@@ -118,7 +119,7 @@ impl ApiError {
                     .as_slice()
                     .iter()
                     .map(|e| FieldError {
-                        field: e.field,
+                        field: e.field.clone().into_owned(),
                         reason: e.reason.clone(),
                     })
                     .collect(),
