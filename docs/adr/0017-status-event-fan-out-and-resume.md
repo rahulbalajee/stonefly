@@ -1,0 +1,88 @@
+# 0017. Fan status changes out from one listener per process; resume from change ids
+
+- Status: accepted
+- Date: 2026-11-24
+
+## Context
+
+The console shows every stream's status live (master plan 4.9): an operator must see a stream
+go down within seconds, and a console that missed a change shows a stream as up when it is not.
+Ingestion records each status change in `status_changes` and announces it with `pg_notify` on
+the channel `stonefly_status` (payload `{id, tenant_id}`) in the same transaction (ADR 0015),
+so an announcement arrives only for a change that is stored, and only once it is visible.
+
+Consoles hold their event streams for hours, through API restarts, Gateway reconnects, laptops
+sleeping and database failovers. A NOC wall can hold a stream for days. Each replica may serve
+hundreds of them. PostgreSQL announcements are lost while nobody listens: a change committed
+while a listening connection is down is announced to nobody.
+
+Change ids are UUIDv7, taken when ingestion records the change, before its transaction
+commits. Two replicas take ids from their own clocks, so a change can commit, and be sent,
+after another one with a later id.
+
+## Decision
+
+**One listening connection per process.** The API's `EventHub` holds the only `LISTEN` of its
+process and fans each announced change out to the event streams of the change's tenant. A
+stream never holds a database connection. The hub reads the announced changes back by id, with
+their endpoint's and channel's status as it is when read, and skips changes of tenants nobody
+follows.
+
+**A bounded buffer per follower.** Each stream gets 256 events of buffer. A follower whose
+buffer is full is dropped at once: its stream ends with a `closed` event (`slow_consumer`),
+sent ahead of what was still buffered, and the client reconnects with `Last-Event-ID`. One slow
+client never delays another or grows the server's memory. A process serves at most 2,000
+streams; more are refused with 503.
+
+**Resume from a change id, from a minute before it.** Every `status` event's id is its change's
+id. A client that reconnects with `Last-Event-ID` is replayed the tenant's changes recorded
+from one minute (the lookback) before that id's time, minus the change it names. The lookback
+covers the time between taking an id and committing, and the clock difference between
+replicas. So a resume may repeat a few changes the client has, and never skips one. Every
+event carries the current status of its endpoint and channel, so applying one twice is
+harmless. The stream subscribes before it reads the replay, so nothing falls between them.
+
+**Never a silent gap.** A resume that cannot be complete is refused in favour of a `resync`
+event, which tells the client to reload what it shows: an id this API did not issue, an id
+older than 15 minutes, or more than 500 changes to replay. The stream goes on after it.
+
+**The hub knows when it was last up to date.** It records the moment it last knew it had
+heard every change committed before it: on each announcement and on each heartbeat. A quiet
+listening connection is checked every 10 seconds with a query, which answers only on a live
+connection and arrives after every announcement committed before it. A listening connection
+is never allowed to reconnect by itself (sqlx's eager reconnect is off): a reconnection inside
+the listener, for instance one finished by the heartbeat's query after a timeout cancelled
+the first attempt, would hide the gap. When the connection fails, or an announced change
+cannot be read, the hub listens again on a new connection first and then replays every
+tenant's changes from a lookback before that moment, so the changes of the outage reach their
+followers. More than 5,000 such changes, or none readable,
+and every follower gets `resync` (`server_gap`) instead.
+
+**Cursors that stay fresh.** Every stream starts with a `ready` event whose id is a cursor
+for the hub's up-to-date moment (the smallest UUIDv7 of that millisecond). A keepalive comment
+comes after every 15 seconds without an event, with an `id` field holding a fresh cursor and
+no data: browsers dispatch nothing for it but remember the id, so a client that reconnects
+after a quiet hour resumes instead of reloading. A client should load what it shows after
+`ready`, not before it.
+
+**Shutdown ends the streams.** At shutdown the hub ends every stream with `closed`
+(`shutting_down`) and refuses new ones, so the graceful shutdown does not wait out its grace
+period on streams that never end; clients reconnect to another replica.
+
+## Consequences
+
+- One PostgreSQL connection per API process is held by the listener for its lifetime; the
+  pool's size must allow for it.
+- A process's event streams depend on one connection: losing it costs the followers a replay
+  (or a reload), never a lost change.
+- Changes of the minute before a resume point are sent again on every resume. Clients apply
+  events by their contents, not by counting them.
+- The Gateway must not time out the event stream: Envoy's default 15 second route timeout would
+  cut every stream, so the HTTPRoute rule for `/api/v1/events` sets its request timeout to none
+  (master plan 4.10, in the chart PR).
+- Permissions are checked when a stream opens. A permission revoked later takes effect when
+  the stream next reconnects, at the latest at the next deployment; revoking sessions will
+  have to end their streams too.
+- Revisit when one process must serve far more followers than 2,000, or when a tenant's change
+  rate makes 500 changes a normal gap: then a per-tenant sequence number would make replays
+  exact instead of windowed.
