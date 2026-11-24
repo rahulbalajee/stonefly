@@ -99,6 +99,12 @@ impl IngestStore for PgIngestStore {
         changes.extend(judgement.changes);
         locked.remember_batch(unit.batch_id);
         locked.reason = locked.state.reason();
+        // The newest heard wins: a delayed batch never moves the endpoint's staleness back.
+        locked.heard_at = Some(
+            locked
+                .heard_at
+                .map_or(unit.heard_at, |heard| heard.max(unit.heard_at)),
+        );
         insert_polls(&mut tx, &unit, &judgement.polls).await?;
         insert_samples(&mut tx, &unit, &judgement.samples).await?;
         let stale_after = stale_after(&locked);
@@ -120,11 +126,14 @@ impl IngestStore for PgIngestStore {
     }
 }
 
-/// When the endpoint turns unknown unless another report arrives: its last observation plus
-/// its staleness window (the larger of 15 s and three target durations, by default).
+/// When the endpoint turns unknown unless another report arrives: when the server last heard
+/// from it plus its staleness window (the larger of 15 s and three target durations, by
+/// default), all on the server's clock, which the engine compares it with.
 fn stale_after(locked: &state::LockedState) -> Option<jiff::Timestamp> {
     let thresholds = stonefly_domain::probe::ProbeProfile::builtin(locked.profile).thresholds;
-    locked.state.stale_after(&thresholds)
+    locked
+        .heard_at
+        .and_then(|heard| locked.state.stale_after(heard, &thresholds))
 }
 
 fn millis(duration: jiff::SignedDuration) -> f64 {

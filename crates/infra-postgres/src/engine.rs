@@ -230,16 +230,17 @@ impl StalenessStore for PgEngineStore {
                 summary.memory_resets.push(reset);
                 changes.extend(change);
             }
-            let stale_after = match judge.expire(&mut locked.state, locked.profile, now) {
-                Expiry::NotYet { stale_after } => Some(stale_after),
-                Expiry::Expired(change) => {
-                    if let Some(change) = &change {
-                        locked.reason.clone_from(&change.reason);
+            let stale_after =
+                match judge.expire(&mut locked.state, locked.profile, locked.heard_at, now) {
+                    Expiry::NotYet { stale_after } => Some(stale_after),
+                    Expiry::Expired(change) => {
+                        if let Some(change) = &change {
+                            locked.reason.clone_from(&change.reason);
+                        }
+                        changes.extend(change);
+                        None
                     }
-                    changes.extend(change);
-                    None
-                }
-            };
+                };
             state::write(&mut tx, &locked, stale_after, now).await?;
             if !changes.is_empty() {
                 state::record_changes(

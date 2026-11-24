@@ -28,6 +28,8 @@ pub(crate) struct LockedState {
     pub(crate) profile: ProfileKind,
     pub(crate) state: EndpointState,
     pub(crate) reason: String,
+    /// When the server last heard an observation of the endpoint, on its own clock.
+    pub(crate) heard_at: Option<jiff::Timestamp>,
     pub(crate) recent_batches: Vec<Uuid>,
     /// Set when the stored memory was set aside instead of decoded: why, and the change to
     /// unknown it caused, which the caller records before any other.
@@ -106,6 +108,7 @@ pub(crate) async fn lock(
     let row = sqlx::query!(
         "select s.channel_id, s.status, s.status_since as \"status_since: Timestamp\",
                 s.reason, s.last_observation_at as \"last_observation_at: Timestamp\",
+                s.last_heard_at as \"last_heard_at: Timestamp\",
                 s.memory, s.memory_format, s.recent_batches, p.kind as profile
            from endpoint_state s
            join endpoints e on e.id = s.endpoint_id
@@ -162,6 +165,7 @@ pub(crate) async fn lock(
         profile: profile_from(&row.profile)?,
         state,
         reason,
+        heard_at: row.last_heard_at.map(|t| t.to_jiff()),
         recent_batches: row.recent_batches,
         reset,
     }))
@@ -183,7 +187,7 @@ pub(crate) async fn write(
         "update endpoint_state
             set status = $3, status_since = $4, reason = $5, checks = $6,
                 last_observation_at = $7, stale_after = $8, memory = $9, memory_format = $10,
-                recent_batches = $11, updated_at = $12
+                recent_batches = $11, updated_at = $12, last_heard_at = $13
           where tenant_id = $1 and endpoint_id = $2",
         locked.tenant.as_uuid(),
         locked.endpoint.as_uuid(),
@@ -197,6 +201,7 @@ pub(crate) async fn write(
         i32::try_from(EndpointState::MEMORY_FORMAT).unwrap_or(i32::MAX),
         &locked.recent_batches,
         now.to_sqlx() as _,
+        locked.heard_at.map(|t| t.to_sqlx()) as _,
     )
     .execute(&mut *conn)
     .await

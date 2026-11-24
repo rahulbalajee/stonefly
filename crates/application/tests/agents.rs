@@ -492,6 +492,51 @@ async fn ingestion_judges_fences_and_drops_observations_outside_the_window() {
     assert_eq!(outcome.refused_too_old, 1);
 }
 
+/// The time window is judged on the server's clock: an agent whose clock is six minutes behind
+/// (or one ahead) and that reports its offset has its observations kept, and one that reports
+/// none is judged by its own times.
+#[tokio::test]
+async fn the_time_window_corrects_each_report_by_its_clock_offset() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service
+        .register(&who, registration(agent()))
+        .await
+        .unwrap();
+    h.agents.assign(endpoint(20, None), Some(agent()), 1, None);
+    h.agents.assign(endpoint(21, None), Some(agent()), 1, None);
+    h.agents.assign(endpoint(22, None), Some(agent()), 1, None);
+    let skewed = |endpoint: u128, skew: f64, offset: Option<f64>| {
+        let mut report = report(endpoint, 1, vec![ok_read(plus(&h, skew - 1.0), 1)]);
+        report.clock_offset = offset.map(SignedDuration::from_secs_f64);
+        report
+    };
+    let outcome = h
+        .ingest
+        .ingest(
+            &who,
+            BatchInput {
+                agent: agent(),
+                batch_id: Uuid::from_u128(1),
+                reports: vec![
+                    skewed(20, -360.0, Some(-360.0)),
+                    skewed(21, 60.0, Some(60.0)),
+                    skewed(22, -360.0, None),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.stored,
+        [
+            EndpointId::from_uuid(Uuid::from_u128(20)),
+            EndpointId::from_uuid(Uuid::from_u128(21)),
+        ]
+    );
+    assert_eq!((outcome.refused_too_old, outcome.refused_too_new), (1, 0));
+}
+
 /// A memory the store could not read is set aside and reported, with the change to unknown
 /// it caused ahead of what the report itself changed.
 #[tokio::test]

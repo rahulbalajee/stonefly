@@ -73,8 +73,11 @@ a duplicate and nothing is written twice.
 **Clock offset.** The agent measures its offset from `server_time` in each poll answer (its clock
 at the request midpoint minus the server's) and reports it with each report and poll. The
 server stores it on the agent and judges live-edge lag only while the offset is within the
-profile's `clock_offset_max`. Observations more than 5 minutes old or more than 30 s in the
-future are dropped and counted in the receipt.
+profile's `clock_offset_max`. Wherever an observation's time meets the server's clock it is
+first corrected by the offset its report carries: observations more than 5 minutes old or
+more than 30 s in the future on the server's clock are dropped and counted in the receipt, and
+staleness counts from the newest observation so corrected (ADR 0015). The checks themselves
+compare an agent's times only with each other.
 
 **Credentials.** An assignment carries its endpoint's opened credential and the auth profile's
 `allowed_hosts`, for the agent to re-check every request, redirects included. They are opened

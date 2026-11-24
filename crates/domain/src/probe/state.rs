@@ -228,35 +228,41 @@ impl EndpointState {
         scaled.max(thresholds.staleness_min)
     }
 
-    /// The moment after which [`Self::expire`] turns the endpoint unknown unless another
-    /// observation arrives: the last observation plus the staleness window. `None` before the
-    /// first observation. The engine schedules its staleness pass by this.
-    pub fn stale_after(&self, thresholds: &Thresholds) -> Option<Timestamp> {
-        let last = self.last_observation_at?;
-        last.checked_add(self.staleness_window(thresholds)).ok()
+    /// When the endpoint turns unknown unless another observation arrives: `heard_at` plus the
+    /// staleness window. `heard_at` is the newest observation on the server's clock, as
+    /// ingestion places it (the agent's time corrected by its reported clock offset, never
+    /// later than its arrival; ADR 0015): the engine compares the result with its own clock,
+    /// so an agent clock running behind or ahead must not move it. `None` before the first
+    /// observation. The engine schedules its staleness pass by this.
+    pub fn stale_after(&self, heard_at: Timestamp, thresholds: &Thresholds) -> Option<Timestamp> {
+        self.last_observation_at?;
+        heard_at.checked_add(self.staleness_window(thresholds)).ok()
     }
 
-    /// Turns the endpoint unknown when no report arrived within the staleness window before
-    /// `now`, and forgets what was measured so nothing is judged across the gap. The change is
-    /// stamped at the end of the window, not at `now`, so it does not depend on when the
-    /// engine happened to look.
-    pub fn expire(&mut self, now: Timestamp, thresholds: &Thresholds) -> Option<StatusChange> {
-        let last = self.last_observation_at?;
-        let window = self.staleness_window(thresholds);
-        if now.duration_since(last) <= window {
+    /// Turns the endpoint unknown when `now` (the server's clock) is past
+    /// [`stale_after`](Self::stale_after) for `heard_at`, and forgets what was measured so
+    /// nothing is judged across the gap. The change is stamped at the end of the window, not
+    /// at `now`, so it does not depend on when the engine happened to look.
+    pub fn expire(
+        &mut self,
+        heard_at: Timestamp,
+        now: Timestamp,
+        thresholds: &Thresholds,
+    ) -> Option<StatusChange> {
+        let stale_after = self.stale_after(heard_at, thresholds)?;
+        if now <= stale_after {
             return None;
         }
+        let seconds = self.staleness_window(thresholds).as_secs_f64();
         self.history.reset_after_gap();
         self.results.clear();
-        let at = last.checked_add(window).unwrap_or(now);
-        let seconds = window.as_secs_f64();
         self.transition(
             Status::Unknown,
             format!(
                 "no observations for more than {seconds:.0} s: the agent probing this stream \
                  stopped reporting"
             ),
-            at,
+            stale_after,
         )
     }
 

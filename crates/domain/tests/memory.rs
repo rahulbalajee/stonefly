@@ -69,8 +69,8 @@ fn assert_same_judgement(reports: &[Observations]) -> Result<(), TestCaseError> 
     let later = plus(last, 120.0);
     let mut restored = saved_and_restored(&stored);
     prop_assert_eq!(
-        kept.expire(later, &thresholds),
-        restored.expire(later, &thresholds)
+        kept.expire(last, later, &thresholds),
+        restored.expire(last, later, &thresholds)
     );
     prop_assert_eq!(&kept, &restored);
     Ok(())

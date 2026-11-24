@@ -1662,7 +1662,8 @@ mod state_machine {
         probe.read(ok_read(KEY, at(0.5), snapshot(1)));
         assert_eq!(probe.status(), Status::Degraded);
         let thresholds = probe.thresholds.clone();
-        assert!(probe.state.expire(at(60.0), &thresholds).is_some());
+        let heard = probe.state.last_observation_at().unwrap();
+        assert!(probe.state.expire(heard, at(60.0), &thresholds).is_some());
         assert_eq!(probe.status(), Status::Unknown);
         // Evidence from before the gap proves nothing about now.
         probe.read(failed_read(KEY, at(61.0), FailureKind::Network));
@@ -1804,10 +1805,13 @@ mod state_machine {
             probe.state.staleness_window(&thresholds),
             SignedDuration::from_secs(18)
         );
-        // The engine schedules its pass by stale_after: expiry happens strictly after it.
-        assert_eq!(probe.state.stale_after(&thresholds), Some(at(30.1)));
-        assert_eq!(probe.state.expire(at(30.1), &thresholds), None);
-        let change = probe.state.expire(at(31.0), &thresholds).unwrap();
+        // The engine schedules its pass by stale_after: expiry happens strictly after it. It
+        // counts from when the newest observation was heard on the server's clock, here the
+        // same as the agent's.
+        let heard = at(12.1);
+        assert_eq!(probe.state.stale_after(heard, &thresholds), Some(at(30.1)));
+        assert_eq!(probe.state.expire(heard, at(30.1), &thresholds), None);
+        let change = probe.state.expire(heard, at(31.0), &thresholds).unwrap();
         assert_eq!((change.from, change.to), (Status::Up, Status::Unknown));
         assert_eq!(change.at, at(30.1));
         assert!(
@@ -1816,7 +1820,7 @@ mod state_machine {
             change.reason
         );
         assert!(probe.state.results().next().is_none());
-        assert_eq!(probe.state.expire(at(90.0), &thresholds), None);
+        assert_eq!(probe.state.expire(heard, at(90.0), &thresholds), None);
 
         // Nothing measured before the gap is judged across it.
         probe.read(ok_read(KEY, at(100.0), snapshot(3)));
@@ -1837,7 +1841,7 @@ mod state_machine {
         let mut probe = Probe::default();
         steady(&mut probe, KEY, 0.0, 3, 1);
         let thresholds = Thresholds::default();
-        let stale = probe.state.expire(at(31.0), &thresholds).unwrap();
+        let stale = probe.state.expire(at(12.1), at(31.0), &thresholds).unwrap();
         assert_eq!((stale.to, stale.at), (Status::Unknown, at(30.1)));
 
         // Reads made at 18 s and 24 s, before the stamp, reach the state only now.
@@ -1859,11 +1863,31 @@ mod state_machine {
         assert_eq!(probe.state.status_since(), Some(changes[0].at));
     }
 
+    /// Staleness counts on the server's clock, from when the newest observation was heard
+    /// there: an agent whose clock runs 16 s behind (and says so) reports observations that
+    /// look 16 s old by the server's clock, and must not be expired for it.
+    #[test]
+    fn staleness_counts_from_when_the_server_heard_the_newest_observation() {
+        let mut probe = Probe::default();
+        steady(&mut probe, KEY, 0.0, 3, 1);
+        let thresholds = Thresholds::default();
+        // The agent's newest read completed at 12.1 s on its clock, 28.1 s on the server's.
+        let heard = at(28.1);
+        assert_eq!(probe.state.stale_after(heard, &thresholds), Some(at(46.1)));
+        assert_eq!(probe.state.expire(heard, at(31.0), &thresholds), None);
+        assert_eq!(probe.status(), Status::Up);
+        let change = probe.state.expire(heard, at(47.0), &thresholds).unwrap();
+        assert_eq!((change.to, change.at), (Status::Unknown, at(46.1)));
+    }
+
     #[test]
     fn an_endpoint_never_heard_from_does_not_expire() {
         let mut state = EndpointState::default();
-        assert_eq!(state.stale_after(&Thresholds::default()), None);
-        assert_eq!(state.expire(at(1000.0), &Thresholds::default()), None);
+        assert_eq!(state.stale_after(at(0.0), &Thresholds::default()), None);
+        assert_eq!(
+            state.expire(at(0.0), at(1000.0), &Thresholds::default()),
+            None
+        );
         assert_eq!(
             state.staleness_window(&Thresholds::default()),
             SignedDuration::from_secs(15)

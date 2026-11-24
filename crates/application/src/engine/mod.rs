@@ -169,11 +169,21 @@ impl EngineService {
 struct Expire;
 
 impl StaleJudge for Expire {
-    fn expire(&self, state: &mut EndpointState, profile: ProfileKind, now: Timestamp) -> Expiry {
+    fn expire(
+        &self,
+        state: &mut EndpointState,
+        profile: ProfileKind,
+        heard_at: Option<Timestamp>,
+        now: Timestamp,
+    ) -> Expiry {
         let thresholds = ProbeProfile::builtin(profile).thresholds;
-        match state.stale_after(&thresholds) {
+        let Some(heard_at) = heard_at else {
+            // Never heard from: nothing to expire until a report arrives.
+            return Expiry::Expired(None);
+        };
+        match state.stale_after(heard_at, &thresholds) {
             Some(stale_after) if now <= stale_after => Expiry::NotYet { stale_after },
-            Some(_) | None => Expiry::Expired(state.expire(now, &thresholds)),
+            Some(_) | None => Expiry::Expired(state.expire(heard_at, now, &thresholds)),
         }
     }
 }

@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update endpoint_state\n            set status = $3, status_since = $4, reason = $5, checks = $6,\n                last_observation_at = $7, stale_after = $8, memory = $9, memory_format = $10,\n                recent_batches = $11, updated_at = $12, last_heard_at = $13\n          where tenant_id = $1 and endpoint_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Timestamptz",
+        "Text",
+        "Jsonb",
+        "Timestamptz",
+        "Timestamptz",
+        "Jsonb",
+        "Int4",
+        "UuidArray",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "96afb7012ad549820fa7cc6ce292a60441dee6e5572d86096a9d66320ca8be84"
+}

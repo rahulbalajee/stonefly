@@ -25,9 +25,10 @@ use crate::ports::{
     Judgement, MemoryReset, PollInput, ReportInput, ReportJudge, SampleInput,
 };
 
-/// How far an observation's time may be from the server's clock. Older observations are a
-/// backlog too stale to judge by (the staleness window has long passed); newer ones come from
-/// an agent whose clock is wrong.
+/// How far an observation's time may be from the server's clock, once corrected by the clock
+/// offset its agent reported. Older observations are a backlog too stale to judge by (the
+/// staleness window has long passed); newer ones come from an agent whose clock is wrong and
+/// that does not know it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IngestWindow {
     pub past: SignedDuration,
@@ -102,8 +103,9 @@ impl IngestService {
 
     /// Judges and stores each endpoint's report in its own transaction. A report whose session
     /// lost its assignment is fenced and nothing of it is written; the others are stored.
-    /// Observations outside the time window are dropped and counted. The upload also counts
-    /// as the agent's heartbeat, and it must come from an agent registered under the token.
+    /// Observations outside the time window (on the server's clock) are dropped and counted.
+    /// The upload also counts as the agent's heartbeat, and it must come from an agent
+    /// registered under the token.
     pub async fn ingest(
         &self,
         who: &AgentPrincipal,
@@ -122,9 +124,9 @@ impl IngestService {
             let (report, refused) = within(report, oldest, newest);
             outcome.refused_too_old += refused.too_old;
             outcome.refused_too_new += refused.too_new;
-            if report.polls.is_empty() && report.samples.is_empty() {
+            let Some(heard_at) = heard_at(&report, received_at) else {
                 continue;
-            }
+            };
             let endpoint = report.endpoint_id;
             let judge = TransportJudge { report: &report };
             let unit = IngestUnit {
@@ -133,6 +135,7 @@ impl IngestService {
                 batch_id: batch.batch_id,
                 report: &report,
                 received_at,
+                heard_at,
             };
             match self.store.ingest(unit, &judge, self.ids.as_ref()).await? {
                 IngestOutcome::Stored {
@@ -155,6 +158,34 @@ impl IngestService {
     }
 }
 
+/// An agent's time on the server's clock: minus the clock offset the agent reported (its
+/// clock minus the server's, ADR 0013). An agent that reports none is taken at its word.
+/// Observations keep their agent times everywhere else: the checks compare them with each
+/// other, never with the server's clock.
+pub fn on_server_clock(at: Timestamp, clock_offset: Option<SignedDuration>) -> Timestamp {
+    clock_offset.map_or(at, |offset| at.checked_sub(offset).unwrap_or(at))
+}
+
+/// When the server heard the report's newest observation, on its own clock: the newest
+/// observation as the state machine orders them (a ladder read and a sample when they start, a
+/// rendition read when it completes) corrected by the agent's clock offset, and never later
+/// than `received_at`, so an offset that overstates how far behind the agent runs cannot keep
+/// the endpoint fresh beyond what reached the server. A retried batch's old observations give
+/// an old time, so it never refreshes an endpoint it has no news of. `None` for an empty
+/// report.
+pub fn heard_at(report: &ReportInput, received_at: Timestamp) -> Option<Timestamp> {
+    let polls = report.polls.iter().flat_map(|poll| {
+        poll.ladder
+            .iter()
+            .map(|ladder| ladder.read.started_at)
+            .chain(poll.renditions.iter().map(|read| read.read.completed_at()))
+    });
+    let newest = polls
+        .chain(report.samples.iter().map(|sample| sample.sample.started_at))
+        .max()?;
+    Some(on_server_clock(newest, report.clock_offset).min(received_at))
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct Refused {
     too_old: u32,
@@ -175,21 +206,21 @@ impl Refused {
     }
 }
 
-/// The report without the observations outside `[oldest, newest]`, and how many were dropped.
-/// A round left without reads is dropped with them.
+/// The report without the observations outside `[oldest, newest]` (server times), and how
+/// many were dropped. A round left without reads is dropped with them.
 fn within(report: ReportInput, oldest: Timestamp, newest: Timestamp) -> (ReportInput, Refused) {
     let mut refused = Refused::default();
+    let offset = report.clock_offset;
+    let mut keep = |at: Timestamp| refused.count(on_server_clock(at, offset), oldest, newest);
     let polls = report
         .polls
         .into_iter()
         .filter_map(|poll| {
-            let ladder = poll
-                .ladder
-                .filter(|ladder| refused.count(ladder.read.started_at, oldest, newest));
+            let ladder = poll.ladder.filter(|ladder| keep(ladder.read.started_at));
             let renditions: Vec<_> = poll
                 .renditions
                 .into_iter()
-                .filter(|read| refused.count(read.read.started_at, oldest, newest))
+                .filter(|read| keep(read.read.started_at))
                 .collect();
             (ladder.is_some() || !renditions.is_empty()).then_some(PollInput { ladder, renditions })
         })
@@ -197,7 +228,7 @@ fn within(report: ReportInput, oldest: Timestamp, newest: Timestamp) -> (ReportI
     let samples = report
         .samples
         .into_iter()
-        .filter(|sample| refused.count(sample.sample.started_at, oldest, newest))
+        .filter(|sample| keep(sample.sample.started_at))
         .collect();
     (
         ReportInput {

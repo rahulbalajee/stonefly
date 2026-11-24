@@ -44,7 +44,8 @@ pub struct EndpointReport {
     pub endpoint_id: Uuid,
     /// The generation of the assignment the session runs under.
     pub generation: i64,
-    /// The agent's clock minus the server's, as last measured; `None` until measured.
+    /// The agent's clock minus the server's, as last measured; `None` until measured. The
+    /// server places the report's observations on its own clock with it (ADR 0013).
     #[serde(default)]
     pub clock_offset: Option<SignedDuration>,
     /// Reload rounds, oldest first: the ladder read (when the round had one) and the rendition
@@ -593,11 +594,12 @@ pub struct BatchReceipt {
     /// Endpoints whose report this batch id had already delivered: nothing stored again.
     #[serde(default)]
     pub duplicates: Vec<Uuid>,
-    /// Observations dropped for being more than five minutes old.
+    /// Observations dropped for being more than five minutes old on the server's clock (their
+    /// time corrected by the report's `clock_offset`).
     #[serde(default)]
     pub refused_too_old: u32,
-    /// Observations dropped for being more than 30 seconds in the future: the agent's clock is
-    /// wrong.
+    /// Observations dropped for being more than 30 seconds in the future on the server's
+    /// clock: the agent's clock is wrong and its offset does not say so.
     #[serde(default)]
     pub refused_too_new: u32,
 }

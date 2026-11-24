@@ -69,10 +69,23 @@ Old memories are set aside rather than migrated: an upgrade per format would be 
 and test for every rule change, to save memory that rebuilds itself within minutes, and
 measuring afresh is already what happens after a gap in observations.
 
-**Staleness.** Each state row carries `stale_after`: its last observation plus the staleness
-window, max(3 x target duration, 15 s). The engine claims rows past it one per transaction with
-`FOR UPDATE SKIP LOCKED`, so it never waits for an ingestion and two engines never expire one
-endpoint twice, and turns them `unknown`, stamped at the end of the window.
+**Staleness.** Staleness is counted on the server's clock, because the engine compares it with
+its own. Each state row carries `last_heard_at`, the newest observation on the server's clock:
+its time corrected by the clock offset the agent reported (ADR 0013), never later than when the
+report arrived, and never moved back by an older batch. `stale_after` is that plus the
+staleness window, max(3 x target duration, 15 s). Counted from the agent's own times instead,
+an agent whose clock ran 10 to 15 s behind had its endpoints expired between two reports, which
+wipes the history a slow starve is caught by; counted from arrival, a batch retried after an
+outage would make an endpoint look fresh for a window it has no news of. A delayed batch is
+still judged (its reads are real) and is stale again at the next pass. The engine claims rows
+past `stale_after` one per transaction with `FOR UPDATE SKIP LOCKED`, so it never waits for an
+ingestion and two engines never expire one endpoint twice, and turns them `unknown`, stamped
+at the end of the window.
+
+**Status history stays in order.** A change is stamped with the time of the observation that
+caused it, but never before the status it leaves began: a batch delayed past a change to
+unknown records its change at that change, so the history ordered by time ends on the status
+in force and `status_since` never moves backwards.
 
 **Observations.** `probe_polls` has one row per endpoint and reload round: the ladder read (when
 the round had one) and the round's rendition reads as a JSON array, as the agent sent them

@@ -86,8 +86,14 @@ create table endpoint_state (
     checks              jsonb       not null default '[]'::jsonb
                                     check (jsonb_typeof(checks) = 'array'),
     last_observation_at timestamptz,
-    -- When the endpoint turns unknown unless a report arrives first: the last observation plus
-    -- the staleness window. The engine claims rows past it; null once it has turned them.
+    -- The newest observation on the server's clock: its time corrected by the clock offset its
+    -- agent reported, never later than when it arrived. Staleness counts from here, so an
+    -- agent clock running behind cannot expire an endpoint early, nor one running ahead keep it
+    -- fresh (ADR 0015).
+    last_heard_at       timestamptz,
+    -- When the endpoint turns unknown unless a report arrives first: last_heard_at plus the
+    -- staleness window, on the server's clock. The engine claims rows past it; null once it has
+    -- turned them.
     stale_after         timestamptz,
     -- The state machine's memory (stonefly_domain::probe::EndpointState), in the format
     -- memory_format names.

@@ -382,6 +382,10 @@ pub struct IngestUnit<'a> {
     pub batch_id: Uuid,
     pub report: &'a ReportInput,
     pub received_at: Timestamp,
+    /// The report's newest observation on the server's clock: its time corrected by the
+    /// agent's reported clock offset, never later than `received_at`. Staleness counts from
+    /// the newest of these an endpoint has had (ADR 0015).
+    pub heard_at: Timestamp,
 }
 
 /// What ingesting one report did.
@@ -479,8 +483,16 @@ pub enum Expiry {
 }
 
 /// Turns an endpoint unknown when its reports stopped: pure, called under the state row's lock.
+/// `heard_at` is when the server last heard an observation of the endpoint, on its own clock
+/// (`None` when it never has); `now` is the engine's clock.
 pub trait StaleJudge: Send + Sync {
-    fn expire(&self, state: &mut EndpointState, profile: ProfileKind, now: Timestamp) -> Expiry;
+    fn expire(
+        &self,
+        state: &mut EndpointState,
+        profile: ProfileKind,
+        heard_at: Option<Timestamp>,
+        now: Timestamp,
+    ) -> Expiry;
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

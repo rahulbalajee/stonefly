@@ -12,9 +12,15 @@ use std::time::Duration;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use sqlx::PgPool;
+use stonefly_application::agents::{AgentPrincipal, AgentService, AgentSettings};
 use stonefly_application::audit::{AuditActor, AuditEntry};
-use stonefly_application::engine::{NOT_PROBED, RendezvousPlanner, RetentionPlan};
-use stonefly_application::ingest::judge_report;
+use stonefly_application::engine::{
+    EngineService, EngineSettings, EngineStores, NOT_PROBED, RendezvousPlanner, RetentionPlan,
+};
+use stonefly_application::ingest::{
+    BatchInput, IngestService, IngestWindow, heard_at, judge_report,
+};
+use stonefly_application::monitoring::ProbeSecrets;
 use stonefly_application::ports::{
     AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository, AssignmentStore,
     CompleteOutcome, Expiry, IngestOutcome, IngestStore, IngestUnit, Judgement, MemoryReset,
@@ -38,7 +44,7 @@ use stonefly_infra_postgres::{
     PgAgentRepository, PgAgentTokenRepository, PgAuthProfileRepository, PgChannelRepository,
     PgEngineStore, PgIngestStore, PgProbeTestRepository, PgTenantRepository,
 };
-use stonefly_testkit::SequentialIds;
+use stonefly_testkit::{FakeCipher, FixedClock, SequentialIds};
 use uuid::Uuid;
 
 /// 2027-01-15T08:00:00Z, at microsecond precision as PostgreSQL stores it.
@@ -320,6 +326,7 @@ async fn ingest(
                 batch_id: Uuid::from_u128(batch),
                 report,
                 received_at: plus(30.0),
+                heard_at: heard_at(report, plus(30.0)).unwrap(),
             },
             &Judge(report),
             ids,
@@ -910,11 +917,20 @@ async fn ingesting_a_thousand_observations_is_timed(pool: PgPool) {
 struct EngineExpire;
 
 impl StaleJudge for EngineExpire {
-    fn expire(&self, state: &mut EndpointState, profile: ProfileKind, now: Timestamp) -> Expiry {
+    fn expire(
+        &self,
+        state: &mut EndpointState,
+        profile: ProfileKind,
+        heard_at: Option<Timestamp>,
+        now: Timestamp,
+    ) -> Expiry {
         let thresholds = ProbeProfile::builtin(profile).thresholds;
-        match state.stale_after(&thresholds) {
+        let Some(heard) = heard_at else {
+            return Expiry::Expired(None);
+        };
+        match state.stale_after(heard, &thresholds) {
             Some(due) if now <= due => Expiry::NotYet { stale_after: due },
-            Some(_) | None => Expiry::Expired(state.expire(now, &thresholds)),
+            Some(_) | None => Expiry::Expired(state.expire(heard, now, &thresholds)),
         }
     }
 }
@@ -1005,6 +1021,167 @@ async fn staleness_skips_a_row_an_ingestion_holds_instead_of_waiting(pool: PgPoo
     .unwrap();
     assert_eq!((pass.examined, pass.changed), (1, 1));
     gate.rollback().await.unwrap();
+}
+
+/// Ingestion and the engine as the server runs them, over the pool, on a clock the test moves.
+struct Server {
+    clock: Arc<FixedClock>,
+    ingest: IngestService,
+    engine: EngineService,
+    who: AgentPrincipal,
+}
+
+fn server(pool: &PgPool, at: Timestamp) -> Server {
+    let clock = Arc::new(FixedClock::at(at));
+    let ids = Arc::new(SequentialIds::default());
+    let agents = Arc::new(AgentService::new(
+        Arc::new(PgAgentRepository::new(pool.clone())),
+        Arc::new(PgProbeTestRepository::new(pool.clone())),
+        Arc::new(ProbeSecrets::new(
+            Arc::new(PgAuthProfileRepository::new(pool.clone())),
+            Arc::new(FakeCipher::default()),
+        )),
+        clock.clone(),
+        AgentSettings::default(),
+    ));
+    let store = Arc::new(PgEngineStore::new(pool.clone()));
+    Server {
+        ingest: IngestService::new(
+            Arc::new(PgIngestStore::new(pool.clone())),
+            agents,
+            clock.clone(),
+            ids.clone(),
+            IngestWindow::default(),
+        ),
+        engine: EngineService::new(
+            EngineStores {
+                assignments: store.clone(),
+                staleness: store.clone(),
+                rollups: store.clone(),
+                partitions: store,
+                probe_tests: Arc::new(PgProbeTestRepository::new(pool.clone())),
+            },
+            clock.clone(),
+            ids,
+            EngineSettings::default(),
+            RetentionPlan::default(),
+        ),
+        who: AgentPrincipal {
+            token_id: AgentTokenId::from_uuid(Uuid::from_u128(TOKEN)),
+            tenant: tenant(HOME),
+            region: Region::parse("home").unwrap(),
+        },
+        clock,
+    }
+}
+
+impl Server {
+    async fn send(&self, batch: u128, report: ReportInput) {
+        self.ingest
+            .ingest(
+                &self.who,
+                BatchInput {
+                    agent: agent_id(AGENT_A),
+                    batch_id: Uuid::from_u128(batch),
+                    reports: vec![report],
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    fn advance(&self, seconds: f64) {
+        self.clock.advance(SignedDuration::from_secs_f64(seconds));
+    }
+}
+
+async fn stale_after_of(pool: &PgPool, endpoint: u128) -> Option<Timestamp> {
+    let stale: Option<jiff_sqlx::Timestamp> =
+        sqlx::query_scalar("select stale_after from endpoint_state where endpoint_id = $1")
+            .bind(Uuid::from_u128(endpoint))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    stale.map(|t| t.to_jiff())
+}
+
+/// An agent whose clock runs 16 s behind the server's (and that measured and reports it)
+/// reports observations that look 16 s old by the server's clock. Staleness counts on the
+/// server's clock from when each was heard, so the engine never turns the endpoint unknown
+/// between two reports, which would wipe the history a slow starve is caught by. Counted from
+/// the agent's times, the window closed 2 s after each report arrived.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_agent_clock_running_behind_never_expires_its_endpoints(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let skew = -16.0;
+    let server = server(&pool, plus(41.0));
+    for round in 0..6_u32 {
+        let sent = 40.0 + 4.0 * f64::from(round);
+        let mut sent_report = report(ENDPOINT, 1, vec![ok(sent + skew, u64::from(round) + 1)]);
+        sent_report.clock_offset = Some(SignedDuration::from_secs_f64(skew));
+        // Uploaded a second after the read, as the agent's uploader batches them.
+        server.send(100 + u128::from(round), sent_report).await;
+        assert_eq!(
+            stale_after_of(&pool, ENDPOINT).await,
+            Some(plus(sent + 0.08 + 18.0)),
+            "round {round}: the read completed at {sent} s plus 80 ms on the server's clock"
+        );
+        // The engine looks before the next report arrives.
+        server.advance(2.5);
+        let pass = server.engine.expire_stale().await.unwrap();
+        assert_eq!((pass.examined, pass.changed), (0, 0), "round {round}");
+        server.advance(1.5);
+    }
+    assert_eq!(state_row(&pool, ENDPOINT).await.0, "up");
+}
+
+/// A batch older than one already stored (a retry that lost its turn) is stored and judged,
+/// but staleness keeps counting from the newest observation heard, never back from an older one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_older_batch_never_moves_staleness_back(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let server = server(&pool, plus(21.0));
+    server.send(1, report(ENDPOINT, 1, vec![ok(20.0, 4)])).await;
+    assert_eq!(stale_after_of(&pool, ENDPOINT).await, Some(plus(38.08)));
+    server.send(2, report(ENDPOINT, 1, vec![ok(5.0, 2)])).await;
+    assert_eq!(stale_after_of(&pool, ENDPOINT).await, Some(plus(38.08)));
+}
+
+/// A batch an agent kept retrying through a control-plane outage arrives at last, its reads
+/// long past their staleness window. It is judged (its reads are real), but it is no news of
+/// now: the endpoint is stale again at the engine's next pass instead of being taken as fresh
+/// for another window, which counting from its arrival would have done. And the change it
+/// caused is never stamped before the change to unknown it follows.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_delayed_batch_never_refreshes_an_endpoint_it_has_no_news_of(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let server = server(&pool, plus(1.0));
+    server.send(1, report(ENDPOINT, 1, vec![ok(0.0, 1)])).await;
+    server.advance(59.0);
+    let silent = server.engine.expire_stale().await.unwrap();
+    assert_eq!(silent.changed, 1);
+    assert_eq!(state_row(&pool, ENDPOINT).await.0, "unknown");
+
+    server
+        .send(
+            2,
+            report(ENDPOINT, 1, vec![ok(2.0, 1), ok(6.0, 2), ok(10.0, 3)]),
+        )
+        .await;
+    assert_eq!(stale_after_of(&pool, ENDPOINT).await, Some(plus(28.08)));
+    server.advance(2.0);
+    let again = server.engine.expire_stale().await.unwrap();
+    assert_eq!(again.changed, 1);
+    assert_eq!(state_row(&pool, ENDPOINT).await.0, "unknown");
+
+    let changes = changes_of(&pool, ENDPOINT).await;
+    let times: Vec<Timestamp> = changes.iter().map(|change| change.4).collect();
+    assert!(
+        times.windows(2).all(|pair| pair[0] <= pair[1]),
+        "{changes:?}"
+    );
+    let (from, to, ..) = changes.last().unwrap();
+    assert_eq!((from.as_str(), to.as_str()), ("up", "unknown"));
 }
 
 // --- the stored memory's format ---------------------------------------------------------------
