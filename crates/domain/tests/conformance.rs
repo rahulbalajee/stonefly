@@ -8,12 +8,14 @@
 //!   fails when failures span more than 15 s (the playback page's rule), so a single dropped
 //!   request does not flip a stream.
 //! - The console calls the lag growing when the current lag exceeds the mean of the window's
-//!   oldest third by one segment. Stonefly fits a least-squares line over the window, needs a
-//!   span of eight segments (at least 30 s), and calls a rise of two segments growth. The
-//!   property tests showed the console's rule failing healthy streams: a CDN cache makes the lag
-//!   a sawtooth, and a reload cadence (the target duration) beating against shorter segments
-//!   (3.84 s under a 4 s target) drifts it by up to a segment for minutes at a time. Every
-//!   growth case in `TestAssessEgress` is still caught.
+//!   oldest third by one segment. Stonefly calls it growing only when, at two reads in a row
+//!   that each list a new segment, the lag less the time since the previous read exceeds the
+//!   lowest lag of the growth window (150 target durations) by more than a segment and a
+//!   quarter of a target duration: more than a cached or late-read playlist can explain. A CDN
+//!   cache makes the lag a sawtooth, and a reload cadence near the cache's TTL aliases it into
+//!   a ramp that rises for minutes, which failed the console's rule and then a least-squares
+//!   trend on healthy streams (ADR 0012, "Why the lag aliases"). Every growth case in
+//!   `TestAssessEgress` is still caught.
 //!
 //! Not ported: the MediaPackage active-input switch (`TestAssessEgress`, "switched"), which
 //! needs the `x-amzn-mediapackage-*` headers and arrives with the platform signals in Phase 8.

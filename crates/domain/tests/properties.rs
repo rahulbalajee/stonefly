@@ -1,11 +1,20 @@
 //! Properties of the state machine over simulated streams and arbitrary observations.
 //!
 //! - A healthy stream never leaves "up", whatever its latency, CDN cache or batching, and a
-//!   cache too old for the stall thresholds may degrade it but never takes it down.
+//!   cache too old for the stall thresholds may degrade it but never takes it down, at any
+//!   reload cadence an agent may use, including cadences just off the cache's TTL (or half or
+//!   twice it), which alias the cache's sawtooth into slow ramps.
 //! - A stalled encoder takes the stream down within about four target durations, and the stream
 //!   recovers when it resumes.
+//! - An encoder running at 0.85x to 0.97x real time takes the stream down within the bound
+//!   stated on [`slow_encoder_deadline`].
 //! - How reports are batched never changes a transition or the verdict.
 //! - No input panics, and the status always agrees with the check results.
+//!
+//! `PROPTEST_CASES` raises every property's case count for a soak run (the committed counts
+//! keep CI fast). A failure found in CI is pinned as a deterministic test at the end of this
+//! file: proptest also saves its seed to `properties.proptest-regressions`, but a seed only
+//! replays the same input while the test's strategies stay unchanged.
 
 #![allow(
     clippy::unwrap_used,
@@ -18,15 +27,35 @@ mod support;
 
 use jiff::{SignedDuration, Timestamp};
 use proptest::prelude::*;
+use proptest::test_runner::FileFailurePersistence;
 use stonefly_domain::probe::{
     CheckSet, EndpointState, FailureKind, FetchFailure, Level, Observations, ReadOutcome,
     RenditionRead, RenditionSnapshot, Status, StatusChange, Thresholds,
 };
-use support::sim::{Origin, agent_reads, batches};
+use support::sim::{Origin, Pacing, Slow, agent_reads, agent_reads_paced, batches};
 use support::{key, plus, secs, ts};
 
 fn epoch() -> Timestamp {
     ts("2026-11-23T10:00:00Z")
+}
+
+/// `cases` cases, or as many as `PROPTEST_CASES` asks for. Failures are saved next to this
+/// file, in `properties.proptest-regressions`, named explicitly: proptest's default mirrors
+/// the crate's `src` tree, which it looks for by walking up to a `lib.rs` or `main.rs`, and an
+/// integration test has neither above it, so it warned on every failure before falling back
+/// to this same file.
+fn config(cases: u32) -> ProptestConfig {
+    let cases = std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|raw| raw.parse().ok())
+        .unwrap_or(cases);
+    ProptestConfig {
+        cases,
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
+            "proptest-regressions",
+        ))),
+        ..ProptestConfig::default()
+    }
 }
 
 fn run(reports: &[Observations]) -> (EndpointState, Vec<StatusChange>) {
@@ -48,6 +77,7 @@ fn origin(segment: f64, latency: f64, cache_ttl: f64, cache_phase: f64) -> Origi
         cache_ttl,
         cache_phase,
         stalls: Vec::new(),
+        slow: Vec::new(),
         window: 5,
     }
 }
@@ -68,8 +98,89 @@ prop_compose! {
     }
 }
 
+/// How an agent paces its reloads, before it is resolved against a stream.
+#[derive(Debug, Clone, Copy)]
+enum Cadence {
+    /// RFC 8216 pacing, as the agent's plan prescribes.
+    Rfc,
+    /// RFC pacing with each interval off by up to 10%.
+    Jittered(u64),
+    /// A fixed interval of this many target durations.
+    Targets(f64),
+    /// A fixed interval of this many cache TTLs: near 0.5, 1 or 2 is where the cache's
+    /// sawtooth aliases into the slowest ramps.
+    Ttls(f64),
+}
+
+impl Cadence {
+    /// The pacing for `origin`. A fixed interval outside a quarter to two target durations is
+    /// not one an agent would use, so it falls back to RFC pacing.
+    fn pacing(self, origin: &Origin) -> Pacing {
+        let target = origin.target();
+        let fixed = |interval: f64| {
+            if (target / 4.0..=target * 2.0).contains(&interval) {
+                Pacing::Every(interval)
+            } else {
+                Pacing::Rfc
+            }
+        };
+        match self {
+            Self::Rfc => Pacing::Rfc,
+            Self::Jittered(seed) => Pacing::Jittered { spread: 0.1, seed },
+            Self::Targets(multiple) => fixed(target * multiple),
+            Self::Ttls(multiple) => fixed(origin.cache_ttl * multiple),
+        }
+    }
+}
+
+/// The longest time from the start of one read to the start of the next under `pacing`.
+fn longest_reload(pacing: Pacing, origin: &Origin) -> f64 {
+    match pacing {
+        Pacing::Rfc => origin.target(),
+        Pacing::Every(interval) => interval,
+        Pacing::Jittered { spread, .. } => origin.target() * (1.0 + spread),
+    }
+}
+
+fn cadence() -> impl Strategy<Value = Cadence> {
+    prop_oneof![
+        2 => Just(Cadence::Rfc),
+        1 => any::<u64>().prop_map(Cadence::Jittered),
+        1 => prop::sample::select(vec![0.5, 1.0]).prop_map(Cadence::Targets),
+        4 => (prop::sample::select(vec![0.5, 1.0, 2.0]), -0.04..0.04_f64)
+            .prop_map(|(multiple, off)| Cadence::Ttls(multiple * (1.0 + off))),
+    ]
+}
+
+/// When an encoder that turns `rate` times real time at `start` must have taken the stream
+/// down, read with `pacing`, and why the bound holds. The lag then grows by `1 - rate` each
+/// second. `live_edge` calls that falling behind once two reads in a row that each list a new
+/// segment show a lag, less the time since the previous read, above the floor (the lowest lag
+/// of the window) by more than a segment and the margin. Against it work the floor's own
+/// staleness (at most a segment plus the cache TTL), and each such read's view (up to a reload
+/// interval older than the read, and a segment older than the origin). So the lag must grow by
+/// two segments, the margin, the TTL and two reload intervals; and to more than three segments
+/// in all, for the lag to count as behind at all. Then the next new segment must be read: a
+/// slow segment, a TTL and a reload interval later. The bound is deliberately loose, taking
+/// the worst staleness at every step; ADR 0012 has measured times.
+fn slow_encoder_deadline(
+    origin: &Origin,
+    pacing: Pacing,
+    rate: f64,
+    start: f64,
+    read_time: f64,
+) -> f64 {
+    let thresholds = Thresholds::default();
+    let segment = origin.segment;
+    let reload = longest_reload(pacing, origin) + read_time;
+    let margin = thresholds.lag_growth_margin_targets * origin.target();
+    let growth = 2.0 * segment + margin + origin.cache_ttl + 2.0 * reload;
+    let behind = 3.0 * segment - origin.latency;
+    start + growth.max(behind) / (1.0 - rate) + 2.0 * (segment / rate + origin.cache_ttl + reload)
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(config(256))]
 
     #[test]
     fn a_healthy_stream_stays_up((origin, read_time, batch_every) in field_stream()) {
@@ -93,22 +204,60 @@ proptest! {
         (mut origin, read_time, batch_every) in field_stream(),
         cache_segments in 0.5..2.5_f64,
         phase_share in 0.0..1.0_f64,
+        cadence in cadence(),
     ) {
         // A cache this old can legitimately hide new segments for more than 2.5 target
         // durations, so playlist_stalled may warn. Nothing may fail: the stream is healthy.
         origin.cache_ttl = origin.segment * cache_segments;
         origin.cache_phase = origin.cache_ttl * phase_share;
-        let reads = agent_reads(&origin, "v.m3u8", origin.segment * 2.0, 900.0, read_time);
+        let pacing = cadence.pacing(&origin);
+        let reads = agent_reads_paced(&origin, "v.m3u8", origin.segment * 2.0, 900.0, read_time, pacing);
         let reports = batches(epoch(), reads, batch_every, SignedDuration::ZERO);
         let (_, changes) = run(&reports);
         for change in &changes {
             prop_assert!(
                 change.to != Status::Down,
-                "cached healthy stream went down at {}: {}",
+                "cached healthy stream read with {:?} went down at {}: {}",
+                pacing,
                 change.at,
                 change.reason
             );
         }
+    }
+
+    #[test]
+    fn a_slow_encoder_takes_the_stream_down_within_the_bound(
+        (mut origin, read_time, batch_every) in field_stream(),
+        cache_segments in 0.0..2.5_f64,
+        phase_share in 0.0..1.0_f64,
+        rate in 0.85..0.97_f64,
+        cadence in cadence(),
+    ) {
+        origin.cache_ttl = origin.segment * cache_segments;
+        origin.cache_phase = origin.cache_ttl * phase_share;
+        let start = 300.0;
+        origin.slow.push(Slow { from: start, until: f64::INFINITY, rate });
+        let pacing = cadence.pacing(&origin);
+        let deadline = slow_encoder_deadline(&origin, pacing, rate, start, read_time);
+        let reads = agent_reads_paced(&origin, "v.m3u8", origin.segment * 2.0, deadline + 1.0, read_time, pacing);
+        let reports = batches(epoch(), reads, batch_every, SignedDuration::ZERO);
+        let (_, changes) = run(&reports);
+
+        let started = plus(epoch(), start);
+        let early: Vec<_> = changes
+            .iter()
+            .filter(|change| change.at < started && change.to == Status::Down)
+            .collect();
+        prop_assert!(early.is_empty(), "down while still healthy: {early:?}");
+        let down = changes.iter().find(|change| change.to == Status::Down);
+        prop_assert!(
+            down.is_some_and(|down| down.at <= plus(epoch(), deadline)),
+            "{rate:.3}x read with {pacing:?} not down {:.0} s after it turned slow: {:?}",
+            deadline - start,
+            changes.last()
+        );
+        let reason = &down.unwrap().reason;
+        prop_assert!(reason.contains("live_edge") && reason.contains("falling behind"), "{reason}");
     }
 
     #[test]
@@ -153,9 +302,14 @@ proptest! {
         small in 0.5..3.0_f64,
         large in 10.0..60.0_f64,
         stalled in any::<bool>(),
+        slowed in any::<bool>(),
     ) {
         if stalled {
             origin.stalls.push((200.0, 200.0 + origin.target() * 6.0));
+        }
+        if slowed {
+            // Fast enough to fall behind within the run, so the failing path is covered too.
+            origin.slow.push(Slow { from: 100.0, until: 400.0, rate: 0.6 });
         }
         let reads = agent_reads(&origin, "v.m3u8", origin.segment * 2.0, 400.0, read_time);
         let (fine, fine_changes) = run(&batches(epoch(), reads.clone(), small, SignedDuration::ZERO));
@@ -193,6 +347,36 @@ proptest! {
             prop_assert_eq!(change.to, Status::Unknown);
         }
     }
+}
+
+/// Pinned from a CI failure of `a_long_cdn_cache_never_takes_a_healthy_stream_down` (proptest
+/// cc 0241826c4888c89bd25916b5ca5b4ce7e68ca839f4aabd786043f7a61e4fac76). The cache's TTL of
+/// 3.83 s sits just under the 4 s reload cadence, so each read finds the cached copy 0.17 s
+/// older than the read before; it also sits just under the 3.84 s segments, so the cache's
+/// refreshes creep against the segments until one misses a segment and the lag jumps by one.
+/// Together they made the lag a ramp from 8 s to 16 s over 88 s on a healthy stream, which the
+/// least-squares trend called falling behind.
+#[test]
+fn a_cache_ttl_beating_against_the_reload_cadence_is_not_falling_behind() {
+    let segment = 3.84;
+    let cache_ttl = segment * 0.996_316_157_812_544_6;
+    let origin = origin(
+        segment,
+        8.244_607_103_114_328,
+        cache_ttl,
+        cache_ttl * 0.039_552_811_310_768_63,
+    );
+    let reads = agent_reads(&origin, "v.m3u8", segment * 2.0, 900.0, 0.02);
+    let reports = batches(epoch(), reads, 1.0, SignedDuration::ZERO);
+    let (_, changes) = run(&reports);
+    let down: Vec<_> = changes
+        .iter()
+        .filter(|change| change.to == Status::Down)
+        .collect();
+    assert!(
+        down.is_empty(),
+        "cached healthy stream went down: {down:#?}"
+    );
 }
 
 fn arbitrary_report() -> impl Strategy<Value = Observations> {

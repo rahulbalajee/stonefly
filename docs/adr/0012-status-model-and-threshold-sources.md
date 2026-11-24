@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-11-23
+- Amended: 2026-11-24 (live edge growth measured against the playlist's staleness)
 
 ## Context
 
@@ -54,8 +55,9 @@ duration.
 | Playlist not advancing | warn past 2.5 TD, fail past 4 TD, between successful reads | playback monitor page |
 | Failed reads | warn after 2 in a row, fail when they span more than 15 s (first to latest failure); while the ladder lists renditions nobody read, every probed one failing is at most a warning | playback monitor page |
 | Production rate | warn outside 0.4x to 2x of real time, judged once reads span 2 TD, over the last 2 min (4 TD when longer) | egress.go |
-| Live edge behind | fail above 3 segdur when growing; warn when steady above 6 segdur | egress.go, live-stream-health.py |
-| Live edge trend | least-squares rise of more than 2 segdur over a 2 min window spanning at least the larger of 30 s and 8 segdur | ours (below) |
+| Live edge behind | fail above 3 segdur when it has grown more than staleness explains (next row); warn when steady above 6 segdur | egress.go, live-stream-health.py |
+| Live edge growth | at two reads in a row that each list a new segment, the lag less the time since the previous successful read exceeds the lowest lag of the last 150 TD (never less than the 2 min trend window) by more than 1 segdur plus 0.25 TD. Reads that list no new segment never count as growth, and a sequence restart starts the measurement afresh | ours (below) |
+| Live edge trend | judged at all (rather than "measuring") once the 2 min window holds 3 earlier samples spanning the larger of 30 s and 8 segdur | ours |
 | Timestamps ahead | warn more than 1 segdur ahead of the clock | egress.go |
 | Agent clock | the live edge is not judged while the agent's clock is more than 1 s off the server's | ours |
 | Segments | missing: warn on one, fail on two in a row; slow: a download taking 0.8 of the segment's duration or more warns, 1.0 or more fails, two samples in a row. A sample of the other kind ends either run | the NOC's Speed % (download time over segment duration) |
@@ -72,15 +74,85 @@ duration.
    the playback page's 2.5 and 4 TD.
 2. **Failures.** The console calls one failed pull red. One dropped request must not page, so
    Stonefly warns after two and fails on a span over 15 s.
-3. **Live edge trend.** The console compares the current lag with the mean of the window's
-   oldest third and calls a rise of one segdur growth. A property test simulating a healthy
-   stream behind a cache of 0.5 to 2.5 segments showed that rule failing it: the cache makes
-   the lag a sawtooth, and the reload cadence (one TD) beating against shorter segments (3.84 s
-   under a 4 s target, 6.006 s under 7 s) drifts the lag by up to a segment for minutes.
-   Comparing thirds by their means and by their minima also failed. A least-squares fit over a
-   span of at least 8 segdur, with growth above 2 segdur, passed 5,000 cases. It still fails
-   every growth case of `TestAssessEgress`, and at 6 s segments it catches an origin running
-   about 10% slow within two minutes.
+3. **Live edge growth.** The console compares the current lag with the mean of the window's
+   oldest third and calls a rise of one segdur growth. Stonefly measures growth against what
+   a playlist's staleness can explain, because a CDN cache makes any trend of the raw lag
+   unreliable (see "Why the lag aliases" below). The console's rule, comparisons of thirds
+   by their means and by their minima, and then a least-squares fit over 2 min with growth
+   above 2 segdur all failed healthy cached streams in property tests; the least-squares fit
+   passed 5,000 random cases and then failed one in CI (3.84 s segments, a TTL of 0.996
+   segments, reloads every 4 s). The bound below cannot fail a healthy stream behind one
+   cache, whatever the TTL and the reload cadence. It still fails every growth case of
+   `TestAssessEgress`.
+
+#### Why the lag aliases
+
+A measured lag is the stream's latency plus the playlist's staleness: how old the newest
+segment is when the agent reads it. Behind a cache with TTL `T` that staleness is a sawtooth
+between 0 and one segdur plus `T`: the cached copy ages for `T` seconds, then refreshes. The
+agent samples it once per reload. When the reload interval is close to `T` (or to a multiple
+or a half of it), each read finds the copy a little older than the read before, so the
+samples climb slowly for minutes and then drop: the read cadence aliases the sawtooth into a
+ramp whose period is about `1 / |1/T - 1/interval|` seconds (88 s for a 3.83 s TTL read every
+4 s). A second, slower alias runs between `T` and the segment duration, with a period of about
+`1 / |1/T - 1/segdur|` seconds: the cache refreshes a little earlier against each new segment
+until it misses one and jumps a whole segment. In the CI case both lined up: the lag
+rose from 8 s to 16 s over 88 s, a clean ramp, on a healthy stream. Over any window shorter
+than the alias period no statistic of the lag alone can tell that ramp from a slow encoder,
+and the alias period has no upper bound (it grows as the interval approaches `T`).
+
+So Stonefly bounds the staleness instead of filtering it. The lowest lag in the window is at
+least the stream's latency then. A read that first lists a segment saw it within the time
+since the previous successful read (which did not list it) of its arrival in the copy that
+served the read, and that copy's newest segment is never more than one segment older than the
+origin's. So that read's lag, less the time since the previous read, is at most the latency
+plus one segdur. Exceeding the floor by more than that, at two new segments in a row, proves
+the latency grew. A sweep of 90,160 healthy simulated runs (segments of 1 to 10 s, TTLs of 0
+and 0.50 to 2.50 segments in steps of 0.01, RFC, jittered and fixed reload cadences including
+0.97 to 1.03 times the TTL, its half and its double) took 6,557 down under the least-squares
+rule and none under this one (`crates/domain/tests/live_edge_sweep.rs`).
+
+The price is time. A slow encoder must build up more lag than the staleness bound, about two
+segdur and a reload interval, and growth is measured from a floor up to 150 TD old. Measured on
+the simulator with RFC reload pacing (`slow_encoders` and `growth_window_tradeoff` in
+`live_edge_sweep.rs`): the range over cache TTLs of 0, 0.5, 1 and 2.5 segments of the worst
+of three cache phases, in seconds from the encoder turning slow to down, then the longest time
+from it returning to real time without catching up to the stream leaving down. "Never" means
+not within 30 minutes. Before is the least-squares rule this replaced.
+
+| Segment | Encoder | Before: down after / clears within | After: down after / clears within |
+|---|---|---|---|
+| 4 s | 0.85x | 44 to 70 / 84 | 62 to 86 / 564 |
+| 4 s | 0.9x | 62 to 98 / 70 | 88 to 122 / 538 |
+| 4 s | 0.95x | never | 164 to 238 / 484 |
+| 4 s | 0.97x | never | 264 to 390 / 388 |
+| 6 s | 0.85x | 63 to 99 / 72 | 93 to 129 / 837 |
+| 6 s | 0.9x | 93 to 153 / 42 | 132 to 183 / 807 |
+| 6 s | 0.95x | never | 246 to 357 / 717 |
+| 6 s | 0.97x | never | 396 to 585 / 591 |
+| 10 s | 0.85x | 175 to 265 / 45 | 155 to 215 / 1,395 |
+| 10 s | 0.9x | never | 220 to 305 / 1,345 |
+| 10 s | 0.95x | never | 410 to 595 / 1,195 |
+| 10 s | 0.97x | never | 660 to 975 / 930 |
+
+A fast starve is called up to 30 s later than before at 4 to 6 s segments, and earlier at 10
+s; slow ones, which the old rule never called at 4 s segments or longer, are caught. In
+exchange, once the lag stops rising the stream stays down until the old floor leaves the
+window, up to about 150 TD, where the old rule cleared within 2 min. The same holds for a lag
+that jumps up and holds without a sequence restart. The window is the one knob between the
+two: at 50 TD the stream clears within about 40 to 50 TD but 0.97x is never caught; 0.97x
+needs at least 100 TD (85 TD failed the property test, 100 TD passed 100,000 cases), which
+clears within about 90 TD. The HTTP `Age` header would remove the cache's share of the bound
+and shorten both times; it is not used yet.
+
+The owner chose these trade-offs on 2026-11-24, with the measurements above in front of him:
+the window stays at 150 TD, so a 0.97x encoder is caught with headroom, and the longer red
+after a recovery that never catches up is accepted until the `Age` correction lands; fast
+starves going red up to 30 s later are accepted in exchange for no cache false reds; and the
+live edge reading "measuring" after a sequence restart (about 48 s at 6 s segments, while the
+stall and availability checks keep judging) is accepted. The `Age` correction is the next step
+on this rule: the fetcher already records the header (ADR 0016), and the agent (PR 1.5) is
+where a read would carry it.
 
 Not ported: the MediaPackage active-input switch, which needs platform signals (Phase 8).
 
@@ -89,5 +161,8 @@ Not ported: the MediaPackage active-input switch, which needs platform signals (
 The rules are deterministic and replayable: a recorded session gives the same transitions
 every time, which is what the conformance and property tests rely on. A stalled stream behind
 a cache goes down after 4 TD (24 s at 6 s segments) rather than the console's 16 s; a single
-failed read no longer pages. Revisit a threshold when an incident shows it too slow or too
-eager, and record the incident here.
+failed read no longer pages. A frozen playlist is judged by the stall rule alone: the live
+edge only counts growth that new segments show, so a freeze shorter than 4 TD no longer turns
+red through the live edge either. A stream that fell behind stays down for up to the growth
+window after its lag stops rising. Revisit a threshold when an incident shows it too slow or
+too eager, and record the incident here.

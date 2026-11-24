@@ -122,15 +122,22 @@ pub struct Thresholds {
     /// Time the trend's samples must span before it says anything: the larger of this and
     /// `lag_trend_min_span_segments` segment durations (see [`Self::lag_trend_min_span_for`]).
     pub lag_trend_min_span: SignedDuration,
-    /// The trend's minimum span in segment durations. The span must hold several cycles of a
-    /// cached playlist's sawtooth, or the fit reads one climb of the tooth as growth.
+    /// The trend's minimum span in segment durations, so a judgement of "steady" covers several
+    /// segments, and several refreshes of a cached playlist.
     pub lag_trend_min_span_segments: f64,
-    /// Lag growth over the window, in segment durations, that counts as falling behind. Two,
-    /// not the console's one: a healthy stream's lag drifts by up to a segment plus the cache
-    /// age when its reload cadence (the target duration) beats against a shorter segment
-    /// duration (3.84 s segments under a 4 s target, 6.006 s under 7 s). At 6 s segments two
-    /// segments over two minutes still catches an origin running about 10% slow.
-    pub lag_growth_segments: f64,
+    /// How far back, in target durations, the live edge's floor (its lowest lag) is taken from:
+    /// at least the trend window. Growth is measured from the floor, so this sets the slowest
+    /// fall behind the check catches, and how long a lag that rose and then held (an encoder
+    /// back at real time without catching up, or a timeline that jumped back) is still called
+    /// falling behind. An encoder at 0.97x real time needed up to about 98 target durations in
+    /// the simulations (behind caches up to 2.5 segments, at any reload cadence); 150 leaves
+    /// half as much again. ADR 0012 has the trade-off measured.
+    pub lag_growth_window_targets: f64,
+    /// Margin, in target durations, on top of what a playlist's staleness can explain before a
+    /// rise in the lag counts as falling behind. The bound itself is exact for one cache in
+    /// front of an origin; the margin covers what it does not model, such as jitter in when the
+    /// packager publishes a segment and in its timestamps.
+    pub lag_growth_margin_targets: f64,
     /// Lag, in segment durations, above which growth fails the check. Below it the stream is
     /// tracking real time whatever the trend says.
     pub lag_behind_segments: f64,
@@ -176,7 +183,8 @@ impl Default for Thresholds {
             lag_trend_min_samples: 3,
             lag_trend_min_span: SignedDuration::from_secs(30),
             lag_trend_min_span_segments: 8.0,
-            lag_growth_segments: 2.0,
+            lag_growth_window_targets: 150.0,
+            lag_growth_margin_targets: 0.25,
             lag_behind_segments: 3.0,
             lag_steady_warn_segments: 6.0,
             lag_ahead_segments: 1.0,
@@ -221,6 +229,16 @@ impl Thresholds {
             .max(self.lag_window)
     }
 
+    /// How far back the live edge's floor is taken from, for a playlist with this target
+    /// duration and segments of `segment` seconds: `lag_growth_window_targets` target durations,
+    /// and never less than the trend window.
+    pub fn lag_growth_window_for(&self, target: SignedDuration, segment: f64) -> SignedDuration {
+        let trend = self.lag_window_for(segment);
+        SignedDuration::try_from_secs_f64(target.as_secs_f64() * self.lag_growth_window_targets)
+            .unwrap_or(trend)
+            .max(trend)
+    }
+
     /// Rejects values that would make a check meaningless: non-positive factors and durations,
     /// warn levels at or above fail levels, a rate band that excludes the expected rate.
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -230,7 +248,8 @@ impl Thresholds {
             ("rate_window_factor", self.rate_window_factor),
             ("rate_low_factor", self.rate_low_factor),
             ("rate_high_factor", self.rate_high_factor),
-            ("lag_growth_segments", self.lag_growth_segments),
+            ("lag_growth_window_targets", self.lag_growth_window_targets),
+            ("lag_growth_margin_targets", self.lag_growth_margin_targets),
             (
                 "lag_trend_min_span_segments",
                 self.lag_trend_min_span_segments,
@@ -365,6 +384,27 @@ mod tests {
             thresholds.lag_window_for(f64::NAN),
             SignedDuration::from_mins(2)
         );
+        // The growth window is 150 target durations, never shorter than the trend window.
+        assert_eq!(
+            thresholds.lag_growth_window_for(SignedDuration::from_secs(6), 6.0),
+            SignedDuration::from_mins(15)
+        );
+        assert_eq!(
+            thresholds.lag_growth_window_for(SignedDuration::from_secs(1), 1.0),
+            SignedDuration::from_secs(150)
+        );
+        let short = Thresholds {
+            lag_growth_window_targets: 1.0,
+            ..Thresholds::default()
+        };
+        assert_eq!(
+            short.lag_growth_window_for(SignedDuration::from_secs(6), 6.0),
+            SignedDuration::from_mins(2)
+        );
+        assert_eq!(
+            thresholds.lag_growth_window_for(SignedDuration::from_secs(6), f64::NAN),
+            SignedDuration::from_mins(15)
+        );
     }
 
     #[test]
@@ -382,6 +422,20 @@ mod tests {
                 "rate_high_factor",
                 Thresholds {
                     rate_high_factor: f64::NAN,
+                    ..defaults()
+                },
+            ),
+            (
+                "lag_growth_window_targets",
+                Thresholds {
+                    lag_growth_window_targets: 0.0,
+                    ..defaults()
+                },
+            ),
+            (
+                "lag_growth_margin_targets",
+                Thresholds {
+                    lag_growth_margin_targets: -0.5,
                     ..defaults()
                 },
             ),

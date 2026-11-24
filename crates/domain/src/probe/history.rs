@@ -167,7 +167,8 @@ impl RenditionHistory {
         self.latest_lag.as_ref()
     }
 
-    /// Measured lags, oldest first, ending with the latest one.
+    /// Measured lags, oldest first, ending with the latest one, over the live edge's growth
+    /// window (see [`Thresholds::lag_growth_window_for`]). Cleared on a sequence restart.
     pub fn lag_samples(&self) -> &VecDeque<LagSample> {
         &self.lag_samples
     }
@@ -217,6 +218,10 @@ impl RenditionHistory {
     ) {
         let at = read.started_at;
         let sequence = snapshot.newest_sequence;
+        // The start of the previous successful read: it did not list the segment this read
+        // lists first, so that segment reached the playlist after it.
+        let previous_ok = self.last_ok_at;
+        let mut first_listed = false;
         self.failures = None;
         match self
             .latest
@@ -227,6 +232,7 @@ impl RenditionHistory {
             Some(previous) if sequence > previous => {
                 self.advanced = true;
                 self.newest_first_seen_at = Some(at);
+                first_listed = true;
             }
             Some(previous) if sequence < previous => {
                 self.restart = Some(Restart {
@@ -235,6 +241,9 @@ impl RenditionHistory {
                     to: sequence,
                 });
                 self.progress.clear();
+                // A restart or a failover starts a new timeline, whose latency says nothing
+                // about the old one's, so the live edge is measured afresh.
+                self.lag_samples.clear();
                 self.advanced = false;
                 self.newest_first_seen_at = Some(at);
             }
@@ -257,11 +266,16 @@ impl RenditionHistory {
             lag,
         } = reading
         {
+            let first_seen_within = previous_ok
+                .filter(|_| first_listed)
+                .map(|previous| measured_at.duration_since(previous));
             self.lag_samples.push_back(LagSample {
                 at: measured_at,
                 lag,
+                first_seen_within,
             });
-            let window = thresholds.lag_window_for(snapshot.segment_seconds());
+            let window = thresholds
+                .lag_growth_window_for(snapshot.target_duration, snapshot.segment_seconds());
             while self
                 .lag_samples
                 .front()
@@ -404,6 +418,11 @@ pub enum LagReading {
 pub struct LagSample {
     pub at: Timestamp,
     pub lag: SignedDuration,
+    /// Set when this read was the first to list its newest segment: the time from the start
+    /// of the previous successful read, which did not list it, to the end of this one. The
+    /// segment reached the playlist (and any cache in front of it) somewhere in that time, so
+    /// it bounds how much of the lag is the playlist's staleness rather than the stream's.
+    pub first_seen_within: Option<SignedDuration>,
 }
 
 /// Runs over sampled segment downloads.
