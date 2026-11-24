@@ -22,7 +22,7 @@ mod playback_url;
 mod probe_profile;
 mod source;
 
-pub use auth_profile::{AuthProfile, AuthProfileChanges, NewAuthProfile};
+pub use auth_profile::{AuthProfile, AuthProfileChanges, NewAuthProfile, StoredAuthProfile};
 pub use channel::{Channel, ChannelChanges, NewChannel};
 pub use credential::{Credential, CredentialKind, CredentialSummary, StaticCredential};
 pub use endpoint::{Endpoint, EndpointChanges, NewEndpoint, StoredEndpoint};

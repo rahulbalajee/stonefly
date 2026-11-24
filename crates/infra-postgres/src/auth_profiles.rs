@@ -3,11 +3,11 @@ use jiff_sqlx::{Timestamp, ToSqlx};
 use sqlx::{PgConnection, PgPool};
 use stonefly_application::audit::AuditEntry;
 use stonefly_application::ports::{
-    AuthProfileRepository, Page, PageRequest, RepoError, SealedSecret, WriteOutcome,
+    AuthProfileRepository, Page, PageRequest, RepoError, SealedSecret, StoredSecret, WriteOutcome,
 };
 use stonefly_domain::ValidationError;
 use stonefly_domain::identity::TenantId;
-use stonefly_domain::monitoring::{AuthProfile, AuthProfileId, AuthProfileName};
+use stonefly_domain::monitoring::{AuthProfile, AuthProfileId, AuthProfileName, StoredAuthProfile};
 use uuid::Uuid;
 
 use crate::audit;
@@ -33,6 +33,7 @@ struct ProfileRow {
     name: String,
     credential_kind: String,
     credential_summary: serde_json::Value,
+    secret_generation: Option<i64>,
     created_at: Timestamp,
     updated_at: Timestamp,
     version: i64,
@@ -42,15 +43,21 @@ impl TryFrom<ProfileRow> for AuthProfile {
     type Error = RepoError;
 
     fn try_from(row: ProfileRow) -> Result<Self, Self::Error> {
-        Ok(AuthProfile::restore(
-            AuthProfileId::from_uuid(row.id),
-            TenantId::from_uuid(row.tenant_id),
-            AuthProfileName::parse(&row.name).map_err(corrupt)?,
-            summary_from_columns(&row.credential_kind, row.credential_summary)?,
-            row.created_at.to_jiff(),
-            row.updated_at.to_jiff(),
-            row.version,
-        ))
+        Ok(AuthProfile::restore(StoredAuthProfile {
+            id: AuthProfileId::from_uuid(row.id),
+            tenant_id: TenantId::from_uuid(row.tenant_id),
+            name: AuthProfileName::parse(&row.name).map_err(corrupt)?,
+            summary: summary_from_columns(&row.credential_kind, row.credential_summary)?,
+            credential_generation: row.secret_generation.ok_or_else(|| {
+                corrupt(ValidationError::new(
+                    "credential",
+                    "a live auth profile has no credential generation",
+                ))
+            })?,
+            created_at: row.created_at.to_jiff(),
+            updated_at: row.updated_at.to_jiff(),
+            version: row.version,
+        }))
     }
 }
 
@@ -88,7 +95,7 @@ impl AuthProfileRepository for PgAuthProfileRepository {
     ) -> Result<Option<AuthProfile>, RepoError> {
         sqlx::query_as!(
             ProfileRow,
-            "select id, tenant_id, name, credential_kind, credential_summary,
+            "select id, tenant_id, name, credential_kind, credential_summary, secret_generation,
                     created_at as \"created_at: Timestamp\",
                     updated_at as \"updated_at: Timestamp\", version
                from auth_profiles
@@ -110,7 +117,7 @@ impl AuthProfileRepository for PgAuthProfileRepository {
     ) -> Result<Page<AuthProfile>, RepoError> {
         let rows = sqlx::query_as!(
             ProfileRow,
-            "select id, tenant_id, name, credential_kind, credential_summary,
+            "select id, tenant_id, name, credential_kind, credential_summary, secret_generation,
                     created_at as \"created_at: Timestamp\",
                     updated_at as \"updated_at: Timestamp\", version
                from auth_profiles
@@ -143,8 +150,9 @@ impl AuthProfileRepository for PgAuthProfileRepository {
         let inserted = sqlx::query!(
             "insert into auth_profiles
                 (id, tenant_id, name, credential_kind, credential_summary,
-                 secret_key_id, secret_ciphertext, created_at, updated_at, version)
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                 secret_key_id, secret_ciphertext, secret_generation,
+                 created_at, updated_at, version)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
             profile.id().as_uuid(),
             profile.tenant_id().as_uuid(),
             profile.name().as_str(),
@@ -152,6 +160,7 @@ impl AuthProfileRepository for PgAuthProfileRepository {
             summary,
             credential.key_id,
             credential.ciphertext,
+            profile.credential_generation(),
             profile.created_at().to_sqlx() as _,
             profile.updated_at().to_sqlx() as _,
             profile.version(),
@@ -188,7 +197,8 @@ impl AuthProfileRepository for PgAuthProfileRepository {
                 set name = $3, credential_kind = $4, credential_summary = $5,
                     secret_key_id = coalesce($6, secret_key_id),
                     secret_ciphertext = coalesce($7, secret_ciphertext),
-                    updated_at = $8, version = $9
+                    secret_generation = coalesce($8, secret_generation),
+                    updated_at = $9, version = $10
               where tenant_id = $1 and id = $2",
             profile.tenant_id().as_uuid(),
             profile.id().as_uuid(),
@@ -197,6 +207,7 @@ impl AuthProfileRepository for PgAuthProfileRepository {
             summary,
             credential.map(|c| c.key_id.as_str()),
             credential.map(|c| c.ciphertext.as_slice()),
+            credential.map(|_| profile.credential_generation()),
             profile.updated_at().to_sqlx() as _,
             profile.version(),
         )
@@ -242,7 +253,7 @@ impl AuthProfileRepository for PgAuthProfileRepository {
         let deleted = sqlx::query!(
             "update auth_profiles
                 set deleted_at = $3, updated_at = $3, version = version + 1,
-                    secret_key_id = null, secret_ciphertext = null
+                    secret_key_id = null, secret_ciphertext = null, secret_generation = null
               where tenant_id = $1 and id = $2",
             tenant.as_uuid(),
             id.as_uuid(),
@@ -263,9 +274,9 @@ impl AuthProfileRepository for PgAuthProfileRepository {
         &self,
         tenant: TenantId,
         id: AuthProfileId,
-    ) -> Result<Option<SealedSecret>, RepoError> {
+    ) -> Result<Option<StoredSecret>, RepoError> {
         let row = sqlx::query!(
-            "select secret_key_id, secret_ciphertext from auth_profiles
+            "select secret_key_id, secret_ciphertext, secret_generation from auth_profiles
               where tenant_id = $1 and id = $2 and deleted_at is null",
             tenant.as_uuid(),
             id.as_uuid(),
@@ -275,9 +286,16 @@ impl AuthProfileRepository for PgAuthProfileRepository {
         .map_err(map_sqlx)?;
         match row {
             None => Ok(None),
-            Some(row) => match (row.secret_key_id, row.secret_ciphertext) {
-                (Some(key_id), Some(ciphertext)) => Ok(Some(SealedSecret { key_id, ciphertext })),
-                (None, _) | (_, None) => Err(corrupt(ValidationError::new(
+            Some(row) => match (
+                row.secret_key_id,
+                row.secret_ciphertext,
+                row.secret_generation,
+            ) {
+                (Some(key_id), Some(ciphertext), Some(generation)) => Ok(Some(StoredSecret {
+                    sealed: SealedSecret { key_id, ciphertext },
+                    generation,
+                })),
+                (None, _, _) | (_, None, _) | (_, _, None) => Err(corrupt(ValidationError::new(
                     "credential",
                     "a live auth profile has no sealed credential",
                 ))),

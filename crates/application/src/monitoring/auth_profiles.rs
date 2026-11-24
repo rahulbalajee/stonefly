@@ -80,7 +80,6 @@ impl AuthProfileService {
     ) -> Result<AuthProfile, AppError> {
         actor.require(Permission::AuthProfilesWrite)?;
         let id = AuthProfileId::from_uuid(self.ids.new_id());
-        let sealed = self.seal(actor.tenant(), id, &cmd.credential).await?;
         let now = self.clock.now();
         let profile = AuthProfile::new(NewAuthProfile {
             id,
@@ -89,6 +88,7 @@ impl AuthProfileService {
             summary: cmd.credential.summary(),
             now,
         });
+        let sealed = self.seal(&profile, &cmd.credential).await?;
         let audit = details::entry(
             self.ids.new_id(),
             actor,
@@ -117,10 +117,6 @@ impl AuthProfileService {
                 current: current.version(),
             });
         }
-        let sealed = match &cmd.credential {
-            Some(credential) => Some(self.seal(actor.tenant(), id, credential).await?),
-            None => None,
-        };
         let now = self.clock.now();
         let changes = AuthProfileChanges {
             name: cmd.name,
@@ -128,6 +124,12 @@ impl AuthProfileService {
         };
         let Some(next) = current.apply(changes, now) else {
             return Ok(current);
+        };
+        // Sealed for the profile as it will be stored: a replaced credential's generation is
+        // the new version.
+        let sealed = match &cmd.credential {
+            Some(credential) => Some(self.seal(&next, credential).await?),
+            None => None,
         };
         let mut change = details::change(
             details::auth_profile(&current),
@@ -196,27 +198,32 @@ impl AuthProfileService {
         tenant: TenantId,
         id: AuthProfileId,
     ) -> Result<Option<Credential>, AppError> {
-        let Some(sealed) = self.profiles.sealed_credential(tenant, id).await? else {
+        let Some(stored) = self.profiles.sealed_credential(tenant, id).await? else {
             return Ok(None);
         };
         let plaintext = self
             .cipher
-            .open(&sealed, &SecretContext::auth_profile(tenant, id))
+            .open(
+                &stored.sealed,
+                &SecretContext::auth_profile(tenant, id, stored.generation),
+            )
             .await?;
         credential_codec::decode(&plaintext).map(Some)
     }
 
+    /// Seals `credential` for `profile`: its tenant, its id and its credential generation.
     async fn seal(
         &self,
-        tenant: TenantId,
-        id: AuthProfileId,
+        profile: &AuthProfile,
         credential: &Credential,
     ) -> Result<SealedSecret, AppError> {
         let plaintext = credential_codec::encode(credential)?;
-        Ok(self
-            .cipher
-            .seal(&plaintext, &SecretContext::auth_profile(tenant, id))
-            .await?)
+        let context = SecretContext::auth_profile(
+            profile.tenant_id(),
+            profile.id(),
+            profile.credential_generation(),
+        );
+        Ok(self.cipher.seal(&plaintext, &context).await?)
     }
 
     async fn find(&self, actor: &Actor, id: AuthProfileId) -> Result<AuthProfile, AppError> {

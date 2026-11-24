@@ -246,6 +246,7 @@ pub trait AuthProfileRepository: Send + Sync {
         page: PageRequest,
     ) -> Result<Page<AuthProfile>, RepoError>;
 
+    /// Stores the profile with its credential, sealed for the profile's credential generation.
     async fn insert(
         &self,
         profile: &AuthProfile,
@@ -253,7 +254,8 @@ pub trait AuthProfileRepository: Send + Sync {
         audit: &AuditEntry,
     ) -> Result<WriteOutcome, RepoError>;
 
-    /// `credential: None` keeps the stored ciphertext.
+    /// `credential: None` keeps the stored ciphertext and its generation; `Some` replaces both,
+    /// the generation being the profile's [`AuthProfile::credential_generation`].
     async fn update(
         &self,
         profile: &AuthProfile,
@@ -277,7 +279,7 @@ pub trait AuthProfileRepository: Send + Sync {
         &self,
         tenant: TenantId,
         id: AuthProfileId,
-    ) -> Result<Option<SealedSecret>, RepoError>;
+    ) -> Result<Option<StoredSecret>, RepoError>;
 }
 
 /// The probe profiles a tenant can choose from: the built-ins, which every tenant shares.
@@ -310,26 +312,36 @@ impl SecretPurpose {
     }
 }
 
-/// Which secret a ciphertext belongs to: its purpose, its tenant and the row that owns it.
+/// Which secret a ciphertext belongs to: its purpose, its tenant, the row that owns it and the
+/// generation of the value (the owner's version when it was sealed).
 ///
 /// Every adapter binds the whole context into the ciphertext (as AEAD associated data, or as a
 /// KMS encryption context later). A sealed value copied to another auth profile or another
 /// tenant, by a bug or by someone with write access to the database, then fails to open
-/// instead of quietly handing one stream's credential to another.
+/// instead of quietly handing one stream's credential to another. The generation does the same
+/// across time: a replaced (revoked) credential's ciphertext copied back over the current one
+/// does not open, unless its stored generation is rolled back with it (ADR 0014 says why that
+/// residue remains).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SecretContext {
     purpose: SecretPurpose,
     tenant: TenantId,
     owner: Uuid,
+    generation: i64,
 }
 
 impl SecretContext {
-    pub fn auth_profile(tenant: TenantId, profile: AuthProfileId) -> Self {
+    pub fn auth_profile(tenant: TenantId, profile: AuthProfileId, generation: i64) -> Self {
         Self {
             purpose: SecretPurpose::AuthProfileCredential,
             tenant,
             owner: profile.as_uuid(),
+            generation,
         }
+    }
+
+    pub fn generation(&self) -> i64 {
+        self.generation
     }
 
     pub fn purpose(&self) -> SecretPurpose {
@@ -344,17 +356,18 @@ impl SecretContext {
         self.owner
     }
 
-    /// The context as associated data: `stonefly/v1/`, the purpose name, a zero byte, then the
-    /// tenant id and the owner id as 16 bytes each. Fixed layout, so the same context always
-    /// gives the same bytes and no two contexts share them.
+    /// The context as associated data: `stonefly/v1/`, the purpose name, a zero byte, the tenant
+    /// id and the owner id as 16 bytes each, then the generation as 8 bytes, big-endian. Fixed
+    /// layout, so the same context always gives the same bytes and no two contexts share them.
     pub fn associated_data(&self) -> Vec<u8> {
         let purpose = self.purpose.as_str().as_bytes();
-        let mut data = Vec::with_capacity(12 + purpose.len() + 1 + 32);
+        let mut data = Vec::with_capacity(12 + purpose.len() + 1 + 32 + 8);
         data.extend_from_slice(b"stonefly/v1/");
         data.extend_from_slice(purpose);
         data.push(0);
         data.extend_from_slice(self.tenant.as_uuid().as_bytes());
         data.extend_from_slice(self.owner.as_bytes());
+        data.extend_from_slice(&self.generation.to_be_bytes());
         data
     }
 }
@@ -375,6 +388,14 @@ impl fmt::Debug for SealedSecret {
             .field("ciphertext_len", &self.ciphertext.len())
             .finish()
     }
+}
+
+/// A sealed secret as a repository keeps it, with the generation its context was bound to, so
+/// the opener can rebuild that context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSecret {
+    pub sealed: SealedSecret,
+    pub generation: i64,
 }
 
 /// Why a secret could not be sealed or opened. No variant carries plaintext.

@@ -47,18 +47,24 @@ create table auth_profiles (
     -- What the credential sets, without values: header, parameter and cookie names, and
     -- whether a bearer token is present. Shown by the API; never secret.
     credential_summary jsonb       not null check (jsonb_typeof(credential_summary) = 'object'),
-    -- The credential, sealed with the tenant and this row's id as associated data, so it
-    -- cannot be opened as another profile's. Erased when the profile is deleted.
+    -- The credential, sealed with the tenant, this row's id and secret_generation as
+    -- associated data, so it cannot be opened as another profile's, nor put back once
+    -- replaced. Erased when the profile is deleted.
     secret_key_id      text,
     secret_ciphertext  bytea,
+    -- The version at which the credential was sealed: a rename keeps it, a replacement takes
+    -- the new version.
+    secret_generation  bigint,
     created_at         timestamptz not null,
     updated_at         timestamptz not null,
     version            bigint      not null check (version >= 1),
     deleted_at         timestamptz,
     unique (tenant_id, id),
     check (
-        (deleted_at is null and secret_key_id is not null and secret_ciphertext is not null)
-        or (deleted_at is not null and secret_key_id is null and secret_ciphertext is null)
+        (deleted_at is null and secret_key_id is not null and secret_ciphertext is not null
+            and secret_generation between 1 and version)
+        or (deleted_at is not null and secret_key_id is null and secret_ciphertext is null
+            and secret_generation is null)
     )
 );
 

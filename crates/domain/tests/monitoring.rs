@@ -11,7 +11,7 @@ use stonefly_domain::monitoring::{
     ChannelId, ChannelName, Credential, CredentialKind, CredentialSummary, Endpoint,
     EndpointChanges, EndpointId, EndpointName, EndpointSource, LabelSelector, Labels,
     NamedProbeProfile, NewAuthProfile, NewChannel, NewEndpoint, PlaybackUrl, ProbeProfileId,
-    SourceKind, StaticCredential, StoredEndpoint, StreamFormat,
+    SourceKind, StaticCredential, StoredAuthProfile, StoredEndpoint, StreamFormat,
 };
 use stonefly_domain::probe::{ProbeProfile, ProfileKind};
 use uuid::Uuid;
@@ -749,15 +749,34 @@ fn an_auth_profile_change_bumps_the_version_and_a_no_op_does_not() {
     assert_eq!(rotated.summary(), &summary);
     assert_eq!(rotated.updated_at(), t(2));
 
-    let restored = AuthProfile::restore(
-        rotated.id(),
-        rotated.tenant_id(),
-        rotated.name().clone(),
-        rotated.summary().clone(),
-        rotated.created_at(),
-        rotated.updated_at(),
-        rotated.version(),
+    assert_eq!(original.credential_generation(), 1);
+    assert_eq!(
+        rotated.credential_generation(),
+        2,
+        "a replaced credential takes the new version as its generation"
     );
+    let renamed = rotated
+        .apply(
+            AuthProfileChanges {
+                name: Some(AuthProfileName::parse("CDN token v2").unwrap()),
+                summary: None,
+            },
+            t(3),
+        )
+        .unwrap();
+    assert_eq!(renamed.version(), 3);
+    assert_eq!(renamed.credential_generation(), 2, "a rename keeps it");
+
+    let restored = AuthProfile::restore(StoredAuthProfile {
+        id: rotated.id(),
+        tenant_id: rotated.tenant_id(),
+        name: rotated.name().clone(),
+        summary: rotated.summary().clone(),
+        credential_generation: rotated.credential_generation(),
+        created_at: rotated.created_at(),
+        updated_at: rotated.updated_at(),
+        version: rotated.version(),
+    });
     assert_eq!(restored, rotated);
 }
 

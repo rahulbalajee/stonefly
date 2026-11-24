@@ -17,6 +17,8 @@ What we defend against:
 - a database dump or backup that leaks: the values must be useless without the key;
 - a row copied onto another: someone with write access to the database, or a bug, moving one
   stream's credential to another profile or tenant must not yield a working credential;
+- a revoked credential put back: an older ciphertext of the same profile (from a backup or a
+  dump) copied over the current one must not open;
 - leaks through side channels we control: API responses, audit rows, logs, error messages;
 - key mix-ups during a rotation or a change of key source.
 
@@ -45,8 +47,18 @@ to it for the API and the console.
   AES-GCM stays within its bounds for about 2^32 messages per key; auth profiles are written a
   few times a day, so a key is rotated for other reasons long before that.
 - **Associated data.** `stonefly/v1/`, the purpose name, a zero byte, the tenant id and the
-  owner (auth profile) id as 16 bytes each. A ciphertext moved to another profile or tenant
-  fails authentication instead of opening. A test proves it.
+  owner (auth profile) id as 16 bytes each, then the generation as 8 bytes, big-endian. A
+  ciphertext moved to another profile or tenant fails authentication instead of opening. A test
+  proves it.
+- **Generation.** The profile's version when the credential was sealed, kept in
+  `auth_profiles.secret_generation`: a rename keeps it, a replacement takes the new version.
+  An older ciphertext of the same profile copied over the current one is bound to an older
+  generation and does not open (a test copies one back after a replacement). The limit: the
+  generation lives in the same row, so someone who can write the database and rolls back the
+  ciphertext and its generation together restores the old credential. Closing that needs a
+  monotonic counter outside the database (a KMS encryption context cannot hold one either);
+  the audit log records every replacement, and the generation stops the cheaper attack of
+  splicing in an old ciphertext alone.
 - **Key.** 32 random bytes written as 64 hexadecimal characters in a file
   (`--secrets-key-file`, `STONEFLY_SECRETS_KEY_FILE`; create one with `openssl rand -hex 32`).
   Surrounding whitespace is ignored; any other size or encoding refuses to start, without

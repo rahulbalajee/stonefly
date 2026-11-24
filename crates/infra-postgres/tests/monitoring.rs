@@ -18,14 +18,14 @@ use stonefly_application::monitoring::{
 };
 use stonefly_application::ports::{
     AuthProfileRepository, ChannelRepository, EndpointFilter, EndpointRepository, PageRequest,
-    ProbeProfileRepository, Reference, SealedSecret, TenantRepository, WriteOutcome,
+    ProbeProfileRepository, Reference, SealedSecret, StoredSecret, TenantRepository, WriteOutcome,
 };
 use stonefly_domain::identity::{Actor, Role, Tenant, TenantId, TenantName, TenantSlug, UserId};
 use stonefly_domain::monitoring::{
     AuthProfile, AuthProfileId, AuthProfileName, Channel, ChannelChanges, ChannelId, ChannelName,
     Credential, CredentialSummary, Endpoint, EndpointChanges, EndpointId, EndpointName,
     EndpointSource, LabelSelector, Labels, NamedProbeProfile, NewAuthProfile, NewChannel,
-    NewEndpoint, PlaybackUrl, ProbeProfileId, StaticCredential, StreamFormat,
+    NewEndpoint, PlaybackUrl, ProbeProfileId, StaticCredential, StoredAuthProfile, StreamFormat,
 };
 use stonefly_infra_crypto::{AesGcmCipher, LocalKey};
 use stonefly_infra_postgres::{
@@ -127,6 +127,13 @@ fn sealed(byte: u8) -> SealedSecret {
     SealedSecret {
         key_id: "local:0011223344556677".to_owned(),
         ciphertext: vec![byte; 40],
+    }
+}
+
+fn stored_secret(byte: u8, generation: i64) -> StoredSecret {
+    StoredSecret {
+        sealed: sealed(byte),
+        generation,
     }
 }
 
@@ -750,15 +757,16 @@ async fn another_tenant_can_neither_change_nor_delete_a_row(pool: PgPool) {
         version: 2,
         ..stored(&primary)
     });
-    let foreign_profile = AuthProfile::restore(
-        token.id(),
-        tenant(OTHER),
-        AuthProfileName::parse("Taken over").unwrap(),
-        token.summary().clone(),
-        now(),
-        now(),
-        2,
-    );
+    let foreign_profile = AuthProfile::restore(StoredAuthProfile {
+        id: token.id(),
+        tenant_id: tenant(OTHER),
+        name: AuthProfileName::parse("Taken over").unwrap(),
+        summary: token.summary().clone(),
+        credential_generation: 2,
+        created_at: now(),
+        updated_at: now(),
+        version: 2,
+    });
 
     let outcomes = [
         channels
@@ -830,7 +838,7 @@ async fn another_tenant_can_neither_change_nor_delete_a_row(pool: PgPool) {
             .sealed_credential(tenant(HOME), token.id())
             .await
             .unwrap(),
-        Some(sealed(1))
+        Some(stored_secret(1, 1))
     );
 }
 
@@ -949,7 +957,7 @@ async fn an_auth_profile_keeps_its_secret_apart_and_erases_it_on_delete(pool: Pg
             .sealed_credential(tenant(HOME), token.id())
             .await
             .unwrap(),
-        Some(sealed(1))
+        Some(stored_secret(1, 1))
     );
 
     let renamed = token
@@ -978,7 +986,7 @@ async fn an_auth_profile_keeps_its_secret_apart_and_erases_it_on_delete(pool: Pg
             .sealed_credential(tenant(HOME), token.id())
             .await
             .unwrap(),
-        Some(sealed(1))
+        Some(stored_secret(1, 1))
     );
     let rotated = renamed
         .apply(
@@ -1006,7 +1014,7 @@ async fn an_auth_profile_keeps_its_secret_apart_and_erases_it_on_delete(pool: Pg
             .sealed_credential(tenant(HOME), token.id())
             .await
             .unwrap(),
-        Some(sealed(3))
+        Some(stored_secret(3, 3))
     );
     assert_eq!(
         profiles
@@ -1112,7 +1120,7 @@ async fn an_endpoint_write_waits_for_a_profile_delete_in_flight_and_then_sees_it
     let mut deleting = pool.begin().await.unwrap();
     sqlx::query(
         "update auth_profiles set deleted_at = now(), secret_key_id = null,
-                secret_ciphertext = null where id = $1",
+                secret_ciphertext = null, secret_generation = null where id = $1",
     )
     .bind(token.id().as_uuid())
     .execute(&mut *deleting)
@@ -1345,6 +1353,85 @@ async fn a_ciphertext_copied_onto_another_profile_does_not_open(pool: PgPool) {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replaced_credential_cannot_be_put_back_by_copying_its_old_ciphertext(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let actor = Actor::new(
+        tenant(HOME),
+        UserId::from_uuid(Uuid::from_u128(5)),
+        Role::Admin,
+    );
+    sqlx::query(
+        "insert into users (id, tenant_id, email, display_name, role, created_at, updated_at, version)
+         values ($1, $2, 'ops@example.com', 'Ops', 'admin', now(), now(), 1)",
+    )
+    .bind(actor.user().as_uuid())
+    .bind(tenant(HOME).as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let service = auth_service(&pool);
+    let profile = service
+        .create(&actor, create_profile("Token"))
+        .await
+        .unwrap();
+    let revoked: Vec<u8> =
+        sqlx::query_scalar("select secret_ciphertext from auth_profiles where id = $1")
+            .bind(profile.id().as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    // A rename keeps the sealed credential, which still opens.
+    service
+        .update(
+            &actor,
+            profile.id(),
+            stonefly_application::monitoring::UpdateAuthProfile {
+                version: 1,
+                name: Some(AuthProfileName::parse("Token v2").unwrap()),
+                credential: None,
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .credential(tenant(HOME), profile.id())
+        .await
+        .unwrap()
+        .unwrap();
+    service
+        .update(
+            &actor,
+            profile.id(),
+            stonefly_application::monitoring::UpdateAuthProfile {
+                version: 2,
+                name: None,
+                credential: Some(create_profile("ignored").credential),
+            },
+        )
+        .await
+        .unwrap();
+
+    sqlx::query("update auth_profiles set secret_ciphertext = $1 where id = $2")
+        .bind(&revoked)
+        .bind(profile.id().as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let err = service
+        .credential(tenant(HOME), profile.id())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AppError::Secrets(stonefly_application::ports::CipherError::Open)
+        ),
+        "{err:?}"
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]

@@ -22,6 +22,19 @@ pub struct AuthProfileChanges {
     pub summary: Option<CredentialSummary>,
 }
 
+/// A stored auth profile, field by field. Only repositories build one.
+#[derive(Debug, Clone)]
+pub struct StoredAuthProfile {
+    pub id: AuthProfileId,
+    pub tenant_id: TenantId,
+    pub name: AuthProfileName,
+    pub summary: CredentialSummary,
+    pub credential_generation: i64,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub version: i64,
+}
+
 /// A named credential that endpoints refer to, seen without its secret values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthProfile {
@@ -29,6 +42,7 @@ pub struct AuthProfile {
     tenant_id: TenantId,
     name: AuthProfileName,
     summary: CredentialSummary,
+    credential_generation: i64,
     created_at: Timestamp,
     updated_at: Timestamp,
     version: i64,
@@ -41,6 +55,7 @@ impl AuthProfile {
             tenant_id: new.tenant_id,
             name: new.name,
             summary: new.summary,
+            credential_generation: 1,
             created_at: new.now,
             updated_at: new.now,
             version: 1,
@@ -48,30 +63,25 @@ impl AuthProfile {
     }
 
     /// Rebuilds a stored profile. Only repositories call this.
-    pub fn restore(
-        id: AuthProfileId,
-        tenant_id: TenantId,
-        name: AuthProfileName,
-        summary: CredentialSummary,
-        created_at: Timestamp,
-        updated_at: Timestamp,
-        version: i64,
-    ) -> Self {
+    pub fn restore(stored: StoredAuthProfile) -> Self {
         Self {
-            id,
-            tenant_id,
-            name,
-            summary,
-            created_at,
-            updated_at,
-            version,
+            id: stored.id,
+            tenant_id: stored.tenant_id,
+            name: stored.name,
+            summary: stored.summary,
+            credential_generation: stored.credential_generation,
+            created_at: stored.created_at,
+            updated_at: stored.updated_at,
+            version: stored.version,
         }
     }
 
-    /// The profile after `changes`, one version later, or `None` when nothing would change.
+    /// The profile after `changes`, one version later, or `None` when nothing would change. A
+    /// replaced credential takes the new version as its generation; a rename keeps it.
     pub fn apply(&self, changes: AuthProfileChanges, now: Timestamp) -> Option<Self> {
         let mut next = self.clone();
         let mut changed = false;
+        let mut replaced = false;
         if let Some(name) = changes.name.filter(|name| *name != self.name) {
             next.name = name;
             changed = true;
@@ -79,10 +89,14 @@ impl AuthProfile {
         if let Some(summary) = changes.summary {
             next.summary = summary;
             changed = true;
+            replaced = true;
         }
         changed.then(|| {
             next.updated_at = now;
             next.version = self.version + 1;
+            if replaced {
+                next.credential_generation = next.version;
+            }
             next
         })
     }
@@ -106,6 +120,13 @@ impl AuthProfile {
     /// Which names the credential sets, never its values.
     pub fn summary(&self) -> &CredentialSummary {
         &self.summary
+    }
+
+    /// The version at which the stored credential was sealed. It is bound into the
+    /// ciphertext's context, so an older ciphertext copied over the current one (a revoked
+    /// credential put back) does not open.
+    pub fn credential_generation(&self) -> i64 {
+        self.credential_generation
     }
 
     pub fn created_at(&self) -> Timestamp {

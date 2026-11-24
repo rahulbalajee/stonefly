@@ -20,9 +20,14 @@ fn key(hex: &str) -> LocalKey {
 }
 
 fn context(tenant: u128, profile: u128) -> SecretContext {
+    context_at(tenant, profile, 1)
+}
+
+fn context_at(tenant: u128, profile: u128, generation: i64) -> SecretContext {
     SecretContext::auth_profile(
         TenantId::from_uuid(Uuid::from_u128(tenant)),
         AuthProfileId::from_uuid(Uuid::from_u128(profile)),
+        generation,
     )
 }
 
@@ -72,13 +77,16 @@ async fn a_sealed_secret_opens_with_its_own_context() {
 }
 
 #[tokio::test]
-async fn a_ciphertext_moved_to_another_profile_or_tenant_fails_to_open() {
+async fn a_ciphertext_moved_to_another_profile_tenant_or_generation_fails_to_open() {
     let cipher = AesGcmCipher::new(key(KEY_A));
     let sealed = cipher.seal(PLAINTEXT, &context(1, 2)).await.unwrap();
 
     for (name, other) in [
         ("another profile", context(1, 3)),
         ("another tenant", context(9, 2)),
+        // A credential replaced since: the ciphertext of generation 1 copied over the one of
+        // generation 4 must not put the revoked credential back.
+        ("a later generation", context_at(1, 2, 4)),
     ] {
         let err = cipher.open(&sealed, &other).await.unwrap_err();
         assert!(matches!(err, CipherError::Open), "{name}: {err:?}");

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "insert into auth_profiles\n                (id, tenant_id, name, credential_kind, credential_summary,\n                 secret_key_id, secret_ciphertext, secret_generation,\n                 created_at, updated_at, version)\n             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Text",
+        "Bytea",
+        "Int8",
+        "Timestamptz",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b0505fd03b5295057be2bedba5d22e2e96d807b3a1402d51edfa60c537832013"
+}

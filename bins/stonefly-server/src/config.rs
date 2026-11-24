@@ -528,6 +528,7 @@ mod tests {
         SecretContext::auth_profile(
             TenantId::from_uuid(uuid::Uuid::from_u128(1)),
             AuthProfileId::from_uuid(uuid::Uuid::from_u128(2)),
+            1,
         )
     }
 

@@ -1000,15 +1000,17 @@ async fn an_auth_profile_is_sealed_for_its_own_context_and_never_audited_with_va
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(sealed.key_id, h.cipher.key_id());
+    assert_eq!(sealed.generation, 1);
+    assert_eq!(sealed.sealed.key_id, h.cipher.key_id());
     assert_eq!(
         h.cipher.last_context(),
         Some(SecretContext::auth_profile(
             profile.tenant_id(),
-            profile.id()
+            profile.id(),
+            1
         ))
     );
-    let stored = String::from_utf8_lossy(&sealed.ciphertext).into_owned();
+    let stored = String::from_utf8_lossy(&sealed.sealed.ciphertext).into_owned();
     assert!(!stored.contains(SECRET_VALUE), "plaintext in the store");
     let audit = h.store.audit_entries();
     let text =
@@ -1090,6 +1092,15 @@ async fn renaming_keeps_the_sealed_credential_and_replacing_it_reseals() {
         .unwrap();
     assert_eq!(rotated.version(), 3);
     assert_ne!(sealed(&h).await, original);
+    assert_eq!(sealed(&h).await.generation, 3, "sealed for the new version");
+    assert_eq!(
+        h.cipher.last_context(),
+        Some(SecretContext::auth_profile(
+            profile.tenant_id(),
+            profile.id(),
+            3
+        ))
+    );
     let last = h.store.audit_entries().pop().unwrap();
     assert_eq!(last.action, "auth_profile.updated");
     assert_eq!(last.details["credential_replaced"], true);

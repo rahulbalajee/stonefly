@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select id, tenant_id, name, credential_kind, credential_summary,\n                    created_at as \"created_at: Timestamp\",\n                    updated_at as \"updated_at: Timestamp\", version\n               from auth_profiles\n              where tenant_id = $1 and deleted_at is null\n                and ($2::uuid is null or id > $2)\n              order by id\n              limit $3",
+  "query": "select id, tenant_id, name, credential_kind, credential_summary, secret_generation,\n                    created_at as \"created_at: Timestamp\",\n                    updated_at as \"updated_at: Timestamp\", version\n               from auth_profiles\n              where tenant_id = $1 and deleted_at is null\n                and ($2::uuid is null or id > $2)\n              order by id\n              limit $3",
   "describe": {
     "columns": [
       {
@@ -60,6 +60,17 @@
       },
       {
         "ordinal": 5,
+        "name": "secret_generation",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "auth_profiles",
+            "name": "secret_generation"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
         "name": "created_at: Timestamp",
         "type_info": "Timestamptz",
         "origin": {
@@ -70,7 +81,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "updated_at: Timestamp",
         "type_info": "Timestamptz",
         "origin": {
@@ -81,7 +92,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "version",
         "type_info": "Int8",
         "origin": {
@@ -105,10 +116,11 @@
       false,
       false,
       false,
+      true,
       false,
       false,
       false
     ]
   },
-  "hash": "61589b8f61e0600ca004ea68c5482ac80aeedff80b41b017abaf23f65ec73187"
+  "hash": "d8fc6c1f6263186d848480bc53d0c3120049d3fd353effe3e4c71b012a4506d1"
 }

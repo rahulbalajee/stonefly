@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select secret_key_id, secret_ciphertext from auth_profiles\n              where tenant_id = $1 and id = $2 and deleted_at is null",
+  "query": "select secret_key_id, secret_ciphertext, secret_generation from auth_profiles\n              where tenant_id = $1 and id = $2 and deleted_at is null",
   "describe": {
     "columns": [
       {
@@ -24,6 +24,17 @@
             "name": "secret_ciphertext"
           }
         }
+      },
+      {
+        "ordinal": 2,
+        "name": "secret_generation",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "auth_profiles",
+            "name": "secret_generation"
+          }
+        }
       }
     ],
     "parameters": {
@@ -34,8 +45,9 @@
     },
     "nullable": [
       true,
+      true,
       true
     ]
   },
-  "hash": "89b759f47dc5fb28d970e7ab065439c65c4d4f0e1bdf886c7cf718180dcfee6d"
+  "hash": "6fea91da545f2e526133575f4d318cfd01d0a82edd43e2b29d012d379e297dd3"
 }

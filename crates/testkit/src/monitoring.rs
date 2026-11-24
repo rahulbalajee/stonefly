@@ -11,7 +11,8 @@ use jiff::Timestamp;
 use stonefly_application::audit::AuditEntry;
 use stonefly_application::ports::{
     AuthProfileRepository, ChannelRepository, EndpointAudit, EndpointFilter, EndpointRepository,
-    Page, PageRequest, ProbeProfileRepository, Reference, RepoError, SealedSecret, WriteOutcome,
+    Page, PageRequest, ProbeProfileRepository, Reference, RepoError, SealedSecret, StoredSecret,
+    WriteOutcome,
 };
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{
@@ -32,6 +33,9 @@ struct Row<T> {
 struct ProfileRow {
     profile: AuthProfile,
     sealed: Option<SealedSecret>,
+    /// The generation the sealed credential was bound to, as the database keeps it apart from
+    /// the profile.
+    generation: i64,
     deleted: bool,
 }
 
@@ -458,6 +462,7 @@ impl AuthProfileRepository for InMemoryMonitoringStore {
             ProfileRow {
                 profile: profile.clone(),
                 sealed: Some(credential.clone()),
+                generation: profile.credential_generation(),
                 deleted: false,
             },
         );
@@ -494,6 +499,7 @@ impl AuthProfileRepository for InMemoryMonitoringStore {
             row.profile = profile.clone();
             if let Some(sealed) = credential {
                 row.sealed = Some(sealed.clone());
+                row.generation = profile.credential_generation();
             }
         }
         state.audit.push(audit.clone());
@@ -540,11 +546,16 @@ impl AuthProfileRepository for InMemoryMonitoringStore {
         &self,
         tenant: TenantId,
         id: AuthProfileId,
-    ) -> Result<Option<SealedSecret>, RepoError> {
+    ) -> Result<Option<StoredSecret>, RepoError> {
         self.ensure_available()?;
         Ok(lock(&self.state)
             .live_profile(tenant, id.as_uuid())
-            .and_then(|row| row.sealed.clone()))
+            .and_then(|row| {
+                row.sealed.clone().map(|sealed| StoredSecret {
+                    sealed,
+                    generation: row.generation,
+                })
+            }))
     }
 }
 
