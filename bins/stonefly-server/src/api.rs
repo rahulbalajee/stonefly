@@ -8,8 +8,16 @@ use stonefly_api::{
     AppState, Authenticator, DevAuthenticator, HttpLimits, OpsState, ops_router, router,
 };
 use stonefly_application::identity::IdentityService;
+use stonefly_application::monitoring::{
+    AuthProfileService, ChannelService, EndpointService, ProbeProfileService,
+};
+use stonefly_application::ports::{Cipher, Clock, IdGenerator};
 use stonefly_application::system::{SystemClock, UuidV7Generator};
-use stonefly_infra_postgres::{PgTenantRepository, PgUserRepository, PostgresCheck, connect_lazy};
+use stonefly_infra_crypto::UnconfiguredCipher;
+use stonefly_infra_postgres::{
+    PgAuthProfileRepository, PgChannelRepository, PgEndpointRepository, PgPool,
+    PgProbeProfileRepository, PgTenantRepository, PgUserRepository, PostgresCheck, connect_lazy,
+};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -43,7 +51,8 @@ pub(crate) async fn run(args: ApiArgs) -> anyhow::Result<()> {
         body_limit_bytes: usize::try_from(args.body_limit_bytes)
             .context("body limit does not fit this platform")?,
     };
-    let api = router(AppState { identity, auth }, &limits);
+    let cipher: Arc<dyn Cipher> = Arc::new(UnconfiguredCipher);
+    let api = router(state(&pool, identity, auth, cipher), &limits);
     let ops_state = OpsState::new(
         vec![Arc::new(PostgresCheck::new(pool.clone()))],
         metrics.clone(),
@@ -100,4 +109,38 @@ pub(crate) async fn run(args: ApiArgs) -> anyhow::Result<()> {
     pool.close().await;
     tracing::info!("stopped");
     Ok(())
+}
+
+/// The public API's services over PostgreSQL.
+fn state(
+    pool: &PgPool,
+    identity: Arc<IdentityService>,
+    auth: Arc<dyn Authenticator>,
+    cipher: Arc<dyn Cipher>,
+) -> AppState {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let ids: Arc<dyn IdGenerator> = Arc::new(UuidV7Generator);
+    AppState {
+        identity,
+        auth,
+        channels: Arc::new(ChannelService::new(
+            Arc::new(PgChannelRepository::new(pool.clone())),
+            clock.clone(),
+            ids.clone(),
+        )),
+        endpoints: Arc::new(EndpointService::new(
+            Arc::new(PgEndpointRepository::new(pool.clone())),
+            clock.clone(),
+            ids.clone(),
+        )),
+        auth_profiles: Arc::new(AuthProfileService::new(
+            Arc::new(PgAuthProfileRepository::new(pool.clone())),
+            cipher,
+            clock,
+            ids,
+        )),
+        probe_profiles: Arc::new(ProbeProfileService::new(Arc::new(
+            PgProbeProfileRepository::new(pool.clone()),
+        ))),
+    }
 }

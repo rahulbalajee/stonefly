@@ -43,6 +43,9 @@ A change is ready to merge when:
   `SequentialIds` from `stonefly-testkit`.
 - Every external call has a timeout. Long-lived tasks take a cancellation token.
 - Times are `jiff::Timestamp`; see ADR 0009.
+- API response shapes are pinned by `insta` snapshots in `crates/api/tests/snapshots/`. A
+  changed shape fails the test; when the change is intended, rerun with
+  `INSTA_UPDATE=always`, read the diff of the `.snap` files and commit them with the change.
 
 ### Database
 

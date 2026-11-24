@@ -2,13 +2,1505 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Stonefly API",
-    "description": "Control-plane API for Stonefly, the live stream monitor.\n\nEvery error response, including 404 for an unknown path and 405 for a method a path does not support, is an RFC 9457 problem document (`Problem`) served as `application/problem+json`.",
+    "description": "Control-plane API for Stonefly, the live stream monitor.\n\nEvery error response, including 404 for an unknown path and 405 for a method a path does not support, is an RFC 9457 problem document (`Problem`) served as `application/problem+json`. A 422 lists every rejected field in `errors`.\n\nLists are pages in creation order: pass `next_cursor` back as `cursor`. Updates and deletes carry the `version` you read; a stale one is 409 `version_conflict`.",
     "license": {
       "name": "Proprietary"
     },
     "version": "0.1.0"
   },
   "paths": {
+    "/api/v1/auth-profiles": {
+      "get": {
+        "tags": [
+          "auth_profiles"
+        ],
+        "summary": "List auth profiles, oldest first.",
+        "operationId": "listAuthProfiles",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 200. Default 50.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "The `next_cursor` of the previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of auth profiles",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthProfilePage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "auth_profiles"
+        ],
+        "summary": "Store a credential. Its values are encrypted at rest and never returned.",
+        "operationId": "createAuthProfile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAuthProfile"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created; `Location` names it",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The auth profile's URL"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthProfile"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is taken (`conflict`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The body is not `application/json`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth-profiles/{id}": {
+      "get": {
+        "tags": [
+          "auth_profiles"
+        ],
+        "summary": "One auth profile, without its secret values.",
+        "operationId": "getAuthProfile",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Auth profile id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The auth profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthProfile"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "auth_profiles"
+        ],
+        "summary": "Delete an auth profile and erase its secret. Refused while an endpoint uses it.",
+        "operationId": "deleteAuthProfile",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Auth profile id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "description": "The version you read. The delete happens only while it is still current; otherwise the\nanswer is 409 `version_conflict`.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "400": {
+            "description": "The `version` query parameter is missing or not a number",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The version sent is not current (`version_conflict`), or the resource is still in use (`conflict`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "auth_profiles"
+        ],
+        "summary": "Rename an auth profile or replace its credential. Send the version you read.",
+        "operationId": "updateAuthProfile",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Auth profile id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateAuthProfile"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The auth profile as stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthProfile"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The version sent is not current (`version_conflict`: reload and retry), or the new name is taken (`conflict`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The body is not `application/json`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/channels": {
+      "get": {
+        "tags": [
+          "channels"
+        ],
+        "summary": "List channels, oldest first, optionally filtered by labels.",
+        "operationId": "listChannels",
+        "parameters": [
+          {
+            "name": "labels",
+            "in": "query",
+            "description": "Label selector: comma-separated `key=value` terms that must all match, for example\n`customer=Example Sports,tier=premium`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 200. Default 50.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "The `next_cursor` of the previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of channels",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "channels"
+        ],
+        "summary": "Create a channel, optionally with its first endpoints in the same request.",
+        "operationId": "createChannel",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateChannel"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created; `Location` names it",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The channel's URL"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Channel"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is taken (`conflict`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The body is not `application/json`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/channels/{id}": {
+      "get": {
+        "tags": [
+          "channels"
+        ],
+        "summary": "One channel.",
+        "operationId": "getChannel",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Channel id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The channel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Channel"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "channels"
+        ],
+        "summary": "Delete a channel and every endpoint in it. Their history is kept.",
+        "operationId": "deleteChannel",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Channel id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "description": "The version you read. The delete happens only while it is still current; otherwise the\nanswer is 409 `version_conflict`.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "400": {
+            "description": "The `version` query parameter is missing or not a number",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The version sent is not current (`version_conflict`), or the resource is still in use (`conflict`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "channels"
+        ],
+        "summary": "Change a channel's name or labels. Send the version you read.",
+        "operationId": "updateChannel",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Channel id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateChannel"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The channel as stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Channel"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The version sent is not current (`version_conflict`: reload and retry), or the new name is taken (`conflict`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The body is not `application/json`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/endpoints": {
+      "get": {
+        "tags": [
+          "endpoints"
+        ],
+        "summary": "List endpoints, oldest first, optionally of one channel and filtered by labels.",
+        "operationId": "listEndpoints",
+        "parameters": [
+          {
+            "name": "channel_id",
+            "in": "query",
+            "description": "Only the endpoints of this channel.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "labels",
+            "in": "query",
+            "description": "Label selector on the endpoints' own labels: comma-separated `key=value` terms that must\nall match.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 200. Default 50.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "The `next_cursor` of the previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of endpoints",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EndpointPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "endpoints"
+        ],
+        "summary": "Add an endpoint to a channel.",
+        "operationId": "createEndpoint",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateEndpoint"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created; `Location` names it",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The endpoint's URL"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Endpoint"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is taken (`conflict`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The body is not `application/json`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/endpoints/{id}": {
+      "get": {
+        "tags": [
+          "endpoints"
+        ],
+        "summary": "One endpoint.",
+        "operationId": "getEndpoint",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Endpoint id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The endpoint",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Endpoint"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "endpoints"
+        ],
+        "summary": "Delete an endpoint. Its history is kept.",
+        "operationId": "deleteEndpoint",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Endpoint id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "description": "The version you read. The delete happens only while it is still current; otherwise the\nanswer is 409 `version_conflict`.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "400": {
+            "description": "The `version` query parameter is missing or not a number",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The version sent is not current (`version_conflict`), or the resource is still in use (`conflict`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "endpoints"
+        ],
+        "summary": "Change an endpoint. Send the version you read.",
+        "operationId": "updateEndpoint",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Endpoint id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateEndpoint"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The endpoint as stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Endpoint"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The version sent is not current (`version_conflict`: reload and retry), or the new name is taken (`conflict`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The body is not `application/json`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/me": {
       "get": {
         "tags": [
@@ -49,10 +1541,607 @@
           }
         }
       }
+    },
+    "/api/v1/probe-profiles": {
+      "get": {
+        "tags": [
+          "probe_profiles"
+        ],
+        "summary": "The probe profiles an endpoint can select: the three built-ins, lightest first.",
+        "operationId": "listProbeProfiles",
+        "responses": {
+          "200": {
+            "description": "Every probe profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ProbeProfile"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/probe-profiles/{id}": {
+      "get": {
+        "tags": [
+          "probe_profiles"
+        ],
+        "summary": "One probe profile.",
+        "operationId": "getProbeProfile",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Probe profile id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The probe profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProbeProfile"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
     "schemas": {
+      "AuthProfile": {
+        "type": "object",
+        "description": "A named credential that endpoints refer to, shown without its secret values.",
+        "required": [
+          "id",
+          "name",
+          "credential",
+          "version",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
+          },
+          "credential": {
+            "$ref": "#/components/schemas/CredentialSummary"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Send it back with an update or delete; it moves on every change."
+          }
+        }
+      },
+      "AuthProfilePage": {
+        "type": "object",
+        "description": "One page of auth profiles, oldest first.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuthProfile"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `cursor` for the next page; null on the last page."
+          }
+        }
+      },
+      "Channel": {
+        "type": "object",
+        "description": "A logical stream, as operators name it. Its endpoints are listed by\n`GET /api/v1/endpoints?channel_id=...`.",
+        "required": [
+          "id",
+          "name",
+          "labels",
+          "version",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "labels": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Send it back with an update or delete; it moves on every change."
+          }
+        }
+      },
+      "ChannelPage": {
+        "type": "object",
+        "description": "One page of channels, oldest first.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Channel"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `cursor` for the next page; null on the last page."
+          }
+        }
+      },
+      "CreateAuthProfile": {
+        "type": "object",
+        "required": [
+          "name",
+          "credential"
+        ],
+        "properties": {
+          "credential": {
+            "$ref": "#/components/schemas/CredentialInput"
+          },
+          "name": {
+            "type": "string",
+            "description": "1 to 100 characters, unique in the tenant ignoring case."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreateChannel": {
+        "type": "object",
+        "description": "A new channel, with its first endpoints if any. All or nothing: one invalid endpoint\nrefuses the whole request.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NewEndpoint"
+            },
+            "description": "Up to 20 endpoints to create with the channel."
+          },
+          "labels": {
+            "type": "object",
+            "description": "Keys: 1 to 63 of lowercase a-z, 0-9, `.`, `_`, `-`, `/`. Values: up to 128 characters,\nno `,` or `=`. At most 32.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string",
+            "description": "1 to 200 characters, unique in the tenant ignoring case."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreateEndpoint": {
+        "type": "object",
+        "description": "A new endpoint in an existing channel.",
+        "required": [
+          "channel_id",
+          "name",
+          "source"
+        ],
+        "properties": {
+          "auth_profile_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "channel_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Default true."
+          },
+          "format": {
+            "$ref": "#/components/schemas/StreamFormat"
+          },
+          "labels": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string",
+            "description": "1 to 100 characters, unique in the channel ignoring case."
+          },
+          "probe_profile_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Default: the standard built-in profile."
+          },
+          "source": {
+            "$ref": "#/components/schemas/EndpointSource"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CredentialInput": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Fixed values sent with every request. At least one is required.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "bearer_token": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Sent as `Authorization: Bearer <token>`.",
+                "writeOnly": true
+              },
+              "cookies": {
+                "type": "object",
+                "description": "Cookie name to value.",
+                "additionalProperties": {
+                  "type": "string",
+                  "writeOnly": true
+                },
+                "propertyNames": {
+                  "type": "string",
+                  "writeOnly": true
+                }
+              },
+              "headers": {
+                "type": "object",
+                "description": "Header name to value. Names are case-insensitive; `Host`, `Cookie` and hop-by-hop\nheaders are refused.",
+                "additionalProperties": {
+                  "type": "string",
+                  "writeOnly": true
+                },
+                "propertyNames": {
+                  "type": "string",
+                  "writeOnly": true
+                }
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "static"
+                ]
+              },
+              "query_parameters": {
+                "type": "object",
+                "description": "Query parameter name to value, added to every request URL.",
+                "additionalProperties": {
+                  "type": "string",
+                  "writeOnly": true
+                },
+                "propertyNames": {
+                  "type": "string",
+                  "writeOnly": true
+                }
+              }
+            }
+          }
+        ],
+        "description": "A credential to store. `kind` picks what it adds to each request. Every value is write-only:\nno response ever contains one."
+      },
+      "CredentialSummary": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "header_names",
+              "query_parameter_names",
+              "cookie_names",
+              "bearer_token_set",
+              "kind"
+            ],
+            "properties": {
+              "bearer_token_set": {
+                "type": "boolean"
+              },
+              "cookie_names": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "header_names": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Lowercase."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "static"
+                ]
+              },
+              "query_parameter_names": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        ],
+        "description": "What a stored credential sets, without any value."
+      },
+      "Endpoint": {
+        "type": "object",
+        "description": "One place a channel is watched from.",
+        "required": [
+          "id",
+          "channel_id",
+          "name",
+          "labels",
+          "format",
+          "source",
+          "probe_profile_id",
+          "enabled",
+          "version",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "auth_profile_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "channel_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "format": {
+            "$ref": "#/components/schemas/StreamFormat"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "labels": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "probe_profile_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "source": {
+            "$ref": "#/components/schemas/EndpointSource"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Send it back with an update or delete; it moves on every change."
+          }
+        }
+      },
+      "EndpointPage": {
+        "type": "object",
+        "description": "One page of endpoints, oldest first.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Endpoint"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `cursor` for the next page; null on the last page."
+          }
+        }
+      },
+      "EndpointSource": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The stored URL, used as is.",
+            "required": [
+              "url",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "static"
+                ]
+              },
+              "url": {
+                "type": "string",
+                "description": "The playlist URL: `http` or `https`, no user name or password (credentials belong\nin an auth profile), no fragment, at most 4096 characters."
+              }
+            }
+          }
+        ],
+        "description": "Where the playback URL comes from. `kind` picks the source; each kind has its own fields."
+      },
       "FieldError": {
         "type": "object",
         "description": "One rejected input of a `validation_failed` problem.",
@@ -115,6 +2204,56 @@
           }
         }
       },
+      "NewEndpoint": {
+        "type": "object",
+        "description": "An endpoint created inside a new channel.",
+        "required": [
+          "name",
+          "source"
+        ],
+        "properties": {
+          "auth_profile_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The auth profile whose credential every request carries."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Default true. A disabled endpoint keeps its configuration but is not probed."
+          },
+          "format": {
+            "$ref": "#/components/schemas/StreamFormat"
+          },
+          "labels": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string",
+            "description": "1 to 100 characters, unique in the channel ignoring case (`primary`, `cdn-b`)."
+          },
+          "probe_profile_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Default: the standard built-in profile."
+          },
+          "source": {
+            "$ref": "#/components/schemas/EndpointSource"
+          }
+        },
+        "additionalProperties": false
+      },
       "Permission": {
         "type": "string",
         "description": "One thing a user may do. Checks are always made on permissions, never on role names.",
@@ -127,6 +2266,53 @@
           "channels:write",
           "auth_profiles:read",
           "auth_profiles:write"
+        ]
+      },
+      "ProbeProfile": {
+        "type": "object",
+        "description": "A probe profile an endpoint can select.",
+        "required": [
+          "id",
+          "name",
+          "description",
+          "kind",
+          "builtin",
+          "renditions",
+          "segment_sampling"
+        ],
+        "properties": {
+          "builtin": {
+            "type": "boolean",
+            "description": "Built-ins are shared by every tenant and cannot be changed."
+          },
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ProbeProfileKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "renditions": {
+            "$ref": "#/components/schemas/RenditionSelection"
+          },
+          "segment_sampling": {
+            "$ref": "#/components/schemas/SegmentSampling"
+          }
+        }
+      },
+      "ProbeProfileKind": {
+        "type": "string",
+        "description": "The rule profile a probe profile is built on.",
+        "enum": [
+          "light",
+          "standard",
+          "full"
         ]
       },
       "Problem": {
@@ -172,6 +2358,14 @@
           }
         }
       },
+      "RenditionSelection": {
+        "type": "string",
+        "description": "Which renditions an agent reloads.",
+        "enum": [
+          "top_and_bottom",
+          "all"
+        ]
+      },
       "Role": {
         "type": "string",
         "description": "A named set of permissions.",
@@ -180,6 +2374,203 @@
           "operator",
           "admin"
         ]
+      },
+      "SegmentSampling": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The newest segment of the lowest rendition, at this interval.",
+            "required": [
+              "interval_seconds",
+              "mode"
+            ],
+            "properties": {
+              "interval_seconds": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "lowest_every"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The newest segment of each rendition at this interval, staggered.",
+            "required": [
+              "interval_seconds",
+              "mode"
+            ],
+            "properties": {
+              "interval_seconds": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "each_rendition_every"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Every new segment of every rendition.",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "every_new_segment"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Which segments an agent downloads and times."
+      },
+      "StreamFormat": {
+        "type": "string",
+        "description": "The streaming format an endpoint serves.",
+        "enum": [
+          "hls"
+        ]
+      },
+      "UpdateAuthProfile": {
+        "type": "object",
+        "description": "The fields to change; a field left out stays as it is. Leaving out `credential` keeps the\nstored secret; sending one replaces all of it.",
+        "required": [
+          "version"
+        ],
+        "properties": {
+          "credential": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CredentialInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The version you read."
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpdateChannel": {
+        "type": "object",
+        "description": "The fields to change; a field left out stays as it is.",
+        "required": [
+          "version"
+        ],
+        "properties": {
+          "labels": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Replaces every label.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The version you read."
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpdateEndpoint": {
+        "type": "object",
+        "description": "The fields to change; a field left out stays as it is. An endpoint never moves to another\nchannel.",
+        "required": [
+          "version"
+        ],
+        "properties": {
+          "auth_profile_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Left out: unchanged. `null`: no auth profile."
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "labels": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Replaces every label.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "probe_profile_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "source": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EndpointSource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The version you read."
+          }
+        },
+        "additionalProperties": false
       }
     }
   },
@@ -187,6 +2578,22 @@
     {
       "name": "identity",
       "description": "Who is signed in and what they may do"
+    },
+    {
+      "name": "channels",
+      "description": "Logical streams, as operators name them"
+    },
+    {
+      "name": "endpoints",
+      "description": "The places a channel is watched from"
+    },
+    {
+      "name": "auth_profiles",
+      "description": "Credentials for protected streams; secrets are write-only"
+    },
+    {
+      "name": "probe_profiles",
+      "description": "How much of a stream is fetched"
     }
   ]
 }

@@ -2,8 +2,9 @@ use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use crate::me;
+use crate::error::{FieldError, Problem};
 use crate::state::AppState;
+use crate::{auth_profiles, channels, endpoints, me, probe_profiles};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -12,17 +13,55 @@ use crate::state::AppState;
         description = "Control-plane API for Stonefly, the live stream monitor.\n\nEvery error \
                        response, including 404 for an unknown path and 405 for a method a path \
                        does not support, is an RFC 9457 problem document (`Problem`) served as \
-                       `application/problem+json`.",
+                       `application/problem+json`. A 422 lists every rejected field in \
+                       `errors`.\n\nLists are pages in creation order: pass `next_cursor` back \
+                       as `cursor`. Updates and deletes carry the `version` you read; a stale \
+                       one is 409 `version_conflict`.",
         license(name = "Proprietary")
     ),
-    tags((name = "identity", description = "Who is signed in and what they may do"))
+    components(schemas(Problem, FieldError)),
+    tags(
+        (name = "identity", description = "Who is signed in and what they may do"),
+        (name = "channels", description = "Logical streams, as operators name them"),
+        (name = "endpoints", description = "The places a channel is watched from"),
+        (name = "auth_profiles", description = "Credentials for protected streams; secrets are write-only"),
+        (name = "probe_profiles", description = "How much of a stream is fetched")
+    )
 )]
 struct ApiDoc;
 
 /// Every public route together with its OpenAPI description, so the two cannot drift.
 pub(crate) fn api_router() -> (axum::Router<AppState>, utoipa::openapi::OpenApi) {
+    let v1 = OpenApiRouter::new()
+        .routes(routes!(me::get_me))
+        .routes(routes!(channels::list_channels, channels::create_channel))
+        .routes(routes!(
+            channels::get_channel,
+            channels::update_channel,
+            channels::delete_channel
+        ))
+        .routes(routes!(
+            endpoints::list_endpoints,
+            endpoints::create_endpoint
+        ))
+        .routes(routes!(
+            endpoints::get_endpoint,
+            endpoints::update_endpoint,
+            endpoints::delete_endpoint
+        ))
+        .routes(routes!(
+            auth_profiles::list_auth_profiles,
+            auth_profiles::create_auth_profile
+        ))
+        .routes(routes!(
+            auth_profiles::get_auth_profile,
+            auth_profiles::update_auth_profile,
+            auth_profiles::delete_auth_profile
+        ))
+        .routes(routes!(probe_profiles::list_probe_profiles))
+        .routes(routes!(probe_profiles::get_probe_profile));
     OpenApiRouter::with_openapi(ApiDoc::openapi())
-        .nest("/api/v1", OpenApiRouter::new().routes(routes!(me::get_me)))
+        .nest("/api/v1", v1)
         .split_for_parts()
 }
 

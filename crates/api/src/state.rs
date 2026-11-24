@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
 use stonefly_application::identity::IdentityService;
+use stonefly_application::monitoring::{
+    AuthProfileService, ChannelService, EndpointService, ProbeProfileService,
+};
 
 use crate::auth::Authenticator;
 
@@ -9,6 +12,10 @@ use crate::auth::Authenticator;
 pub struct AppState {
     pub identity: Arc<IdentityService>,
     pub auth: Arc<dyn Authenticator>,
+    pub channels: Arc<ChannelService>,
+    pub endpoints: Arc<EndpointService>,
+    pub auth_profiles: Arc<AuthProfileService>,
+    pub probe_profiles: Arc<ProbeProfileService>,
 }
 
 impl std::fmt::Debug for AppState {

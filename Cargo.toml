@@ -31,13 +31,15 @@ stonefly-telemetry = { path = "crates/telemetry" }
 stonefly-testkit = { path = "crates/testkit" }
 
 # External crates. Versions checked against crates.io on 2026-11-23.
-# url 2.5.9, aes-gcm 0.11.1 and sha2 0.11.1 checked on 2026-11-24 (ADR 0014 for the cipher).
+# url 2.5.9, aes-gcm 0.11.1, sha2 0.11.1 and insta 1.49.0 checked on 2026-11-24 (ADR 0014 for
+# the cipher).
 aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 anyhow = "1.0.105"
 async-trait = "0.1.92"
 axum = "0.8.9"
 clap = { version = "4.6.9", features = ["derive", "env"] }
 http-body-util = "0.1.5"
+insta = { version = "1.49.0", features = ["json"] }
 jiff = { version = "1.0.2", features = ["serde"] }
 jiff-sqlx = { version = "1.0.0", features = ["postgres"] }
 proptest = "1.12.0"

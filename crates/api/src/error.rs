@@ -51,6 +51,11 @@ pub enum ApiError {
     NotFound(String),
     #[error("method {method} is not allowed on {path}")]
     MethodNotAllowed { method: String, path: String },
+    /// The request cannot be read: malformed JSON, or a query string that does not parse.
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("the request body must be JSON, sent as application/json")]
+    UnsupportedMediaType,
     #[error(transparent)]
     Validation(ValidationErrors),
     /// The caller saved over a version that is no longer current. Reload and retry.
@@ -62,6 +67,9 @@ pub enum ApiError {
     Conflict(String),
     #[error("request body larger than {limit} bytes")]
     PayloadTooLarge { limit: usize },
+    /// A body without a declared length grew past the limit while it was read.
+    #[error("request body larger than the server accepts")]
+    BodyTooLarge,
     #[error("request took longer than the server allows")]
     Timeout,
     #[error("a dependency is unavailable")]
@@ -80,10 +88,16 @@ impl ApiError {
             Self::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
             Self::MethodNotAllowed { .. } => (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
+            Self::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
+            Self::UnsupportedMediaType => {
+                (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type")
+            }
             Self::Validation(_) => (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"),
             Self::VersionConflict { .. } => (StatusCode::CONFLICT, "version_conflict"),
             Self::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
-            Self::PayloadTooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
+            Self::PayloadTooLarge { .. } | Self::BodyTooLarge => {
+                (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
+            }
             Self::Timeout => (StatusCode::SERVICE_UNAVAILABLE, "request_timeout"),
             Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
             Self::SecretsUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "secrets_unavailable"),
@@ -112,9 +126,12 @@ impl ApiError {
                 | Self::Forbidden(_)
                 | Self::NotFound(_)
                 | Self::MethodNotAllowed { .. }
+                | Self::BadRequest(_)
+                | Self::UnsupportedMediaType
                 | Self::VersionConflict { .. }
                 | Self::Conflict(_)
                 | Self::PayloadTooLarge { .. }
+                | Self::BodyTooLarge
                 | Self::Timeout
                 | Self::Unavailable
                 | Self::SecretsUnavailable
@@ -153,6 +170,12 @@ pub(crate) fn error_chain(err: &dyn StdError) -> String {
         source = cause.source();
     }
     chain
+}
+
+impl From<ValidationErrors> for ApiError {
+    fn from(errors: ValidationErrors) -> Self {
+        Self::Validation(errors)
+    }
 }
 
 impl From<AppError> for ApiError {
