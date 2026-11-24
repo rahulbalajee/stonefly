@@ -2696,6 +2696,7 @@ dependencies = [
 name = "stonefly-infra-http"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "bytes",
  "flate2",
@@ -2704,8 +2705,6 @@ dependencies = [
  "reqwest",
  "secrecy",
  "stonefly-domain",
- "stonefly-infra-media",
- "stonefly-testkit",
  "thiserror",
  "tokio",
  "url",

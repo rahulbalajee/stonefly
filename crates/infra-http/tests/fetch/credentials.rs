@@ -1,0 +1,226 @@
+//! Credentials (plan task 1.2.2): they reach the server, stay on their origin, and no secret
+//! value appears in any record, failure, error or request, however the fetch ends.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use secrecy::SecretString;
+use stonefly_infra_http::{
+    CredentialScheme, CredentialSpec, Fetch, FetchRequest, Redaction, RequestKind,
+    StaticCredentials,
+};
+use url::Url;
+
+use crate::support::{FakeResolver, fetcher, named, no_dns, playlist, serve, url};
+
+const SECRETS: [&str; 4] = [
+    "hdr-s3cret-value",
+    "qry-s3cret-value",
+    "cke-s3cret-value",
+    "brr-s3cret-value",
+];
+
+fn credentials() -> Arc<dyn CredentialScheme> {
+    let credentials = StaticCredentials::new()
+        .header("X-Origin-Token", SecretString::from(SECRETS[0]))
+        .and_then(|c| c.query("token", SecretString::from(SECRETS[1])))
+        .and_then(|c| c.cookie("session", SecretString::from(SECRETS[2])))
+        .and_then(|c| c.bearer(SecretString::from(SECRETS[3])))
+        .unwrap();
+    CredentialSpec::Static(credentials).into_scheme()
+}
+
+/// What the server saw of one request.
+#[derive(Debug, Clone)]
+struct Seen {
+    path: String,
+    query: String,
+    headers: HeaderMap,
+}
+
+impl Seen {
+    fn carries_credentials(&self) -> [bool; 4] {
+        [
+            self.headers
+                .get("x-origin-token")
+                .is_some_and(|v| v == SECRETS[0]),
+            self.query
+                .split('&')
+                .any(|pair| pair == format!("token={}", SECRETS[1])),
+            self.headers
+                .get(header::COOKIE)
+                .is_some_and(|v| v == format!("session={}", SECRETS[2]).as_str()),
+            self.headers
+                .get(header::AUTHORIZATION)
+                .is_some_and(|v| v == format!("Bearer {}", SECRETS[3]).as_str()),
+        ]
+    }
+}
+
+type Log = Arc<Mutex<Vec<Seen>>>;
+
+/// A server that logs every request and answers by path: `/redirect?to=...` redirects,
+/// `/status/403` fails, `/hang` never answers, anything else is a playlist.
+async fn logging_server() -> (SocketAddr, Log) {
+    let log: Log = Arc::default();
+    let router = Router::new()
+        .fallback(|State(log): State<Log>, request: Request| async move {
+            let uri = request.uri().clone();
+            log.lock().unwrap().push(Seen {
+                path: uri.path().to_owned(),
+                query: uri.query().unwrap_or_default().to_owned(),
+                headers: request.headers().clone(),
+            });
+            respond(uri.path(), uri.query().unwrap_or_default()).await
+        })
+        .with_state(Arc::clone(&log));
+    (serve(router).await, log)
+}
+
+async fn respond(path: &str, query: &str) -> Response {
+    match path {
+        "/status/403" => (StatusCode::FORBIDDEN, "no").into_response(),
+        "/hang" => {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            "late".into_response()
+        }
+        "/redirect" => {
+            let to = url::form_urlencoded::parse(query.as_bytes())
+                .find(|(name, _)| name == "to")
+                .map(|(_, value)| value.into_owned())
+                .unwrap_or_default();
+            (StatusCode::FOUND, [(header::LOCATION, to)]).into_response()
+        }
+        // Echoes the query token back in a redirect, as some CDNs do.
+        "/echo" => (
+            StatusCode::FOUND,
+            [(header::LOCATION, format!("/landing?{query}&r=1"))],
+        )
+            .into_response(),
+        _ => "#EXTM3U\n".into_response(),
+    }
+}
+
+fn redirect_to(base: &Url, to: &Url) -> Url {
+    let mut url = base.join("/redirect").unwrap();
+    url.query_pairs_mut().append_pair("to", to.as_str());
+    url
+}
+
+fn assert_no_secret(fetch: &Fetch, request: &FetchRequest) {
+    let mut shown = format!("{fetch:?}\n{request:?}\n{:?}", credentials());
+    if let Err(failure) = &fetch.outcome {
+        shown.push_str(&format!("\n{failure}\n{failure:?}"));
+    }
+    for secret in SECRETS {
+        assert!(!shown.contains(secret), "{secret} leaked:\n{shown}");
+    }
+}
+
+#[tokio::test]
+async fn static_credentials_reach_the_server() {
+    let (server, log) = logging_server().await;
+    let request = playlist(url(server, "/live.m3u8")).credentials(credentials());
+    let fetch = fetcher(&no_dns()).fetch(&request).await;
+    assert!(fetch.outcome.is_ok(), "{fetch:?}");
+    let seen = log.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].carries_credentials(), [true; 4], "{seen:?}");
+    assert_no_secret(&fetch, &request);
+}
+
+#[tokio::test]
+async fn no_secret_value_appears_in_records_failures_or_errors() {
+    let (server, _log) = logging_server().await;
+    let base = url(server, "/");
+    let keep = Redaction::new().keep_query_values();
+    let cases = [
+        // Success, with query values kept: the credential's own parameter stays redacted.
+        playlist(url(server, "/live.m3u8")).redaction(keep.clone()),
+        // An error status.
+        playlist(url(server, "/status/403")),
+        // A same-origin redirect that echoes the query token back in its Location.
+        playlist(url(server, "/echo")).redaction(keep.clone()),
+        // A redirect the policy refuses.
+        playlist(redirect_to(
+            &base,
+            &Url::parse("http://169.254.169.254/").unwrap(),
+        )),
+        // A timeout.
+        FetchRequest::new(
+            url(server, "/hang"),
+            RequestKind::Playlist,
+            Duration::from_millis(200),
+        ),
+        // A network failure.
+        playlist(url(crate::support::closed_port(), "/live.m3u8")),
+    ];
+    let fetcher = fetcher(&no_dns());
+    for case in cases {
+        let request = case.credentials(credentials());
+        let fetch = fetcher.fetch(&request).await;
+        assert_no_secret(&fetch, &request);
+    }
+}
+
+#[tokio::test]
+async fn credentials_are_dropped_on_a_cross_origin_redirect() {
+    let (server, log) = logging_server().await;
+    let resolver = Arc::new(
+        FakeResolver::default()
+            .host("a.test", &["127.0.0.1"])
+            .host("b.test", &["127.0.0.1"]),
+    );
+    let fetcher = fetcher(&resolver);
+    let a = named("a.test", server, "/");
+    let b = named("b.test", server, "/");
+    // a.test -> b.test (another origin) -> back to a.test: once the chain has left the
+    // origin, nothing is sent again, as a browser would not re-add Authorization either.
+    let back_home = a.join("/home.m3u8").unwrap();
+    let request =
+        playlist(redirect_to(&a, &redirect_to(&b, &back_home))).credentials(credentials());
+    let fetch = fetcher.fetch(&request).await;
+    assert!(fetch.outcome.is_ok(), "{fetch:?}");
+    let seen = log.lock().unwrap().clone();
+    let hosts: Vec<(String, [bool; 4])> = seen
+        .iter()
+        .map(|s| {
+            let host = s.headers[header::HOST].to_str().unwrap().to_owned();
+            (format!("{host}{}", s.path), s.carries_credentials())
+        })
+        .collect();
+    let port = server.port();
+    assert_eq!(
+        hosts,
+        [
+            (format!("a.test:{port}/redirect"), [true; 4]),
+            (format!("b.test:{port}/redirect"), [false; 4]),
+            (format!("a.test:{port}/home.m3u8"), [false; 4]),
+        ]
+    );
+    for s in &seen[1..] {
+        assert!(s.headers.get(header::AUTHORIZATION).is_none());
+        assert!(s.headers.get(header::COOKIE).is_none());
+        assert!(!s.query.contains("token"), "{s:?}");
+    }
+    assert_no_secret(&fetch, &request);
+}
+
+#[tokio::test]
+async fn credentials_follow_a_same_origin_redirect() {
+    let (server, log) = logging_server().await;
+    let base = url(server, "/");
+    let request =
+        playlist(redirect_to(&base, &base.join("/live.m3u8").unwrap())).credentials(credentials());
+    let fetch = fetcher(&no_dns()).fetch(&request).await;
+    assert!(fetch.outcome.is_ok(), "{fetch:?}");
+    let seen = log.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].path, "/live.m3u8");
+    assert_eq!(seen[1].carries_credentials(), [true; 4], "{seen:?}");
+}

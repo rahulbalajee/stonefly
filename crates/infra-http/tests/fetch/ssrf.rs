@@ -1,0 +1,298 @@
+//! Server-side request forgery: internal addresses refused as literals, behind redirects and
+//! behind DNS, before any connection is made; redirect loops and chains cut.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Path, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use stonefly_domain::probe::FailureKind;
+use url::Url;
+
+use crate::support::{FakeResolver, failure, fetcher, kind, named, no_dns, playlist, serve, url};
+
+fn redirect(to: &str) -> Response {
+    (StatusCode::FOUND, [(header::LOCATION, to.to_owned())]).into_response()
+}
+
+/// `/to/{n}` redirects to the n-th target; `/ok` answers 200.
+async fn redirector(targets: Vec<String>) -> std::net::SocketAddr {
+    let router = Router::new()
+        .route(
+            "/to/{n}",
+            get(
+                |State(targets): State<Arc<Vec<String>>>, Path(n): Path<usize>| async move {
+                    redirect(&targets[n])
+                },
+            ),
+        )
+        .route("/ok", get(|| async { "#EXTM3U\n" }))
+        .with_state(Arc::new(targets));
+    serve(router).await
+}
+
+#[tokio::test]
+async fn redirects_to_internal_addresses_are_refused_before_connecting() {
+    // Every target spells an address the policy refuses. The decimal, hex and octal spellings
+    // reach the policy as 127.0.0.2 because the url crate normalises them; the record shows it.
+    let targets = [
+        (
+            "http://127.0.0.2:8080/x",
+            "http://127.0.0.2:8080/x",
+            "loopback",
+        ),
+        ("http://[::1]:8080/x", "http://[::1]:8080/x", "loopback"),
+        (
+            "http://[::ffff:127.0.0.2]:8080/x",
+            "http://[::ffff:7f00:2]:8080/x",
+            "loopback",
+        ),
+        (
+            "http://169.254.169.254/latest/meta-data/",
+            "http://169.254.169.254/latest/meta-data/",
+            "cloud metadata",
+        ),
+        (
+            "http://2130706434:8080/x",
+            "http://127.0.0.2:8080/x",
+            "loopback",
+        ),
+        (
+            "http://0x7f000002:8080/x",
+            "http://127.0.0.2:8080/x",
+            "loopback",
+        ),
+        (
+            "http://0177.0.0.2:8080/x",
+            "http://127.0.0.2:8080/x",
+            "loopback",
+        ),
+        (
+            "http://0xa9fea9fe/",
+            "http://169.254.169.254/",
+            "cloud metadata",
+        ),
+    ];
+    let server = redirector(
+        targets
+            .iter()
+            .map(|(raw, _, _)| (*raw).to_owned())
+            .collect(),
+    )
+    .await;
+    let fetcher = fetcher(&no_dns());
+    for (n, (target, shown, reason)) in targets.iter().enumerate() {
+        let fetch = fetcher
+            .fetch(&playlist(url(server, &format!("/to/{n}"))))
+            .await;
+        assert_eq!(kind(&fetch), FailureKind::Blocked, "{target}: {fetch:?}");
+        let detail = &failure(&fetch).detail;
+        assert!(detail.contains(reason), "{target}: {detail}");
+        assert!(detail.contains(shown), "{target}: {detail}");
+        assert_eq!(fetch.record.redirects.len(), 1, "{target}");
+        assert_eq!(fetch.record.redirects[0].status, 302);
+        assert_eq!(fetch.record.redirects[0].to.as_str(), *shown, "{target}");
+        // The response recorded is the redirect that was refused, from the allowed server.
+        let response = fetch.record.response.as_ref().unwrap();
+        assert_eq!(response.status, 302);
+        assert_eq!(response.server_ip, Some(server.ip()));
+    }
+    // The same server still answers a request it may serve.
+    let fine = fetcher.fetch(&playlist(url(server, "/ok"))).await;
+    assert_eq!(fine.outcome.as_deref(), Ok(b"#EXTM3U\n".as_slice()));
+}
+
+#[tokio::test]
+async fn internal_literals_are_refused_without_a_request() {
+    let fetcher = fetcher(&no_dns());
+    for (raw, shown) in [
+        (
+            "http://169.254.169.254/latest/meta-data/",
+            "http://169.254.169.254/latest/meta-data/",
+        ),
+        ("http://[::1]:9/", "http://[::1]:9/"),
+        ("http://[::ffff:127.0.0.2]:9/", "http://[::ffff:7f00:2]:9/"),
+        ("http://2852039166/", "http://169.254.169.254/"),
+        ("http://0x7f000002:9/", "http://127.0.0.2:9/"),
+        ("http://0177.0.0.2:9/", "http://127.0.0.2:9/"),
+        ("http://10.0.0.1/", "http://10.0.0.1/"),
+    ] {
+        let fetch = fetcher.fetch(&playlist(Url::parse(raw).unwrap())).await;
+        assert_eq!(kind(&fetch), FailureKind::Blocked, "{raw}");
+        assert_eq!(fetch.record.url.as_str(), shown, "{raw}");
+        assert_eq!(fetch.record.response, None, "{raw}");
+        assert!(fetch.record.redirects.is_empty(), "{raw}");
+    }
+}
+
+#[tokio::test]
+async fn urls_outside_the_rules_are_refused_and_never_echo_a_password() {
+    let fetcher = fetcher(&no_dns());
+    for (raw, words) in [
+        ("ftp://example.com/live.m3u8", "scheme ftp"),
+        ("file:///etc/passwd", "scheme file"),
+        (
+            "https://operator:hunter2@example.com/live.m3u8",
+            "auth profile",
+        ),
+    ] {
+        let fetch = fetcher.fetch(&playlist(Url::parse(raw).unwrap())).await;
+        assert_eq!(kind(&fetch), FailureKind::Blocked, "{raw}");
+        let shown = format!("{fetch:?} {}", failure(&fetch));
+        assert!(shown.contains(words), "{raw}: {shown}");
+        assert!(!shown.contains("hunter2"), "{raw}: {shown}");
+    }
+}
+
+#[tokio::test]
+async fn a_hostname_resolving_to_private_addresses_is_blocked() {
+    let resolver = Arc::new(
+        FakeResolver::default()
+            .host("private.test", &["10.0.0.1", "192.168.1.1"])
+            .host("metadata.test", &["169.254.169.254"])
+            .host("mapped.test", &["::ffff:127.0.0.2"]),
+    );
+    let fetcher = fetcher(&resolver);
+    let server = serve(Router::new()).await;
+    for (host, words) in [
+        ("private.test", "10.0.0.1 is a private address"),
+        ("metadata.test", "cloud metadata"),
+        ("mapped.test", "::ffff:127.0.0.2 is a loopback address"),
+    ] {
+        let fetch = fetcher
+            .fetch(&playlist(named(host, server, "/live.m3u8")))
+            .await;
+        assert_eq!(kind(&fetch), FailureKind::Blocked, "{host}: {fetch:?}");
+        let detail = &failure(&fetch).detail;
+        assert!(
+            detail.contains(&format!("{host} resolves only to refused addresses")),
+            "{detail}"
+        );
+        assert!(detail.contains(words), "{detail}");
+        assert_eq!(fetch.record.response, None);
+    }
+}
+
+#[tokio::test]
+async fn a_mixed_answer_connects_only_to_the_allowed_address() {
+    let server = serve(Router::new().route("/live.m3u8", get(|| async { "#EXTM3U\n" }))).await;
+    let resolver = Arc::new(
+        FakeResolver::default().host("mixed.test", &["127.0.0.2", "10.0.0.1", "127.0.0.1"]),
+    );
+    let fetch = fetcher(&resolver)
+        .fetch(&playlist(named("mixed.test", server, "/live.m3u8")))
+        .await;
+    assert!(fetch.outcome.is_ok(), "{fetch:?}");
+    assert_eq!(
+        fetch
+            .record
+            .response
+            .and_then(|response| response.server_ip),
+        Some(server.ip())
+    );
+}
+
+#[tokio::test]
+async fn a_dns_answer_flipping_to_private_is_refused_on_the_next_lookup() {
+    // `connection: close` makes the client open a new connection, and so resolve again, for
+    // the second request; with a pooled connection it would not ask DNS at all.
+    let server = serve(Router::new().route(
+        "/live.m3u8",
+        get(|| async { ([(header::CONNECTION, "close")], "#EXTM3U\n") }),
+    ))
+    .await;
+    let resolver = Arc::new(
+        FakeResolver::default()
+            .host("flip.test", &["127.0.0.1"])
+            .host("flip.test", &["127.0.0.2"]),
+    );
+    let fetcher = fetcher(&resolver);
+    let request = playlist(named("flip.test", server, "/live.m3u8"));
+    let first = fetcher.fetch(&request).await;
+    assert!(first.outcome.is_ok(), "{first:?}");
+    let second = fetcher.fetch(&request).await;
+    assert_eq!(kind(&second), FailureKind::Blocked, "{second:?}");
+    assert!(
+        failure(&second)
+            .detail
+            .contains("127.0.0.2 is a loopback address")
+    );
+    assert_eq!(resolver.lookups(), 2);
+}
+
+#[tokio::test]
+async fn a_redirect_loop_is_cut() {
+    let server = serve(
+        Router::new()
+            .route("/a", get(|| async { redirect("/b") }))
+            .route("/b", get(|| async { redirect("/a") })),
+    )
+    .await;
+    let fetch = fetcher(&no_dns()).fetch(&playlist(url(server, "/a"))).await;
+    assert_eq!(kind(&fetch), FailureKind::Blocked, "{fetch:?}");
+    assert!(failure(&fetch).detail.contains("loop"), "{fetch:?}");
+    let hops: Vec<&str> = fetch
+        .record
+        .redirects
+        .iter()
+        .map(|hop| hop.to.as_str())
+        .collect();
+    assert_eq!(
+        hops,
+        [url(server, "/b").as_str(), url(server, "/a").as_str()]
+    );
+}
+
+#[tokio::test]
+async fn at_most_five_redirects_are_followed() {
+    let server = serve(Router::new().route(
+        "/hop/{n}",
+        get(|Path(n): Path<u32>| async move {
+            if n == 0 {
+                "#EXTM3U\n".into_response()
+            } else {
+                redirect(&format!("/hop/{}", n - 1))
+            }
+        }),
+    ))
+    .await;
+    let fetcher = fetcher(&no_dns());
+    let five = fetcher.fetch(&playlist(url(server, "/hop/5"))).await;
+    assert!(five.outcome.is_ok(), "{five:?}");
+    assert_eq!(five.record.redirects.len(), 5);
+    assert_eq!(five.record.status(), Some(200));
+    let six = fetcher.fetch(&playlist(url(server, "/hop/6"))).await;
+    assert_eq!(kind(&six), FailureKind::Blocked, "{six:?}");
+    assert!(failure(&six).detail.contains("more than 5 redirects"));
+    assert_eq!(six.record.redirects.len(), 6);
+}
+
+#[tokio::test]
+async fn a_redirect_without_a_usable_location_is_the_final_answer() {
+    let server = serve(
+        Router::new()
+            .route(
+                "/bad",
+                get(|| async { redirect("http://[not-an-address/") }),
+            )
+            .route(
+                "/none",
+                get(|| async { StatusCode::TEMPORARY_REDIRECT.into_response() }),
+            )
+            .route(
+                "/not-modified",
+                get(|| async { StatusCode::NOT_MODIFIED.into_response() }),
+            ),
+    )
+    .await;
+    let fetcher = fetcher(&no_dns());
+    let bad = fetcher.fetch(&playlist(url(server, "/bad"))).await;
+    assert_eq!(kind(&bad), FailureKind::HttpStatus(302), "{bad:?}");
+    assert!(failure(&bad).detail.contains("Location"), "{bad:?}");
+    let none = fetcher.fetch(&playlist(url(server, "/none"))).await;
+    assert_eq!(kind(&none), FailureKind::HttpStatus(307), "{none:?}");
+    let not_modified = fetcher.fetch(&playlist(url(server, "/not-modified"))).await;
+    assert_eq!(kind(&not_modified), FailureKind::HttpStatus(304));
+}
