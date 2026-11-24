@@ -23,13 +23,20 @@
 //!   with nothing redacted keeps its exact spelling.
 //! - User information and the fragment are dropped.
 //!
+//! What these rules hide in a URL the fetcher sends is handed on as well: a server may echo it
+//! anywhere it controls, so the fetcher scrubs those values from the whole record (see
+//! `scrub.rs`).
+//!
 //! What these rules cannot see is a secret that is a whole path segment of no recognisable
 //! shape (`/a1b2c3/` as a bare token). ADR 0016 says how such an endpoint is handled.
 
 use std::fmt;
 use std::ops::Range;
 
+use secrecy::SecretString;
 use url::Url;
+
+use crate::scrub::Secrets;
 
 /// What a redacted value is replaced with.
 pub const REDACTED: &str = "REDACTED";
@@ -88,6 +95,13 @@ impl Redaction {
     /// The URL as a record may show it. Credentials in the URL's authority and the fragment
     /// are dropped too: the fetcher refuses the first and never sends the second.
     pub fn url(&self, url: &Url) -> RedactedUrl {
+        self.url_and_hidden(url).0
+    }
+
+    /// The URL as a record may show it, and the values redaction hid in it: secrets a request
+    /// for this URL carries, which the fetcher also scrubs from what servers send back.
+    pub(crate) fn url_and_hidden(&self, url: &Url) -> (RedactedUrl, Vec<SecretString>) {
+        let mut hidden = Vec::new();
         let mut shown = format!("{}://", url.scheme());
         if let Some(host) = url.host_str() {
             shown.push_str(host);
@@ -95,25 +109,29 @@ impl Redaction {
         if let Some(port) = url.port() {
             shown.push_str(&format!(":{port}"));
         }
-        let path: Vec<String> = url.path().split('/').map(redact_segment).collect();
+        let path: Vec<String> = url
+            .path()
+            .split('/')
+            .map(|segment| redact_segment(segment, &mut hidden))
+            .collect();
         shown.push_str(&path.join("/"));
         if let Some(query) = url.query() {
             shown.push('?');
-            shown.push_str(&self.redact_query(query));
+            shown.push_str(&self.redact_query(query, &mut hidden));
         }
-        RedactedUrl(shown)
+        (RedactedUrl(shown), hidden)
     }
 
     /// The query with each part redacted, separators kept as written.
-    fn redact_query(&self, query: &str) -> String {
+    fn redact_query(&self, query: &str, hidden: &mut Vec<SecretString>) -> String {
         query_parts(query)
-            .map(|(part, separator)| self.redact_part(part) + separator)
+            .map(|(part, separator)| self.redact_part(part, hidden) + separator)
             .collect()
     }
 
     /// One part of a query, as written in the URL: `name=value`, or a bare value. The name is
     /// kept as written; the decision looks at the decoded name and value.
-    fn redact_part(&self, part: &str) -> String {
+    fn redact_part(&self, part: &str, hidden: &mut Vec<SecretString>) -> String {
         let (raw_name, raw_value) = match part.split_once('=') {
             Some((name, value)) => (Some(name), value),
             None => (None, part),
@@ -121,9 +139,13 @@ impl Redaction {
         if raw_value.is_empty() {
             return part.to_owned();
         }
+        let value = decode_form(raw_value);
         let secret = !self.keep_query_values
             || raw_name.is_some_and(|raw| self.secret_query_names.contains(&decode_form(raw)))
-            || holds_jwt(&decode_form(raw_value));
+            || holds_jwt(&value);
+        if secret {
+            hidden.push(SecretString::from(value));
+        }
         match (secret, raw_name) {
             (false, _) => part.to_owned(),
             (true, Some(name)) => format!("{name}={REDACTED}"),
@@ -132,8 +154,9 @@ impl Redaction {
     }
 }
 
-/// A path segment with its secrets replaced, or exactly as written when it has none.
-fn redact_segment(raw: &str) -> String {
+/// A path segment with its secrets replaced, or exactly as written when it has none. What is
+/// replaced goes to `hidden`.
+fn redact_segment(raw: &str, hidden: &mut Vec<SecretString>) -> String {
     let decoded = percent_decode(raw);
     let mut shown = String::with_capacity(raw.len());
     let mut changed = false;
@@ -145,9 +168,10 @@ fn redact_segment(raw: &str) -> String {
         };
         if !piece.is_empty() {
             let replaced = if is_value {
+                hidden.push(SecretString::from(text(piece)));
                 Some(REDACTED.to_owned())
             } else {
-                redact_jwts(piece, raw)
+                redact_jwts(piece, raw, hidden)
             };
             match replaced {
                 Some(replaced) => {
@@ -167,21 +191,35 @@ fn redact_segment(raw: &str) -> String {
 
 /// The piece with each JWT in it replaced, or `None` when it holds none. A JWT is looked for
 /// in every run of the bytes it can be written with, so whatever surrounds it, a decoded `/`
-/// or `\` that a server reads as a path separator, a `?` or a space, is a boundary.
-fn redact_jwts(piece: &[(u8, Range<usize>)], raw: &str) -> Option<String> {
+/// or `\` that a server reads as a path separator, a `?` or a space, is a boundary. Each JWT
+/// replaced goes to `hidden`.
+fn redact_jwts(
+    piece: &[(u8, Range<usize>)],
+    raw: &str,
+    hidden: &mut Vec<SecretString>,
+) -> Option<String> {
     let mut shown = String::with_capacity(raw.len());
     let mut found = false;
     for run in piece.chunk_by(|(a, _), (b, _)| is_jwt_byte(*a) == is_jwt_byte(*b)) {
-        let text: Vec<u8> = run.iter().map(|(byte, _)| *byte).collect();
-        match std::str::from_utf8(&text).ok().and_then(redact_token) {
-            Some(replaced) => {
+        let run_text = text(run);
+        match jwt_in(&run_text) {
+            Some((token, extension)) => {
                 found = true;
-                shown.push_str(&replaced);
+                hidden.push(SecretString::from(token));
+                shown.push_str(REDACTED);
+                shown.push_str(extension);
             }
             None => shown.push_str(spelling(run, raw)),
         }
     }
     found.then_some(shown)
+}
+
+/// Decoded bytes as text.
+fn text(decoded: &[(u8, Range<usize>)]) -> String {
+    let bytes: Vec<u8> = decoded.iter().map(|(byte, _)| *byte).collect();
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 /// How decoded bytes were written in `raw`.
@@ -197,12 +235,7 @@ fn holds_jwt(value: &str) -> bool {
     value
         .as_bytes()
         .split(|byte| !is_jwt_byte(*byte))
-        .any(|run| {
-            std::str::from_utf8(run)
-                .ok()
-                .and_then(redact_token)
-                .is_some()
-        })
+        .any(|run| std::str::from_utf8(run).ok().and_then(jwt_in).is_some())
 }
 
 /// The bytes a compact JWS is written with: base64url and the dots between its parts.
@@ -210,16 +243,17 @@ fn is_jwt_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
 }
 
-/// The piece with its JWT replaced, or `None` when it is not one. A JWT followed by a short
-/// file extension keeps the extension, so the record still says what was fetched.
-fn redact_token(piece: &str) -> Option<String> {
+/// The JWT a piece is, and what follows it, or `None` when it is not one. A JWT followed by a
+/// short file extension keeps the extension, so the record still says what was fetched.
+fn jwt_in(piece: &str) -> Option<(&str, &str)> {
     if looks_like_jwt(piece) {
-        return Some(REDACTED.to_owned());
+        return Some((piece, ""));
     }
     let (token, extension) = piece.rsplit_once('.')?;
     let is_extension = (1..=MAX_EXTENSION).contains(&extension.len())
         && extension.bytes().all(|b| b.is_ascii_alphanumeric());
-    (is_extension && looks_like_jwt(token)).then(|| format!("{REDACTED}.{extension}"))
+    let rest = piece.get(token.len()..).unwrap_or_default();
+    (is_extension && looks_like_jwt(token)).then_some((token, rest))
 }
 
 /// Each byte of a percent-decoded string with the span of `raw` it was written as, so a
@@ -227,7 +261,7 @@ fn redact_token(piece: &str) -> Option<String> {
 /// Decoding goes on until no escape is left: `%252F` is `/`, spanning all five bytes. A server
 /// or a proxy may decode more than once, and the text is judged as the last of them reads it.
 /// A `%` not followed by two hex digits stands for itself, as browsers read it.
-fn percent_decode(raw: &str) -> Vec<(u8, Range<usize>)> {
+pub(crate) fn percent_decode(raw: &str) -> Vec<(u8, Range<usize>)> {
     let mut decoded = Vec::with_capacity(raw.len());
     for (at, &byte) in raw.as_bytes().iter().enumerate() {
         decoded.push((byte, at..at + 1));
@@ -280,6 +314,12 @@ impl RedactedUrl {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Replaces the secrets a fetch sent wherever they appear, the host included: a server
+    /// chose this URL when it came from a redirect. Only removes, so the type's promise holds.
+    pub(crate) fn scrub(&mut self, secrets: &Secrets) {
+        self.0 = secrets.scrub(&self.0);
+    }
 }
 
 impl fmt::Display for RedactedUrl {
@@ -310,6 +350,8 @@ fn looks_like_jwt(raw: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use secrecy::ExposeSecret;
+
     use super::*;
 
     const JWT: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGljLXNpZ25hdHVyZQ";
@@ -589,6 +631,25 @@ mod tests {
         ] {
             assert!(!looks_like_jwt(plain), "{plain}");
         }
+    }
+
+    #[test]
+    fn what_redaction_hides_is_handed_on_to_be_scrubbed() {
+        let url = Url::parse(&format!(
+            "https://cdn.example.com/job1/{JWT}.m3u8/token=ab%2Fcd/x?keep=1&secret=s%20v&t={JWT}"
+        ))
+        .unwrap();
+        let redaction = Redaction::new()
+            .keep_query_values()
+            .with_secret_query_names(["secret".to_owned()]);
+        let (shown, hidden) = redaction.url_and_hidden(&url);
+        assert_eq!(shown, redaction.url(&url));
+        assert_eq!(
+            shown.as_str(),
+            "https://cdn.example.com/job1/REDACTED.m3u8/token=REDACTED/x?keep=1&secret=REDACTED&t=REDACTED"
+        );
+        let hidden: Vec<&str> = hidden.iter().map(ExposeSecret::expose_secret).collect();
+        assert_eq!(hidden, [JWT, "ab/cd", "s v", JWT]);
     }
 
     #[test]

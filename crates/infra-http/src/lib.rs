@@ -10,6 +10,7 @@ mod policy;
 mod record;
 mod redact;
 mod resolver;
+mod scrub;
 
 pub use auth::{
     CredentialError, CredentialKind, CredentialScheme, CredentialSpec, OutgoingRequest,

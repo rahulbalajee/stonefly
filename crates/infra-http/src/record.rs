@@ -11,6 +11,7 @@ use reqwest::header::HeaderMap;
 
 use crate::limits::RequestKind;
 use crate::redact::RedactedUrl;
+use crate::scrub::Secrets;
 
 /// Response headers worth keeping: who served the response and how it was cached.
 pub const RECORDED_HEADERS: [&str; 8] = [
@@ -36,7 +37,8 @@ pub const MAX_HEADERS: usize = 32;
 
 /// One fetch: what was asked, where it was redirected, how long it took, and the response to
 /// the last request made when one arrived. Holds no secret: URLs are redacted, the headers we
-/// sent are never stored, and response headers pass an allowlist.
+/// sent are never stored, response headers pass an allowlist, and every secret value the fetch
+/// sent is scrubbed from all of it, in case a server echoed one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FetchRecord {
     /// Wall-clock time the fetch started.
@@ -68,6 +70,19 @@ impl FetchRecord {
     pub fn status(&self) -> Option<u16> {
         self.response.as_ref().map(|response| response.status)
     }
+
+    /// Replaces the secrets a fetch sent wherever they appear in the record. Header values
+    /// were scrubbed once already, before their cut; doing it again here keeps every field in
+    /// one place, and cannot lengthen them.
+    pub(crate) fn scrub(&mut self, secrets: &Secrets) {
+        self.url.scrub(secrets);
+        for redirect in &mut self.redirects {
+            redirect.to.scrub(secrets);
+        }
+        for header in self.response.iter_mut().flat_map(|r| r.headers.iter_mut()) {
+            header.value = secrets.scrub(&header.value);
+        }
+    }
 }
 
 /// One redirect: the status that asked for it and where it pointed.
@@ -98,15 +113,16 @@ pub struct RecordedHeader {
     pub value: String,
 }
 
-/// The allowlisted headers of a response, values cut at [`MAX_HEADER_VALUE`] bytes.
-pub(crate) fn capture_headers(headers: &HeaderMap) -> Vec<RecordedHeader> {
+/// The allowlisted headers of a response, values cut at [`MAX_HEADER_VALUE`] bytes. Secrets
+/// the fetch sent are scrubbed before the cut, so a secret across it leaves no prefix behind.
+pub(crate) fn capture_headers(headers: &HeaderMap, secrets: &Secrets) -> Vec<RecordedHeader> {
     headers
         .iter()
         .filter(|(name, _)| is_recorded(name.as_str()))
         .take(MAX_HEADERS)
         .map(|(name, value)| RecordedHeader {
             name: name.as_str().to_owned(),
-            value: truncate(String::from_utf8_lossy(value.as_bytes()).into_owned()),
+            value: truncate(secrets.scrub(&String::from_utf8_lossy(value.as_bytes()))),
         })
         .collect()
 }
@@ -133,8 +149,15 @@ fn truncate(mut value: String) -> String {
 #[cfg(test)]
 mod tests {
     use reqwest::header::{HeaderName, HeaderValue};
+    use secrecy::SecretString;
+    use url::Url;
 
     use super::*;
+    use crate::redact::Redaction;
+
+    fn capture_headers_plain(headers: &HeaderMap) -> Vec<RecordedHeader> {
+        capture_headers(headers, &Secrets::default())
+    }
 
     fn headers(pairs: &[(&str, &[u8])]) -> HeaderMap {
         let mut map = HeaderMap::new();
@@ -149,7 +172,7 @@ mod tests {
 
     #[test]
     fn only_allowlisted_headers_are_kept() {
-        let captured = capture_headers(&headers(&[
+        let captured = capture_headers_plain(&headers(&[
             ("Age", b"12"),
             ("Cache-Control", b"max-age=2"),
             ("Via", b"1.1 abc.cloudfront.net (CloudFront)"),
@@ -189,7 +212,7 @@ mod tests {
     fn long_and_binary_values_are_cut_and_made_readable() {
         let long = "é".repeat(200);
         let euros = "€".repeat(100);
-        let captured = capture_headers(&headers(&[
+        let captured = capture_headers_plain(&headers(&[
             ("x-cache", long.as_bytes()),
             ("server", b"edge \xff\xfe"),
             ("via", euros.as_bytes()),
@@ -205,13 +228,59 @@ mod tests {
     #[test]
     fn a_server_cannot_flood_the_record_with_repeats() {
         let many: Vec<(&str, &[u8])> = (0..100).map(|_| ("via", b"1.1 x".as_slice())).collect();
-        assert_eq!(capture_headers(&headers(&many)).len(), MAX_HEADERS);
+        assert_eq!(capture_headers_plain(&headers(&many)).len(), MAX_HEADERS);
+    }
+
+    #[test]
+    fn a_secret_is_scrubbed_before_the_cut_and_from_every_field() {
+        let mut secrets = Secrets::default();
+        secrets.add(&SecretString::from("s3cret-value"));
+        let long = format!("{}s3cret-value", "a".repeat(MAX_HEADER_VALUE - 4));
+        let captured = capture_headers(
+            &headers(&[("via", b"1.1 s3cret%2Dvalue"), ("x-cache", long.as_bytes())]),
+            &secrets,
+        );
+        assert_eq!(captured[0].value, "1.1 REDACTED");
+        assert_eq!(
+            captured[1].value,
+            format!("{}REDA", "a".repeat(MAX_HEADER_VALUE - 4))
+        );
+        let keep = Redaction::new().keep_query_values();
+        let url = |raw: &str| keep.url(&Url::parse(raw).unwrap());
+        let mut record = FetchRecord::new(
+            Timestamp::UNIX_EPOCH,
+            RequestKind::Playlist,
+            url("https://s3cret-value.example.com/a?x=s3cret-value"),
+        );
+        record.redirects.push(Redirect {
+            status: 302,
+            to: url("https://example.com/s3cret-value/b"),
+        });
+        record.response = Some(ResponseRecord {
+            status: 200,
+            server_ip: None,
+            headers: vec![RecordedHeader {
+                name: "server".to_owned(),
+                value: "edge s3cret-value".to_owned(),
+            }],
+            time_to_first_byte: SignedDuration::ZERO,
+            bytes: 0,
+        });
+        record.scrub(&secrets);
+        assert_eq!(
+            record.url.as_str(),
+            "https://REDACTED.example.com/a?x=REDACTED"
+        );
+        assert_eq!(
+            record.redirects[0].to.as_str(),
+            "https://example.com/REDACTED/b"
+        );
+        assert_eq!(record.response.unwrap().headers[0].value, "edge REDACTED");
     }
 
     #[test]
     fn the_status_is_that_of_the_response_when_one_arrived() {
-        let url =
-            crate::redact::Redaction::new().url(&url::Url::parse("https://example.com/").unwrap());
+        let url = Redaction::new().url(&Url::parse("https://example.com/").unwrap());
         let mut record = FetchRecord::new(Timestamp::UNIX_EPOCH, RequestKind::Playlist, url);
         assert_eq!(record.status(), None);
         record.response = Some(ResponseRecord {

@@ -9,6 +9,7 @@
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
 mod credentials;
+mod echoes;
 mod limits;
 mod proxy;
 mod records;

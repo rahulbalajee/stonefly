@@ -61,6 +61,9 @@ pub struct OutgoingRequest {
     refused: Option<CredentialError>,
     /// The query parameters the scheme set, held to what it declares as secret.
     query_names: Vec<String>,
+    /// Every value the scheme set, so the fetcher can scrub a server's echo of it from the
+    /// record.
+    sent: Vec<SecretString>,
 }
 
 impl OutgoingRequest {
@@ -71,6 +74,7 @@ impl OutgoingRequest {
             at,
             refused: None,
             query_names: Vec::new(),
+            sent: Vec::new(),
         }
     }
 
@@ -98,6 +102,16 @@ impl OutgoingRequest {
         if let Err(error) = check_header_name(&name) {
             return Err(self.refuse(error));
         }
+        let text = String::from_utf8_lossy(value.as_bytes());
+        // `<scheme> <credentials>`, as in Authorization: a server may echo the credentials
+        // without the scheme's name.
+        if let Some((scheme, credentials)) = text.split_once(' ')
+            && !scheme.is_empty()
+            && scheme.bytes().all(is_token_byte)
+        {
+            self.sent.push(SecretString::from(credentials));
+        }
+        self.sent.push(SecretString::from(text.into_owned()));
         value.set_sensitive(true);
         self.headers.insert(name, value);
         Ok(())
@@ -123,6 +137,7 @@ impl OutgoingRequest {
             .map(str::to_owned)
             .collect();
         cookies.push(format!("{name}={value}"));
+        self.sent.push(SecretString::from(value));
         // Cannot fail: names and values were checked above, and "; " is visible ASCII.
         let Ok(mut cookies) = HeaderValue::from_str(&cookies.join("; ")) else {
             return Err(self.refuse(CredentialError::Value(format!("cookie {name}"))));
@@ -160,6 +175,7 @@ impl OutgoingRequest {
                 .finish(),
         );
         self.url.set_query(Some(&query));
+        self.sent.push(SecretString::from(value));
         if !self.query_names.iter().any(|set| set == name) {
             self.query_names.push(name.to_owned());
         }
@@ -172,15 +188,15 @@ impl OutgoingRequest {
         error
     }
 
-    /// The URL and headers to send, or the first thing the scheme was refused. A query
-    /// parameter the scheme set without declaring it in `declared`, its
-    /// [`CredentialScheme::secret_query_names`], is refused here: redaction knows only the
-    /// declared names, so a server that echoed the parameter in a redirect would have its
-    /// value recorded.
+    /// The URL and headers to send and every value the scheme set, or the first thing the
+    /// scheme was refused. A query parameter the scheme set without declaring it in
+    /// `declared`, its [`CredentialScheme::secret_query_names`], is refused here: redaction
+    /// knows only the declared names, so a server that echoed the parameter in a redirect
+    /// would have its value recorded.
     pub(crate) fn into_parts(
         self,
         declared: &[String],
-    ) -> Result<(Url, HeaderMap), CredentialError> {
+    ) -> Result<(Url, HeaderMap, Vec<SecretString>), CredentialError> {
         if let Some(error) = self.refused {
             return Err(error);
         }
@@ -191,7 +207,7 @@ impl OutgoingRequest {
         {
             return Err(CredentialError::UndeclaredQueryName(name));
         }
-        Ok((self.url, self.headers))
+        Ok((self.url, self.headers, self.sent))
     }
 }
 
@@ -634,12 +650,44 @@ mod tests {
     }
 
     #[test]
+    fn every_value_a_scheme_sets_is_handed_on_to_be_scrubbed() {
+        let mut outgoing = request("https://cdn.example.com/a.m3u8");
+        full().apply(&mut outgoing).unwrap();
+        let (_, _, sent) = outgoing.into_parts(&["token".to_owned()]).unwrap();
+        let sent: Vec<&str> = sent.iter().map(ExposeSecret::expose_secret).collect();
+        // A value of the form `<scheme> <credentials>` hands on its credentials alone too.
+        assert_eq!(
+            sent,
+            [
+                "header-secret",
+                "bearer.secret-token",
+                "Bearer bearer.secret-token",
+                "cookie-secret",
+                "eu",
+                "query secret/+",
+            ]
+        );
+        let mut outgoing = request("https://cdn.example.com/a.m3u8");
+        for value in ["a,b c-secret", " leading-space"] {
+            outgoing
+                .set_header(
+                    HeaderName::from_static("x-token"),
+                    HeaderValue::from_str(value).unwrap(),
+                )
+                .unwrap();
+        }
+        let (_, _, sent) = outgoing.into_parts(&[]).unwrap();
+        let sent: Vec<&str> = sent.iter().map(ExposeSecret::expose_secret).collect();
+        assert_eq!(sent, ["a,b c-secret", " leading-space"]);
+    }
+
+    #[test]
     fn cookies_share_one_header_and_replace_their_namesakes() {
         let mut outgoing = request("https://cdn.example.com/a.m3u8");
         for (name, value) in [("a", "1"), ("b", ""), ("a", "3")] {
             outgoing.set_cookie(name, value).unwrap();
         }
-        let (_, headers) = outgoing.into_parts(&[]).unwrap();
+        let (_, headers, _) = outgoing.into_parts(&[]).unwrap();
         assert_eq!(headers[header::COOKIE], "b=; a=3");
         assert!(headers[header::COOKIE].is_sensitive());
     }

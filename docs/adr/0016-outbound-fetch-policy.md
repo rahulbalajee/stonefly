@@ -136,7 +136,8 @@ and for the response to the last request sent: status, server IP, time to first 
 from the start of the fetch (redirects included, as a player experiences it), body bytes, and
 the response headers on an allowlist (`age`, `cache-control`, `via`, `server`, `x-cache`,
 `x-served-by`, `x-amz-cf-pop`, `cf-ray`, `x-amzn-mediapackage-*`), at most 32 of them, values
-cut at 256 bytes. Headers we sent are never stored. Wall-clock times come from the application
+cut at 256 bytes. Headers we sent are never stored, and a secret a server echoes back is
+scrubbed from all of it (below). Wall-clock times come from the application
 `Clock` port (the system clock unless the builder is given another), so tests and signing
 schemes see one controllable time; durations come from a monotonic clock. `Debug` on a fetch
 shows the body's length, never the body, because a media playlist lists tokenized segment
@@ -182,6 +183,41 @@ What the rules cannot recognise is a token that is a whole path segment of no pa
 shape (`/a1b2c3d4/`), or one in the host name. An endpoint whose CDN works that way should get
 its token from a credential scheme at request time, so the stored URL holds none; if that is
 not possible, it needs a redaction rule of its own, decided when such a stream appears.
+
+**Scrubbing echoes.** Redaction recognises a secret by its shape and its place in a URL, but a
+server can echo one anywhere it controls: an allowlisted response header (`server`, `x-cache`,
+`via`), a redirect's `Location`, a host name a failure then quotes, an error text. So the
+fetcher keeps every secret value its requests carried: each header, cookie and query value a
+credential scheme sets, collected by the `OutgoingRequest` setters so no scheme can forget one
+and a signing scheme's per-request values count too; the credentials alone of a header written
+`<scheme> <credentials>`, as `Authorization: Bearer <t>` is, because a server may echo the
+token without its scheme; and every value redaction hides in a URL the fetcher requests (path
+tokens, path parameter values, redacted query values). Before the record and the failure leave
+the fetch, every occurrence of one of them becomes `REDACTED` in the requested URL, each
+redirect target (its host included), each recorded header value and the failure detail.
+Header values are scrubbed before their 256-byte cut as well, so a secret across the cut
+leaves no prefix of itself. Values stay `SecretString` from the setter to the scrub and are
+wiped when the fetch ends; plain copies exist only while one value is prepared or one text
+searched.
+
+- Matching: the recorded text is percent-decoded to a fixed point, as redaction decodes it, and
+  each value is matched in its decoded form, with a space also written `+` as forms write it,
+  and the reverse. An echo is therefore found as sent, percent-encoded by any encoder, encoded
+  twice or form-encoded. The rest of the text keeps its spelling, and overlapping or touching
+  occurrences become one `REDACTED`.
+- Minimum length: a value under 8 bytes is not scrubbed. Such values are flags, regions and
+  renditions (`eu`, `720p`, `true`), common inside ordinary header values and URLs, so
+  scrubbing them would garble the diagnostics the record exists for, and a credential that
+  short is a guess away whatever a record shows. At the length of `REDACTED` the minimum also
+  means scrubbing never lengthens a text, so the header cut and the size of records hold.
+- Not matched: transformed echoes. Base64 is the cheapest to add for a value echoed alone, but
+  inside a larger encoded blob it takes every value at three alignments in two alphabets, and
+  it would still leave hex, JSON and HTML escapes, hashes and case changes. The recorded
+  headers are cache and server diagnostics, where CDNs do not transform request credentials,
+  and an origin that does is one to stop sending credentials to. Also not scrubbed: host names
+  in the resolver's debug log (it serves the shared connection pool and does not know which
+  fetch asked), and the body, which is the payload the probe parses and which `Debug` shows as
+  a length only.
 
 **Credentials.** A `CredentialScheme` port adds credentials to each request, and
 `CredentialKind` names the kinds (endpoints store the name, agents advertise the kinds they
@@ -247,11 +283,17 @@ in CI, as the rule crates do.
 
 The secret test of task 1.2.2 here fetches with credentials through success, an error status,
 a refused redirect, a timeout and a network failure, and finds no secret value in any record,
-failure, `Debug` output or request. Its other half, that a serialized observation never holds a
-secret, lands with PR 1.4, which defines the observation. Records and `RedactedUrl` will need
-serde then, and the rule that only `Redaction` makes a `RedactedUrl` must survive it: a
-`Deserialize` implementation would be a second way to make one. PR 1.4 decides whether the type
-deserializes at all or only serializes.
+failure, `Debug` output or request. A reflecting origin then echoes every credential value, as
+sent, percent-encoded, form-encoded and encoded twice, into recorded headers (one across the
+cut), a redirect's path and query, a host name that does not resolve and a refused redirect,
+and a path JWT and a path parameter's value into a header; none reaches the record or the
+failure. Scrubbing itself, the scrub before the header cut, keeping the values redaction hides
+and the final pass over the record and the failure were each removed in turn and their tests
+seen to fail. The other half of task 1.2.2, that a serialized observation never holds a secret,
+lands with PR 1.4, which defines the observation. Records and `RedactedUrl` will need serde
+then, and the rule that only `Redaction` makes a `RedactedUrl` must survive it: a `Deserialize`
+implementation would be a second way to make one. PR 1.4 decides whether the type deserializes
+at all or only serializes.
 
 With no retries, a single reset connection is recorded as a failed read. The checks already
 wait for two failures in a row before warning (ADR 0012), which is where that tolerance

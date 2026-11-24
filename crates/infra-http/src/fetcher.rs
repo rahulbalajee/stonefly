@@ -3,7 +3,8 @@
 //! It behaves like a careful player (one pooled client, connection reuse, decompression) and
 //! like a guard (redirects followed by hand and checked hop by hop, addresses vetted after
 //! DNS, every phase under a time limit, bodies capped after decompression). Every fetch leaves
-//! a [`FetchRecord`], on success and on failure.
+//! a [`FetchRecord`], on success and on failure, from which every secret value it sent is
+//! scrubbed, wherever a server echoed it.
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -14,6 +15,7 @@ use bytes::{Bytes, BytesMut};
 use jiff::{SignedDuration, Timestamp};
 use reqwest::Response;
 use reqwest::header::{HeaderMap, HeaderValue, LOCATION};
+use secrecy::SecretString;
 use stonefly_application::ports::Clock;
 use stonefly_application::system::SystemClock;
 use stonefly_domain::probe::{FailureKind, FetchFailure};
@@ -27,6 +29,7 @@ use crate::policy::AddressPolicy;
 use crate::record::{FetchRecord, Redirect, ResponseRecord, capture_headers};
 use crate::redact::Redaction;
 use crate::resolver::{GuardedResolver, HostResolver, ResolveError, SystemResolver};
+use crate::scrub::Secrets;
 
 /// The user agent when the agent does not set one.
 pub const DEFAULT_USER_AGENT: &str = concat!("stonefly-agent/", env!("CARGO_PKG_VERSION"));
@@ -290,7 +293,7 @@ impl Fetcher {
         let scheme = request.credentials.as_deref();
         let redaction = request.shown_by();
         let mut record = FetchRecord::new(started_at, request.kind, redaction.url(&request.url));
-        let attempt = Attempt {
+        let mut attempt = Attempt {
             fetcher: self,
             kind: request.kind,
             scheme,
@@ -299,9 +302,16 @@ impl Fetcher {
             start,
             total,
             deadline: after(start, total),
+            sent: Secrets::default(),
         };
         let outcome = attempt.run(&request.url, &mut record).await;
         record.elapsed = signed(start.elapsed());
+        // Servers chose much of what the record and the failure hold (headers, Location
+        // URLs, host names, error texts), and may have echoed a secret the fetch sent.
+        record.scrub(&attempt.sent);
+        let outcome = outcome.map_err(|failure| {
+            FetchFailure::new(failure.kind, attempt.sent.scrub(&failure.detail))
+        });
         Fetch { record, outcome }
     }
 }
@@ -316,10 +326,12 @@ struct Attempt<'a> {
     start: Instant,
     total: Duration,
     deadline: Instant,
+    /// Every secret value sent so far: the scheme's and those redaction hides in each URL.
+    sent: Secrets,
 }
 
 impl Attempt<'_> {
-    async fn run(&self, url: &Url, record: &mut FetchRecord) -> Result<Bytes, FetchFailure> {
+    async fn run(&mut self, url: &Url, record: &mut FetchRecord) -> Result<Bytes, FetchFailure> {
         let mut current = url.clone();
         current.set_fragment(None);
         check_target(&current, &self.fetcher.policy).map_err(|rejection| blocked(&rejection))?;
@@ -343,14 +355,17 @@ impl Attempt<'_> {
         self.read_body(response, record).await
     }
 
-    /// Sends one request and records its response's headers when they arrive.
+    /// Sends one request and records its response's headers when they arrive. The secrets
+    /// the request carries are kept first, so its own response is scrubbed of them.
     async fn send(
-        &self,
+        &mut self,
         url: &Url,
         with_credentials: bool,
         record: &mut FetchRecord,
     ) -> Result<Response, FetchFailure> {
-        let (url, headers) = self.prepare(url, with_credentials)?;
+        let (url, headers, sent) = self.prepare(url, with_credentials)?;
+        self.sent.extend(sent);
+        self.sent.extend(self.redaction.url_and_hidden(&url).1);
         let sending = self.fetcher.client.get(url).headers(headers).send();
         let first_byte = self.fetcher.limits.first_byte;
         let first_byte_by = after(Instant::now(), first_byte);
@@ -359,7 +374,7 @@ impl Attempt<'_> {
                 record.response = Some(ResponseRecord {
                     status: response.status().as_u16(),
                     server_ip: response.remote_addr().map(|address| address.ip()),
-                    headers: capture_headers(response.headers()),
+                    headers: capture_headers(response.headers(), &self.sent),
                     time_to_first_byte: signed(self.start.elapsed()),
                     bytes: 0,
                 });
@@ -380,10 +395,14 @@ impl Attempt<'_> {
     /// Something the scheme was refused fails the request as blocked before it is sent, even
     /// when the scheme ignored the error: a request it did not mean to make would read as a
     /// stream fault (a 403 for a missing header), and the cause belongs in the failure. The
-    /// failure names what was refused, never a value.
-    fn prepare(&self, url: &Url, with_credentials: bool) -> Result<(Url, HeaderMap), FetchFailure> {
+    /// failure names what was refused, never a value. Also returns every value the scheme set.
+    fn prepare(
+        &self,
+        url: &Url,
+        with_credentials: bool,
+    ) -> Result<(Url, HeaderMap, Vec<SecretString>), FetchFailure> {
         let Some(scheme) = self.scheme.filter(|_| with_credentials) else {
-            return Ok((url.clone(), HeaderMap::new()));
+            return Ok((url.clone(), HeaderMap::new(), Vec::new()));
         };
         let mut outgoing = OutgoingRequest::new(url.clone(), self.started_at);
         scheme
