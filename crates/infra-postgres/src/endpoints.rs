@@ -18,6 +18,7 @@ use crate::rows::{
     fetch_limit, labels_from_json, labels_to_json, page, refusal, selector_to_json,
     source_from_columns, source_to_columns, violates,
 };
+use crate::state;
 
 const LIVE_NAME: &str = "endpoints_live_name";
 
@@ -278,20 +279,24 @@ impl EndpointRepository for PgEndpointRepository {
         if let Some(outcome) = lock_for_write(&mut tx, tenant, id, expected_version).await? {
             return Ok(outcome);
         }
-        let deleted = sqlx::query!(
+        let channel = sqlx::query_scalar!(
             "update endpoints
                 set deleted_at = $3, updated_at = $3, version = version + 1
-              where tenant_id = $1 and id = $2",
+              where tenant_id = $1 and id = $2
+             returning channel_id",
             tenant.as_uuid(),
             id.as_uuid(),
             at.to_sqlx() as _,
         )
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        if deleted.rows_affected() != 1 {
+        let Some(channel) = channel else {
             return Ok(WriteOutcome::NotFound);
-        }
+        };
+        // The channel's status is the worst of its live endpoints'; without this one it may be
+        // another, and nothing else recomputes it until one of the others changes status.
+        state::refresh_channel(&mut tx, tenant, ChannelId::from_uuid(channel), at).await?;
         audit::append(&mut tx, audit).await.map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(WriteOutcome::Written)

@@ -28,7 +28,9 @@ use stonefly_application::ports::{
     ProbeTestStatus, ReadInput, RegisterOutcome, ReportInput, ReportJudge, RollupStore,
     SampleInput, StaleJudge, StalenessStore, Standing, TokenHash, WriteOutcome,
 };
-use stonefly_application::ports::{AuthProfileRepository, ChannelRepository, TenantRepository};
+use stonefly_application::ports::{
+    AuthProfileRepository, ChannelRepository, EndpointRepository, TenantRepository,
+};
 use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
 use stonefly_domain::identity::{Tenant, TenantId, TenantName, TenantSlug};
 use stonefly_domain::monitoring::{
@@ -42,7 +44,7 @@ use stonefly_domain::probe::{
 };
 use stonefly_infra_postgres::{
     PgAgentRepository, PgAgentTokenRepository, PgAuthProfileRepository, PgChannelRepository,
-    PgEngineStore, PgIngestStore, PgProbeTestRepository, PgTenantRepository,
+    PgEndpointRepository, PgEngineStore, PgIngestStore, PgProbeTestRepository, PgTenantRepository,
 };
 use stonefly_testkit::{FakeCipher, FixedClock, SequentialIds};
 use uuid::Uuid;
@@ -1448,6 +1450,52 @@ async fn a_delayed_batch_never_refreshes_an_endpoint_it_has_no_news_of(pool: PgP
     );
     let (from, to, ..) = changes.last().unwrap();
     assert_eq!((from.as_str(), to.as_str()), ("up", "unknown"));
+}
+
+// --- channels follow their live endpoints -----------------------------------------------------
+
+async fn channel_state(pool: &PgPool) -> Option<(String, Timestamp)> {
+    sqlx::query_as::<_, (String, jiff_sqlx::Timestamp)>(
+        "select status, status_since from channel_state where channel_id = $1",
+    )
+    .bind(Uuid::from_u128(CHANNEL))
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+    .map(|(status, since)| (status, since.to_jiff()))
+}
+
+/// A channel's status is the worst of its live endpoints': deleting the endpoint that made it
+/// down brings it back to the others' at once, not when one of them next changes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn deleting_an_endpoint_brings_its_channel_status_in_step(pool: PgPool) {
+    seed_assigned(&pool, 2).await;
+    let ids = SequentialIds::default();
+    ingest(
+        &pool,
+        AGENT_A,
+        1,
+        &report(ENDPOINT, 1, vec![ok(0.0, 100)]),
+        &ids,
+    )
+    .await;
+    ingest(&pool, AGENT_A, 2, &up_then_down(ENDPOINT + 1), &ids).await;
+    assert_eq!(channel_state(&pool).await.unwrap().0, "down");
+    let outcome = PgEndpointRepository::new(pool.clone())
+        .delete(
+            tenant(HOME),
+            endpoint_id(ENDPOINT + 1),
+            1,
+            plus(90.0),
+            &audit(300, tenant(HOME), "endpoint.deleted"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, WriteOutcome::Written);
+    assert_eq!(
+        channel_state(&pool).await,
+        Some(("up".to_owned(), plus(90.0)))
+    );
 }
 
 // --- the stored memory's format ---------------------------------------------------------------

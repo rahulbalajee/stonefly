@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update endpoints\n                set deleted_at = $3, updated_at = $3, version = version + 1\n              where tenant_id = $1 and id = $2\n             returning channel_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "channel_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "channel_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a5ef874cb35f321ae046db7fb3526e9e37a6e7e32c77ff1d199a134f03fe7aab"
+}
