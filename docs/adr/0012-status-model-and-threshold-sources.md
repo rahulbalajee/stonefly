@@ -56,11 +56,12 @@ duration.
 |---|---|---|
 | Playlist not advancing | warn past 2.5 TD, fail past 4 TD, between successful reads | playback monitor page |
 | Failed reads | warn after 2 in a row, fail when they span more than 15 s (first to latest failure); while the ladder lists renditions nobody read, every probed one failing is at most a warning | playback monitor page |
-| Production rate | warn outside 0.4x to 2x of real time, judged once reads span 2 TD, over the last 2 min (4 TD when longer) | egress.go |
+| Production rate | warn outside 0.4x to 2x of real time, over the last 2 min (4 TD when longer), counted between the reads that first listed each segment once they span 2 TD, and slow only if short over the shortest time in which the segments can have reached the copy read. A sequence going back warns for 2 min; a stale copy does not | egress.go, ours (below) |
 | Live edge behind | fail above 3 segdur when it has grown more than staleness explains (next row); warn when steady above 6 segdur | egress.go, live-stream-health.py |
-| Live edge growth | at two reads in a row that each list a new segment, the lag less the time since the previous successful read exceeds the lowest lag of the last 150 TD (never less than the 2 min trend window) by more than 1 segdur plus 0.25 TD. Reads that list no new segment never count as growth, and a sequence restart starts the measurement afresh | ours (below) |
+| Live edge growth | at two reads in a row that each list a new segment, the lag less the time since the latest read that listed the newest segment then known (once a stale copy has been read: or since the read two before, when earlier) exceeds the lowest lag of the last 150 TD (never less than the 2 min trend window) by more than 1 segdur plus 0.25 TD. Reads that list no new segment never count as growth, and a sequence restart starts the measurement afresh | ours (below) |
+| Stale copy | a read whose newest segment trails the newest seen by at most 2.5 TD of segments, rounded up (3 at 4 s segments, at least 1), signals the same timeline breaks among the segments both describe, and places its newest segment where the reads did (within 0.25 TD, signalled jumps taken out) is a stale CDN copy, not a restart: it neither clears nor feeds the live edge, the production rate or the stall. Anything else that goes back is a restart | ours (below) |
 | Live edge timeline break | a break the playlist signals (HLS `EXT-X-DISCONTINUITY`) across which the timestamps jump by more than 0.25 TD either way starts the measurement afresh, as a restart does, at the read that first lists the segment after it. A smaller or unknown jump, a break already listed, and a jump the playlist does not signal change nothing: the last is still growth. A read that lists new segments without showing whether the timestamps jump before them (missed reads moved the window past them, or an HLS delta update skipped them) starts it afresh too | ours, owner decision 2026-11-24 (below) |
-| Live edge trend | judged at all (rather than "measuring") once the 2 min window holds 3 earlier samples spanning the larger of 30 s and 8 segdur | ours |
+| Live edge trend | judged at all (rather than "measuring") once the 2 min window holds 3 earlier samples spanning the larger of 30 s and 8 segdur. Past the stall warning (2.5 TD with no new segment) the verdict names the stall and leaves it to `playlist_stalled`, never calling the lag steady | ours |
 | Timestamps ahead | warn more than 1 segdur ahead of the clock | egress.go |
 | Agent clock | the live edge is not judged while the agent's clock is more than 1 s off the server's | ours |
 | Segments | missing: warn on one, fail on two in a row; slow: a download taking 0.8 of the segment's duration or more warns, 1.0 or more fails, two samples in a row. A sample of the other kind ends either run | the NOC's Speed % (download time over segment duration) |
@@ -240,6 +241,110 @@ still judge it). Rebasing the old lags by the jump instead of dropping them woul
 evidence, but a failover's jump is a clock difference, not a change of latency, so the rebase
 would be wrong there; it is not done.
 
+#### Copies out of step behind several CDN edges
+
+DNS round robin hands an agent a different CDN edge from one read to the next, and edges
+refill their caches at different times, so a read can list an older newest segment than the
+read before it. Stonefly read every such step back as an encoder restart. Through the real
+fetcher and the fake origin (`crates/infra-http/tests/against_origin.rs`: two edges with 4 s
+and 10 s TTLs over 4 s segments, reads alternating), a healthy stream warned "went back ...
+encoder restart or failover", and an encoder slowed to 0.85x never went down: each step back
+cleared the live edge's lags, which read "measuring" 60 s behind real time after 40 steps
+back. In a sweep the live edge had not failed after 15 minutes in 11 of 24 runs with TTLs of 4
+and 10 s, and in all 24 with 0 and 10 s.
+
+A copy of the playlist as an earlier read saw it carries the evidence: it lists segments the
+reads already saw, with the same timestamps. So a read that goes back is a **stale copy**
+when all of these hold, and a restart or a failover otherwise:
+
+- **It is at most 2.5 TD of segments behind, rounded up** (`Thresholds::stale_copy_reach_for`:
+  3 at 4 s segments, 8 at 2 s segments under a 6 s target, at least 1). An edge refilling
+  every `T` seconds serves a copy at most `T` older than a fresher one, so at most `T / segdur`
+  segments behind, and an edge older than the stall tolerance (2.5 TD) is a fault that
+  `playlist_stalled` reports even behind one edge. The playlist's window is no bound: it can
+  hold hours of segments, and a restart usually renumbers from far below.
+- **It signals the same timeline breaks** as the freshest read among the segments both
+  describe: a failover announcing itself with a discontinuity where earlier reads listed none
+  is not a copy of them.
+- **Its newest segment sits where the reads placed it**: where a read that listed it as its
+  newest said it started, or else where the next segment a read placed starts, less the
+  segments between (each up to 1 TD long) and the jumps of the breaks signalled between, within
+  the 0.25 TD the live edge measures through. A restart that re-uses recent numbers stamps them
+  now, not then. A copy from before a signalled clock step fits once the step is taken out; one
+  60 s off without a signal does not.
+
+A stale copy is not a measurement of the stream: its lag is the copy's age, its newest segment
+is not new, and it shows no production. So it neither clears nor feeds the live edge's lags,
+the production rate's progress or the stall's clock; it only counts as a successful read.
+Restarts and failovers are detected as before (every existing test and property holds).
+
+Behind several copies a read can also come from another copy than the read before it, so the
+growth rule's proof (a new segment reached the copy served after the previous read) no longer
+holds: with two copies read in turn, the copy serving a read last served the read two before.
+Once a stale copy has shown the copies out of step, a new segment's arrival is bounded by the
+earlier of the latest read that listed the newest segment then known and the read two before.
+The flag stays for the rendition's life: how an endpoint is delivered does not change with the
+encoder. Without it, 75 of 4,000 random healthy runs behind two edges went down after a stale
+copy (pinned as `a_healthy_stream_behind_copies_out_of_step_stays_up` in `properties.rs`).
+Bounding by the read before the one that first listed the previous newest segment instead also
+held, but called starves later (worst 4 s 0.85x: 148 s against 104 s).
+
+The production rate had a startup flaw of the same kind: counted from the first read to the
+latest, a healthy stream behind one cache of 1.5 TD (3.84 s segments, a 6 s TTL, read from 0.3 s
+after a refill) warned "1 new segments in 10 s, expected about 2.6" 10 s in, because the first
+read's copy was already old. It now counts between the reads that first listed each segment,
+and calls a count slow only if it is short over the shortest time in which the segments can
+have reached the copy read: after a read that did not list the latest, and by the end of the
+read that first listed the earlier. The first read's copy may be any age, so it bounds
+nothing. Counting between first listings alone still warned one read in that position (4 s
+segments, a 7.96 s TTL, reads every 6 s: 1 segment in 12 s, pinned as
+`a_segment_counted_from_the_reads_that_first_listed_it_is_not_slow_production`). A burst keeps
+the reads' span: within the stall tolerance a copy's age cannot halve the span a count is due
+over, and no test or property found otherwise. An encoder at 0.3x from the first read still
+warns within a minute (`an_encoder_slow_from_the_first_read_still_warns_production_rate`).
+
+And the live edge stops asserting what it cannot know: during a stall the lag rises only
+because nothing new arrives, and the steady warning said "segments flow at the right rate,
+not a stall". Past the stall warning (2.5 TD) it now names the stall and leaves it to
+`playlist_stalled`, and its steady verdicts no longer mention a stall either way.
+
+Measured. Through the fake origin (4 s segments, a 6 s latency, reads alternating), an encoder
+slowed to 0.85x fails the live edge 68 s after it slows behind edges of 4 and 10 s TTLs (40
+steps back read as stale copies, none as a restart) and 90 s behind an uncached edge and one of
+10 s (52 steps back), against 38 s behind edges of 4 and 8 s that never step back; healthy
+runs behind them over 5 minutes read no restart, warn no production rate and never go down. In
+the simulator (`crates/domain/tests/edge_copies_sweep.rs`), 11,178 healthy runs behind two
+edges (segments of 1 to 10 s, each TTL 0 to 2.5 segments in steps of 0.5, three phase pairs,
+reads in turn or shuffled, RFC, jittered and fixed reloads at 0.49, 0.51, 0.98 and 1.02 times
+the staler TTL) read no restart and warned no production rate; 20,000 random ones drawn as the
+properties draw them likewise. Seconds from the encoder turning slow to down, the range over
+TTL pairs, phases and spreads, RFC reloads; one edge is unchanged:
+
+| Segment | Encoder | One edge | Two edges |
+|---|---|---|---|
+| 2 s | 0.85x | 20 to 43 | 20 to 52 |
+| 2 s | 0.97x | 72 to 195 | 72 to 240 |
+| 4 s | 0.85x | 36 to 86 | 36 to 104 |
+| 4 s | 0.9x | 52 to 122 | 50 to 166 |
+| 4 s | 0.95x | 92 to 238 | 90 to 254 |
+| 4 s | 0.97x | 148 to 390 | 118 to 398 |
+| 6 s | 0.85x | 60 to 129 | 51 to 156 |
+| 6 s | 0.97x | 216 to 585 | 213 to 591 |
+
+What remains, for the owner to weigh: until a read has served a stale copy, nothing in the
+reads tells two copies from one, so the arrival bound is one cache's. Two edges whose copies
+happen never to step back can then alias into growth: 6 of the 11,178 healthy runs went down
+(all with 3.84 s segments, read at a fixed interval of about half the staler TTL), and 6 of
+the 20,000 random ones (5 with jittered reloads, 1 with RFC reloads), every one before any
+stale copy, recovering at the next read. Stonefly behaved the same before this change, since
+no read there steps back (pinned as `two_copies_that_never_step_back_can_alias` in
+`properties.rs`). Bounding every arrival by the
+read two back closes it (none of either set went down) but costs every stream behind one edge
+about a reload interval of lag before a starve is called: 4 s 0.85x worst 86 to 102 s, 0.97x
+390 to 458 s, 6 s 0.97x 585 to 687 s; and `TestAssessEgress` "growing" (30 to 45 s over the
+window, 39 s now) reads amber instead of red. The `Age` header would tell each copy's age and
+remove the question; until then Stonefly keeps one edge as fast as before.
+
 Not ported: the MediaPackage active-input switch, which needs platform signals (Phase 8).
 
 ## Consequences
@@ -253,5 +358,8 @@ red through the live edge either. A stream that fell behind stays down for up to
 window after its lag stops rising. A clock step or failover the playlist signals reads
 "measuring" for about 8 segdur instead, as a restart does, and so does the first read after
 missed reads or a delta update that cannot show whether one happened; one it does not signal
-reads as falling behind for up to the growth window. Revisit a threshold when an incident
+reads as falling behind for up to the growth window. A read that goes back to a copy of the
+playlist an earlier read saw, as CDN edges out of step serve, is neither a restart nor
+evidence of anything, and once one is seen growth is measured against the older bound above.
+Revisit a threshold when an incident
 shows it too slow or too eager, and record the incident here.
