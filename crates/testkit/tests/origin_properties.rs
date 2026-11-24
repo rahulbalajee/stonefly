@@ -278,3 +278,204 @@ proptest! {
 fn elapsed_millis(clock: &FixedClock, epoch: Timestamp) -> i64 {
     (clock.now().as_millisecond() - epoch.as_millisecond()).max(0)
 }
+
+/// The faults that hold a view (the freezes, the cache) and the ones that map it onto the
+/// timeline or label it (drift, sequence jump, PDT skew), in any order and replacing each
+/// other.
+fn mapping_fault() -> impl Strategy<Value = Value> {
+    let rendition = prop_oneof![Just("a"), Just("b"), Just("c")];
+    prop_oneof![
+        Just(json!({"kind": "stall"})),
+        rendition.prop_map(|rendition| json!({"kind": "stall", "rendition": rendition})),
+        Just(json!({"kind": "end_list"})),
+        (1u32..100)
+            .prop_map(|percent| json!({"kind": "drift", "rate": f64::from(percent) / 100.0})),
+        (1i64..40_000)
+            .prop_map(|millis| json!({"kind": "stale_cache", "ttl": format!("{millis}ms")})),
+        (-5_000i64..5_000)
+            .prop_filter("non-zero", |by| *by != 0)
+            .prop_map(|by| json!({"kind": "sequence_jump", "by": by})),
+        (-86_400i64..86_400)
+            .prop_filter("non-zero", |by| *by != 0)
+            .prop_map(|by| json!({"kind": "pdt_skew", "by": format!("{by}s")})),
+    ]
+}
+
+const MAPPING_KINDS: [&str; 6] = [
+    "stall",
+    "end_list",
+    "drift",
+    "stale_cache",
+    "sequence_jump",
+    "pdt_skew",
+];
+
+fn mapping_step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        6 => (0i64..20_000).prop_map(Step::Advance),
+        6 => mapping_fault().prop_map(Step::Apply),
+        1 => Just(Step::Clear),
+        2 => proptest::sample::select(&MAPPING_KINDS[..]).prop_map(Step::ClearKind),
+    ]
+}
+
+/// What the faults in force say about one rendition, read from the control API.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Held {
+    /// A stall of the stream or of the rendition, or an end of stream, holds its playlist.
+    frozen: bool,
+    /// The fill a cache in front shows: the latest multiple of the ttl from the epoch, or the
+    /// moment the cache was applied if that is later.
+    fill: Option<Timestamp>,
+    sequence_offset: i64,
+    pdt_skew: SignedDuration,
+}
+
+fn held(faults: &[ActiveFault], rendition: &str, epoch: Timestamp, now: Timestamp) -> Held {
+    let mut held = Held {
+        frozen: false,
+        fill: None,
+        sequence_offset: 0,
+        pdt_skew: SignedDuration::ZERO,
+    };
+    for active in faults {
+        match &active.fault {
+            Fault::Stall { rendition: only } => {
+                held.frozen |= only.as_ref().is_none_or(|name| name.as_str() == rendition);
+            }
+            Fault::EndList {} => held.frozen = true,
+            Fault::StaleCache { ttl } => {
+                let period = ttl.as_nanos();
+                let elapsed = now.as_nanosecond() - epoch.as_nanosecond();
+                let fill = Timestamp::from_nanosecond(
+                    epoch.as_nanosecond() + elapsed.div_euclid(period) * period,
+                )
+                .unwrap();
+                held.fill = Some(fill.max(active.applied_at).min(now));
+            }
+            Fault::SequenceJump { by } => held.sequence_offset = *by,
+            Fault::PdtSkew { by } => held.pdt_skew = *by,
+            Fault::Drift { .. }
+            | Fault::HttpStatus { .. }
+            | Fault::Connection { .. }
+            | Fault::SlowSegments { .. }
+            | Fault::DropRendition { .. }
+            | Fault::RequireToken { .. }
+            | Fault::Gap { .. }
+            | Fault::IrregularCadence { .. }
+            | Fault::MalformedPlaylist { .. } => {}
+        }
+    }
+    held
+}
+
+/// One media playlist as a client saw it: the timeline segments it listed, read back from
+/// their program date times, and what held it.
+#[derive(Debug, Clone)]
+struct Seen {
+    held: Held,
+    indices: Vec<u64>,
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// However faults are applied, replaced and cleared, also several at one instant: a
+    /// playlist a freeze holds, or a cached copy between two fills, never changes, and the
+    /// newest segment a client sees never goes back. Sequence numbers and program date times
+    /// are labels on the timeline: the numbers go back only by what a sequence jump in force
+    /// says, and every listed segment can be fetched.
+    #[test]
+    fn held_views_never_move_and_the_newest_segment_never_goes_back(
+        (millis, window) in shape(),
+        start in 0i64..100_000,
+        steps in proptest::collection::vec(mapping_step(), 1..40),
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let config = OriginConfig::from_json(&json!({"streams": [{
+                "name": "demo",
+                "segment_duration": format!("{millis}ms"),
+                "window": window,
+                "epoch": "2026-01-01T00:00:00Z",
+                "renditions": [
+                    {"name": "a", "bandwidth": 3000, "codecs": "avc1.64001f"},
+                    {"name": "b", "bandwidth": 2000, "codecs": "avc1.64001f"},
+                    {"name": "c", "bandwidth": 1000, "codecs": "avc1.64001f"}
+                ]
+            }]}).to_string()).unwrap();
+            let epoch: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+            let clock = Arc::new(FixedClock::at(epoch.checked_add(SignedDuration::from_millis(start)).unwrap()));
+            let origin = Origin::new(config, clock.clone(), Arc::new(SyntheticSegments)).unwrap();
+            let mut last: std::collections::HashMap<&str, Seen> = std::collections::HashMap::new();
+
+            for (number, step) in steps.into_iter().enumerate() {
+                let action = format!("{step:?}");
+                // Applying a cache fills it afresh, even at the instant of the previous fill.
+                let refilled = matches!(&step, Step::Apply(fault) if fault["kind"] == "stale_cache");
+                match step {
+                    Step::Advance(by) => clock.advance(SignedDuration::from_millis(by)),
+                    Step::Apply(fault) => {
+                        let parsed: Fault = serde_json::from_value(fault).unwrap();
+                        // A refused fault (a jump below zero) leaves the stream as it was; the
+                        // property above checks that.
+                        if origin.apply_fault("demo", parsed).is_err() {
+                            continue;
+                        }
+                    }
+                    Step::Clear => {
+                        origin.clear_faults("demo").unwrap();
+                    }
+                    Step::ClearKind(kind) => {
+                        origin.clear_fault_kind("demo", kind).unwrap();
+                    }
+                }
+                let now = clock.now();
+                let faults = origin.status("demo").unwrap().faults;
+                for rendition in RENDITIONS {
+                    let reply = get(&origin, &format!("/live/demo/{rendition}/index.m3u8")).await;
+                    if reply.status != StatusCode::OK {
+                        prop_assert_eq!(&reply.body[..], &b"the stream has not started"[..]);
+                        continue;
+                    }
+                    let Playlist::Media(media) = parse_clean(&reply.body) else {
+                        panic!("not a media playlist");
+                    };
+                    let held = held(&faults, rendition, epoch, now);
+                    let mut indices = Vec::new();
+                    for (position, segment) in media.segments.iter().enumerate() {
+                        let start = segment.program_date_time.unwrap().checked_sub(held.pdt_skew).unwrap();
+                        let offset = start.as_millisecond() - epoch.as_millisecond();
+                        prop_assert_eq!(offset % millis, 0, "{} is not on a segment boundary", start);
+                        let index = u64::try_from(offset / millis).unwrap();
+                        let sequence = i64::try_from(media.sequence_of(position)).unwrap();
+                        prop_assert_eq!(
+                            sequence - held.sequence_offset,
+                            i64::try_from(index).unwrap(),
+                            "{} is numbered {} under a jump of {}", index, sequence, held.sequence_offset
+                        );
+                        prop_assert_eq!(&segment.uri, &format!("{sequence}.ts"));
+                        indices.push(index);
+                    }
+                    for uri in [&media.segments[0].uri, &media.segments[media.segments.len() - 1].uri] {
+                        let segment = get(&origin, &format!("/live/demo/{rendition}/{uri}")).await;
+                        prop_assert_eq!(segment.status, StatusCode::OK, "step {} {}: {} {}", number, action, rendition, uri);
+                    }
+                    let seen = Seen { held, indices };
+                    if let Some(before) = last.get(rendition) {
+                        let context = format!("step {number} {action}: {rendition} {before:?} then {seen:?}");
+                        prop_assert!(seen.indices.last() >= before.indices.last(), "went back: {}", context);
+                        let still_frozen = before.held.frozen && seen.held.frozen && before.held.fill == seen.held.fill;
+                        let same_fill = !before.held.frozen && !seen.held.frozen && !refilled
+                            && seen.held.fill.is_some() && before.held.fill == seen.held.fill;
+                        if still_frozen || same_fill {
+                            prop_assert_eq!(&seen.indices, &before.indices, "moved: {}", context);
+                        }
+                    }
+                    last.insert(rendition, seen);
+                }
+            }
+            Ok(())
+        })?;
+    }
+}
