@@ -236,6 +236,122 @@ async fn another_tenant_sees_nothing() {
     assert!(page.items.is_empty());
 }
 
+#[tokio::test]
+async fn another_tenant_can_neither_change_nor_delete_anything() {
+    let h = harness();
+    let profile = h
+        .auth
+        .create(
+            &operator(),
+            CreateAuthProfile {
+                name: AuthProfileName::parse("CDN token").unwrap(),
+                credential: credential(SECRET_VALUE),
+            },
+        )
+        .await
+        .unwrap();
+    let channel = h
+        .channels
+        .create(
+            &operator(),
+            create_channel(
+                "Sports 1",
+                vec![spec("primary", "https://cdn.example.com/a.m3u8")],
+            ),
+        )
+        .await
+        .unwrap();
+    let endpoint = h
+        .endpoints
+        .list(&operator(), &EndpointFilter::default(), first_page())
+        .await
+        .unwrap()
+        .items
+        .remove(0);
+    let stranger = actor_in(5000, Role::Admin);
+    let audit_before = h.store.audit_entries().len();
+    let not_found = |result: Result<(), AppError>, entity: &str| match result {
+        Err(AppError::NotFound { entity: e }) => assert_eq!(e, entity),
+        other => panic!("{entity}: expected not found, got {other:?}"),
+    };
+
+    not_found(
+        h.channels
+            .update(
+                &stranger,
+                channel.id(),
+                UpdateChannel {
+                    version: 1,
+                    changes: ChannelChanges {
+                        name: Some(ChannelName::parse("Taken over").unwrap()),
+                        labels: None,
+                    },
+                },
+            )
+            .await
+            .map(drop),
+        "channel",
+    );
+    not_found(
+        h.channels.delete(&stranger, channel.id(), 1).await,
+        "channel",
+    );
+    not_found(
+        h.endpoints
+            .update(
+                &stranger,
+                endpoint.id(),
+                UpdateEndpoint {
+                    version: 1,
+                    changes: EndpointChanges {
+                        enabled: Some(false),
+                        ..EndpointChanges::default()
+                    },
+                },
+            )
+            .await
+            .map(drop),
+        "endpoint",
+    );
+    not_found(
+        h.endpoints.delete(&stranger, endpoint.id(), 1).await,
+        "endpoint",
+    );
+    not_found(
+        h.auth
+            .update(
+                &stranger,
+                profile.id(),
+                UpdateAuthProfile {
+                    version: 1,
+                    name: Some(AuthProfileName::parse("Taken over").unwrap()),
+                    credential: None,
+                },
+            )
+            .await
+            .map(drop),
+        "auth profile",
+    );
+    not_found(
+        h.auth.delete(&stranger, profile.id(), 1).await,
+        "auth profile",
+    );
+
+    assert_eq!(h.store.audit_entries().len(), audit_before);
+    assert_eq!(
+        h.channels.get(&operator(), channel.id()).await.unwrap(),
+        channel
+    );
+    assert_eq!(
+        h.endpoints.get(&operator(), endpoint.id()).await.unwrap(),
+        endpoint
+    );
+    assert_eq!(
+        h.auth.get(&operator(), profile.id()).await.unwrap(),
+        profile
+    );
+}
+
 // --- channels ---------------------------------------------------------------------------------
 
 #[tokio::test]

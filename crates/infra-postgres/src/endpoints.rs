@@ -230,12 +230,14 @@ impl EndpointRepository for PgEndpointRepository {
             return Ok(WriteOutcome::MissingReference(reference));
         }
         let (source_kind, source_config) = source_to_columns(endpoint.source());
+        // Scoped by tenant again, after the lock that already was.
         let updated = sqlx::query!(
             "update endpoints
-                set name = $2, labels = $3, format = $4, source_kind = $5, source_config = $6,
-                    auth_profile_id = $7, probe_profile_id = $8, enabled = $9,
-                    updated_at = $10, version = $11
-              where id = $1",
+                set name = $3, labels = $4, format = $5, source_kind = $6, source_config = $7,
+                    auth_profile_id = $8, probe_profile_id = $9, enabled = $10,
+                    updated_at = $11, version = $12
+              where tenant_id = $1 and id = $2",
+            endpoint.tenant_id().as_uuid(),
             endpoint.id().as_uuid(),
             endpoint.name().as_str(),
             labels_to_json(endpoint.labels()),
@@ -251,7 +253,8 @@ impl EndpointRepository for PgEndpointRepository {
         .execute(&mut *tx)
         .await;
         match updated {
-            Ok(_) => {}
+            Ok(done) if done.rows_affected() == 1 => {}
+            Ok(_) => return Ok(WriteOutcome::NotFound),
             Err(err) if violates(&err, LIVE_NAME) => return Ok(WriteOutcome::NameTaken),
             Err(err) => return Err(map_sqlx(err)),
         }
@@ -272,16 +275,20 @@ impl EndpointRepository for PgEndpointRepository {
         if let Some(outcome) = lock_for_write(&mut tx, tenant, id, expected_version).await? {
             return Ok(outcome);
         }
-        sqlx::query!(
+        let deleted = sqlx::query!(
             "update endpoints
-                set deleted_at = $2, updated_at = $2, version = version + 1
-              where id = $1",
+                set deleted_at = $3, updated_at = $3, version = version + 1
+              where tenant_id = $1 and id = $2",
+            tenant.as_uuid(),
             id.as_uuid(),
             at.to_sqlx() as _,
         )
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
+        if deleted.rows_affected() != 1 {
+            return Ok(WriteOutcome::NotFound);
+        }
         audit::append(&mut tx, audit).await.map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(WriteOutcome::Written)

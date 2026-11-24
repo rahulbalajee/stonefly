@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update auth_profiles\n                set deleted_at = $3, updated_at = $3, version = version + 1,\n                    secret_key_id = null, secret_ciphertext = null\n              where tenant_id = $1 and id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3c52978b0a6fa737eb629826a22206b1d031891fe0c255c73a9e824e27586c54"
+}

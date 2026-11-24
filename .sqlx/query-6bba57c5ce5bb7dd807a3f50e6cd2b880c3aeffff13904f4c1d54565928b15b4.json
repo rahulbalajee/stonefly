@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update auth_profiles\n                set name = $3, credential_kind = $4, credential_summary = $5,\n                    secret_key_id = coalesce($6, secret_key_id),\n                    secret_ciphertext = coalesce($7, secret_ciphertext),\n                    updated_at = $8, version = $9\n              where tenant_id = $1 and id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Text",
+        "Bytea",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6bba57c5ce5bb7dd807a3f50e6cd2b880c3aeffff13904f4c1d54565928b15b4"
+}

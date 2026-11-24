@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update endpoints\n                set name = $3, labels = $4, format = $5, source_kind = $6, source_config = $7,\n                    auth_profile_id = $8, probe_profile_id = $9, enabled = $10,\n                    updated_at = $11, version = $12\n              where tenant_id = $1 and id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Jsonb",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Uuid",
+        "Uuid",
+        "Bool",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "01e5d2c64851481cb015f83c2fbbeb51db0fc15f1661c3a99cf42eb78552572d"
+}

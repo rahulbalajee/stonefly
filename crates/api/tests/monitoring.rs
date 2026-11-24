@@ -69,7 +69,7 @@ impl Api {
         }
     }
 
-    fn app(&self, role: Role) -> Router {
+    fn app_for(&self, actor: Actor) -> Router {
         let identity_store = Arc::new(InMemoryIdentityStore::default());
         let state = AppState {
             identity: Arc::new(IdentityService::new(
@@ -78,7 +78,7 @@ impl Api {
                 self.clock.clone(),
                 self.ids.clone(),
             )),
-            auth: Arc::new(As(actor(role))),
+            auth: Arc::new(As(actor)),
             channels: Arc::new(ChannelService::new(
                 self.store.clone(),
                 self.clock.clone(),
@@ -101,7 +101,11 @@ impl Api {
     }
 
     async fn call(&self, role: Role, request: Request<Body>) -> (Response, Value, String) {
-        let response = self.app(role).oneshot(request).await.unwrap();
+        self.call_as(actor(role), request).await
+    }
+
+    async fn call_as(&self, actor: Actor, request: Request<Body>) -> (Response, Value, String) {
+        let response = self.app_for(actor).oneshot(request).await.unwrap();
         let (parts, body) = response.into_parts();
         let bytes = body.collect().await.unwrap().to_bytes();
         let text = String::from_utf8_lossy(&bytes).into_owned();
@@ -353,6 +357,77 @@ async fn unknown_and_malformed_ids_are_404() {
         let (response, body) = api.send("GET", &path, None).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}: {body}");
         assert_eq!(problem_code(&body), "not_found");
+    }
+}
+
+#[tokio::test]
+async fn another_tenant_cannot_change_or_delete_anything_and_gets_404() {
+    let api = Api::new();
+    let (_, profile) = api
+        .send("POST", "/api/v1/auth-profiles", Some(profile_body("Token")))
+        .await;
+    let (_, channel) = api
+        .send("POST", "/api/v1/channels", Some(channel_body("Sports 1")))
+        .await;
+    let (_, endpoints) = api
+        .send(
+            "GET",
+            &format!(
+                "/api/v1/endpoints?channel_id={}",
+                channel["id"].as_str().unwrap()
+            ),
+            None,
+        )
+        .await;
+    let stranger = Actor::new(
+        TenantId::from_uuid(Uuid::from_u128(0xcccc)),
+        UserId::from_uuid(Uuid::from_u128(0xdddd)),
+        Role::Admin,
+    );
+    let targets = [
+        format!("/api/v1/channels/{}", channel["id"].as_str().unwrap()),
+        format!(
+            "/api/v1/endpoints/{}",
+            endpoints["items"][0]["id"].as_str().unwrap()
+        ),
+        format!("/api/v1/auth-profiles/{}", profile["id"].as_str().unwrap()),
+    ];
+    let audit_before = api.store.audit_entries().len();
+
+    for path in &targets {
+        let (patched, _, text) = api
+            .call_as(
+                stranger.clone(),
+                request(
+                    "PATCH",
+                    path,
+                    Some(json!({ "version": 1, "name": "Taken over" })),
+                ),
+            )
+            .await;
+        assert_eq!(
+            patched.status(),
+            StatusCode::NOT_FOUND,
+            "PATCH {path}: {text}"
+        );
+        let (deleted, _, text) = api
+            .call_as(
+                stranger.clone(),
+                request("DELETE", &format!("{path}?version=1"), None),
+            )
+            .await;
+        assert_eq!(
+            deleted.status(),
+            StatusCode::NOT_FOUND,
+            "DELETE {path}: {text}"
+        );
+    }
+
+    assert_eq!(api.store.audit_entries().len(), audit_before);
+    for path in &targets {
+        let (still, body) = api.send("GET", path, None).await;
+        assert_eq!(still.status(), StatusCode::OK, "{path}");
+        assert_eq!(body["version"], 1, "{path}");
     }
 }
 

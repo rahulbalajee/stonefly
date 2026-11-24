@@ -174,10 +174,13 @@ impl ChannelRepository for PgChannelRepository {
             }
             Some(_) => {}
         }
+        // Scoped by tenant again, after the lock that already was: a later change to the lock
+        // query alone can then never let a write cross tenants.
         let updated = sqlx::query!(
             "update channels
-                set name = $2, labels = $3, updated_at = $4, version = $5
-              where id = $1",
+                set name = $3, labels = $4, updated_at = $5, version = $6
+              where tenant_id = $1 and id = $2",
+            channel.tenant_id().as_uuid(),
             channel.id().as_uuid(),
             channel.name().as_str(),
             labels_to_json(channel.labels()),
@@ -187,7 +190,8 @@ impl ChannelRepository for PgChannelRepository {
         .execute(&mut *tx)
         .await;
         match updated {
-            Ok(_) => {}
+            Ok(done) if done.rows_affected() == 1 => {}
+            Ok(_) => return Ok(WriteOutcome::NotFound),
             Err(err) if violates(&err, LIVE_NAME) => return Ok(WriteOutcome::NameTaken),
             Err(err) => return Err(map_sqlx(err)),
         }
@@ -242,16 +246,20 @@ impl ChannelRepository for PgChannelRepository {
         .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        sqlx::query!(
+        let deleted = sqlx::query!(
             "update channels
-                set deleted_at = $2, updated_at = $2, version = version + 1
-              where id = $1",
+                set deleted_at = $3, updated_at = $3, version = version + 1
+              where tenant_id = $1 and id = $2",
+            tenant.as_uuid(),
             id.as_uuid(),
             at.to_sqlx() as _,
         )
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
+        if deleted.rows_affected() != 1 {
+            return Ok(WriteOutcome::NotFound);
+        }
         audit::append(&mut tx, audit).await.map_err(map_sqlx)?;
         for row in cascaded {
             let endpoint = Endpoint::try_from(row)?;

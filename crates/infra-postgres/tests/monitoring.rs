@@ -713,6 +713,128 @@ async fn an_endpoint_update_and_delete_follow_versions_and_names(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn another_tenant_can_neither_change_nor_delete_a_row(pool: PgPool) {
+    seed_tenants(&pool).await;
+    let channels = PgChannelRepository::new(pool.clone());
+    let endpoints = PgEndpointRepository::new(pool.clone());
+    let profiles = PgAuthProfileRepository::new(pool.clone());
+    let token = profile(30, HOME, "Token");
+    profiles
+        .insert(&token, &sealed(1), &audit(100, tenant(HOME), "a"))
+        .await
+        .unwrap();
+    let sports = channel(10, HOME, "Sports 1", "premium");
+    let primary = endpoint(20, &sports, "primary", None);
+    channels
+        .insert(
+            &sports,
+            std::slice::from_ref(&primary),
+            &[audit(101, tenant(HOME), "c")],
+        )
+        .await
+        .unwrap();
+    let audit_before = audit_actions(&pool).await.len();
+    // The same ids presented as another tenant's rows, one version on.
+    let foreign_channel = Channel::restore(
+        sports.id(),
+        tenant(OTHER),
+        ChannelName::parse("Taken over").unwrap(),
+        sports.labels().clone(),
+        now(),
+        now(),
+        2,
+    );
+    let foreign_endpoint = Endpoint::restore(stonefly_domain::monitoring::StoredEndpoint {
+        tenant_id: tenant(OTHER),
+        enabled: false,
+        version: 2,
+        ..stored(&primary)
+    });
+    let foreign_profile = AuthProfile::restore(
+        token.id(),
+        tenant(OTHER),
+        AuthProfileName::parse("Taken over").unwrap(),
+        token.summary().clone(),
+        now(),
+        now(),
+        2,
+    );
+
+    let outcomes = [
+        channels
+            .update(&foreign_channel, 1, &audit(200, tenant(OTHER), "x"))
+            .await
+            .unwrap(),
+        endpoints
+            .update(&foreign_endpoint, 1, &audit(201, tenant(OTHER), "x"))
+            .await
+            .unwrap(),
+        profiles
+            .update(
+                &foreign_profile,
+                Some(&sealed(9)),
+                1,
+                &audit(202, tenant(OTHER), "x"),
+            )
+            .await
+            .unwrap(),
+        endpoints
+            .delete(
+                tenant(OTHER),
+                primary.id(),
+                1,
+                now(),
+                &audit(203, tenant(OTHER), "x"),
+            )
+            .await
+            .unwrap(),
+        profiles
+            .delete(
+                tenant(OTHER),
+                token.id(),
+                1,
+                now(),
+                &audit(204, tenant(OTHER), "x"),
+            )
+            .await
+            .unwrap(),
+        channels
+            .delete(
+                tenant(OTHER),
+                sports.id(),
+                1,
+                now(),
+                &audit(205, tenant(OTHER), "x"),
+                &cascade_audit,
+            )
+            .await
+            .unwrap(),
+    ];
+
+    assert_eq!(outcomes, [WriteOutcome::NotFound; 6]);
+    assert_eq!(audit_actions(&pool).await.len(), audit_before);
+    assert_eq!(
+        channels.get(tenant(HOME), sports.id()).await.unwrap(),
+        Some(sports)
+    );
+    assert_eq!(
+        endpoints.get(tenant(HOME), primary.id()).await.unwrap(),
+        Some(primary)
+    );
+    assert_eq!(
+        profiles.get(tenant(HOME), token.id()).await.unwrap(),
+        Some(token.clone())
+    );
+    assert_eq!(
+        profiles
+            .sealed_credential(tenant(HOME), token.id())
+            .await
+            .unwrap(),
+        Some(sealed(1))
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn lists_page_in_id_order_and_filter_by_labels(pool: PgPool) {
     seed_tenants(&pool).await;
     let channels = PgChannelRepository::new(pool.clone());
