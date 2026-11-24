@@ -9,14 +9,16 @@
 
 mod support;
 
+use std::ops::Range;
+
 use jiff::SignedDuration;
 use stonefly_domain::probe::{
     CheckKind, CheckSet, EndpointState, FailureKind, LadderOutcome, Level, Observations,
     PlaylistStalled, SegmentGaps, SpecWarning, Status, StreamEnded, Thresholds,
 };
 use support::{
-    KEY, Probe, READ_TIME, assert_verdict, failed_read, ladder, ladder_failed, ok_read, plus,
-    sample, sample_failed, secs, snapshot, ts, with_break, with_lag,
+    KEY, Probe, READ_TIME, assert_verdict, failed_read, known_from, ladder, ladder_failed, ok_read,
+    plus, sample, sample_failed, secs, snapshot, ts, with_break, with_lag,
 };
 
 fn t0() -> jiff::Timestamp {
@@ -574,6 +576,108 @@ mod live_edge {
             probe.verdict(CheckKind::LiveEdge),
             Level::Fail,
             "falling behind real time: 101 s now, up from 85 s",
+        );
+    }
+
+    /// A minute of refused reads, 6 s apart from 120 s.
+    fn refused_reads(probe: &mut Probe) {
+        for index in 0..10_u32 {
+            let offset = 120.0 + 6.0 * f64::from(index);
+            probe.read(failed_read(KEY, at(offset), FailureKind::HttpStatus(503)));
+        }
+    }
+
+    /// Reads 6 s apart from 180 s, read `index` listing segment `130 + index` first for each
+    /// index in `indexes`, the lag steady at `lag`, each read knowing the timeline breaks only
+    /// from `known` segments before its newest. Asserts the endpoint is never down after any.
+    fn reads_after_refusal(probe: &mut Probe, indexes: Range<u32>, lag: f64, known: u64) {
+        for index in indexes {
+            let offset = 180.0 + 6.0 * f64::from(index);
+            let sequence = 130 + u64::from(index);
+            let snapshot = with_lag(snapshot(sequence), at(offset + READ_TIME), lag);
+            probe.read(ok_read(
+                KEY,
+                at(offset),
+                known_from(snapshot, sequence - known),
+            ));
+            assert_ne!(probe.status(), Status::Down, "after {sequence}");
+        }
+    }
+
+    #[test]
+    fn segments_a_read_lists_first_without_their_breaks_measure_the_live_edge_afresh() {
+        // While reads were refused the playlist moved on from 119 to 130, and the first read
+        // after shows its timeline breaks only from 127 (a delta update skipped the segments
+        // before, or they left the window). A clock step before any of 120 to 126 would not
+        // show, so the lag of 85 s says nothing about falling behind: measured afresh, with
+        // the reason, and never down.
+        let mut probe = Probe::default();
+        steady_lag(&mut probe, 0.0, 100, 25.0);
+        refused_reads(&mut probe);
+        assert_eq!(probe.status(), Status::Down);
+        reads_after_refusal(&mut probe, 0..4, 85.0, 3);
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Unknown,
+            "measuring whether it is steady (latency) or growing (stall) afresh since segment \
+             120: the next successful read after segments 120 to 126 reached the playlist could \
+             not show whether the timestamps jump before them (it no longer listed what came \
+             before, or a delta update skipped it), so a clock step there cannot be ruled out",
+        );
+        reads_after_refusal(&mut probe, 4..12, 85.0, 3);
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Warn,
+            "steady (85 to 85 s over the last 66 s)",
+        );
+
+        // One segment unseen is enough, and it is named alone.
+        let mut probe = Probe::default();
+        steady_lag(&mut probe, 0.0, 100, 25.0);
+        probe.read(ok_read(
+            KEY,
+            at(120.0),
+            known_from(with_lag(snapshot(121), at(120.0 + READ_TIME), 85.0), 121),
+        ));
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Unknown,
+            "afresh since segment 120: the next successful read after segment 120 reached the \
+             playlist could not show whether the timestamps jump before it (",
+        );
+    }
+
+    #[test]
+    fn a_read_that_shows_the_breaks_of_every_segment_it_lists_first_measures_through() {
+        // The read lists 120 and 121 first and knows the breaks from 120 on, the first of
+        // them: nothing is unseen, so a jump it does not signal is still growth.
+        let mut probe = Probe::default();
+        steady_lag(&mut probe, 0.0, 100, 25.0);
+        for (offset, sequence) in [(120.0, 121), (126.0, 122), (132.0, 123)] {
+            let snapshot = with_lag(snapshot(sequence), at(offset + READ_TIME), 85.0);
+            probe.read(ok_read(KEY, at(offset), known_from(snapshot, sequence - 1)));
+        }
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Fail,
+            "falling behind real time: 85 s now, up from 25 s",
+        );
+    }
+
+    #[test]
+    fn a_signalled_step_names_the_reset_over_unseen_segments() {
+        // The read that first lists unseen segments also shows a signalled step among those it
+        // sees: the step is what the operator should read.
+        let mut probe = Probe::default();
+        steady_lag(&mut probe, 0.0, 100, 25.0);
+        let snapshot = with_lag(snapshot(130), at(120.0 + READ_TIME), 85.0);
+        let snapshot = with_break(known_from(snapshot, 127), 129, Some(-60.0));
+        probe.read(ok_read(KEY, at(120.0), snapshot));
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Unknown,
+            "afresh since segment 129, where the playlist signalled a timeline break and its \
+             timestamps stepped back 60 s",
         );
     }
 
