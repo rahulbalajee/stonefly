@@ -993,3 +993,63 @@ async fn a_healthy_stream_behind_edges_whose_copies_step_back_never_goes_down() 
         assert_eq!(probe.down, None, "{case:?}\n{}", probe.worst_levels());
     }
 }
+
+/// Watches the stream behind two edges for 3 minutes, slows its encoder to 0.85 x real
+/// time, and returns how long after that the live edge failed, if it did within 5 minutes.
+async fn starve_behind(ttls: [SignedDuration; 2]) -> (Probe, Option<f64>) {
+    let case = TwoEdges {
+        segment: secs(4),
+        ttls,
+        latency: secs(6),
+        spread: Spread::Alternate,
+        jitter: false,
+    };
+    let mut probe = case.start().await;
+    probe.run(SignedDuration::from_mins(3)).await;
+    assert_eq!(probe.down, None, "{case:?}\n{}", probe.worst_levels());
+    probe.forget();
+    let slowed = probe.now();
+    probe.fault(&Fault::Drift { rate: 0.85 });
+    probe.run(SignedDuration::from_mins(5)).await;
+    let failed = probe
+        .reached(CheckKind::LiveEdge, Level::Fail)
+        .map(|reached| reached.at.duration_since(slowed).as_secs_f64());
+    (probe, failed)
+}
+
+#[tokio::test]
+async fn a_starving_encoder_behind_edges_whose_copies_never_step_back_goes_down() {
+    // The lag grows by 9 s a minute. Behind edges refilling every 1 and 2 target durations
+    // the reads never list an older segment than the read before, and the growth rule calls
+    // it within the minute or so it takes behind one cache.
+    let (probe, failed) = starve_behind([secs(4), secs(8)]).await;
+    assert_eq!(probe.steps_back, 0);
+    let failed = failed.unwrap();
+    assert!(
+        failed <= 120.0,
+        "live edge failed {failed} s after the encoder slowed"
+    );
+}
+
+/// The counterexample the two-edge runs found, for a rule PR to take up: the same starve as
+/// above, behind edges refilling every 1 and 2.5 target durations, is never called down. Each
+/// step back between the copies reads as a sequence restart, which clears the live edge's lag
+/// samples and the production rate's progress, so the live edge keeps "measuring" while the
+/// lag grows past 60 s, and the endpoint stays degraded on `production_rate` ("went back ...
+/// encoder restart or failover"). In a sweep (segments of 4 and 3.84 s, rates of 0.85 and
+/// 0.9 x, three start phases, reloads on time and jittered), the live edge had not failed
+/// after 15 minutes in 11 of the 24 runs with these TTLs and alternating reads, and in all 24
+/// with one edge uncached and the other at 10 s. Behind one edge, or two whose copies never
+/// step back, it fails 34 to 110 s after the encoder slows.
+#[tokio::test]
+#[ignore = "counterexample: copies stepping back mask a starving encoder; un-ignore with the rule fix"]
+async fn a_starving_encoder_behind_edges_whose_copies_step_back_goes_down() {
+    let (probe, failed) = starve_behind([secs(4), secs(10)]).await;
+    assert!(
+        failed.is_some_and(|failed| failed <= 120.0),
+        "{} steps back\n{:?}\n{}",
+        probe.steps_back,
+        probe.result(CheckKind::LiveEdge),
+        probe.worst_levels()
+    );
+}
