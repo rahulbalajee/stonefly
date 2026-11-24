@@ -88,12 +88,15 @@ in production NOC tooling:
 ADR 0012 lists every threshold, its source, and where Stonefly deliberately differs.
 
 Every outbound request goes through one hardened fetcher (`stonefly-infra-http`, ADR 0016).
-It refuses private, loopback, link-local and metadata addresses after DNS resolution and
-connects only to the addresses it checked, checks IP-literal hosts and every redirect hop
-before sending, and puts a time limit on each phase and a cap on each body, counted after
-decompression. Each request leaves a record with the server's address, its cache headers and
-the timings, also when it fails; URLs in records are redacted, path tokens included.
-Credentials come from auth profiles and stay on the endpoint's origin.
+After DNS resolution it refuses private, loopback, link-local and metadata addresses (in IPv6,
+anything outside global unicast) and the networks on a deny list for internal addresses that
+are globally routable, then connects only to the addresses it checked. It checks IP-literal
+hosts and every redirect hop before sending, ignores proxy variables, never retries, and puts
+a time limit on each phase and a cap on each body, counted after decompression. Each request
+leaves a record with the server's address, its cache headers and the timings, also when it
+fails; URLs in records are redacted, path parameters and path tokens included, and a refusal
+never names the internal addresses a hostname resolved to. Credentials come from auth
+profiles and stay on the endpoint's origin.
 
 ## Alerts and incidents (Phase 2)
 

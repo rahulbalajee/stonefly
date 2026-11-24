@@ -12,23 +12,32 @@ request forgery): through an internal address written as a literal, a hostname t
 to one, a hostname that resolves public once and private the next time (DNS rebinding), or a
 redirect from a public server to any of these.
 
-Four facts about the HTTP stack shaped the design:
+These facts about the HTTP stack shaped the design:
 
 - reqwest calls a custom DNS resolver only for hostnames. A URL whose host is an IP literal
   connects straight away, so a resolver-only guard misses `http://169.254.169.254/`.
-- reqwest 0.13 retries some failed requests by default. A monitor must see every failure, and
-  a hidden retry would also inflate the timings it reports.
+- reqwest 0.13 reads `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` from the environment unless
+  told not to, and a proxy makes the connection, and so the address check, someone else's.
+- reqwest 0.13 retries some failed requests by default: an HTTP/2 stream the server refused
+  (`REFUSED_STREAM`) and a graceful `GOAWAY`, up to twice. A monitor must see every failure,
+  and a hidden retry would also inflate the timings it reports.
 - The url crate turns the IPv4 spellings browsers accept (`2130706433`, `0x7f000001`,
   `0177.0.0.1`, `127.1`) into plain addresses while parsing, so a check on the parsed host
   sees the address that would be dialled.
 - Bodies are decompressed while they are read: the tests' gzip body is under 64 KiB on the
   wire and 16 MiB once decompressed.
+- `getaddrinfo` cannot be cancelled. A lookup the caller stopped waiting for keeps its thread
+  until the system resolver's own timeouts end it. And in a pod, resolv.conf sets `ndots:5`
+  with the cluster's search domains, so `cdn.example.com` is first tried as
+  `cdn.example.com.<namespace>.svc.cluster.local` and the other cluster suffixes.
 
 Stream URLs are also credentials. A BLIVE viewer URL is
 `https://<cdn>/<job>/<region>/<account>/<pathmap JWT>/<file>`; the pathmap token has no expiry
-and grants playback. Watermarked jobs carry `/wmt:<jwt>/`. Other CDNs put tokens in the query.
-And the NOC needs the details of failed requests most: a 503 with the edge's address and its
-cache headers says which edge failed and whether the error was cached.
+and grants playback. Watermarked jobs carry `/wmt:<jwt>/`. Other CDNs put tokens in path
+parameters (`/token=<t>/`, Akamai's `/hdntl=exp=...~hmac=.../`), in the query (`?token=<t>`),
+or make the whole query the token (`?<t>`, as Edgecast token auth does). And the NOC needs the
+details of failed requests most: a 503 with the edge's address and its cache headers says which
+edge failed and whether the error was cached.
 
 ## Decision
 
@@ -38,31 +47,68 @@ cache headers says which edge failed and whether the error was cached.
 deflate and zstd), with connection reuse as a player has. It takes no proxy from the
 environment, never retries, never follows redirects by itself and never sends `Referer`.
 
-**Addresses.** `AddressPolicy` refuses every IANA special-purpose range (loopback, private,
-link-local with the metadata endpoint, CGNAT, multicast, unspecified, documentation,
-benchmarking, reserved), and judges IPv6 forms that embed an IPv4 address (IPv4-mapped, NAT64,
-6to4) by the address they embed. An explicit allowlist of networks exists for the fake origin
-in kind and CI; production leaves it empty, and the agent logs it at start.
+**Addresses.** `AddressPolicy` decides which addresses the fetcher may connect to.
+
+- IPv4: refused are the ranges the IANA special-purpose registry marks as not globally
+  reachable (this network, private, carrier-grade NAT, loopback, link-local with the metadata
+  endpoint, protocol assignments, documentation, benchmarking, the deprecated 6to4 relay,
+  reserved and broadcast), and multicast. The registry's few globally reachable anycast
+  entries (AS112, AMT) are treated like any public address.
+- IPv6: only global unicast, 2000::/3, is allowed, minus its reserved blocks: 2001::/23
+  (protocol assignments, Teredo among them; refused whole, though a few anycast entries in it
+  are globally reachable), 2001:db8::/32 and 3fff::/20 (documentation). Allowing one known
+  space instead of refusing a list closes the forms nobody listed: SIIT
+  (`::ffff:0:a9fe:a9fe` reaches the metadata address), the RFC 9780 dummy prefix
+  `100:0:0:1::/64`, unassigned space such as `::1:0:0:1`.
+- IPv6 forms that embed an IPv4 address (IPv4-mapped `::ffff:0:0/96`, NAT64 `64:ff9b::/96`,
+  6to4 `2002::/16`) are judged by the address they embed, before the 2000::/3 rule.
+- An allowlist of networks admits what the rules refuse. It exists for the fake origin in kind
+  and CI (`--fetch-allow-cidr`). kind allowlists the test origin's own address as a /32, never
+  the Service range (10.96.0.0/12), which would open every Service in the cluster. Production
+  leaves it empty.
+- A deny list refuses what the rules admit: internal addresses that are globally routable,
+  such as an EKS cluster's IPv6 pod and Service ranges, VPC CIDRs outside RFC 1918 and the
+  cluster's own public addresses (NAT gateways, load balancers). The agent binary will expose
+  it as `--fetch-deny-cidr`. Deny wins over allow, and both lists match an embedded IPv4
+  address in either form. The agent logs both lists at start.
 
 **DNS.** A `HostResolver` port turns a hostname into addresses; the system resolver
-(`getaddrinfo` through tokio) is the first implementation, and hickory or a fixed table can
-replace it. reqwest is given a guarded resolver around it: one lookup may take 2 s, every
-address is checked, refused ones are dropped, and reqwest connects only to what is left. A
-name with only refused addresses fails as blocked. The check and the connection use the same
-answer, so rebinding cannot slip between them.
+(`getaddrinfo` on tokio's blocking pool) is the first implementation, and hickory or a fixed
+table can replace it. reqwest is given a guarded resolver around it: one lookup may take 2 s,
+every address is checked, refused ones are dropped, and reqwest connects only to what is left.
+The check and the connection use the same answer, so rebinding cannot slip between them.
+
+- A name with only refused addresses fails as blocked with
+  `<host> resolves only to addresses the fetch policy refuses`. The failure detail reaches
+  whoever added the stream, so it names neither the addresses nor their ranges: otherwise
+  anyone who may add a stream could map the cluster's internal names. The addresses and
+  reasons go to a debug log. Whether a name exists at all still shows (an unknown name fails
+  as a network error); existence is all it reveals.
+- At most 64 system lookups run at once. Each holds its permit until `getaddrinfo` returns,
+  whoever still waits for it, so a DNS server that stops answering cannot fill the blocking
+  pool the agent shares; a lookup past the bound fails at once as a DNS timeout. Any resolver
+  reports giving up the same way, with an error of kind `TimedOut`.
+- A name with a dot is looked up as absolute (a trailing dot is added), so the cluster's
+  search list is not tried first: no wasted queries, and `postgres.default` does not reach the
+  cluster's own service. A single label is left as written; the policy still applies to
+  whatever it resolves to.
 
 **URL rules, before every request and every redirect hop.** `http` and `https` only. No user
 information (credentials belong in auth profiles). An IP-literal host is checked against the
 policy before anything is sent. At most 5 redirects; a redirect from https to http, a redirect
 back to a URL already requested, or a sixth redirect stops the fetch as blocked. The record
-keeps the hop that was refused.
+keeps the hop that was refused. A 3xx whose `Location` is missing, empty or not a usable URL is
+the server's fault and fails as its status; an empty one is caught before it could resolve to
+the URL itself and read as a loop.
 
 **Limits.** A `Limits` struct with production defaults, validated so no value is zero: DNS
 2 s; connect 3 s for DNS, TCP and TLS together; first byte 5 s from sending to the response
-headers, connecting included; a total given by the caller for each request, capped at 30 s
-(`Limits::total_budget` gives three segment durations, the agent's value). Bodies are capped by
-request kind: playlists at 5 MiB and kept, segments at 50 MiB, counted and dropped. The cap
-counts decompressed bytes while the body is read chunk by chunk, and a declared
+headers, connecting included; a total given by the caller for each request, capped at 30 s.
+`FetchRequest` refuses a zero total. `Limits::total_budget` gives the agent's value: three
+segment durations, at most 30 s and never less than the first-byte limit, so a zero or tiny
+segment duration from a broken playlist cannot fail every request as a timeout. Bodies are
+capped by request kind: playlists at 5 MiB and kept, segments at 50 MiB, counted and dropped.
+The cap counts decompressed bytes while the body is read chunk by chunk, and a declared
 `Content-Length` above it is refused before reading.
 
 **Records.** Every fetch returns a `FetchRecord` and an outcome. The record holds the start
@@ -71,23 +117,39 @@ and for the response to the last request sent: status, server IP, time to first 
 from the start of the fetch (redirects included, as a player experiences it), body bytes, and
 the response headers on an allowlist (`age`, `cache-control`, `via`, `server`, `x-cache`,
 `x-served-by`, `x-amz-cf-pop`, `cf-ray`, `x-amzn-mediapackage-*`), at most 32 of them, values
-cut at 256 bytes. Headers we sent are never stored. The outcome is the body or a domain
-`FetchFailure`:
+cut at 256 bytes. Headers we sent are never stored. Wall-clock times come from the application
+`Clock` port (the system clock unless the builder is given another), so tests and signing
+schemes see one controllable time; durations come from a monotonic clock. `Debug` on a fetch
+shows the body's length, never the body, because a media playlist lists tokenized segment
+URIs. The outcome is the body or a domain `FetchFailure`:
 
 | Failure | Kind |
 |---|---|
 | Final status outside 2xx, or a redirect without a usable `Location` | `HttpStatus` |
-| A DNS, connect, first-byte or total limit ran out | `Timeout` |
+| A DNS, connect, first-byte or total limit ran out, or too many lookups in flight | `Timeout` |
 | Unknown host, refused connection, TLS error, connection lost mid-body | `Network` |
 | Address policy, URL rules, redirect rules | `Blocked` |
 | Body over its cap, declared or counted | `TooLarge` |
 
-**Redaction.** URLs reach records and failure texts only through `Redaction`: query values
-become `REDACTED` unless the endpoint opts in; the query parameters a credential scheme sets
-and values that look like JWTs stay redacted even then; path segments that look like JWTs
-(three base64url parts, the first starting with `eyJ`), and the token in a `name:<jwt>` segment,
-are always redacted; user information and fragments are dropped. reqwest errors are formatted
-only after `without_url()`.
+**Redaction.** URLs reach records, failure texts and logs only through `Redaction`, whose
+rules are few so they can be stated and checked:
+
+- Query: the query is cut into parts at `&` and `;`. A `name=value` part keeps its name and
+  its value becomes `REDACTED`; a part without `=` is a value as a whole (`?<token>`). An
+  endpoint may opt in to keeping query values; even then a value is redacted when its name is
+  one the credential scheme sets, or when it holds a JWT (three base64url parts, the first
+  starting with `eyJ`).
+- Path: each segment is percent-decoded and cut into pieces at `:`, `=`, `;`, `~` and `,`. A
+  piece that follows `=` is a path parameter's value and is redacted. A piece that is a JWT is
+  redacted, keeping a file extension after it (`<jwt>.m3u8` shows as `REDACTED.m3u8`). A
+  segment with nothing redacted keeps its exact spelling.
+- User information and fragments are dropped, and reqwest errors are formatted only after
+  `without_url()`.
+
+What the rules cannot recognise is a token that is a whole path segment of no particular
+shape (`/a1b2c3d4/`), or one in the host name. An endpoint whose CDN works that way should get
+its token from a credential scheme at request time, so the stored URL holds none; if that is
+not possible, it needs a redaction rule of its own, decided when such a stream appears.
 
 **Credentials.** A `CredentialScheme` port adds credentials to each request, and
 `CredentialKind` names the kinds (endpoints store the name, agents advertise the kinds they
@@ -101,15 +163,36 @@ and `Debug` shows names only. Credentials are sent while the redirect chain stay
 endpoint's origin; once it leaves, they are not sent again for the rest of the chain, even if
 it comes back.
 
+**Trusting a test origin.** The TLS tests need the fetcher to trust a throwaway certificate
+authority. `FetcherBuilder::trust_only_test_root` exists only under the crate's
+`test-tls-root` feature, which only the crate's dev-dependency on itself enables. It replaces
+the platform's roots rather than adding one, so a build that enabled the feature by mistake
+would fail every real host instead of trusting more.
+
 ## Consequences
 
-Every case of plan task 1.2.1 is a test against a local server that misbehaves: redirects to
-127.0.0.2, `[::1]`, `[::ffff:127.0.0.2]`, 169.254.169.254 and decimal, hex and octal forms; DNS
-answers that are private or flip to private; oversize, trickled and compression-bomb bodies; a
-server that never answers; a TLS handshake that never finishes; redirect loops and chains. The
-secret test of task 1.2.2 fetches with credentials through success, error status, a refused
-redirect, a timeout and a network failure and finds no secret value in any record, failure or
-request.
+Every case of plan task 1.2.1 is an end-to-end test through the fetcher against a local server
+that misbehaves: redirects to loopback, `[::1]`, `[::ffff:...]`, 169.254.169.254 and decimal,
+hex and octal spellings; private literals; DNS answers that are private or flip to private;
+oversize, trickled and compression-bomb bodies; a server that never answers; a TLS handshake
+that never finishes; redirect loops and chains; and a redirect from https to http, served by an
+HTTP/2 origin behind TLS. One substitution: the test servers listen on 127.0.0.1, which the
+tests allowlist as kind allowlists the fake origin, so loopback is exercised as 127.0.0.2; unit
+tests of the policy and the resolver refuse 127.0.0.1 and `::ffff:127.0.0.1` themselves under
+the default policy. The client settings have end-to-end tests too: proxy variables are set on a
+child run of the test binary (setting them in-process needs the unsafe `std::env::set_var`) and
+the proxy must see no connection, and a refused HTTP/2 stream must reach the origin once. The
+downgrade guard, the proxy setting, the retry setting and the IPv6 rule were each removed in
+turn and their tests seen to fail. The crate holds a 90% line-coverage floor in CI, as the rule
+crates do.
+
+The secret test of task 1.2.2 here fetches with credentials through success, an error status,
+a refused redirect, a timeout and a network failure, and finds no secret value in any record,
+failure, `Debug` output or request. Its other half, that a serialized observation never holds a
+secret, lands with PR 1.4, which defines the observation. Records and `RedactedUrl` will need
+serde then, and the rule that only `Redaction` makes a `RedactedUrl` must survive it: a
+`Deserialize` implementation would be a second way to make one. PR 1.4 decides whether the type
+deserializes at all or only serializes.
 
 With no retries, a single reset connection is recorded as a failed read. The checks already
 wait for two failures in a row before warning (ADR 0012), which is where that tolerance
@@ -118,10 +201,9 @@ does a player.
 
 What a record cannot show yet: the split of a request into DNS, connect and TLS time (reqwest
 offers no hook; a hickory resolver and a connector layer could add them), and the TTL of a DNS
-answer. The DNS limit bounds the wait, not the lookup: `getaddrinfo` keeps running on its
-blocking thread after the limit. Each of these is a reason to put hickory behind
-`HostResolver`, and none changes the guard.
+answer. Both are reasons to put hickory behind `HostResolver`, and neither changes the guard.
 
 A CDN whose tokens expire needs a signed-URL kind: a new `CredentialKind`, a `CredentialSpec`
-variant and its adapter, with the fetcher unchanged. Revisit the redirect limit or the body
-caps when a real stream needs more, and record the stream's reason here.
+variant and its adapter, with the fetcher unchanged. Revisit the redirect limit, the body caps
+or the bound on concurrent lookups when a real stream or a measurement needs more, and record
+the reason here.
