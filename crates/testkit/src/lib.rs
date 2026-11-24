@@ -75,21 +75,24 @@ impl IdGenerator for SequentialIds {
     }
 }
 
-/// Agent tokens `agent-token-1`, `agent-token-2` and so on, hashed by copying their bytes, so
-/// tests can present a token they know and see what the store keeps. Not a hash: test only.
+/// Agent tokens of the real form, `sfa_` and 64 hexadecimal characters, counting up from
+/// `sfa_00..01`, so tests can present a token they know. The "hash" folds every byte of the
+/// whole string into 32, so tokens that differ anywhere, prefix included, are told apart, and
+/// it can be computed again in a test. Not a hash: test only.
 #[derive(Debug, Default)]
 pub struct FakeTokenMinter(AtomicU64);
 
 impl TokenMinter for FakeTokenMinter {
     fn mint(&self) -> Result<SecretString, EntropyUnavailable> {
         let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(SecretString::from(format!("agent-token-{n}")))
+        Ok(SecretString::from(format!("sfa_{n:064x}")))
     }
 
     fn hash(&self, token: &str) -> TokenHash {
         let mut hash = [0_u8; 32];
-        for (slot, byte) in hash.iter_mut().zip(token.bytes()) {
-            *slot = byte;
+        for (i, byte) in token.bytes().enumerate() {
+            let slot = &mut hash[i % 32];
+            *slot = slot.rotate_left(3) ^ byte;
         }
         TokenHash(hash)
     }

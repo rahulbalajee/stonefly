@@ -423,6 +423,10 @@ fn parse_tenant(raw: &str) -> Result<TenantSlug, String> {
 #[derive(Debug, Subcommand)]
 pub(crate) enum AgentTokenAction {
     /// Create a token and print it once. Only its SHA-256 is stored: it cannot be shown again.
+    ///
+    /// A token is `sfa_` followed by 64 lowercase hexadecimal characters (256 random bits). The
+    /// prefix lets secret scanners, such as a GitHub custom secret scanning pattern
+    /// `sfa_[0-9a-f]{64}`, recognise one that leaks.
     Create {
         /// The tenant whose endpoints the token's agents probe, by slug.
         #[arg(long, value_parser = parse_tenant)]
@@ -669,6 +673,16 @@ mod tests {
             panic!("not agent-token");
         };
         assert!(matches!(args.action, AgentTokenAction::Create { .. }));
+
+        // The help says what a token looks like, so an operator can recognise one.
+        let mut cli = Cli::command();
+        let help = cli
+            .find_subcommand_mut("agent-token")
+            .and_then(|tokens| tokens.find_subcommand_mut("create"))
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("sfa_"), "{help}");
 
         let bad_region = Cli::try_parse_from([
             "stonefly-server",

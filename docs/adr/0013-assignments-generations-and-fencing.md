@@ -26,10 +26,17 @@ The hard cases:
 
 ## Decision
 
-**Agents and tokens.** An agent token belongs to a tenant and a region. It is 256 random bits,
-shown once by `stonefly-server agent-token create`, and stored as its SHA-256 only: there is
-nothing to guess, so a plain hash suffices and a lookup needs no salt. Revoking a token refuses
-it from the next request on. An agent process picks a random id at start and registers it under
+**Agents and tokens.** An agent token belongs to a tenant and a region. It is `sfa_` followed
+by 256 random bits written as 64 lowercase hexadecimal characters (owner decision,
+2026-11-24), shown once by `stonefly-server agent-token create`, and stored as the SHA-256 of
+the whole string, prefix included: there is nothing to guess, so a plain hash suffices and a
+lookup needs no salt. The prefix is there for secret scanners: a leaked token matches
+`sfa_[0-9a-f]{64}`, specific enough for a GitHub custom secret scanning pattern (or gitleaks,
+trufflehog) to flag it in a commit, a log or a paste without false alarms, where 64 bare hex
+characters look like any checksum. The agent listener checks the form before the lookup: a
+token without the prefix, of the wrong length or not lowercase hexadecimal gets the same 401
+`unauthenticated` as an unknown one, costs no query, and is never echoed. Revoking a token
+refuses it from the next request on. An agent process picks a random id at start and registers it under
 its token; the id stays bound to that token, so another token's agents cannot take its
 assignments over. A restarted process is a new agent: its old id dies and its endpoints move.
 

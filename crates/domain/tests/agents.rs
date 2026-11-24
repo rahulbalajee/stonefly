@@ -10,7 +10,9 @@
 use std::collections::BTreeMap;
 
 use proptest::prelude::*;
-use stonefly_domain::agents::{AgentId, rendezvous_owner, rendezvous_weight};
+use stonefly_domain::agents::{
+    AGENT_TOKEN_PREFIX, AgentId, has_agent_token_form, rendezvous_owner, rendezvous_weight,
+};
 use stonefly_domain::monitoring::EndpointId;
 use uuid::Uuid;
 
@@ -120,5 +122,41 @@ proptest! {
         for endpoint in &endpoints {
             prop_assert!(after[endpoint] == before[endpoint] || after[endpoint] == newcomer);
         }
+    }
+}
+
+// --- the agent token's form --------------------------------------------------------------------
+
+/// `sfa_` and 64 lowercase hexadecimal characters, nothing else: the form secret scanners match
+/// (`sfa_[0-9a-f]{64}`), and the only one the agent listener looks up.
+#[test]
+fn an_agent_token_is_sfa_and_64_lowercase_hex_characters() {
+    let hex = "0123456789abcdef".repeat(4);
+    let token = format!("{AGENT_TOKEN_PREFIX}{hex}");
+    assert_eq!(AGENT_TOKEN_PREFIX, "sfa_");
+    assert!(has_agent_token_form(&token));
+    assert!(has_agent_token_form(&format!("sfa_{}", "f".repeat(64))));
+
+    let refused = [
+        String::new(),
+        "sfa_".to_owned(),
+        // No prefix, or another one.
+        hex.clone(),
+        format!("SFA_{hex}"),
+        format!("sfb_{hex}"),
+        format!("sfa-{hex}"),
+        // One character short or long.
+        format!("sfa_{}", &hex[1..]),
+        format!("sfa_{hex}0"),
+        // Uppercase or not hexadecimal.
+        format!("sfa_{}", hex.to_uppercase()),
+        format!("sfa_{}g", &hex[1..]),
+        // Whitespace is the transport's to trim, never part of a token.
+        format!("sfa_{} ", &hex[1..]),
+        // Non-ASCII that is 64 bytes long but not 64 characters.
+        format!("sfa_{}\u{e9}", &hex[2..]),
+    ];
+    for candidate in refused {
+        assert!(!has_agent_token_form(&candidate), "{candidate:?}");
     }
 }

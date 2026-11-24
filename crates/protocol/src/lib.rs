@@ -13,7 +13,9 @@
 //! | `POST /agent/v1/probe-tests/{id}/result?agent_id=` | [`ProbeTestResult`] | 204 |
 //!
 //! Every request carries `Authorization: Bearer <agent token>`. Every error is a [`Problem`]
-//! document.
+//! document. The agent token is `sfa_` followed by 64 lowercase hexadecimal characters; a
+//! token of any other form is refused with 401 `unauthenticated`, like an unknown one (ADR
+//! 0013).
 //!
 //! # Compatibility
 //!

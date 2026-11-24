@@ -79,8 +79,9 @@ pub(crate) async fn execute(
             describe(out, &created.token, slug)?;
             writeln!(
                 out,
-                "\nThe token follows. It is shown this once and cannot be shown again: only its \
-                 SHA-256 is stored.\n"
+                "\nThe token follows: sfa_ and 64 hexadecimal characters. It is shown this once \
+                 and cannot be shown again: only its SHA-256 is stored. Keep it in a secret \
+                 store; secret scanners recognise the sfa_ prefix if it leaks.\n"
             )?;
             writeln!(out, "{}", created.secret.expose_secret())?;
         }
@@ -137,7 +138,7 @@ mod tests {
     use serde_json::json;
     use stonefly_application::audit::{AuditActor, AuditEntry};
     use stonefly_application::ports::{Clock, TokenMinter};
-    use stonefly_domain::agents::{AgentName, Region};
+    use stonefly_domain::agents::{AgentName, Region, has_agent_token_form};
     use stonefly_domain::identity::{Tenant, TenantName};
     use stonefly_testkit::{FixedClock, InMemoryAgentStore, InMemoryIdentityStore, SequentialIds};
     use uuid::Uuid;
@@ -207,13 +208,19 @@ mod tests {
         let h = harness().await;
         let printed = run_action(&h, &create()).await.unwrap();
         let token = printed.lines().last().unwrap().to_owned();
-        assert_eq!(token.len(), 64, "{printed}");
+        // `sfa_` and 64 lowercase hex characters: the form secret scanners look for.
+        assert_eq!(token.len(), 68, "{printed}");
+        assert!(token.starts_with("sfa_"), "{printed}");
+        assert!(has_agent_token_form(&token), "{printed}");
         assert_eq!(printed.matches(&token).count(), 1);
+        // The text around it names the form, so whoever stores it knows what a leak looks like.
+        assert!(printed.replace(&token, "").contains("sfa_"), "{printed}");
 
-        // Stored as its SHA-256, never as itself.
+        // Stored as the SHA-256 of the whole token, prefix included, never as itself.
         let rows = h.store.token_rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, RandomTokenMinter.hash(&token));
+        assert_ne!(rows[0].1, RandomTokenMinter.hash(&token[4..]));
         assert_ne!(&rows[0].1.0[..], &token.as_bytes()[..32]);
         // Nothing else shows it: not the list, not the audit trail.
         let list = run_action(

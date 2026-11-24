@@ -19,10 +19,14 @@ use stonefly_api::{AgentState, HttpLimits, LongPoll, agent_router};
 use stonefly_application::agents::{
     AgentService, AgentSettings, AgentTokenService, NewProbeTest, ProbeTestService,
 };
+use stonefly_application::audit::{AuditActor, AuditEntry};
 use stonefly_application::ingest::{IngestService, IngestWindow};
 use stonefly_application::monitoring::{AuthProfileService, CreateAuthProfile, ProbeSecrets};
-use stonefly_application::ports::{AssignedProfile, Clock, MemoryResetCause};
-use stonefly_domain::agents::{AgentId, AgentName, Region};
+use stonefly_application::ports::{
+    AgentToken, AgentTokenRepository, AssignedProfile, Clock, MemoryResetCause, TokenMinter,
+    WriteOutcome,
+};
+use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Region};
 use stonefly_domain::identity::{Actor, Role, TenantId, UserId};
 use stonefly_domain::monitoring::{
     AllowedHosts, AuthProfileName, ChannelId, Credential, Endpoint, EndpointId, EndpointName,
@@ -256,7 +260,8 @@ fn now(l: &Listener) -> Timestamp {
 #[tokio::test]
 async fn a_missing_wrong_or_revoked_token_is_401() {
     let l = listener(quick()).await;
-    for token in [None, Some("agent-token-999")] {
+    let unknown = format!("sfa_{}", "9".repeat(64));
+    for token in [None, Some(unknown.as_str())] {
         let (status, content_type, body) =
             send(&l.app, post("/agent/v1/register", token, &register_body(1))).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -276,6 +281,68 @@ async fn a_missing_wrong_or_revoked_token_is_401() {
     assert_eq!(body["code"], "unauthenticated");
     // The problem never echoes the token.
     assert!(!body.to_string().contains(&l.token));
+}
+
+/// A token is looked up only when it has the agent token's form, `sfa_` and 64 lowercase hex
+/// characters. Anything else gets the same 401 as an unknown token, even a string the store
+/// would resolve, and the answer never echoes what was presented.
+#[tokio::test]
+async fn a_token_not_of_the_agent_token_form_is_401_without_a_lookup() {
+    let l = listener(quick()).await;
+    let old_form = "agent-token-of-another-form";
+    let stored = l
+        .store
+        .insert(
+            &AgentToken {
+                id: AgentTokenId::from_uuid(Uuid::from_u128(0x70)),
+                tenant_id: tenant(),
+                name: AgentName::parse("another form").unwrap(),
+                region: Region::parse("home").unwrap(),
+                created_at: l.clock.now(),
+                revoked_at: None,
+            },
+            &FakeTokenMinter::default().hash(old_form),
+            &AuditEntry {
+                id: Uuid::from_u128(0x71),
+                tenant_id: tenant(),
+                occurred_at: l.clock.now(),
+                actor: AuditActor::System("test"),
+                action: "agent_token.created",
+                target_kind: "agent_token",
+                target_id: None,
+                details: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored, WriteOutcome::Written);
+    assert!(l.tokens.authenticate(old_form).await.unwrap().is_some());
+
+    let presented = [
+        old_form.to_owned(),
+        l.token[4..].to_owned(),
+        format!("SFA_{}", &l.token[4..]),
+        l.token.to_uppercase(),
+        l.token[..67].to_owned(),
+        format!("{}0", l.token),
+    ];
+    for token in &presented {
+        let (status, content_type, body) = send(
+            &l.app,
+            post("/agent/v1/register", Some(token), &register_body(1)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{token}");
+        assert_eq!(content_type, "application/problem+json");
+        assert_eq!(body["code"], "unauthenticated");
+        assert!(!body.to_string().contains(token.as_str()), "{body}");
+    }
+    let (status, _, _) = send(
+        &l.app,
+        post("/agent/v1/register", Some(&l.token), &register_body(1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 // --- registration -----------------------------------------------------------------------------

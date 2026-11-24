@@ -44,9 +44,15 @@ pub struct EntropyUnavailable;
 /// Mints agent tokens and hashes the ones agents present. An adapter, because it needs the
 /// operating system's random number generator and a hash function.
 pub trait TokenMinter: Send + Sync {
-    /// A new token: 256 random bits in a printable form.
+    /// A new token: `sfa_` followed by 256 random bits as 64 lowercase hexadecimal characters,
+    /// the form [`has_agent_token_form`] accepts (ADR 0013). The prefix lets secret scanners
+    /// recognise a leaked token.
+    ///
+    /// [`has_agent_token_form`]: stonefly_domain::agents::has_agent_token_form
     fn mint(&self) -> Result<SecretString, EntropyUnavailable>;
 
+    /// What the server keeps of a token: a hash of the whole string as presented, prefix
+    /// included, so that the stored row is found only by the exact token.
     fn hash(&self, token: &str) -> TokenHash;
 }
 

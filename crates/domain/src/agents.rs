@@ -34,6 +34,28 @@ impl fmt::Display for AgentId {
     }
 }
 
+/// How an agent token is written: this prefix and [`AGENT_TOKEN_HEX_DIGITS`] lowercase
+/// hexadecimal characters, 256 random bits (ADR 0013). The prefix is there for secret
+/// scanners: a leaked token matches `sfa_[0-9a-f]{64}`, a pattern specific enough for GitHub's
+/// custom secret scanning patterns and the like to flag it without false alarms.
+pub const AGENT_TOKEN_PREFIX: &str = "sfa_";
+
+/// Hexadecimal characters after [`AGENT_TOKEN_PREFIX`]: 32 bytes.
+pub const AGENT_TOKEN_HEX_DIGITS: usize = 64;
+
+/// Whether `candidate` is written as an agent token: [`AGENT_TOKEN_PREFIX`] and exactly
+/// [`AGENT_TOKEN_HEX_DIGITS`] lowercase hexadecimal characters, nothing around them. The form
+/// says nothing of whether the token exists; the agent listener checks it before looking a
+/// token up, so anything else is refused like an unknown token without a lookup.
+pub fn has_agent_token_form(candidate: &str) -> bool {
+    candidate
+        .strip_prefix(AGENT_TOKEN_PREFIX)
+        .is_some_and(|hex| {
+            hex.len() == AGENT_TOKEN_HEX_DIGITS
+                && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
 /// Identifies an agent token: the credential a pool of agent processes shares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AgentTokenId(Uuid);

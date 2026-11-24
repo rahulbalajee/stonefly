@@ -6,7 +6,9 @@
 //! the protocol crate's messages and the application services; they hold no rules.
 //!
 //! Every request needs `Authorization: Bearer <agent token>`; every error is a problem
-//! document whose `code` the agent acts on (see [`stonefly_protocol::Problem`]).
+//! document whose `code` the agent acts on (see [`stonefly_protocol::Problem`]). A token not
+//! of the agent token's form (`sfa_` and 64 lowercase hexadecimal characters) is refused before
+//! any lookup.
 
 mod auth;
 mod convert;
