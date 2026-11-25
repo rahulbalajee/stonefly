@@ -521,58 +521,251 @@ fn safe_identifier(name: &str) -> Result<&str, RepoError> {
     }
 }
 
+/// How long partition upkeep waits for any lock before it leaves the step to its next pass.
+/// Nothing upkeep does asks for a lock that inserts or reads of a partitioned table conflict
+/// with, so ingestion never queues behind it; this bounds how long upkeep itself waits (for a
+/// long reader, a DBA's DDL, the other engine), instead of holding a session open for as long
+/// as they last.
+pub const PARTITION_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// `lock_not_available`: a lock was not granted within `lock_timeout`.
+fn lock_not_granted(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .and_then(|db| db.code())
+        .is_some_and(|code| code == "55P03")
+}
+
+/// Whether an upkeep step ran or waited past the lock timeout and was left for later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Done,
+    Deferred,
+}
+
+/// Runs one DDL statement on its own (outside any transaction block). Every name in it passed
+/// `safe_identifier`, and any bound is a timestamp the planner computed, in RFC 3339.
+async fn ddl(conn: &mut PgConnection, sql: String) -> Result<Step, RepoError> {
+    match sqlx::query(AssertSqlSafe(sql)).execute(&mut *conn).await {
+        Ok(_) => Ok(Step::Done),
+        Err(err) if lock_not_granted(&err) => Ok(Step::Deferred),
+        Err(err) => Err(map_sqlx(err)),
+    }
+}
+
+/// Creates the table's missing partitions in one short transaction: each as a table of its
+/// own, then attached. Attaching takes SHARE UPDATE EXCLUSIVE on the parent, which neither
+/// inserts nor reads conflict with; `CREATE TABLE ... PARTITION OF` would take ACCESS
+/// EXCLUSIVE, wait behind any long reader and hold every insert behind itself meanwhile.
+async fn create_partitions(
+    conn: &mut PgConnection,
+    table: &str,
+    specs: &[stonefly_application::ports::PartitionSpec],
+) -> Result<Step, RepoError> {
+    let mut tx = sqlx::Connection::begin(&mut *conn)
+        .await
+        .map_err(map_sqlx)?;
+    for spec in specs {
+        let name = safe_identifier(&spec.name)?;
+        // `if not exists`: a table left detached inside its range is attached again.
+        for sql in [
+            format!(
+                "create table if not exists {name} (like {table} including all excluding indexes)"
+            ),
+            format!(
+                "alter table {table} attach partition {name} for values from ('{}') to ('{}')",
+                spec.from, spec.to,
+            ),
+        ] {
+            if ddl(&mut tx, sql).await? == Step::Deferred {
+                tx.rollback().await.map_err(map_sqlx)?;
+                return Ok(Step::Deferred);
+            }
+        }
+    }
+    tx.commit().await.map_err(map_sqlx)?;
+    Ok(Step::Done)
+}
+
+/// Detaches a partition and drops it. `DETACH ... CONCURRENTLY` takes SHARE UPDATE EXCLUSIVE
+/// and then waits for every transaction using the table to end, without blocking new ones; a
+/// plain detach or a `DROP` of a partition would take ACCESS EXCLUSIVE on the parent. A wait
+/// that runs past the lock timeout leaves the partition pending detach, which the next pass
+/// finishes with `FINALIZE` (`finalize`).
+async fn drop_partition(
+    conn: &mut PgConnection,
+    table: &str,
+    name: &str,
+    finalize: bool,
+) -> Result<Step, RepoError> {
+    let name = safe_identifier(name)?;
+    let mode = if finalize { "finalize" } else { "concurrently" };
+    if ddl(
+        conn,
+        format!("alter table {table} detach partition {name} {mode}"),
+    )
+    .await?
+        == Step::Deferred
+    {
+        return Ok(Step::Deferred);
+    }
+    // Detached, the table stands alone: dropping it locks nothing that ingestion uses. Should
+    // this wait or fail, the next pass finds it among the detached tables.
+    ddl(conn, format!("drop table if exists {name}")).await
+}
+
+/// Drops tables named as the table's partitions but no longer attached, once their range is
+/// past retention: what a pass interrupted between detaching and dropping leaves.
+async fn drop_detached(
+    conn: &mut PgConnection,
+    table: &'static str,
+    planner: &dyn PartitionPlanner,
+    summary: &mut PartitionSummary,
+) -> Result<(), RepoError> {
+    let detached = sqlx::query_scalar!(
+        "select c.relname as \"name!\"
+           from pg_class c
+          where c.relkind = 'r' and not c.relispartition
+            and starts_with(c.relname, $1 || '_p')
+            and c.relnamespace = (select relnamespace from pg_class
+                                   where relname = $1 and relkind = 'p')
+          order by c.relname",
+        table,
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    if detached.is_empty() {
+        return Ok(());
+    }
+    // The planner parses each name and keeps only this table's partitions past retention.
+    for name in planner.actions(table, &detached).drop {
+        let step = ddl(
+            conn,
+            format!("drop table if exists {}", safe_identifier(&name)?),
+        )
+        .await?;
+        match step {
+            Step::Done => summary.dropped.push(name),
+            Step::Deferred => summary.deferred.push(name),
+        }
+    }
+    Ok(())
+}
+
+/// One table's upkeep: finish a detach an earlier pass left pending, create what is missing,
+/// detach and drop what is past retention, then drop what an interrupted pass left detached.
+async fn maintain_table(
+    conn: &mut PgConnection,
+    table: &'static str,
+    planner: &dyn PartitionPlanner,
+    summary: &mut PartitionSummary,
+) -> Result<(), RepoError> {
+    let parent = safe_identifier(table)?;
+    let partitions = sqlx::query!(
+        "select c.relname as \"name!\", i.inhdetachpending as \"pending!\"
+           from pg_inherits i
+           join pg_class c on c.oid = i.inhrelid
+           join pg_class p on p.oid = i.inhparent
+          where p.relname = $1
+          order by c.relname",
+        table,
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    let existing: Vec<String> = partitions.iter().map(|row| row.name.clone()).collect();
+    let actions = planner.actions(table, &existing);
+    // A table has at most one partition pending detach, and no other can be detached until it
+    // is finished. Upkeep only ever detaches what it drops: one that is not (a DBA's) is left
+    // alone, and so are this table's drops until it is finished.
+    let pending = partitions
+        .iter()
+        .find(|row| row.pending)
+        .map(|row| &row.name);
+    let mut drops_wait = false;
+    if let Some(pending) = pending {
+        if actions.drop.contains(pending) {
+            match drop_partition(conn, parent, pending, true).await? {
+                Step::Done => summary.dropped.push(pending.clone()),
+                Step::Deferred => {
+                    summary.deferred.push(pending.clone());
+                    drops_wait = true;
+                }
+            }
+        } else {
+            drops_wait = true;
+        }
+    }
+    if !actions.create.is_empty() {
+        let names = actions.create.iter().map(|spec| spec.name.clone());
+        match create_partitions(conn, parent, &actions.create).await? {
+            Step::Done => summary.created.extend(names),
+            Step::Deferred => summary.deferred.extend(names),
+        }
+    }
+    for name in actions.drop {
+        if pending == Some(&name) {
+            continue;
+        }
+        if drops_wait {
+            summary.deferred.push(name);
+            continue;
+        }
+        match drop_partition(conn, parent, &name, false).await? {
+            Step::Done => summary.dropped.push(name),
+            Step::Deferred => {
+                // Either pending detach now, which holds back the table's other drops, or
+                // detached and not dropped, which the sweep below or the next pass drops.
+                summary.deferred.push(name);
+                drops_wait = true;
+            }
+        }
+    }
+    drop_detached(conn, table, planner, summary).await
+}
+
 #[async_trait]
 impl PartitionStore for PgEngineStore {
     async fn maintain(
         &self,
         planner: &dyn PartitionPlanner,
     ) -> Result<Option<PartitionSummary>, RepoError> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        if !try_lock(&mut tx, PARTITIONS_LOCK).await? {
-            return Ok(None);
-        }
-        let mut summary = PartitionSummary::default();
-        for table in planner.tables() {
-            let existing = sqlx::query_scalar!(
-                "select c.relname as \"name!\"
-                   from pg_inherits i
-                   join pg_class c on c.oid = i.inhrelid
-                   join pg_class p on p.oid = i.inhparent
-                  where p.relname = $1
-                  order by c.relname",
-                table,
-            )
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-            let actions = planner.actions(table, &existing);
-            for spec in actions.create {
-                let sql = format!(
-                    "create table if not exists {} partition of {} for values from ('{}') to ('{}')",
-                    safe_identifier(&spec.name)?,
-                    safe_identifier(spec.table)?,
-                    spec.from,
-                    spec.to,
-                );
-                // Audited: every name passed `safe_identifier`, and the bounds are timestamps
-                // the planner computed, printed in RFC 3339.
-                sqlx::query(AssertSqlSafe(sql))
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(map_sqlx)?;
-                summary.created.push(spec.name);
-            }
-            for name in actions.drop {
-                let sql = format!("drop table if exists {}", safe_identifier(&name)?);
-                // Audited: the name passed `safe_identifier`.
-                sqlx::query(AssertSqlSafe(sql))
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(map_sqlx)?;
-                summary.dropped.push(name);
-            }
-        }
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(Some(summary))
+        // A connection of its own, taken out of the pool and closed at the end: DETACH
+        // CONCURRENTLY cannot run inside a transaction block, so the lock timeout and the
+        // advisory lock are the session's, and neither may reach a pooled connection, even
+        // when this future is dropped halfway (its connection is then simply closed).
+        let mut conn = self.pool.acquire().await.map_err(map_sqlx)?.detach();
+        let outcome = maintain_on(&mut conn, planner).await;
+        sqlx::Connection::close(conn).await.ok();
+        outcome
     }
+}
+
+async fn maintain_on(
+    conn: &mut PgConnection,
+    planner: &dyn PartitionPlanner,
+) -> Result<Option<PartitionSummary>, RepoError> {
+    // One engine at a time, for the whole pass across its transactions.
+    let locked = sqlx::query_scalar!(
+        "select pg_try_advisory_lock($1) as \"locked!\"",
+        PARTITIONS_LOCK
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    if !locked {
+        return Ok(None);
+    }
+    sqlx::query!(
+        "select set_config('lock_timeout', $1, false)",
+        format!("{}ms", PARTITION_LOCK_TIMEOUT.as_millis()),
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    let mut summary = PartitionSummary::default();
+    for table in planner.tables() {
+        maintain_table(conn, table, planner, &mut summary).await?;
+    }
+    Ok(Some(summary))
 }

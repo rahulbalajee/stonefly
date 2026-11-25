@@ -114,7 +114,26 @@ drops a partition once its whole range is past retention: retention is a `DROP T
 `DELETE`. There is no default partition: a row outside every partition fails loudly instead of
 landing where retention never reaches. Partition names are computed, never taken from input,
 and checked to be plain identifiers before they reach DDL. Maintenance runs at engine start and
-hourly, under an advisory lock.
+hourly, one engine at a time (a session advisory lock).
+
+Upkeep never asks for a lock that inserts or reads of a partitioned table conflict with. Such a
+request waits behind any long reader, and every insert then queues behind the request, so
+ingestion would stall for as long as the reader runs. A new partition is created as a table of
+its own and then attached: `ATTACH PARTITION` takes SHARE UPDATE EXCLUSIVE on the parent, where
+`CREATE TABLE ... PARTITION OF` takes ACCESS EXCLUSIVE. An expired partition is detached with
+`DETACH PARTITION ... CONCURRENTLY` (SHARE UPDATE EXCLUSIVE, then a wait for the transactions
+already using the table, which blocks no new one), and its table is then dropped on its own; a
+plain detach, or dropping an attached partition, would take ACCESS EXCLUSIVE on the parent.
+Each table's creates are one short transaction and each detach and drop is its own statement
+(a concurrent detach cannot run inside a transaction block), on a session of their own with
+`lock_timeout` at 1 s. A step that waits longer (a detach held up by a long reader, a DBA's
+DDL) gives up and is left for the next pass, listed as deferred and logged as a
+warning. A detach that gave up stays pending; a table has at most one, and its other detaches
+wait until the next pass finishes it with `DETACH PARTITION ... FINALIZE`. Creating partitions
+goes on meanwhile. A table a pass left detached but not dropped (it was interrupted) is dropped
+by a later pass once its range is past retention, or attached again if it is still inside it.
+A test holds a reader open on the raw table: upkeep queues no lock on any partitioned table,
+an insert meanwhile is not held up, and the drops complete on the pass after the reader ends.
 
 ## Consequences
 
@@ -140,6 +159,10 @@ hourly, under an advisory lock.
   build takes every such row over 60 s after the newer build last wrote it.
 - A fresh install has no partitions until the engine first runs, so ingestion fails until
   then; the engine creates them at start.
+- A reader that never ends (a stuck console query, a session left idle in a transaction) holds
+  the expired raw partitions back: each pass warns, and the drops finish on the first pass
+  after it ends. Creating is not held back, and partitions exist three days ahead, so
+  ingestion does not notice.
 - Revisit the raw retention or the partition size if a day's partition grows past what a
   vacuum handles comfortably, or move raw observations out of PostgreSQL (ADR 0002) if a
   measurement says so.

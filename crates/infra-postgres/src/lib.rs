@@ -25,7 +25,7 @@ pub use agents::{PgAgentRepository, PgAgentTokenRepository};
 pub use auth_profiles::PgAuthProfileRepository;
 pub use channels::PgChannelRepository;
 pub use endpoints::PgEndpointRepository;
-pub use engine::PgEngineStore;
+pub use engine::{PARTITION_LOCK_TIMEOUT, PgEngineStore};
 pub use ingest::PgIngestStore;
 pub use pool::{DbConfig, PostgresCheck, connect_lazy, statement_timeout_millis};
 pub use probe_profiles::PgProbeProfileRepository;

@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select c.relname as \"name!\"\n           from pg_class c\n          where c.relkind = 'r' and not c.relispartition\n            and starts_with(c.relname, $1 || '_p')\n            and c.relnamespace = (select relnamespace from pg_class\n                                   where relname = $1 and relkind = 'p')\n          order by c.relname",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Name",
+        "origin": {
+          "Table": {
+            "table": "pg_class",
+            "name": "relname"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9da49c5c8d8b05569a293c56a700da4e2c9da72f8d74406f2aff7aa060c5568a"
+}

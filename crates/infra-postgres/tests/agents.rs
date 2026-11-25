@@ -43,8 +43,9 @@ use stonefly_domain::probe::{
     RenditionRead, RenditionSnapshot, SampleOutcome, SegmentSample, Status,
 };
 use stonefly_infra_postgres::{
-    PgAgentRepository, PgAgentTokenRepository, PgAuthProfileRepository, PgChannelRepository,
-    PgEndpointRepository, PgEngineStore, PgIngestStore, PgProbeTestRepository, PgTenantRepository,
+    PARTITION_LOCK_TIMEOUT, PgAgentRepository, PgAgentTokenRepository, PgAuthProfileRepository,
+    PgChannelRepository, PgEndpointRepository, PgEngineStore, PgIngestStore, PgProbeTestRepository,
+    PgTenantRepository,
 };
 use stonefly_testkit::{FakeCipher, FixedClock, SequentialIds};
 use uuid::Uuid;
@@ -2016,6 +2017,201 @@ async fn partitions_are_created_ahead_and_dropped_past_retention(pool: PgPool) {
     .execute(&pool)
     .await;
     assert!(orphan.is_err());
+}
+
+/// The partitioned tables, whose locks ingestion and the console share.
+const PARENTS: [&str; 4] = [
+    "probe_polls",
+    "segment_samples",
+    "endpoint_minute",
+    "endpoint_hour",
+];
+
+/// An open transaction that has read the raw polls, as a slow console query or an export
+/// holds it: it keeps a lock on the table and every partition until it ends.
+async fn long_reader(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("select count(*) from probe_polls")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx
+}
+
+/// A poll written into the parent table, as ingestion writes one.
+async fn insert_poll(pool: &PgPool, at: Timestamp) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into probe_polls (tenant_id, endpoint_id, observed_at, agent_id, generation,
+                                  status, failed_reads, bytes, renditions, received_at)
+         values (gen_random_uuid(), gen_random_uuid(), $1::timestamptz, gen_random_uuid(), 1,
+                 'up', 0, 0, '[]', now())",
+    )
+    .bind(at.to_string())
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// The lock requests some session is waiting for, once there is one: (lock type, relation).
+async fn first_waiters(pool: &PgPool) -> Vec<(String, Option<String>)> {
+    for _ in 0..200 {
+        let waiting: Vec<(String, Option<String>)> = sqlx::query_as(
+            "select locktype, relation::regclass::text from pg_locks where not granted",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        if !waiting.is_empty() {
+            return waiting;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("nobody waited for a lock");
+}
+
+/// Tables named as one of `table`'s partitions that are not attached to it.
+async fn detached(pool: &PgPool, table: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "select relname::text from pg_class
+          where relkind = 'r' and not relispartition and starts_with(relname, $1 || '_p')
+          order by 1",
+    )
+    .bind(table)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// Upkeep never queues a lock request on a partitioned table, where every insert would wait
+/// behind it: a partition is created on its own and attached, and one past retention is
+/// detached concurrently. What has to wait for a long reader (the detach) gives up within the
+/// lock timeout, leaves the rest of the table's drops alone, and is finished by a later pass
+/// once the reader has gone; creating partitions goes on meanwhile.
+#[sqlx::test(migrations = "../../migrations")]
+async fn partition_upkeep_never_holds_ingestion_behind_a_long_reader(pool: PgPool) {
+    let engine = PgEngineStore::new(pool.clone());
+    let plan = RetentionPlan::default();
+    engine.maintain(&plan.at(now())).await.unwrap().unwrap();
+    let reader = long_reader(&pool).await;
+
+    // Three days on: three days to create ahead of each daily table, three raw days to drop.
+    let later = plus(72.0 * 3600.0);
+    let upkeep = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.maintain(&RetentionPlan::default().at(later)).await }
+    });
+    let waiting = first_waiters(&pool).await;
+    assert!(
+        waiting.iter().all(|(kind, relation)| kind != "relation"
+            || !relation
+                .as_deref()
+                .is_some_and(|name| PARENTS.contains(&name))),
+        "upkeep queued a lock on a partitioned table: {waiting:?}"
+    );
+    tokio::time::timeout(PARTITION_LOCK_TIMEOUT, insert_poll(&pool, later))
+        .await
+        .expect("an insert waited behind partition upkeep")
+        .unwrap();
+    let pass = tokio::time::timeout(Duration::from_secs(30), upkeep)
+        .await
+        .expect("upkeep waited for the reader instead of deferring")
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let days = ["20270119", "20270120", "20270121"];
+    for table in ["probe_polls", "segment_samples", "endpoint_minute"] {
+        for day in days {
+            assert!(
+                pass.created.contains(&format!("{table}_p{day}")),
+                "{pass:?}"
+            );
+        }
+    }
+    let expired =
+        |table: &str| ["20270113", "20270114", "20270115"].map(|day| format!("{table}_p{day}"));
+    // The reader never read the samples: their drops did not wait.
+    assert_eq!(pass.dropped, expired("segment_samples"));
+    assert_eq!(pass.deferred, expired("probe_polls"));
+    assert!(
+        partition_names(&pool, "probe_polls")
+            .await
+            .contains(&"probe_polls_p20270113".to_owned())
+    );
+
+    // A day later, the reader still there: the unfinished detach waits again, and creating
+    // the new day does not.
+    let day_after = plus(96.0 * 3600.0);
+    let meanwhile = engine.maintain(&plan.at(day_after)).await.unwrap().unwrap();
+    assert!(
+        meanwhile
+            .created
+            .contains(&"probe_polls_p20270122".to_owned())
+    );
+    assert!(
+        meanwhile
+            .deferred
+            .contains(&"probe_polls_p20270113".to_owned())
+    );
+
+    // The reader goes: the next pass finishes the detach and drops what expired.
+    reader.commit().await.unwrap();
+    let next = engine.maintain(&plan.at(day_after)).await.unwrap().unwrap();
+    assert!(next.deferred.is_empty(), "{next:?}");
+    assert!(next.created.is_empty(), "{next:?}");
+    for name in expired("probe_polls") {
+        assert!(next.dropped.contains(&name), "{next:?}");
+    }
+    assert_eq!(
+        partition_names(&pool, "probe_polls").await,
+        [
+            "probe_polls_p20270117",
+            "probe_polls_p20270118",
+            "probe_polls_p20270119",
+            "probe_polls_p20270120",
+            "probe_polls_p20270121",
+            "probe_polls_p20270122",
+        ]
+    );
+    for table in PARENTS {
+        assert!(detached(&pool, table).await.is_empty(), "{table}");
+    }
+    let pending: i64 =
+        sqlx::query_scalar("select count(*) from pg_inherits where inhdetachpending")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, 0);
+}
+
+/// A pass interrupted between detaching a partition and dropping it leaves a table of its
+/// own: the next pass drops it once its range is past retention.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_partition_left_detached_by_an_interrupted_pass_is_dropped(pool: PgPool) {
+    let engine = PgEngineStore::new(pool.clone());
+    let plan = RetentionPlan::default();
+    engine.maintain(&plan.at(now())).await.unwrap().unwrap();
+    for day in ["20270113", "20270116"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "alter table probe_polls detach partition probe_polls_p{day}"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let pass = engine
+        .maintain(&plan.at(plus(72.0 * 3600.0)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pass.dropped.contains(&"probe_polls_p20270113".to_owned()));
+    // One still inside retention is a partition again rather than a table nobody reads.
+    assert!(
+        partition_names(&pool, "probe_polls")
+            .await
+            .contains(&"probe_polls_p20270116".to_owned())
+    );
+    assert!(detached(&pool, "probe_polls").await.is_empty());
 }
 
 // --- probe tests ------------------------------------------------------------------------------

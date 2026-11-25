@@ -664,6 +664,9 @@ pub trait PartitionPlanner: Send + Sync {
 pub struct PartitionSummary {
     pub created: Vec<String>,
     pub dropped: Vec<String>,
+    /// Partitions whose creation or drop was left for a later pass: a lock it needed was not
+    /// granted within the upkeep's lock timeout (a long reader, or another upkeep step).
+    pub deferred: Vec<String>,
 }
 
 #[async_trait]

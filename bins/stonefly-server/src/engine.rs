@@ -16,7 +16,9 @@ use stonefly_api::{OpsState, ops_router};
 use stonefly_application::AppError;
 use stonefly_application::engine::{EngineService, EngineSettings, EngineStores, RetentionPlan};
 use stonefly_application::system::{SystemClock, UuidV7Generator};
-use stonefly_infra_postgres::{PgEngineStore, PgProbeTestRepository, PostgresCheck, connect_lazy};
+use stonefly_infra_postgres::{
+    PARTITION_LOCK_TIMEOUT, PgEngineStore, PgProbeTestRepository, PostgresCheck, connect_lazy,
+};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -93,10 +95,20 @@ pub(crate) async fn run(args: EngineArgs) -> anyhow::Result<()> {
                 move || {
                     let engine = engine.clone();
                     async move {
-                        if let Some(done) = engine.maintain_partitions().await?
-                            && (!done.created.is_empty() || !done.dropped.is_empty())
-                        {
-                            tracing::info!(created = ?done.created, dropped = ?done.dropped, "partitions maintained");
+                        if let Some(done) = engine.maintain_partitions().await? {
+                            if !done.created.is_empty() || !done.dropped.is_empty() {
+                                tracing::info!(created = ?done.created, dropped = ?done.dropped, "partitions maintained");
+                            }
+                            // Partitions exist three days ahead, so a create can wait some
+                            // passes; one deferred pass after pass means a reader or a lock
+                            // that never lets go.
+                            if !done.deferred.is_empty() {
+                                tracing::warn!(
+                                    deferred = ?done.deferred,
+                                    lock_timeout = ?PARTITION_LOCK_TIMEOUT,
+                                    "partition upkeep left steps for its next pass: a lock was not granted in time"
+                                );
+                            }
                         }
                         Ok(())
                     }
