@@ -20,7 +20,7 @@ use stonefly_domain::monitoring::{
 use stonefly_domain::probe::{EndpointState, ProfileKind, Status, StatusChange};
 use uuid::Uuid;
 
-use super::{IdGenerator, RepoError, WriteOutcome};
+use super::{IdGenerator, Page, PageRequest, RepoError, WriteOutcome};
 use crate::audit::AuditEntry;
 
 // --- agent tokens -----------------------------------------------------------------------------
@@ -264,8 +264,25 @@ pub trait AgentRepository: Send + Sync {
         agent: AgentId,
     ) -> Result<Vec<AssignedEndpoint>, RepoError>;
 
-    /// Every agent of the tenant, most recently seen first.
-    async fn list(&self, tenant: TenantId) -> Result<Vec<AgentRecord>, RepoError>;
+    /// The tenant's agents in id order, a page at a time: every agent process that ever
+    /// registered, since a restarted process is a new agent, so the list grows.
+    async fn list(
+        &self,
+        tenant: TenantId,
+        seen: AgentSeen,
+        page: PageRequest,
+    ) -> Result<Page<AgentRecord>, RepoError>;
+}
+
+/// Which agents a list returns: all, or by whether they are live as the engine judges it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentSeen {
+    Any,
+    /// Seen at or after this time and not deregistered: the live ones, given the liveness
+    /// timeout before now.
+    Live(Timestamp),
+    /// Last seen before this time, or deregistered: the ones no endpoint is assigned to.
+    Gone(Timestamp),
 }
 
 // --- probe tests ------------------------------------------------------------------------------
@@ -353,9 +370,15 @@ pub enum CompleteOutcome {
 pub trait ProbeTestRepository: Send + Sync {
     /// `MissingReference(AuthProfile)` for an auth profile that is not live in the tenant;
     /// `HostNotAllowed` when the URL's host is not one of its allowed hosts, checked under a
-    /// shared lock on the profile, as endpoint writes are.
-    async fn insert(&self, test: &ProbeTest, audit: &AuditEntry)
-    -> Result<WriteOutcome, RepoError>;
+    /// shared lock on the profile, as endpoint writes are; `LimitReached` when the tenant
+    /// already has `max_open` tests pending or running and not expired at the test's
+    /// `created_at`, counted so that concurrent requests cannot pass the limit together.
+    async fn insert(
+        &self,
+        test: &ProbeTest,
+        audit: &AuditEntry,
+        max_open: u32,
+    ) -> Result<WriteOutcome, RepoError>;
 
     async fn get(&self, tenant: TenantId, id: Uuid) -> Result<Option<ProbeTest>, RepoError>;
 
@@ -576,6 +599,24 @@ pub trait IngestStore: Send + Sync {
         judge: &dyn ReportJudge,
         ids: &dyn IdGenerator,
     ) -> Result<IngestOutcome, RepoError>;
+
+    /// Of these endpoints of the tenant, those that use a live auth profile, with the profile
+    /// and its sealed secret's generation: what ingestion scrubs their records with, and the key
+    /// it caches the opened credential under. One read for a whole batch.
+    async fn credential_keys(
+        &self,
+        tenant: TenantId,
+        endpoints: &[EndpointId],
+    ) -> Result<Vec<EndpointCredential>, RepoError>;
+}
+
+/// The credential an endpoint's records are scrubbed of: its auth profile, and the generation
+/// of that profile's sealed secret, which moves whenever the credential is replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndpointCredential {
+    pub endpoint: EndpointId,
+    pub profile: AuthProfileId,
+    pub generation: i64,
 }
 
 // --- the engine -------------------------------------------------------------------------------

@@ -1,0 +1,130 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select id, endpoint_id, channel_id, from_status, to_status,\n                    at as \"at: Timestamp\", reason, source,\n                    recorded_at as \"recorded_at: Timestamp\"\n               from status_changes\n              where tenant_id = $1 and endpoint_id = $2 and at >= $3 and at < $4\n                and ($5::timestamptz is null or at <= $5)\n                and ($5::timestamptz is null or (at, id) < ($5, $6::uuid))\n              order by at desc, id desc\n              limit $7",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "status_changes",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "endpoint_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "status_changes",
+            "name": "endpoint_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "channel_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "status_changes",
+            "name": "channel_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "from_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "status_changes",
+            "name": "from_status"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "to_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "status_changes",
+            "name": "to_status"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "status_changes",
+            "name": "at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "status_changes",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "source",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "status_changes",
+            "name": "source"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "recorded_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "status_changes",
+            "name": "recorded_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz",
+        "Timestamptz",
+        "Timestamptz",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "a124fc72a96cd183b0c973c2832f906162519df635efa9e62be303c603f8f65a"
+}

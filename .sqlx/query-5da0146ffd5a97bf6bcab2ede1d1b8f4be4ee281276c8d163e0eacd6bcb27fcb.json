@@ -1,0 +1,152 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select c.id, c.tenant_id, c.channel_id, c.from_status, c.to_status,\n                            c.at as \"at: Timestamp\", c.cause, c.endpoint_id,\n                            c.recorded_at as \"recorded_at: Timestamp\",\n                            coalesce(cs.status, 'unknown') as \"channel_status!\",\n                            cs.status_since as \"channel_since?: Timestamp\",\n                            coalesce(cs.version, 0) as \"channel_version!\"\n                       from channel_changes c\n                       left join channel_state cs on cs.channel_id = c.channel_id\n                      where c.tenant_id = any($1) and c.id >= $2\n                        and not exists (select 1 from channel_changes n\n                                         where n.tenant_id = c.tenant_id\n                                           and n.channel_id = c.channel_id and n.id > c.id)\n                      order by c.id\n                      limit $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "channel_changes",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "channel_changes",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "channel_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "channel_changes",
+            "name": "channel_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "from_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "channel_changes",
+            "name": "from_status"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "to_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "channel_changes",
+            "name": "to_status"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "channel_changes",
+            "name": "at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "cause",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "channel_changes",
+            "name": "cause"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "endpoint_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "channel_changes",
+            "name": "endpoint_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "recorded_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "channel_changes",
+            "name": "recorded_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "channel_status!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "channel_since?: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "channel_state",
+            "name": "status_since"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "channel_version!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      null,
+      true,
+      null
+    ]
+  },
+  "hash": "5da0146ffd5a97bf6bcab2ede1d1b8f4be4ee281276c8d163e0eacd6bcb27fcb"
+}

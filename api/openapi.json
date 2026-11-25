@@ -9,6 +9,108 @@
     "version": "0.1.0"
   },
   "paths": {
+    "/api/v1/agents": {
+      "get": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "List the agents that registered for the tenant, with whether each is live.",
+        "operationId": "listAgents",
+        "parameters": [
+          {
+            "name": "live",
+            "in": "query",
+            "description": "`true`: only live agents; `false`: only those no longer seen or deregistered. Default:\nall.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 200. Default 50.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "The `next_cursor` of the previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of agents",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/auth-profiles": {
       "get": {
         "tags": [
@@ -994,6 +1096,79 @@
         }
       }
     },
+    "/api/v1/channels/{id}/status": {
+      "get": {
+        "tags": [
+          "status"
+        ],
+        "summary": "A channel's status with every endpoint's checks.",
+        "operationId": "getChannelStatus",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Channel id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The channel's status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/endpoints": {
       "get": {
         "tags": [
@@ -1511,6 +1686,695 @@
         }
       }
     },
+    "/api/v1/endpoints/{id}/polls": {
+      "get": {
+        "tags": [
+          "status"
+        ],
+        "summary": "The request log: an endpoint's reload rounds in a range, newest first, each with every\nrequest it made.",
+        "operationId": "listEndpointPolls",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Endpoint id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "RFC 3339. Default: a span before `to` (24 hours for status changes, 1 hour for the\nrequest log, which reaches back at most 48 hours).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "RFC 3339. Default: now.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 200. Default 50.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "The `next_cursor` of the previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of reload rounds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PollPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/endpoints/{id}/samples": {
+      "get": {
+        "tags": [
+          "status"
+        ],
+        "summary": "The request log: an endpoint's timed segment downloads in a range, newest first.",
+        "operationId": "listEndpointSamples",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Endpoint id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "RFC 3339. Default: a span before `to` (24 hours for status changes, 1 hour for the\nrequest log, which reaches back at most 48 hours).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "RFC 3339. Default: now.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 200. Default 50.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "The `next_cursor` of the previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of segment downloads",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SamplePage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/endpoints/{id}/status": {
+      "get": {
+        "tags": [
+          "status"
+        ],
+        "summary": "An endpoint's status, its checks with their evidence, and its newest reads.",
+        "operationId": "getEndpointStatus",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Endpoint id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The endpoint's status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EndpointStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/endpoints/{id}/status-changes": {
+      "get": {
+        "tags": [
+          "status"
+        ],
+        "summary": "An endpoint's status changes in a range, newest first.",
+        "operationId": "listEndpointStatusChanges",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Endpoint id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "RFC 3339. Default: a span before `to` (24 hours for status changes, 1 hour for the\nrequest log, which reaches back at most 48 hours).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "RFC 3339. Default: now.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 200. Default 50.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "The `next_cursor` of the previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of status changes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatusChangePage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/endpoints/{id}/timeline": {
+      "get": {
+        "tags": [
+          "status"
+        ],
+        "summary": "An endpoint's status over a range at poll, minute or hour resolution, each cell with the\nreason behind its status.",
+        "operationId": "getEndpointTimeline",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Endpoint id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "resolution",
+            "in": "query",
+            "description": "Default `minute`.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/TimelineResolution"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "RFC 3339. Default: the resolution's default span before `to`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "RFC 3339. Default: now.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The timeline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Timeline"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/events": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "summary": "Follow the tenant's status changes as Server-Sent Events.",
+        "description": "The first event is `ready`; load what you show after it. Then `status` events, one per\nrecorded status change, each with the change's id as its event id, and `channel` events\nwhen a channel's status changes with no endpoint's (an endpoint was deleted). To resume\nafter a disconnection send the last id received as `Last-Event-ID` (browsers do this by\nthemselves; a client opening a new stream itself passes `last_event_id`): the changes\nsince are replayed, possibly with a few you already have (they carry the current status,\nso applying one twice is harmless). When they cannot all be replayed you get `resync`\ninstead: reload, and keep the resync pending until the reload succeeds, since its id moves\nthe resume cursor past what was lost. A `heartbeat` comes every 15 seconds when nothing\nelse does, with a fresh\nresume cursor as its id and how fresh the server's view is. The server ends a stream with\n`closed`: when the client reads too slowly, at shutdown, and when this replica has not\nheard the changes for about 30 seconds; reconnect with `Last-Event-ID`.\n\nA resume, and a client that falls behind, get the newest change of each endpoint and\nchannel rather than every one: each event carries the status now, so the older ones add\nnothing to what is shown (the history endpoints have them all). Apply an event's\n`endpoint` and `channel` views only when their `version` is higher than the one shown.",
+        "operationId": "streamEvents",
+        "parameters": [
+          {
+            "name": "last_event_id",
+            "in": "query",
+            "description": "The id of the last event received, for clients that cannot send the `Last-Event-ID`\nheader. The header wins when both are sent.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "description": "The id of the last event received",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "An endless `text/event-stream`. Events: `ready` (`StreamReadyEvent`), `status` (`StatusChangeEvent`), `channel` (`ChannelChangeEvent`), `resync` (`StreamResyncEvent`), `heartbeat` (`StreamHeartbeatEvent`), `closed` (`StreamClosedEvent`)",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter does not parse (`last_event_id` sent twice, for example)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "The user or the tenant already has as many streams open on this server as it may (`too_many_streams`), or resumes them faster than the server allows (`too_many_resumes`): close a stream, or retry later",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The server is shutting down, already serves as many streams as it can, or has not heard the status changes for a while (`unavailable`): retry, another replica may answer",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/me": {
       "get": {
         "tags": [
@@ -1688,10 +2552,474 @@
           }
         }
       }
+    },
+    "/api/v1/probe-tests": {
+      "post": {
+        "tags": [
+          "probe_tests"
+        ],
+        "summary": "Test a stream before saving it. An agent picks the test up within seconds; poll the\ntest's URL until it is `completed` or `expired` (after 30 seconds). A tenant may have 10\ntests waiting or running at once.",
+        "operationId": "createProbeTest",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewProbeTest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Queued; `Location` names it",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The test's URL"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProbeTest"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The body is not `application/json`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "The tenant already has 10 probe tests waiting for or running on an agent (`too_many_probe_tests`): retry when one finishes, within 30 seconds",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/probe-tests/{id}": {
+      "get": {
+        "tags": [
+          "probe_tests"
+        ],
+        "summary": "A probe test and, once an agent has run it, its result. Only the user who started it, or an\nadministrator, can read it; to anyone else it is not found.",
+        "operationId": "getProbeTest",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Probe test id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The probe test",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProbeTest"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/status": {
+      "get": {
+        "tags": [
+          "status"
+        ],
+        "summary": "Every channel with its status, why, and each endpoint's status, reason, live-edge lag,\nspeed ratio and the last hour minute by minute; and how many channels are at each status.",
+        "operationId": "getStatusOverview",
+        "parameters": [
+          {
+            "name": "labels",
+            "in": "query",
+            "description": "Label selector: comma-separated `key=value` terms that must all match.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Only channels at these statuses, comma-separated: `down,degraded`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 200. Default 50.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "The `next_cursor` of the previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of the overview",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatusOverview"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
     "schemas": {
+      "Agent": {
+        "type": "object",
+        "description": "A registered agent process. A restarted process registers as a new agent.",
+        "required": [
+          "id",
+          "name",
+          "region",
+          "version",
+          "protocol_version",
+          "capabilities",
+          "registered_at",
+          "last_seen_at",
+          "live",
+          "assigned_endpoints"
+        ],
+        "properties": {
+          "assigned_endpoints": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Endpoints assigned to it now."
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/AgentCapabilities"
+          },
+          "clock_offset_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How far its clock is ahead of the server's (negative: behind), in milliseconds, as\nmeasured at its newest poll; null before the first measurement."
+          },
+          "deregistered_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it said it was stopping, RFC 3339, UTC: from then on it is not live, and its\nendpoints move at the engine's next pass. Null while it runs, and for one that stopped\nwithout a word, which only `last_seen_at` tells."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "last_seen_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Its newest poll, RFC 3339, UTC."
+          },
+          "live": {
+            "type": "boolean",
+            "description": "Seen within the liveness timeout and not deregistered: endpoints are assigned only to\nlive agents."
+          },
+          "name": {
+            "type": "string"
+          },
+          "protocol_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "region": {
+            "type": "string"
+          },
+          "registered_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
+          },
+          "version": {
+            "type": "string",
+            "description": "The agent's build."
+          }
+        }
+      },
+      "AgentCapabilities": {
+        "type": "object",
+        "description": "What an agent can probe.",
+        "required": [
+          "source_kinds",
+          "credential_kinds",
+          "formats"
+        ],
+        "properties": {
+          "credential_kinds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Auth profile credential kinds it can send: `static`."
+          },
+          "formats": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Stream formats it reads: `hls`."
+          },
+          "source_kinds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Endpoint source kinds it resolves: `static`."
+          }
+        }
+      },
+      "AgentPage": {
+        "type": "object",
+        "description": "One page of agents, in registration order.",
+        "required": [
+          "as_of",
+          "items"
+        ],
+        "properties": {
+          "as_of": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When liveness was judged, RFC 3339, UTC."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Agent"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `cursor` for the next page; null on the last page."
+          }
+        }
+      },
+      "AssignmentDto": {
+        "type": "object",
+        "description": "Which agent probes an endpoint.",
+        "properties": {
+          "agent_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Null when no live agent can probe it; `unassigned_reason` says why."
+          },
+          "generation": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Moves on every reassignment; reports of an older generation are refused."
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
+          },
+          "unassigned_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "AuthProfile": {
         "type": "object",
         "description": "A named credential that endpoints refer to, shown without its secret values.",
@@ -1761,6 +3089,15 @@
           }
         }
       },
+      "ChangeSource": {
+        "type": "string",
+        "description": "What recorded a status change: ingestion of an agent's report, the engine finding the\nreports had stopped (`staleness`), or an update of the endpoint's probe configuration (its\nstream URL, format or probe profile), which starts its measurements afresh (`config`).",
+        "enum": [
+          "ingest",
+          "staleness",
+          "config"
+        ]
+      },
       "Channel": {
         "type": "object",
         "description": "A logical stream, as operators name it. Its endpoints are listed by\n`GET /api/v1/endpoints?channel_id=...`.",
@@ -1806,6 +3143,125 @@
           }
         }
       },
+      "ChannelChangeCause": {
+        "type": "string",
+        "description": "What moved a channel's status on its own.",
+        "enum": [
+          "endpoint_deleted"
+        ]
+      },
+      "ChannelChangeEvent": {
+        "type": "object",
+        "description": "The data of a `channel` event: a channel's status changed when none of its endpoints'\ndid (its endpoints changed instead), and the channel's status when the event was read.\nIts event id is the change's id, from the same sequence as `status` events'.",
+        "required": [
+          "id",
+          "channel_id",
+          "from",
+          "to",
+          "at",
+          "cause",
+          "recorded_at",
+          "channel"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the change happened, RFC 3339, UTC."
+          },
+          "cause": {
+            "$ref": "#/components/schemas/ChannelChangeCause"
+          },
+          "channel": {
+            "$ref": "#/components/schemas/StatusNowDto",
+            "description": "Apply only when its `version` is higher than the one shown, as for `status` events."
+          },
+          "channel_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "endpoint_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The endpoint concerned: the one deleted."
+          },
+          "from": {
+            "$ref": "#/components/schemas/Status"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "recorded_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
+          },
+          "to": {
+            "$ref": "#/components/schemas/Status"
+          }
+        }
+      },
+      "ChannelOverview": {
+        "type": "object",
+        "description": "A channel in the overview: the worst status of its endpoints.",
+        "required": [
+          "id",
+          "name",
+          "labels",
+          "status",
+          "version",
+          "reason",
+          "endpoints"
+        ],
+        "properties": {
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EndpointOverview"
+            }
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "labels": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "description": "The worst endpoint's name and reason, `primary: playlist_stalled: ...`."
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "RFC 3339, UTC; null before the first judgement."
+          },
+          "status": {
+            "$ref": "#/components/schemas/Status"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Moves whenever `status` or `since` moves, and only then. Views of a channel arrive\nfrom reads and from events in any order: show one only when its version is higher than\nthe version shown (events carry the same numbers)."
+          }
+        }
+      },
       "ChannelPage": {
         "type": "object",
         "description": "One page of channels, oldest first.",
@@ -1827,6 +3283,107 @@
             "description": "Pass as `cursor` for the next page; null on the last page."
           }
         }
+      },
+      "ChannelStatus": {
+        "type": "object",
+        "description": "A channel's status with every endpoint's checks.",
+        "required": [
+          "id",
+          "name",
+          "labels",
+          "status",
+          "version",
+          "reason",
+          "endpoints"
+        ],
+        "properties": {
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EndpointCurrentStatus"
+            }
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "labels": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "RFC 3339, UTC; null before the first judgement."
+          },
+          "status": {
+            "$ref": "#/components/schemas/Status"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Moves whenever `status` or `since` moves, and only then. Views of a channel arrive\nfrom reads and from events in any order: show one only when its version is higher than\nthe version shown (events carry the same numbers)."
+          }
+        }
+      },
+      "Check": {
+        "type": "object",
+        "description": "One check and its verdict.",
+        "required": [
+          "kind",
+          "level",
+          "summary",
+          "since"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`manifest_unreachable`, `playlist_stalled`, `live_edge`, `segment_slow` and so on."
+          },
+          "level": {
+            "$ref": "#/components/schemas/CheckLevel"
+          },
+          "rendition": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The rendition it is about, when it is about one."
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Since when it has this level, RFC 3339, UTC."
+          },
+          "summary": {
+            "type": "string",
+            "description": "The evidence, in words."
+          }
+        }
+      },
+      "CheckLevel": {
+        "type": "string",
+        "description": "A check's verdict: `fail` makes the endpoint down, `warn` degraded.",
+        "enum": [
+          "ok",
+          "unknown",
+          "warn",
+          "fail"
+        ]
       },
       "CreateAuthProfile": {
         "type": "object",
@@ -2121,6 +3678,203 @@
           }
         }
       },
+      "EndpointCurrentStatus": {
+        "type": "object",
+        "description": "An endpoint's status now, with the checks behind it.",
+        "required": [
+          "id",
+          "channel_id",
+          "name",
+          "enabled",
+          "status",
+          "reason",
+          "version",
+          "checks",
+          "assignment"
+        ],
+        "properties": {
+          "assignment": {
+            "$ref": "#/components/schemas/AssignmentDto"
+          },
+          "channel_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Check"
+            },
+            "description": "Every check, in the order a reason is chosen."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "last_observation_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The newest observation judged, RFC 3339, UTC."
+          },
+          "live_edge_lag_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "As in the overview."
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "RFC 3339, UTC; null before the first judgement."
+          },
+          "speed_ratio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "stale_after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Without a report by then the endpoint turns `unknown`, RFC 3339, UTC."
+          },
+          "status": {
+            "$ref": "#/components/schemas/Status"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Moves whenever `status`, `since` or `reason` moves, and only then. Views of an endpoint\narrive from reads and from events in any order: show one only when its version is\nhigher than the version shown (events carry the same numbers)."
+          }
+        }
+      },
+      "EndpointNowDto": {
+        "type": "object",
+        "description": "The endpoint's status when the event was read, with its reason.",
+        "required": [
+          "status",
+          "reason",
+          "version"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "RFC 3339, UTC; null before the first judgement."
+          },
+          "status": {
+            "$ref": "#/components/schemas/Status"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The endpoint's version, as the status reads give it. Events and reads arrive in any\norder: show these fields only when the version is higher than the version shown."
+          }
+        }
+      },
+      "EndpointOverview": {
+        "type": "object",
+        "description": "An endpoint in the overview.",
+        "required": [
+          "id",
+          "name",
+          "enabled",
+          "status",
+          "reason",
+          "version",
+          "strip"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "A disabled endpoint is not probed; it stays `unknown`."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "live_edge_lag_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The newest reload round's distance behind the live edge, in milliseconds; null\nwithout a recent round or when the playlist has no timestamps."
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why it has its status: the failing (or warning) check and its evidence."
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "RFC 3339, UTC; null before the first judgement."
+          },
+          "speed_ratio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The newest timed segment download: its time over the segment's duration. Above 1 the\nstream downloads slower than it plays."
+          },
+          "status": {
+            "$ref": "#/components/schemas/Status"
+          },
+          "strip": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/Status"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "description": "The worst status of each minute of the last hour, oldest first; null for a minute\nwithout reload rounds, or one the rollup has not reached that is older than\n`strip_provisional_from`. The first cell starts at the overview's `strip_start`."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Moves whenever `status`, `since` or `reason` moves, and only then. Views of an endpoint\narrive from reads and from events in any order: show one only when its version is\nhigher than the version shown (events carry the same numbers)."
+          }
+        }
+      },
       "EndpointPage": {
         "type": "object",
         "description": "One page of endpoints, oldest first.",
@@ -2168,6 +3922,79 @@
         ],
         "description": "Where the playback URL comes from. `kind` picks the source; each kind has its own fields."
       },
+      "EndpointStatus": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/EndpointCurrentStatus"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "newest_ladder": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Poll",
+                    "description": "The newest round with a ladder read in the last five minutes."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "newest_poll": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Poll",
+                    "description": "The newest reload round in the last five minutes, for the renditions table."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "description": "An endpoint's status now, its checks, and its newest reads."
+      },
+      "FetchFailure": {
+        "type": "object",
+        "description": "Why a request produced no usable response.",
+        "required": [
+          "kind",
+          "detail"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string",
+            "description": "What went wrong, in words."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/FetchFailureKind"
+          },
+          "status": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The HTTP status, for `http_status` only.",
+            "minimum": 0
+          }
+        }
+      },
+      "FetchFailureKind": {
+        "type": "string",
+        "description": "How a request or a read failed.",
+        "enum": [
+          "http_status",
+          "timeout",
+          "network",
+          "blocked",
+          "too_large",
+          "invalid"
+        ]
+      },
       "FieldError": {
         "type": "object",
         "description": "One rejected input of a `validation_failed` problem.",
@@ -2183,6 +4010,56 @@
           "reason": {
             "type": "string",
             "description": "The rule it broke, in words an operator can act on. Never echoes a secret."
+          }
+        }
+      },
+      "LadderRead": {
+        "type": "object",
+        "description": "A read of the ladder (the multivariant playlist).",
+        "required": [
+          "started_at",
+          "renditions",
+          "spec_warnings"
+        ],
+        "properties": {
+          "failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FetchFailure",
+                "description": "Why it failed; null when it was read."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "renditions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The rendition keys it lists; empty when it failed."
+          },
+          "request": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestRecord"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "spec_warnings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SpecWarning"
+            }
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
           }
         }
       },
@@ -2280,6 +4157,30 @@
         },
         "additionalProperties": false
       },
+      "NewProbeTest": {
+        "type": "object",
+        "description": "What to test: the fields of an endpoint that decide how it is fetched.",
+        "required": [
+          "source"
+        ],
+        "properties": {
+          "auth_profile_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The auth profile whose credential the test sends. The URL's host must be one of its\nallowed hosts."
+          },
+          "format": {
+            "$ref": "#/components/schemas/StreamFormat"
+          },
+          "source": {
+            "$ref": "#/components/schemas/EndpointSource"
+          }
+        },
+        "additionalProperties": false
+      },
       "Permission": {
         "type": "string",
         "description": "One thing a user may do. Checks are always made on permissions, never on role names.",
@@ -2295,6 +4196,181 @@
           "probe_tests:run",
           "agents:read"
         ]
+      },
+      "PlaylistSnapshot": {
+        "type": "object",
+        "description": "What a successful read of a rendition's playlist showed.",
+        "required": [
+          "target_duration_ms",
+          "newest_sequence",
+          "segment_count",
+          "newest_segment_duration_ms",
+          "mean_segment_duration_ms",
+          "ended",
+          "timeline_breaks",
+          "timeline_breaks_known_from",
+          "spec_warnings"
+        ],
+        "properties": {
+          "cadence_spread_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The longest minus the shortest segment duration listed, leaving out segments next to a\ndiscontinuity; null with fewer than two."
+          },
+          "ended": {
+            "type": "boolean",
+            "description": "The playlist is closed (`EXT-X-ENDLIST`)."
+          },
+          "gaps": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SegmentGaps"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mean_segment_duration_ms": {
+            "type": "number",
+            "format": "double"
+          },
+          "newest_segment_duration_ms": {
+            "type": "number",
+            "format": "double"
+          },
+          "newest_segment_start": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "RFC 3339, UTC, from the playlist's program date-time; null without one."
+          },
+          "newest_sequence": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "segment_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "spec_warnings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SpecWarning"
+            }
+          },
+          "target_duration_ms": {
+            "type": "number",
+            "format": "double"
+          },
+          "timeline_breaks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TimelineBreak"
+            }
+          },
+          "timeline_breaks_known_from": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The oldest segment from which `timeline_breaks` is complete.",
+            "minimum": 0
+          }
+        }
+      },
+      "Poll": {
+        "type": "object",
+        "description": "One reload round: the renditions read in one go, and the status judged after it.",
+        "required": [
+          "observed_at",
+          "agent_id",
+          "generation",
+          "status",
+          "failed_reads",
+          "bytes",
+          "renditions"
+        ],
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "failed_reads": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "ladder": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LadderRead",
+                "description": "The ladder (multivariant playlist) read of the round, when there was one."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "max_lag_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The furthest any rendition read was behind the live edge, in milliseconds."
+          },
+          "observed_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the round started, RFC 3339, UTC."
+          },
+          "renditions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RenditionRead"
+            },
+            "description": "Each rendition read of the round."
+          },
+          "status": {
+            "$ref": "#/components/schemas/Status",
+            "description": "The endpoint's status judged after this round."
+          }
+        }
+      },
+      "PollPage": {
+        "type": "object",
+        "description": "A page of reload rounds, newest first.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Poll"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `cursor` for the next page; null on the last page."
+          }
+        }
       },
       "ProbeProfile": {
         "type": "object",
@@ -2343,6 +4419,201 @@
           "full"
         ]
       },
+      "ProbeTest": {
+        "type": "object",
+        "description": "A test of an endpoint definition.",
+        "required": [
+          "id",
+          "status",
+          "format",
+          "source",
+          "created_at",
+          "expires_at"
+        ],
+        "properties": {
+          "agent_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The agent that ran it."
+          },
+          "auth_profile_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "claimed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "completed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Without a result by then it expires."
+          },
+          "format": {
+            "$ref": "#/components/schemas/StreamFormat"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "result": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProbeTestResult",
+                "description": "What the agent found, once `completed`: every request it made, and either its findings\n(the ladder, target duration, live or VOD, program date-time, encryption and\ndiagnostics) or why it failed. Secret values of the auth profile are replaced by\n`REDACTED`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/EndpointSource"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ProbeTestStatus"
+          }
+        }
+      },
+      "ProbeTestFindings": {
+        "type": "object",
+        "description": "What a tested URL turned out to be.",
+        "required": [
+          "manifest",
+          "renditions",
+          "diagnostics",
+          "notes"
+        ],
+        "properties": {
+          "diagnostics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SpecWarning"
+            },
+            "description": "Breaches of the specification that players tolerate."
+          },
+          "encryption": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`none`, or the encryption method the playlist declares."
+          },
+          "live": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "No end-of-stream marker: a live stream."
+          },
+          "manifest": {
+            "type": "string",
+            "description": "`ladder` (a multivariant playlist) or `rendition` (a media playlist)."
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Advice in words, such as a server-side ad insertion URL that would open an ad session\non every reload."
+          },
+          "program_date_time": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether segments carry wall-clock timestamps, which the live-edge check needs."
+          },
+          "renditions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RenditionSummary"
+            }
+          },
+          "target_duration_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          }
+        }
+      },
+      "ProbeTestResult": {
+        "type": "object",
+        "description": "What the agent found when it ran a probe test.",
+        "required": [
+          "started_at",
+          "requests"
+        ],
+        "properties": {
+          "failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FetchFailure",
+                "description": "Why the test failed; null when it succeeded."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "findings": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProbeTestFindings",
+                "description": "What the URL is; null when the test failed."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "requests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RequestRecord"
+            },
+            "description": "Every request the test made, in order."
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
+          }
+        }
+      },
+      "ProbeTestStatus": {
+        "type": "string",
+        "description": "Where a test is.",
+        "enum": [
+          "pending",
+          "running",
+          "completed",
+          "expired"
+        ]
+      },
       "Problem": {
         "type": "object",
         "description": "An RFC 9457 problem document, the body of every error response.",
@@ -2386,12 +4657,208 @@
           }
         }
       },
+      "Redirect": {
+        "type": "object",
+        "description": "A redirect the request followed.",
+        "required": [
+          "status",
+          "to"
+        ],
+        "properties": {
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "to": {
+            "type": "string",
+            "description": "Where it pointed, redacted like the request's URL."
+          }
+        }
+      },
+      "RenditionRead": {
+        "type": "object",
+        "description": "One reload of one rendition's playlist.",
+        "required": [
+          "rendition",
+          "started_at",
+          "elapsed_ms"
+        ],
+        "properties": {
+          "elapsed_ms": {
+            "type": "number",
+            "format": "double"
+          },
+          "failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FetchFailure",
+                "description": "Why it failed; null when it was read."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "playlist": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PlaylistSnapshot",
+                "description": "What the playlist showed; null when the read failed."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rendition": {
+            "type": "string",
+            "description": "The rendition's key: its URI as the ladder lists it, without the query."
+          },
+          "request": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestRecord"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
+          }
+        }
+      },
       "RenditionSelection": {
         "type": "string",
         "description": "Which renditions an agent reloads.",
         "enum": [
           "top_and_bottom",
           "all"
+        ]
+      },
+      "RenditionSummary": {
+        "type": "object",
+        "description": "A rendition a probe test found in the ladder.",
+        "required": [
+          "key"
+        ],
+        "properties": {
+          "bandwidth": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bits per second, as the ladder declares it.",
+            "minimum": 0
+          },
+          "codecs": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "type": "string"
+          },
+          "resolution": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`1280x720`."
+          }
+        }
+      },
+      "RequestRecord": {
+        "type": "object",
+        "description": "The request behind a read or a download: what was asked, which edge answered, how fast, and\nthe response headers kept. Secret values are replaced by `REDACTED`; the request headers\nsent are never recorded.",
+        "required": [
+          "url",
+          "elapsed_ms",
+          "bytes",
+          "headers",
+          "redirects"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Body bytes read, after decompression.",
+            "minimum": 0
+          },
+          "elapsed_ms": {
+            "type": "number",
+            "format": "double"
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResponseHeader"
+            }
+          },
+          "redirects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Redirect"
+            }
+          },
+          "server_ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The address that answered: which edge served it."
+          },
+          "status": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The final status, when a response arrived.",
+            "minimum": 0
+          },
+          "time_to_first_byte_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "ResponseHeader": {
+        "type": "object",
+        "description": "A response header kept for the request log (cache status, age, the serving edge).",
+        "required": [
+          "name",
+          "value"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        }
+      },
+      "ResyncReason": {
+        "type": "string",
+        "description": "Why the client must reload what it shows.",
+        "enum": [
+          "unknown_event_id",
+          "too_old",
+          "too_many",
+          "server_gap"
         ]
       },
       "Role": {
@@ -2402,6 +4869,135 @@
           "operator",
           "admin"
         ]
+      },
+      "Sample": {
+        "type": "object",
+        "description": "One timed segment download.",
+        "required": [
+          "observed_at",
+          "agent_id",
+          "generation",
+          "rendition",
+          "sequence",
+          "segment_duration_ms",
+          "bytes"
+        ],
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FetchFailure",
+                "description": "Why it failed; null when it downloaded."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "observed_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the download started, RFC 3339, UTC."
+          },
+          "rendition": {
+            "type": "string"
+          },
+          "request": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestRecord",
+                "description": "The request behind it."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "segment_duration_ms": {
+            "type": "number",
+            "format": "double"
+          },
+          "sequence": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "speed_ratio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Download time over segment duration."
+          },
+          "time_to_first_byte_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "total_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          }
+        }
+      },
+      "SamplePage": {
+        "type": "object",
+        "description": "A page of segment downloads, newest first.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Sample"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `cursor` for the next page; null on the last page."
+          }
+        }
+      },
+      "SegmentGaps": {
+        "type": "object",
+        "description": "Segments a playlist declares as having no media (HLS `EXT-X-GAP`).",
+        "required": [
+          "newest_sequence",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "newest_sequence": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
       },
       "SegmentSampling": {
         "oneOf": [
@@ -2463,11 +5059,510 @@
         ],
         "description": "Which segments an agent downloads and times."
       },
+      "SpecWarning": {
+        "type": "object",
+        "description": "A breach of the playlist specification that players tolerate, with its line.",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "Status": {
+        "type": "string",
+        "description": "A judged status. `unknown`: nothing to judge by (no recent reads, or not yet).",
+        "enum": [
+          "up",
+          "degraded",
+          "down",
+          "unknown"
+        ]
+      },
+      "StatusChange": {
+        "type": "object",
+        "description": "A recorded status change.",
+        "required": [
+          "id",
+          "endpoint_id",
+          "channel_id",
+          "from",
+          "to",
+          "at",
+          "reason",
+          "source",
+          "recorded_at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it happened, RFC 3339, UTC."
+          },
+          "channel_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "endpoint_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "from": {
+            "$ref": "#/components/schemas/Status"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "recorded_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
+          },
+          "source": {
+            "$ref": "#/components/schemas/ChangeSource"
+          },
+          "to": {
+            "$ref": "#/components/schemas/Status"
+          }
+        }
+      },
+      "StatusChangeEvent": {
+        "type": "object",
+        "description": "The data of a `status` event: one recorded status change, and the status of its endpoint\nand channel when the event was read. Its event id is the change's id. Apply `endpoint` and\n`channel` each only when its `version` is higher than the one shown: an event read\nearlier can arrive after one read later, or after a newer overview.",
+        "required": [
+          "id",
+          "endpoint_id",
+          "channel_id",
+          "from",
+          "to",
+          "at",
+          "reason",
+          "source",
+          "recorded_at",
+          "endpoint",
+          "channel"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the change happened, RFC 3339, UTC."
+          },
+          "channel": {
+            "$ref": "#/components/schemas/StatusNowDto"
+          },
+          "channel_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "endpoint": {
+            "$ref": "#/components/schemas/EndpointNowDto"
+          },
+          "endpoint_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "from": {
+            "$ref": "#/components/schemas/Status"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "recorded_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
+          },
+          "source": {
+            "$ref": "#/components/schemas/ChangeSource"
+          },
+          "to": {
+            "$ref": "#/components/schemas/Status"
+          }
+        }
+      },
+      "StatusChangePage": {
+        "type": "object",
+        "description": "A page of status changes, newest first.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StatusChange"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `cursor` for the next page; null on the last page."
+          }
+        }
+      },
+      "StatusCountsDto": {
+        "type": "object",
+        "description": "Channels at each status.",
+        "required": [
+          "up",
+          "degraded",
+          "down",
+          "unknown"
+        ],
+        "properties": {
+          "degraded": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "down": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "unknown": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "up": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "StatusNowDto": {
+        "type": "object",
+        "description": "The channel's status when the event was read, which may already be past the change.",
+        "required": [
+          "status",
+          "version"
+        ],
+        "properties": {
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "RFC 3339, UTC; null before the first judgement."
+          },
+          "status": {
+            "$ref": "#/components/schemas/Status"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The channel's version, as the status reads give it. Events and reads arrive in any\norder: show these fields only when the version is higher than the version shown."
+          }
+        }
+      },
+      "StatusOverview": {
+        "type": "object",
+        "description": "One page of the overview: channels in creation order with their endpoints, and the\ncounts over every page.",
+        "required": [
+          "as_of",
+          "counts",
+          "strip_start",
+          "strip_provisional_from",
+          "items"
+        ],
+        "properties": {
+          "as_of": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it was read, RFC 3339, UTC."
+          },
+          "counts": {
+            "$ref": "#/components/schemas/StatusCountsDto",
+            "description": "Channels at each status over every page, with the label filter applied (the status\nfilter is not, so the counts can serve as the filter's own buttons)."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChannelOverview"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `cursor` for the next page; null on the last page."
+          },
+          "rollup_lag_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How far the minute rollup is behind `as_of`, in milliseconds: normally 2 to 3.5\nminutes (a minute is rolled up 2 minutes after it closes, every 30 seconds). Null\nbefore the rollup's first pass, when only the newest minutes of a strip have cells."
+          },
+          "strip_provisional_from": {
+            "type": "string",
+            "format": "date-time",
+            "description": "From this minute on, RFC 3339, UTC, strip cells are counted from the raw rounds on this\nread and may still change. Before it every cell is final, or null where the minute\nrollup has not reached it: only the last five minutes are counted from the raw rounds,\nso a rollup that falls behind shows as empty cells, not as a slow overview."
+          },
+          "strip_start": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The start of the first minute of every strip, RFC 3339, UTC."
+          }
+        }
+      },
+      "StreamClosedEvent": {
+        "type": "object",
+        "description": "The data of a `closed` event, the last of a stream the server ends.",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "$ref": "#/components/schemas/StreamClosedReason"
+          }
+        }
+      },
+      "StreamClosedReason": {
+        "type": "string",
+        "description": "Why a stream was ended by the server.",
+        "enum": [
+          "slow_consumer",
+          "shutting_down",
+          "server_stale"
+        ]
+      },
       "StreamFormat": {
         "type": "string",
         "description": "The streaming format an endpoint serves.",
         "enum": [
           "hls"
+        ]
+      },
+      "StreamHeartbeatEvent": {
+        "type": "object",
+        "description": "The data of a `heartbeat` event, sent after every 15 seconds without another event. Its\nid is a resume cursor: keep it as the last event id.",
+        "required": [
+          "live_as_of"
+        ],
+        "properties": {
+          "live_as_of": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The server has sent every change committed before this moment, or will replay it on a\nresume (RFC 3339, UTC). When it falls far behind the clock, what is shown may be stale;\nthe server ends the stream (`closed`, `server_stale`) after 30 seconds of it."
+          }
+        }
+      },
+      "StreamReadyEvent": {
+        "type": "object",
+        "description": "The data of the `ready` event, the first of every stream.",
+        "required": [
+          "live_from",
+          "replayed"
+        ],
+        "properties": {
+          "live_from": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Up to when the server had heard every committed change as the stream opened (RFC 3339,\nUTC). Changes it hears of after it are sent on the stream: the newest of each endpoint\nand channel when the client falls behind, and none once a `closed` ends the stream; a\n`resync` says when some were lost. It is not a promise that every change after this\nmoment follows. Load what you show after this event, not before it: that load sees\nwhat came before, and a change both loaded and sent is applied by its `version`."
+          },
+          "replayed": {
+            "type": "integer",
+            "description": "Changes replayed after this event because the request named a last event.",
+            "minimum": 0
+          }
+        }
+      },
+      "StreamResyncEvent": {
+        "type": "object",
+        "description": "The data of a `resync` event: changes were missed that cannot be replayed. Reload the\noverview and anything else shown; the stream goes on.\n\nIts id is a resume cursor, so a stream resumed from it is not told again: keep the resync\npending until the reload has succeeded. When the reload fails, or the stream drops before\nit completes, reload again; a later event id is no sign that the reload happened.",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "$ref": "#/components/schemas/ResyncReason"
+          }
+        }
+      },
+      "Timeline": {
+        "type": "object",
+        "description": "An endpoint's status over a range.",
+        "required": [
+          "resolution",
+          "from",
+          "to",
+          "cells",
+          "truncated"
+        ],
+        "properties": {
+          "cells": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TimelineCell"
+            },
+            "description": "Oldest first; only cells with observations."
+          },
+          "from": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC: the range is `[from, to)`."
+          },
+          "resolution": {
+            "$ref": "#/components/schemas/TimelineResolution"
+          },
+          "to": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "More rounds fell in the range than a timeline holds (3,600): the newest are kept."
+          }
+        }
+      },
+      "TimelineBreak": {
+        "type": "object",
+        "description": "Where a playlist says its timeline breaks (HLS `EXT-X-DISCONTINUITY`).",
+        "required": [
+          "sequence"
+        ],
+        "properties": {
+          "sequence": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The first segment after the break.",
+            "minimum": 0
+          },
+          "timestamp_jump_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The start of that segment minus the end of the one before it; null when the playlist\ndoes not timestamp both."
+          }
+        }
+      },
+      "TimelineCell": {
+        "type": "object",
+        "description": "One cell of a timeline.",
+        "required": [
+          "start",
+          "polls_up",
+          "polls_degraded",
+          "polls_down",
+          "polls_unknown",
+          "failed_reads",
+          "samples",
+          "failed_samples",
+          "bytes",
+          "provisional"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "failed_reads": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "failed_samples": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "max_lag_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "max_speed_ratio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "polls_degraded": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "polls_down": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "polls_unknown": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "polls_up": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "provisional": {
+            "type": "boolean",
+            "description": "Still open: counted from what has arrived so far, and may grow."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the endpoint entered that status: the reason of the latest change into it before\nthe cell ends. Null when that change is older than the history read."
+          },
+          "samples": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "start": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
+          },
+          "status": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Status",
+                "description": "The worst status judged in it; null when it holds only segment downloads."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "TimelineResolution": {
+        "type": "string",
+        "description": "How finely a timeline is cut.",
+        "enum": [
+          "poll",
+          "minute",
+          "hour"
         ]
       },
       "UpdateAuthProfile": {
@@ -2632,6 +5727,22 @@
     {
       "name": "probe_profiles",
       "description": "How much of a stream is fetched"
+    },
+    {
+      "name": "status",
+      "description": "What the probes found: status, history and the request log"
+    },
+    {
+      "name": "events",
+      "description": "Status changes as they happen, as Server-Sent Events"
+    },
+    {
+      "name": "agents",
+      "description": "The probe agents"
+    },
+    {
+      "name": "probe_tests",
+      "description": "Test a stream before saving it"
     }
   ]
 }

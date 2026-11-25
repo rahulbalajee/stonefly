@@ -1,0 +1,82 @@
+---
+source: crates/api/tests/status.rs
+expression: body
+---
+{
+  "as_of": "2027-01-15T08:00:00Z",
+  "items": [
+    {
+      "assigned_endpoints": 0,
+      "capabilities": {
+        "credential_kinds": [
+          "static"
+        ],
+        "formats": [
+          "hls"
+        ],
+        "source_kinds": [
+          "static"
+        ]
+      },
+      "clock_offset_ms": null,
+      "deregistered_at": null,
+      "id": "00000000-0000-0000-0000-0000000000a1",
+      "last_seen_at": "2027-01-15T07:59:55Z",
+      "live": true,
+      "name": "agent-a1",
+      "protocol_version": 1,
+      "region": "eu-west",
+      "registered_at": "2027-01-15T07:59:55Z",
+      "version": "0.1.0"
+    },
+    {
+      "assigned_endpoints": 0,
+      "capabilities": {
+        "credential_kinds": [
+          "static"
+        ],
+        "formats": [
+          "hls"
+        ],
+        "source_kinds": [
+          "static"
+        ]
+      },
+      "clock_offset_ms": null,
+      "deregistered_at": null,
+      "id": "00000000-0000-0000-0000-0000000000a2",
+      "last_seen_at": "2027-01-15T07:50:00Z",
+      "live": false,
+      "name": "agent-a2",
+      "protocol_version": 1,
+      "region": "eu-west",
+      "registered_at": "2027-01-15T07:50:00Z",
+      "version": "0.1.0"
+    },
+    {
+      "assigned_endpoints": 0,
+      "capabilities": {
+        "credential_kinds": [
+          "static"
+        ],
+        "formats": [
+          "hls"
+        ],
+        "source_kinds": [
+          "static"
+        ]
+      },
+      "clock_offset_ms": null,
+      "deregistered_at": "2027-01-15T07:59:58Z",
+      "id": "00000000-0000-0000-0000-0000000000a3",
+      "last_seen_at": "2027-01-15T07:59:57Z",
+      "live": false,
+      "name": "agent-a3",
+      "protocol_version": 1,
+      "region": "eu-west",
+      "registered_at": "2027-01-15T07:59:57Z",
+      "version": "0.1.0"
+    }
+  ],
+  "next_cursor": null
+}

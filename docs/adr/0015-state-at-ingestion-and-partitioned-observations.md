@@ -157,9 +157,55 @@ resume from a `pg_snapshot_xmin` watermark.
 
 **Observations.** `probe_polls` has one row per endpoint and reload round: the ladder read (when
 the round had one) and the round's rendition reads as a JSON array, as the agent sent them
-(already redacted), with the status judged after the round, the largest live-edge lag, failed
-reads and bytes. `segment_samples` has one row per timed segment download. Both are range
-partitioned by day on the observation time and kept 48 hours.
+(already redacted) once ingestion has scrubbed them (below), with the status judged after the
+round, the largest live-edge lag, failed reads and bytes. `segment_samples` has one row per
+timed segment download. Both are range partitioned by day on the observation time and kept 48
+hours.
+
+**Records are scrubbed before they are stored.** The agent redacts and scrubs every record it
+sends (ADR 0016); ingestion is the server's line behind it, for an agent that missed a value (an
+older or faulty build, a field its scrub does not cover). Before a report is judged, every
+record stored (each ladder and rendition read, each sample's request) and the free text the
+state machine keeps (a failure's detail and a playlist warning, which reach the endpoint's
+reason, checks and memory) has every value of the endpoint's auth profile credential replaced
+by `REDACTED`, as sent or percent-encoded once, ignoring ASCII case: the redactor the public
+reads use. The public reads still scrub on read, so a row an earlier build stored is shown
+clean too. The ingestion window (ADR 0013) is applied first: an observation it drops is neither
+scrubbed nor stored, and a report it leaves empty opens no credential.
+
+Opening a credential costs a database read and an AES-GCM open, more than a report should pay,
+so `IngestScrubber` caches each one it opens by tenant, auth profile and the generation of its
+sealed secret (`secret_generation`, which moves only when the credential is replaced). One
+statement per batch (`IngestStore::credential_keys`, by primary key, outside ingestion's
+connection limit) reads every reporting endpoint's profile and generation; only a generation
+not yet cached is opened. The cache keeps the generation it actually opened, so a credential
+replaced between that read and the open is found by the next batch instead of opened again.
+Neither a replaced credential nor another auth profile moves the assignment's generation
+(above), so reports a session made with the previous credential are still accepted for a
+while: for `RETIRED_CREDENTIAL_KEPT`, 6 minutes (past the 5-minute ingestion window), after this
+process first sees an endpoint move off a credential (replaced, another profile, or none), that
+credential's values are looked for too. Only values this process opened can be: a replica
+started after the move never knew them and has the agent's redaction alone for those reports.
+
+A credential that does not open (no key for it, a damaged row) never stops ingestion: the
+observation is judged and stored with its status and counts, and the parts of its records that
+can carry a value are withheld, never stored as they came (each request record null, each
+failure's detail and warning's message empty; times, statuses, kinds and rendition keys stay).
+The same holds while reports made with a credential that never opened may still arrive. Each
+such report is logged and counted in `stonefly_ingest_records_withheld_total`, and the open is
+retried after `UNOPENED_CREDENTIAL_RETRY` (30 s), not on every batch. Past 4,096 cached
+credentials the cache starts afresh, and past 65,536 endpoints it forgets which credential each
+used before, as a restart would.
+
+The scrub's own cost is measured apart from the database, where the end-to-end benchmark's
+noise would hide it: `what_the_ingestion_scrub_costs_per_report` (in `ingestion_load`, ignored
+by default, no database) scrubs a fixed live report of 8 observations, which the agent already
+redacted, of a credential with a query value, a header, a cookie and a bearer token. In a
+release build on an Apple laptop the best of five runs of 2,000 takes 10.7 to 11.0
+microseconds a report (about 1.4 a record), against about 1.3 ms of a connection per report
+("Ingestion's throughput"): under 1 %. After a move, the union of the current and retired
+credentials is built again for each report until the retired ones expire, a few microseconds
+more.
 
 **Rollups.** `endpoint_minute` (daily partitions, 90 days) and `endpoint_hour` (monthly
 partitions, 24 months) hold the worst status, the polls at each status, failed reads, samples

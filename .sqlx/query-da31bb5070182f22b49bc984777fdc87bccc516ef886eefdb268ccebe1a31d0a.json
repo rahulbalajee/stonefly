@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select e.id, p.id as profile_id, p.secret_generation as \"generation!\"\n               from endpoints e\n               join auth_profiles p on p.tenant_id = e.tenant_id and p.id = e.auth_profile_id\n              where e.tenant_id = $1 and e.id = any($2) and p.deleted_at is null",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "profile_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "auth_profiles",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "generation!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "auth_profiles",
+            "name": "secret_generation"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "da31bb5070182f22b49bc984777fdc87bccc516ef886eefdb268ccebe1a31d0a"
+}

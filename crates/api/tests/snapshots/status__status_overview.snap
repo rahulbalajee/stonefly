@@ -1,0 +1,99 @@
+---
+source: crates/api/tests/status.rs
+expression: shown
+---
+{
+  "as_of": "2027-01-15T08:00:00Z",
+  "counts": {
+    "degraded": 0,
+    "down": 1,
+    "unknown": 1,
+    "up": 0
+  },
+  "items": [
+    {
+      "endpoints": [
+        {
+          "enabled": true,
+          "id": "00000000-0000-0000-0000-000000000014",
+          "live_edge_lag_ms": 9400,
+          "name": "primary",
+          "reason": "all checks pass",
+          "since": "2027-01-15T07:58:30Z",
+          "speed_ratio": 0.18,
+          "status": "up",
+          "strip": [
+            null,
+            "up",
+            "up",
+            "up",
+            "up"
+          ],
+          "version": 5
+        },
+        {
+          "enabled": true,
+          "id": "00000000-0000-0000-0000-000000000015",
+          "live_edge_lag_ms": null,
+          "name": "backup",
+          "reason": "playlist_stalled: no new segment for 31 s",
+          "since": "2027-01-15T07:58:30Z",
+          "speed_ratio": null,
+          "status": "down",
+          "strip": [
+            null,
+            "up",
+            "up",
+            "down",
+            "down"
+          ],
+          "version": 5
+        }
+      ],
+      "id": "00000000-0000-0000-0000-00000000000a",
+      "labels": {
+        "customer": "Example Sports"
+      },
+      "name": "Sports 1",
+      "reason": "backup: playlist_stalled: no new segment for 31 s",
+      "since": "2027-01-15T07:58:30Z",
+      "status": "down",
+      "version": 3
+    },
+    {
+      "endpoints": [
+        {
+          "enabled": true,
+          "id": "00000000-0000-0000-0000-000000000016",
+          "live_edge_lag_ms": null,
+          "name": "primary",
+          "reason": "no successful read yet",
+          "since": null,
+          "speed_ratio": null,
+          "status": "unknown",
+          "strip": [
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "version": 5
+        }
+      ],
+      "id": "00000000-0000-0000-0000-00000000000b",
+      "labels": {
+        "tier": "premium"
+      },
+      "name": "Sports 2",
+      "reason": "primary: no successful read yet",
+      "since": null,
+      "status": "unknown",
+      "version": 3
+    }
+  ],
+  "next_cursor": null,
+  "rollup_lag_ms": 120000,
+  "strip_provisional_from": "2027-01-15T07:58:00Z",
+  "strip_start": "2027-01-15T07:01:00Z"
+}

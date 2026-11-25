@@ -89,7 +89,8 @@ impl AgentTokenService {
             | WriteOutcome::MissingReference(_)
             | WriteOutcome::HostNotAllowed { .. }
             | WriteOutcome::HostsInUse { .. }
-            | WriteOutcome::InUse { .. }) => Err(unexpected(other)),
+            | WriteOutcome::InUse { .. }
+            | WriteOutcome::LimitReached { .. }) => Err(unexpected(other)),
         }
     }
 
@@ -121,7 +122,8 @@ impl AgentTokenService {
             | WriteOutcome::MissingReference(_)
             | WriteOutcome::HostNotAllowed { .. }
             | WriteOutcome::HostsInUse { .. }
-            | WriteOutcome::InUse { .. }) => Err(unexpected(other)),
+            | WriteOutcome::InUse { .. }
+            | WriteOutcome::LimitReached { .. }) => Err(unexpected(other)),
         }
     }
 

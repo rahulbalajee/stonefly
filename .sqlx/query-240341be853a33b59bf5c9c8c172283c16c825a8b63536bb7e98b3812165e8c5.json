@@ -1,0 +1,80 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select observed_at as \"observed_at: Timestamp\", status, max_lag_ms, failed_reads,\n                    bytes\n               from probe_polls\n              where tenant_id = $1 and endpoint_id = $2\n                and observed_at >= $3 and observed_at < $4\n              order by observed_at desc, agent_id desc, generation desc\n              limit $5",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "observed_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "probe_polls",
+            "name": "observed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "probe_polls",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "max_lag_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "probe_polls",
+            "name": "max_lag_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "failed_reads",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "probe_polls",
+            "name": "failed_reads"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "probe_polls",
+            "name": "bytes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "240341be853a33b59bf5c9c8c172283c16c825a8b63536bb7e98b3812165e8c5"
+}

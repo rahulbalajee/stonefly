@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 use jiff_sqlx::{Timestamp, ToSqlx};
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgConnection, PgPool, Postgres, Transaction};
+// What recorded a status change: one type for what is written here and what the status reads
+// and the event stream parse back, so a new source cannot be written that they refuse.
+pub(crate) use stonefly_application::ports::ChangeSource;
 use stonefly_application::ports::{IdGenerator, MemoryReset, MemoryResetCause, RepoError};
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{ChannelId, EndpointId};
@@ -34,6 +37,9 @@ pub const STATUS_CHANNEL: &str = "stonefly_status";
 /// retries (an agent sends its batch again, the engine's next pass takes the endpoint again,
 /// an operator's write answers 503). How long commits really take after their ids is
 /// `stonefly_status_change_commit_lag_seconds`.
+///
+/// Migration 0009 refuses a status change or a channel move written by a transaction without
+/// this bound or with a longer one, so the two change together; a test pins them equal.
 pub const STATUS_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Begins a transaction that may record status changes, bounded by `timeout` (in production
@@ -344,25 +350,6 @@ pub(crate) async fn write(
     .await
     .map_err(map_sqlx)?;
     Ok(())
-}
-
-/// What judged a status change.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum ChangeSource {
-    Ingest,
-    Staleness,
-    /// An update of the endpoint's probe configuration started its measurements afresh.
-    Config,
-}
-
-impl ChangeSource {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Ingest => "ingest",
-            Self::Staleness => "staleness",
-            Self::Config => "config",
-        }
-    }
 }
 
 /// Sets an endpoint's stored memory aside because its probe configuration changed (ADR 0015),

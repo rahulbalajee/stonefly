@@ -11,11 +11,11 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 use stonefly_application::audit::AuditEntry;
 use stonefly_application::ports::{
-    AgentCap, AgentRecord, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository,
-    AssignedEndpoint, AssignedProfile, ClaimedProbeTest, CompleteOutcome, IdGenerator,
-    IngestOutcome, IngestStore, IngestUnit, MemoryReset, MemoryResetCause, ProbeTest,
-    ProbeTestRepository, ProbeTestStatus, RegisterOutcome, RepoError, ReportJudge, Standing,
-    TokenHash, WriteOutcome,
+    AgentCap, AgentRecord, AgentRegistration, AgentRepository, AgentSeen, AgentToken,
+    AgentTokenRepository, AssignedEndpoint, AssignedProfile, ClaimedProbeTest, CompleteOutcome,
+    EndpointCredential, IdGenerator, IngestOutcome, IngestStore, IngestUnit, MemoryReset,
+    MemoryResetCause, Page, PageRequest, ProbeTest, ProbeTestRepository, ProbeTestStatus,
+    RegisterOutcome, RepoError, ReportJudge, Standing, TokenHash, WriteOutcome,
 };
 use stonefly_domain::agents::{AgentId, AgentTokenId, Requirements};
 use stonefly_domain::identity::TenantId;
@@ -43,6 +43,9 @@ pub struct StoredEndpoint {
     pub polls: usize,
     pub samples: usize,
     pub changes: Vec<StatusChange>,
+    /// Every record stored, as the PostgreSQL adapter writes them: each round's ladder and
+    /// rendition reads, then each sample's request and failure.
+    pub records: Vec<Value>,
     /// Set by [`InMemoryAgentStore::make_memory_unreadable`]: the next report finds the
     /// memory unreadable for this reason, as the PostgreSQL adapter would a row of another
     /// format.
@@ -350,13 +353,24 @@ impl AgentRepository for InMemoryAgentStore {
             .collect())
     }
 
-    async fn list(&self, tenant: TenantId) -> Result<Vec<AgentRecord>, RepoError> {
+    async fn list(
+        &self,
+        tenant: TenantId,
+        seen: AgentSeen,
+        page: PageRequest,
+    ) -> Result<Page<AgentRecord>, RepoError> {
         self.check()?;
         let state = lock(&self.state);
         let mut agents: Vec<_> = state
             .agents
             .values()
             .filter(|agent| agent.tenant_id == tenant)
+            .filter(|agent| match seen {
+                AgentSeen::Any => true,
+                AgentSeen::Live(at) => agent.last_seen_at >= at && agent.deregistered_at.is_none(),
+                AgentSeen::Gone(at) => agent.last_seen_at < at || agent.deregistered_at.is_some(),
+            })
+            .filter(|agent| page.after.is_none_or(|after| agent.id.as_uuid() > after))
             .map(|agent| AgentRecord {
                 assigned: i64::try_from(
                     state
@@ -369,12 +383,18 @@ impl AgentRepository for InMemoryAgentStore {
                 ..agent.clone()
             })
             .collect();
-        agents.sort_by(|a, b| {
-            b.last_seen_at
-                .cmp(&a.last_seen_at)
-                .then(a.id.as_uuid().cmp(&b.id.as_uuid()))
-        });
-        Ok(agents)
+        agents.sort_by_key(|agent| agent.id.as_uuid());
+        let limit = usize::try_from(page.limit).unwrap_or(usize::MAX);
+        let more = agents.len() > limit;
+        agents.truncate(limit);
+        Ok(Page {
+            next_after: if more {
+                agents.last().map(|agent| agent.id.as_uuid())
+            } else {
+                None
+            },
+            items: agents,
+        })
     }
 }
 
@@ -384,9 +404,25 @@ impl ProbeTestRepository for InMemoryAgentStore {
         &self,
         test: &ProbeTest,
         audit: &AuditEntry,
+        max_open: u32,
     ) -> Result<WriteOutcome, RepoError> {
         self.check()?;
         let mut state = lock(&self.state);
+        let open = state
+            .tests
+            .values()
+            .filter(|other| {
+                other.tenant_id == test.tenant_id
+                    && matches!(
+                        other.status,
+                        ProbeTestStatus::Pending | ProbeTestStatus::Running
+                    )
+                    && other.expires_at > test.created_at
+            })
+            .count();
+        if open >= usize::try_from(max_open).unwrap_or(usize::MAX) {
+            return Ok(WriteOutcome::LimitReached { limit: max_open });
+        }
         state.tests.insert(test.id, test.clone());
         state.audit.push(audit.clone());
         Ok(WriteOutcome::Written)
@@ -497,6 +533,32 @@ impl ProbeTestRepository for InMemoryAgentStore {
 
 #[async_trait]
 impl IngestStore for InMemoryAgentStore {
+    /// This store holds no auth profiles: an assigned endpoint's profile stands for them, its
+    /// version for the sealed secret's generation (a replaced credential moves both).
+    async fn credential_keys(
+        &self,
+        tenant: TenantId,
+        endpoints: &[EndpointId],
+    ) -> Result<Vec<EndpointCredential>, RepoError> {
+        self.check()?;
+        let state = lock(&self.state);
+        Ok(endpoints
+            .iter()
+            .filter_map(|endpoint| state.assignments.get(endpoint))
+            .filter(|assigned| assigned.endpoint.tenant_id() == tenant)
+            .filter_map(|assigned| {
+                assigned
+                    .auth_profile
+                    .as_ref()
+                    .map(|profile| EndpointCredential {
+                        endpoint: assigned.endpoint.id(),
+                        profile: profile.id,
+                        generation: profile.version,
+                    })
+            })
+            .collect())
+    }
+
     async fn ingest(
         &self,
         unit: IngestUnit<'_>,
@@ -552,6 +614,14 @@ impl IngestStore for InMemoryAgentStore {
         stored.batches.push(unit.batch_id);
         stored.polls += judgement.polls.len();
         stored.samples += judgement.samples.len();
+        for poll in judgement.polls {
+            stored.records.extend(poll.ladder);
+            stored.records.extend(poll.renditions);
+        }
+        for sample in judgement.samples {
+            stored.records.extend(sample.request);
+            stored.records.extend(sample.failure);
+        }
         stored.changes.extend(changes.iter().cloned());
         Ok(IngestOutcome::Stored {
             changes,

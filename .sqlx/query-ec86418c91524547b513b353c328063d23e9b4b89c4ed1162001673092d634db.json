@@ -1,0 +1,126 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select observed_at as \"observed_at: Timestamp\", agent_id, generation, status,\n                    max_lag_ms, failed_reads, bytes, ladder, renditions\n               from probe_polls\n              where tenant_id = $1 and endpoint_id = $2 and observed_at >= $3\n              order by observed_at desc\n              limit 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "observed_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "probe_polls",
+            "name": "observed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "agent_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "probe_polls",
+            "name": "agent_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "generation",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "probe_polls",
+            "name": "generation"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "probe_polls",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "max_lag_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "probe_polls",
+            "name": "max_lag_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "failed_reads",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "probe_polls",
+            "name": "failed_reads"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "probe_polls",
+            "name": "bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "ladder",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "probe_polls",
+            "name": "ladder"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "renditions",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "probe_polls",
+            "name": "renditions"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "ec86418c91524547b513b353c328063d23e9b4b89c4ed1162001673092d634db"
+}

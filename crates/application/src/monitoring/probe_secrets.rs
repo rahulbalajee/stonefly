@@ -14,8 +14,9 @@ use crate::ports::{AuthProfileRepository, Cipher, SecretContext};
 ///
 /// It takes no actor, because agents authenticate with agent tokens, not as users, and so it
 /// checks no permission. That is why it is a service of its own: the public API's state
-/// (`AppState`) never holds one, so no public handler can reach it, and secrets stay
-/// write-only there. Only the agent listener's state will.
+/// (`AppState`) never holds one where a handler can reach it, and secrets stay write-only
+/// there. Only the agent listener's state does, and the public reads' [`super::RecordScrubber`]
+/// keeps one private to find the values it replaces, never to return them.
 pub struct ProbeSecrets {
     profiles: Arc<dyn AuthProfileRepository>,
     cipher: Arc<dyn Cipher>,
@@ -40,6 +41,20 @@ impl ProbeSecrets {
         tenant: TenantId,
         id: AuthProfileId,
     ) -> Result<Option<Credential>, AppError> {
+        Ok(self
+            .credential_and_generation(tenant, id)
+            .await?
+            .map(|(credential, _)| credential))
+    }
+
+    /// [`Self::credential`], with the generation of the sealed secret it was opened from: what
+    /// a cache of opened credentials keys it by. It can be newer than a generation read just
+    /// before, when the credential was replaced in between.
+    pub async fn credential_and_generation(
+        &self,
+        tenant: TenantId,
+        id: AuthProfileId,
+    ) -> Result<Option<(Credential, i64)>, AppError> {
         let Some(stored) = self.profiles.sealed_credential(tenant, id).await? else {
             return Ok(None);
         };
@@ -50,6 +65,7 @@ impl ProbeSecrets {
                 &SecretContext::auth_profile(tenant, id, stored.generation),
             )
             .await?;
-        credential_codec::decode(&plaintext).map(Some)
+        let credential = credential_codec::decode(&plaintext)?;
+        Ok(Some((credential, stored.generation)))
     }
 }

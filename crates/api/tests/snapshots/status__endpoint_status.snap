@@ -1,0 +1,156 @@
+---
+source: crates/api/tests/status.rs
+expression: endpoint
+---
+{
+  "assignment": {
+    "agent_id": "00000000-0000-0000-0000-0000000000a1",
+    "generation": 3,
+    "since": "2027-01-15T06:00:00Z",
+    "unassigned_reason": null
+  },
+  "channel_id": "00000000-0000-0000-0000-00000000000a",
+  "checks": [
+    {
+      "kind": "manifest_unreachable",
+      "level": "ok",
+      "rendition": null,
+      "since": "2027-01-15T07:00:00Z",
+      "summary": "every playlist answered"
+    },
+    {
+      "kind": "playlist_stalled",
+      "level": "fail",
+      "rendition": "video/720p.m3u8",
+      "since": "2027-01-15T07:58:30Z",
+      "summary": "newest segment 31 s old, target duration 6 s"
+    }
+  ],
+  "enabled": true,
+  "id": "00000000-0000-0000-0000-000000000015",
+  "last_observation_at": "2027-01-15T07:59:58Z",
+  "live_edge_lag_ms": null,
+  "name": "backup",
+  "newest_ladder": {
+    "agent_id": "00000000-0000-0000-0000-0000000000a1",
+    "bytes": 1100,
+    "failed_reads": 0,
+    "generation": 3,
+    "ladder": {
+      "failure": null,
+      "renditions": [
+        "video/720p.m3u8"
+      ],
+      "request": {
+        "bytes": 1100,
+        "elapsed_ms": 120.0,
+        "headers": [
+          {
+            "name": "x-cache",
+            "value": "HIT"
+          }
+        ],
+        "redirects": [],
+        "server_ip": "192.0.2.10",
+        "status": 200,
+        "time_to_first_byte_ms": 42.0,
+        "url": "https://cdn.example.com/live/master.m3u8"
+      },
+      "spec_warnings": [],
+      "started_at": "2027-01-15T07:59:54Z"
+    },
+    "max_lag_ms": 31200,
+    "observed_at": "2027-01-15T07:59:54Z",
+    "renditions": [
+      {
+        "elapsed_ms": 120.0,
+        "failure": null,
+        "playlist": {
+          "cadence_spread_ms": 0.0,
+          "ended": false,
+          "gaps": null,
+          "mean_segment_duration_ms": 6000.0,
+          "newest_segment_duration_ms": 6000.0,
+          "newest_segment_start": "2027-01-15T07:59:17Z",
+          "newest_sequence": 1000,
+          "segment_count": 5,
+          "spec_warnings": [],
+          "target_duration_ms": 6000.0,
+          "timeline_breaks": [],
+          "timeline_breaks_known_from": 996
+        },
+        "rendition": "video/720p.m3u8",
+        "request": {
+          "bytes": 1100,
+          "elapsed_ms": 120.0,
+          "headers": [
+            {
+              "name": "x-cache",
+              "value": "HIT"
+            }
+          ],
+          "redirects": [],
+          "server_ip": "192.0.2.10",
+          "status": 200,
+          "time_to_first_byte_ms": 42.0,
+          "url": "https://cdn.example.com/live/video/720p.m3u8"
+        },
+        "started_at": "2027-01-15T07:59:54Z"
+      }
+    ],
+    "status": "down"
+  },
+  "newest_poll": {
+    "agent_id": "00000000-0000-0000-0000-0000000000a1",
+    "bytes": 1100,
+    "failed_reads": 0,
+    "generation": 3,
+    "ladder": null,
+    "max_lag_ms": 31200,
+    "observed_at": "2027-01-15T07:59:58Z",
+    "renditions": [
+      {
+        "elapsed_ms": 120.0,
+        "failure": null,
+        "playlist": {
+          "cadence_spread_ms": 0.0,
+          "ended": false,
+          "gaps": null,
+          "mean_segment_duration_ms": 6000.0,
+          "newest_segment_duration_ms": 6000.0,
+          "newest_segment_start": "2027-01-15T07:59:21Z",
+          "newest_sequence": 1000,
+          "segment_count": 5,
+          "spec_warnings": [],
+          "target_duration_ms": 6000.0,
+          "timeline_breaks": [],
+          "timeline_breaks_known_from": 996
+        },
+        "rendition": "video/720p.m3u8",
+        "request": {
+          "bytes": 1100,
+          "elapsed_ms": 120.0,
+          "headers": [
+            {
+              "name": "x-cache",
+              "value": "HIT"
+            }
+          ],
+          "redirects": [],
+          "server_ip": "192.0.2.10",
+          "status": 200,
+          "time_to_first_byte_ms": 42.0,
+          "url": "https://cdn.example.com/live/video/720p.m3u8"
+        },
+        "started_at": "2027-01-15T07:59:58Z"
+      }
+    ],
+    "status": "down"
+  },
+  "reason": "playlist_stalled: no new segment for 31 s",
+  "since": "2027-01-15T07:58:30Z",
+  "speed_ratio": null,
+  "stale_after": "2027-01-15T08:00:13Z",
+  "status": "down",
+  "version": 5
+}

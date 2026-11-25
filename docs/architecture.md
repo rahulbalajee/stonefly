@@ -57,6 +57,11 @@ probe agent; the analyze agent arrives with Phase 5.
   format-neutral snapshots through a `ManifestReader`; HLS is the first reader, DASH the next,
   and the checks never see the format. A snapshot says what the checks need in their own terms,
   such as where the timeline breaks (an HLS discontinuity, later a DASH period).
+- **Live status from one listener per process** (ADR 0017). Each API process holds one
+  `LISTEN` and fans status changes out to its consoles' event streams through bounded
+  buffers that keep the newest change of each endpoint. Event ids are change ids: a console
+  that reconnects is replayed what it missed, or told to reload, never left with a silent
+  gap, also when the listening connection was lost.
 - **The engine owns time.** Assignment, staleness, "held for N seconds", notification
   retries, schedules, rollups and partition upkeep, each loop claiming its work with
   `SKIP LOCKED` or an advisory lock, so two replicas need no leader election.

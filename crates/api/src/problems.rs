@@ -123,3 +123,68 @@ impl IntoResponses for DeleteProblems {
         ])
     }
 }
+
+/// An endpoint's history: a bad range, limit or cursor is 422; an unknown endpoint 404.
+pub(crate) struct HistoryProblems;
+
+impl IntoResponses for HistoryProblems {
+    fn responses() -> BTreeMap<String, RefOr<Response>> {
+        problems(&[
+            MALFORMED,
+            UNAUTHENTICATED,
+            FORBIDDEN,
+            NOT_FOUND,
+            INVALID,
+            UNAVAILABLE,
+        ])
+    }
+}
+
+/// Starting a probe test.
+pub(crate) struct ProbeTestProblems;
+
+impl IntoResponses for ProbeTestProblems {
+    fn responses() -> BTreeMap<String, RefOr<Response>> {
+        problems(&[
+            MALFORMED,
+            UNAUTHENTICATED,
+            FORBIDDEN,
+            NOT_JSON,
+            INVALID,
+            (
+                429,
+                "The tenant already has 10 probe tests waiting for or running on an agent \
+                 (`too_many_probe_tests`): retry when one finishes, within 30 seconds",
+            ),
+            UNAVAILABLE,
+        ])
+    }
+}
+
+/// Opening the event stream. Once it is open, failures arrive as events.
+pub(crate) struct EventProblems;
+
+impl IntoResponses for EventProblems {
+    fn responses() -> BTreeMap<String, RefOr<Response>> {
+        problems(&[
+            (
+                400,
+                "A query parameter does not parse (`last_event_id` sent twice, for example)",
+            ),
+            UNAUTHENTICATED,
+            FORBIDDEN,
+            (
+                429,
+                "The user or the tenant already has as many streams open on this server as it \
+                 may (`too_many_streams`), or resumes them faster than the server allows \
+                 (`too_many_resumes`): close a stream, or retry later",
+            ),
+            (
+                503,
+                "The server is shutting down, already serves as many streams as it can, or \
+                 has not heard the status changes for a while (`unavailable`): retry, another \
+                 replica may answer",
+            ),
+        ])
+    }
+}

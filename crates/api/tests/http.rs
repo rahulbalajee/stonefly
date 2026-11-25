@@ -11,19 +11,23 @@ use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use axum::routing::get;
 use http_body_util::BodyExt;
+use jiff::SignedDuration;
 use metrics_exporter_prometheus::PrometheusBuilder;
 use serde_json::Value;
 use stonefly_api::{
-    AppState, DevAuthenticator, Environment, HttpLimits, OpsState, apply_layers, ops_router, router,
+    AppState, DevAuthenticator, Environment, EventHub, EventStreamSettings, HttpLimits, OpsState,
+    apply_layers, ops_router, router,
 };
+use stonefly_application::agents::{AgentDirectory, ProbeTestService};
 use stonefly_application::identity::{IdentityService, ProvisionUser};
 use stonefly_application::monitoring::{
-    AuthProfileService, ChannelService, EndpointService, ProbeProfileService,
+    AuthProfileService, ChannelService, EndpointService, ProbeProfileService, RecordScrubber,
 };
+use stonefly_application::status::{EventSettings, StatusEvents, StatusService, StatusSettings};
 use stonefly_domain::identity::{DisplayName, Email, Role, TenantName, TenantSlug};
 use stonefly_testkit::{
-    FakeCipher, FixedClock, InMemoryIdentityStore, InMemoryMonitoringStore, SequentialIds,
-    SwitchableCheck,
+    FakeCipher, FakeStatusFeed, FixedClock, InMemoryAgentStore, InMemoryIdentityStore,
+    InMemoryMonitoringStore, InMemoryStatusStore, SequentialIds, SwitchableCheck,
 };
 use tower::ServiceExt;
 
@@ -58,6 +62,11 @@ fn api() -> (Router, Arc<InMemoryIdentityStore>) {
     let monitoring = Arc::new(InMemoryMonitoringStore::default());
     let clock = Arc::new(FixedClock::default_start());
     let ids = Arc::new(SequentialIds::default());
+    let agents = Arc::new(InMemoryAgentStore::default());
+    let scrubber = Arc::new(RecordScrubber::new(
+        monitoring.clone(),
+        Arc::new(FakeCipher::default()),
+    ));
     let state = AppState {
         identity,
         auth: Arc::new(auth),
@@ -74,10 +83,36 @@ fn api() -> (Router, Arc<InMemoryIdentityStore>) {
         auth_profiles: Arc::new(AuthProfileService::new(
             monitoring.clone(),
             Arc::new(FakeCipher::default()),
-            clock,
-            ids,
+            clock.clone(),
+            ids.clone(),
         )),
         probe_profiles: Arc::new(ProbeProfileService::new(monitoring)),
+        status: Arc::new(StatusService::new(
+            Arc::new(InMemoryStatusStore::default()),
+            scrubber.clone(),
+            clock.clone(),
+            StatusSettings::default(),
+        )),
+        events: EventHub::new(
+            Arc::new(StatusEvents::new(
+                Arc::new(FakeStatusFeed::default()),
+                clock.clone(),
+                EventSettings::default(),
+            )),
+            EventStreamSettings::default(),
+        ),
+        agents: Arc::new(AgentDirectory::new(
+            agents.clone(),
+            clock.clone(),
+            SignedDuration::from_secs(15),
+        )),
+        probe_tests: Arc::new(ProbeTestService::new(
+            agents,
+            scrubber,
+            clock,
+            ids,
+            ProbeTestService::DEFAULT_TTL,
+        )),
     };
     (router(state, &LIMITS), store)
 }

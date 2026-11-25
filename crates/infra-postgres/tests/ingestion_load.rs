@@ -35,7 +35,17 @@
 //! the end (0: computed from the measured rate instead), `STONEFLY_BENCH_CONNECTIONS` ingestion may
 //! hold at once (8), `STONEFLY_BENCH_CONCURRENCY` reports of one batch at once (as many),
 //! `STONEFLY_BENCH_POOL` connections (two more), `STONEFLY_BENCH_WORKERS` runtime threads (4),
-//! `STONEFLY_BENCH_EXTRA_CUTS` other batch cuts to run with audio apart (`2500,10000`; none).
+//! `STONEFLY_BENCH_EXTRA_CUTS` other batch cuts to run with audio apart (`2500,10000`; none),
+//! `STONEFLY_BENCH_CREDENTIAL` (1): every endpoint uses one auth profile with a static
+//! credential (a query parameter, a header, a cookie and a bearer token), so ingestion opens and
+//! looks for its values in every record, as it does for a tokenised stream; 0 for none.
+//!
+//! The scrub's in-process cost alone, which needs no database, is its own measurement:
+//!
+//! ```text
+//! cargo test --release -p stonefly-infra-postgres --test ingestion_load \
+//!   what_the_ingestion_scrub_costs_per_report -- --ignored --nocapture
+//! ```
 
 #![allow(
     clippy::unwrap_used,
@@ -56,13 +66,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp};
+use secrecy::SecretString;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, PgPool};
 use stonefly_application::agents::{AgentPrincipal, AgentService, AgentSettings};
 use stonefly_application::audit::{AuditActor, AuditEntry};
 use stonefly_application::engine::{RendezvousPlanner, RetentionPlan};
-use stonefly_application::ingest::{BatchInput, IngestService, IngestWindow, judge_report};
-use stonefly_application::monitoring::ProbeSecrets;
+use stonefly_application::ingest::{
+    BatchInput, IngestService, IngestWindow, judge_report, scrub_report,
+};
+use stonefly_application::monitoring::{
+    AuthProfileService, CreateAuthProfile, IngestScrubber, ProbeSecrets, Redactor, Scrub,
+};
 use stonefly_application::ports::{
     AgentCap, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository,
     AssignmentStore, ChannelRepository, LadderInput, PartitionStore, PollInput, ReadInput,
@@ -70,10 +85,11 @@ use stonefly_application::ports::{
 };
 use stonefly_application::system::UuidV7Generator;
 use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
-use stonefly_domain::identity::{Tenant, TenantId, TenantName, TenantSlug};
+use stonefly_domain::identity::{Actor, Role, Tenant, TenantId, TenantName, TenantSlug, UserId};
 use stonefly_domain::monitoring::{
-    Channel, ChannelId, ChannelName, Endpoint, EndpointId, EndpointName, EndpointSource, Labels,
-    NewChannel, NewEndpoint, PlaybackUrl, ProbeProfileId, StreamFormat,
+    AllowedHosts, AuthProfileId, AuthProfileName, Channel, ChannelId, ChannelName, Credential,
+    Endpoint, EndpointId, EndpointName, EndpointSource, Labels, NewChannel, NewEndpoint,
+    PlaybackUrl, ProbeProfileId, StaticCredential, StreamFormat,
 };
 use stonefly_domain::probe::{
     EndpointState, LadderOutcome, LadderRead, LadderSnapshot, ProfileKind, ReadOutcome,
@@ -525,7 +541,7 @@ async fn fresh_schema(url: &str) {
     conn.close().await.unwrap();
 }
 
-async fn seed(pool: &PgPool, endpoints: usize) {
+async fn seed(pool: &PgPool, endpoints: usize, credential: bool) {
     let tenant = TenantId::from_uuid(TENANT);
     PgTenantRepository::new(pool.clone())
         .insert(
@@ -539,6 +555,11 @@ async fn seed(pool: &PgPool, endpoints: usize) {
         )
         .await
         .unwrap();
+    let auth_profile_id = if credential {
+        Some(seed_profile(pool, tenant).await)
+    } else {
+        None
+    };
     let channels = PgChannelRepository::new(pool.clone());
     for n in 0..endpoints.div_ceil(PER_CHANNEL) {
         let channel_id = ChannelId::from_uuid(channel_uuid(n));
@@ -557,7 +578,7 @@ async fn seed(pool: &PgPool, endpoints: usize) {
                         ))
                         .unwrap(),
                     },
-                    auth_profile_id: None,
+                    auth_profile_id,
                     probe_profile_id: ProbeProfileId::STANDARD,
                     enabled: true,
                     now: base(),
@@ -633,6 +654,102 @@ async fn seed(pool: &PgPool, endpoints: usize) {
         .unwrap()
         .unwrap();
     assert_eq!(summary.moved as usize, endpoints);
+}
+
+/// One auth profile with a static credential of every part, sealed as the API seals it. The
+/// agent redacts its values, as the bench's records show, so ingestion looks for each of them in
+/// every record and finds none: its usual case.
+async fn seed_profile(pool: &PgPool, tenant: TenantId) -> AuthProfileId {
+    let user = UserId::from_uuid(Uuid::from_u128(0xbe));
+    sqlx::query(
+        "insert into users (id, tenant_id, email, display_name, role, created_at, updated_at,
+                            version)
+         values ($1, $2, 'bench@example.com', 'Bench', 'admin', now(), now(), 1)",
+    )
+    .bind(user.as_uuid())
+    .bind(tenant.as_uuid())
+    .execute(pool)
+    .await
+    .unwrap();
+    let profile = AuthProfileService::new(
+        Arc::new(PgAuthProfileRepository::new(pool.clone())),
+        Arc::new(FakeCipher::default()),
+        Arc::new(FixedClock::at(base())),
+        Arc::new(UuidV7Generator),
+    )
+    .create(
+        &Actor::new(tenant, user, Role::Admin),
+        CreateAuthProfile {
+            name: AuthProfileName::parse("bench cdn token").unwrap(),
+            allowed_hosts: AllowedHosts::parse(&["cdn.example.com"]).unwrap(),
+            credential: bench_credential(),
+        },
+    )
+    .await
+    .unwrap();
+    profile.id()
+}
+
+/// A static credential of every part, each value long enough to be looked for.
+fn bench_credential() -> Credential {
+    let secret = |value: &str| SecretString::from(value.to_owned());
+    Credential::Static(
+        StaticCredential::new(
+            vec![("x-cdn-key".to_owned(), secret("k3y-0f-the-bench-cdn-2027"))],
+            vec![(
+                "token".to_owned(),
+                secret("exp=1800000000~acl=*~hmac=8f2a91c4"),
+            )],
+            vec![("session".to_owned(), secret("s3ss10n-bench-cookie"))],
+            Some(secret("bench.bearer.token.value")),
+        )
+        .unwrap(),
+    )
+}
+
+/// The in-process cost of scrubbing one live report (one endpoint's round of eight reads, as
+/// cut at 200 observations a batch) of the bench credential, apart from the database: the best
+/// of five runs of 2,000 copies of the same report, so the figure is the scrub's and not the
+/// machine's other work. The agent redacted the report, so the scrub finds nothing in it, its
+/// usual case: every string of every record is still looked through for each value.
+fn scrub_cost() -> String {
+    let queue = items(1, Phasing::AudioApart, 400.0, 402.0);
+    let report = report_input(&wire_report(0, &queue.iter().collect::<Vec<_>>()));
+    let observations: usize = report
+        .polls
+        .iter()
+        .map(|poll| poll.renditions.len() + usize::from(poll.ladder.is_some()))
+        .sum::<usize>()
+        + report.samples.len();
+    let scrub = Scrub::Redact(Arc::new(Redactor::of(&bench_credential())));
+    let rounds = 2_000;
+    let mut best = f64::INFINITY;
+    for _ in 0..5 {
+        let mut copies: Vec<ReportInput> = (0..rounds).map(|_| report.clone()).collect();
+        let started = Instant::now();
+        for copy in &mut copies {
+            scrub_report(&scrub, copy);
+        }
+        best = best.min(started.elapsed().as_secs_f64() * 1e6 / f64::from(rounds));
+        assert_eq!(
+            serde_json::to_string(&copies[0].polls[0].renditions[0].stored).unwrap(),
+            serde_json::to_string(&report.polls[0].renditions[0].stored).unwrap(),
+            "the agent's redacted record holds no value of the credential"
+        );
+    }
+    format!(
+        "scrub in process: {best:.1} us per report of {observations} observations \
+         ({:.2} us per observation), best of 5 runs of {rounds}",
+        best / observations as f64
+    )
+}
+
+/// The ingestion scrub's in-process cost alone, without a database (ADR 0015): a fixed report
+/// and credential, so it measures the same work every run.
+#[test]
+#[ignore = "a measurement; run it in release with --ignored --nocapture"]
+fn what_the_ingestion_scrub_costs_per_report() {
+    println!("{}", scrub_cost());
 }
 
 struct Bench {
@@ -1064,6 +1181,7 @@ async fn measure(url: String, workers: usize) {
     let connections: usize = env_or("STONEFLY_BENCH_CONNECTIONS", 8);
     let concurrency: usize = env_or("STONEFLY_BENCH_CONCURRENCY", connections);
     let pool_size: u32 = env_or("STONEFLY_BENCH_POOL", connections as u32 + 2);
+    let credential = env_or("STONEFLY_BENCH_CREDENTIAL", 1_u8) != 0;
     fresh_schema(&url).await;
     let pool = connect_lazy(
         &url,
@@ -1076,20 +1194,22 @@ async fn measure(url: String, workers: usize) {
     )
     .unwrap();
     stonefly_infra_postgres::migrate(&pool).await.unwrap();
-    seed(&pool, endpoints).await;
+    seed(&pool, endpoints, credential).await;
 
     // The clock starts at the warm-up's end; `clock_to` only moves it on.
     let warm_from = 21.0;
     let warm_to = 320.0;
     let clock = Arc::new(FixedClock::at(at(warm_to + 0.3)));
     let ids = Arc::new(UuidV7Generator);
+    let secrets = Arc::new(ProbeSecrets::new(
+        Arc::new(PgAuthProfileRepository::new(pool.clone())),
+        Arc::new(FakeCipher::default()),
+    ));
+    let scrubber = Arc::new(IngestScrubber::new(secrets.clone(), clock.clone()));
     let agents = Arc::new(AgentService::new(
         Arc::new(PgAgentRepository::new(pool.clone())),
         Arc::new(PgProbeTestRepository::new(pool.clone())),
-        Arc::new(ProbeSecrets::new(
-            Arc::new(PgAuthProfileRepository::new(pool.clone())),
-            Arc::new(FakeCipher::default()),
-        )),
+        secrets,
         clock.clone(),
         ids.clone(),
         AgentSettings::default(),
@@ -1100,6 +1220,7 @@ async fn measure(url: String, workers: usize) {
             Duration::from_secs(30),
         )),
         agents,
+        scrubber,
         clock.clone(),
         ids,
         IngestWindow::default(),
@@ -1120,7 +1241,8 @@ async fn measure(url: String, workers: usize) {
     println!(
         "\n== ingestion with warm state: {endpoints} endpoints at TD 2 s, 8 renditions with PDT; \
          load {load:.0} obs/s; pool {pool_size}, ingestion connections {connections}, \
-         {concurrency} reports of a batch at once, {workers} runtime threads"
+         {concurrency} reports of a batch at once, {workers} runtime threads; \
+         credential: {credential}"
     );
     println!("{}", round_trip(&pool).await);
     let took = warm_up(&bench, Phasing::AudioApart, warm_from, warm_to).await;
@@ -1130,6 +1252,7 @@ async fn measure(url: String, workers: usize) {
         took.as_secs_f64()
     );
     print!("{}", report_memory(&pool).await);
+    println!("{}", scrub_cost());
 
     let mut t = warm_to;
     let mut phases = Vec::new();

@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use sqlx::{Connection, PgConnection, PgPool};
 use stonefly_infra_postgres::{
-    DbConfig, POOL_IDLE_CHECK_AFTER, connect_lazy, needs_check, statement_timeout_millis,
+    DbConfig, POOL_IDLE_CHECK_AFTER, connect_feed_lazy, connect_lazy, needs_check,
+    statement_timeout_millis,
 };
 
 fn pool(statement_timeout: Duration) -> PgPool {
@@ -92,6 +93,35 @@ fn only_a_connection_left_idle_is_checked() {
     ));
     assert!(needs_check(POOL_IDLE_CHECK_AFTER));
     assert!(needs_check(Duration::from_secs(600)));
+}
+
+/// The event hub's connections are its own: one for the listener and the few asked for its
+/// reads, each named so a DBA can tell them apart, with the same statement timeout.
+#[tokio::test]
+async fn the_event_hub_gets_connections_of_its_own() {
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must point at PostgreSQL");
+    let config = DbConfig {
+        max_connections: 10,
+        acquire_timeout: Duration::from_secs(5),
+        statement_timeout: Duration::from_secs(7),
+        application_name: "stonefly-pool-test".to_owned(),
+    };
+    let feed = connect_feed_lazy(&url, &config, 2).unwrap();
+    assert_eq!(feed.listener.options().get_max_connections(), 1);
+    assert_eq!(feed.hub.options().get_max_connections(), 2);
+    for (pool, name) in [
+        (&feed.listener, "stonefly-pool-test-listener"),
+        (&feed.hub, "stonefly-pool-test-events"),
+    ] {
+        let (timeout, application): (String, String) = sqlx::query_as(
+            "select current_setting('statement_timeout'), current_setting('application_name')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!((timeout.as_str(), application.as_str()), ("7s", name));
+    }
+    feed.close().await;
 }
 
 #[test]

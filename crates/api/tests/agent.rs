@@ -21,7 +21,9 @@ use stonefly_application::agents::{
 };
 use stonefly_application::audit::{AuditActor, AuditEntry};
 use stonefly_application::ingest::{IngestService, IngestWindow};
-use stonefly_application::monitoring::{AuthProfileService, CreateAuthProfile, ProbeSecrets};
+use stonefly_application::monitoring::{
+    AuthProfileService, CreateAuthProfile, IngestScrubber, ProbeSecrets, RecordScrubber,
+};
 use stonefly_application::ports::{
     AgentToken, AgentTokenRepository, AssignedProfile, Clock, MemoryResetCause, TokenMinter,
     WriteOutcome,
@@ -79,10 +81,11 @@ async fn listener(long_poll: LongPoll) -> Listener {
         clock.clone(),
         ids.clone(),
     ));
+    let secrets = Arc::new(ProbeSecrets::new(monitoring.clone(), cipher.clone()));
     let agents = Arc::new(AgentService::new(
         store.clone(),
         store.clone(),
-        Arc::new(ProbeSecrets::new(monitoring.clone(), cipher.clone())),
+        secrets.clone(),
         clock.clone(),
         // Its own sequence: the first agent registered is AGENT.
         Arc::new(SequentialIds::starting_after(
@@ -93,6 +96,7 @@ async fn listener(long_poll: LongPoll) -> Listener {
     let ingest = Arc::new(IngestService::new(
         store.clone(),
         agents.clone(),
+        Arc::new(IngestScrubber::new(secrets, clock.clone())),
         clock.clone(),
         ids.clone(),
         IngestWindow::default(),
@@ -120,6 +124,7 @@ async fn listener(long_poll: LongPoll) -> Listener {
         shutdown,
         tests: ProbeTestService::new(
             store.clone(),
+            Arc::new(RecordScrubber::new(monitoring.clone(), cipher.clone())),
             clock.clone(),
             ids.clone(),
             ProbeTestService::DEFAULT_TTL,
@@ -1270,6 +1275,48 @@ async fn a_batch_reporting_one_endpoint_twice_is_422_naming_both_places() {
         l.store
             .stored(EndpointId::from_uuid(Uuid::from_u128(20)))
             .is_none()
+    );
+}
+
+/// A report whose endpoint's credential cannot be opened is still stored, its status judged,
+/// with the records that could carry a secret withheld; the transport counts it in
+/// `stonefly_ingest_records_withheld_total`, once per endpoint report, and answers 200.
+#[tokio::test]
+async fn a_report_stored_without_its_records_is_counted() {
+    let metrics = metrics();
+    let l = registered(quick()).await;
+    let profile = profile_with_secret(&l).await;
+    l.store.assign(
+        endpoint(20, Some(profile.id)),
+        Some(agent()),
+        1,
+        Some(profile),
+    );
+    l.store.assign(endpoint(21, None), Some(agent()), 1, None);
+    l.cipher.set_configured(false);
+    let both = batch(
+        1,
+        vec![
+            report(20, 1, vec![read(now(&l), 1)]),
+            report(21, 1, vec![read(now(&l), 1)]),
+        ],
+    );
+    let (status, _, body) = send(
+        &l.app,
+        post("/agent/v1/observations", Some(&l.token), &both),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["stored"],
+        json!([Uuid::from_u128(20), Uuid::from_u128(21)])
+    );
+    let rendered = metrics.render();
+    assert!(
+        rendered
+            .lines()
+            .any(|line| line == "stonefly_ingest_records_withheld_total 1"),
+        "{rendered}"
     );
 }
 

@@ -8,9 +8,9 @@ use jiff_sqlx::{Timestamp, ToSqlx};
 use sqlx::PgPool;
 use stonefly_application::audit::AuditEntry;
 use stonefly_application::ports::{
-    AgentCap, AgentRecord, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository,
-    AssignedEndpoint, AssignedProfile, RegisterOutcome, RepoError, Standing, TokenHash,
-    WriteOutcome,
+    AgentCap, AgentRecord, AgentRegistration, AgentRepository, AgentSeen, AgentToken,
+    AgentTokenRepository, AssignedEndpoint, AssignedProfile, Page, PageRequest, RegisterOutcome,
+    RepoError, Standing, TokenHash, WriteOutcome,
 };
 use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
 use stonefly_domain::identity::TenantId;
@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::audit;
 use crate::endpoints::EndpointRow;
 use crate::error::map_sqlx;
-use crate::rows::violates;
+use crate::rows::{fetch_limit, page, violates};
 use crate::state::profile_from;
 
 const LIVE_TOKEN_NAME: &str = "agent_tokens_live_name";
@@ -402,7 +402,22 @@ impl AgentRepository for PgAgentRepository {
             .collect()
     }
 
-    async fn list(&self, tenant: TenantId) -> Result<Vec<AgentRecord>, RepoError> {
+    async fn list(
+        &self,
+        tenant: TenantId,
+        seen: AgentSeen,
+        request: PageRequest,
+    ) -> Result<Page<AgentRecord>, RepoError> {
+        let (since, before) = match seen {
+            AgentSeen::Any => (None, None),
+            AgentSeen::Live(at) => (Some(at.to_sqlx()), None),
+            AgentSeen::Gone(at) => (None, Some(at.to_sqlx())),
+        };
+        // Keyset paging on the (tenant_id, id) key; the count of each agent's assignments
+        // uses the partial index on assignments (agent_id). Liveness is a filter on that
+        // scan, never an index of its own: a heartbeat moves last_seen_at, and an index on it
+        // would make every heartbeat a non-HOT update (0003). The scan reads at most the
+        // tenant's agents of the last day, since the engine forgets older dead ones.
         let rows = sqlx::query!(
             "select g.id, g.tenant_id, g.token_id, g.region, g.name, g.agent_version,
                     g.protocol_version, g.source_kinds, g.credential_kinds, g.formats,
@@ -413,33 +428,49 @@ impl AgentRepository for PgAgentRepository {
                         as \"assigned!\"
                from agents g
               where g.tenant_id = $1
-              order by g.last_seen_at desc, g.id",
+                and ($2::uuid is null or g.id > $2)
+                and ($3::timestamptz is null
+                     or (g.last_seen_at >= $3 and g.deregistered_at is null))
+                and ($4::timestamptz is null
+                     or g.last_seen_at < $4 or g.deregistered_at is not null)
+              order by g.id
+              limit $5",
             tenant.as_uuid(),
+            request.after,
+            since as _,
+            before as _,
+            fetch_limit(request.limit),
         )
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx)?;
-        Ok(rows
+        let rows = rows
             .into_iter()
-            .map(|row| AgentRecord {
-                id: AgentId::from_uuid(row.id),
-                tenant_id: TenantId::from_uuid(row.tenant_id),
-                token_id: AgentTokenId::from_uuid(row.token_id),
-                region: Region::restore(row.region),
-                name: AgentName::restore(row.name),
-                agent_version: row.agent_version,
-                protocol_version: u32::try_from(row.protocol_version).unwrap_or(0),
-                capabilities: capabilities_from(
-                    &row.source_kinds,
-                    &row.credential_kinds,
-                    &row.formats,
-                ),
-                registered_at: row.registered_at.to_jiff(),
-                last_seen_at: row.last_seen_at.to_jiff(),
-                clock_offset: row.clock_offset_ms.map(SignedDuration::from_millis),
-                deregistered_at: row.deregistered_at.map(|t| t.to_jiff()),
-                assigned: row.assigned,
+            .map(|row| {
+                (
+                    row.id,
+                    AgentRecord {
+                        id: AgentId::from_uuid(row.id),
+                        tenant_id: TenantId::from_uuid(row.tenant_id),
+                        token_id: AgentTokenId::from_uuid(row.token_id),
+                        region: Region::restore(row.region),
+                        name: AgentName::restore(row.name),
+                        agent_version: row.agent_version,
+                        protocol_version: u32::try_from(row.protocol_version).unwrap_or(0),
+                        capabilities: capabilities_from(
+                            &row.source_kinds,
+                            &row.credential_kinds,
+                            &row.formats,
+                        ),
+                        registered_at: row.registered_at.to_jiff(),
+                        last_seen_at: row.last_seen_at.to_jiff(),
+                        clock_offset: row.clock_offset_ms.map(SignedDuration::from_millis),
+                        deregistered_at: row.deregistered_at.map(|t| t.to_jiff()),
+                        assigned: row.assigned,
+                    },
+                )
             })
-            .collect())
+            .collect();
+        Ok(page(rows, request.limit))
     }
 }

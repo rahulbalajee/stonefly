@@ -6,6 +6,7 @@
 //! on any API replica, two replicas ingesting for one endpoint at once take turns on the row
 //! and record each transition once, and nothing judged is lost between judging and writing.
 
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -16,15 +17,16 @@ use serde_json::json;
 use stonefly_domain::ValidationError;
 use stonefly_domain::agents::AgentId;
 use stonefly_domain::identity::TenantId;
-use stonefly_domain::monitoring::EndpointId;
+use stonefly_domain::monitoring::{AuthProfileId, EndpointId};
 use stonefly_domain::probe::{
     CheckSet, EndpointState, FailureKind, LadderOutcome, Observations, ProbeProfile, ProfileKind,
-    ReadOutcome, SampleOutcome, Status, StatusChange,
+    ReadOutcome, SampleOutcome, SpecWarning, Status, StatusChange,
 };
 use uuid::Uuid;
 
 use crate::AppError;
 use crate::agents::{AgentPrincipal, AgentService};
+use crate::monitoring::{IngestScrubber, Scrub};
 use crate::ports::{
     Clock, IdGenerator, IngestOutcome, IngestStore, IngestUnit, JudgedPoll, JudgedSample,
     Judgement, MemoryReset, PollInput, RepoError, ReportInput, ReportJudge, SampleInput,
@@ -75,6 +77,9 @@ pub struct BatchOutcome {
     /// stored, and the transport answers 503 so the agent sends the batch again (the rest of
     /// it is then recognised as already stored).
     pub newer_format: Vec<(EndpointId, i64)>,
+    /// Endpoints whose report was stored with its records withheld ([`Scrub::Withhold`]): their
+    /// credential could not be opened to scrub them. For the transport to log and count.
+    pub records_withheld: Vec<EndpointId>,
 }
 
 /// How many of one batch's reports are ingested at once unless set otherwise
@@ -87,6 +92,7 @@ pub const DEFAULT_BATCH_CONCURRENCY: NonZeroUsize = match NonZeroUsize::new(4) {
 pub struct IngestService {
     store: Arc<dyn IngestStore>,
     agents: Arc<AgentService>,
+    scrubber: Arc<IngestScrubber>,
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGenerator>,
     window: IngestWindow,
@@ -103,9 +109,12 @@ impl std::fmt::Debug for IngestService {
 }
 
 impl IngestService {
+    /// `scrubber` makes every report safe to store before it is judged: required, so no
+    /// ingestion stores what an agent sent as it came.
     pub fn new(
         store: Arc<dyn IngestStore>,
         agents: Arc<AgentService>,
+        scrubber: Arc<IngestScrubber>,
         clock: Arc<dyn Clock>,
         ids: Arc<dyn IdGenerator>,
         window: IngestWindow,
@@ -113,6 +122,7 @@ impl IngestService {
         Self {
             store,
             agents,
+            scrubber,
             clock,
             ids,
             window,
@@ -180,12 +190,14 @@ impl IngestService {
                 reports.push((report, heard_at));
             }
         }
+        let mut scrubs = self.scrubs(who.tenant, &reports).await?;
         // In the batch's order, up to the limit at once, each run to its end: reports start in
         // order as earlier ones finish, results are kept in order, and every one is awaited.
         let limit = self.batch_concurrency.get();
         let mut waiting = reports.into_iter();
         let mut running = FuturesOrdered::new();
         let mut endpoints = Vec::with_capacity(waiting.len());
+        let mut withheld = Vec::with_capacity(waiting.len());
         let mut results = Vec::with_capacity(waiting.len());
         loop {
             while running.len() < limit {
@@ -193,6 +205,10 @@ impl IngestService {
                     break;
                 };
                 endpoints.push(report.endpoint_id);
+                let scrub = scrubs
+                    .remove(&report.endpoint_id)
+                    .unwrap_or_else(Scrub::nothing);
+                withheld.push(matches!(scrub, Scrub::Withhold));
                 let task = ReportTask {
                     store: self.store.clone(),
                     ids: self.ids.clone(),
@@ -202,6 +218,7 @@ impl IngestService {
                     received_at,
                     heard_at,
                     report,
+                    scrub,
                 };
                 // A task of its own: judging a report and decoding and encoding its endpoint's
                 // memory are most of a report's work in this process, and on their own tasks
@@ -218,7 +235,7 @@ impl IngestService {
             }
         }
         let mut failed = None;
-        for (endpoint, result) in endpoints.into_iter().zip(results) {
+        for ((endpoint, result), withheld) in endpoints.into_iter().zip(results).zip(withheld) {
             let stored = match result {
                 Ok(stored) => stored,
                 Err(err) => {
@@ -236,6 +253,9 @@ impl IngestService {
                         .changes
                         .extend(changes.into_iter().map(|change| (endpoint, change)));
                     outcome.memory_resets.extend(memory_reset);
+                    if withheld {
+                        outcome.records_withheld.push(endpoint);
+                    }
                 }
                 IngestOutcome::Duplicate => outcome.duplicates.push(endpoint),
                 IngestOutcome::Fenced { current_generation } => {
@@ -251,6 +271,38 @@ impl IngestService {
             None => Ok(outcome),
         }
     }
+
+    /// How each report's endpoint is scrubbed, from one read of which credential each uses:
+    /// opened credentials are cached, so a batch costs that read, not an open per report.
+    /// Every endpoint is asked for, those without an auth profile too: one that just left its
+    /// profile still has that credential's values looked for a while.
+    async fn scrubs(
+        &self,
+        tenant: TenantId,
+        reports: &[(ReportInput, Timestamp)],
+    ) -> Result<HashMap<EndpointId, Scrub>, AppError> {
+        if reports.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let endpoints: Vec<EndpointId> = reports
+            .iter()
+            .map(|(report, _)| report.endpoint_id)
+            .collect();
+        let credentials: HashMap<EndpointId, (AuthProfileId, i64)> = self
+            .store
+            .credential_keys(tenant, &endpoints)
+            .await?
+            .into_iter()
+            .map(|key| (key.endpoint, (key.profile, key.generation)))
+            .collect();
+        let mut scrubs = HashMap::with_capacity(endpoints.len());
+        for endpoint in endpoints {
+            let credential = credentials.get(&endpoint).copied();
+            let scrub = self.scrubber.scrub(tenant, endpoint, credential).await;
+            scrubs.insert(endpoint, scrub);
+        }
+        Ok(scrubs)
+    }
 }
 
 /// One report of a batch, with what its transaction needs, owned, so it can run on a task of
@@ -264,11 +316,13 @@ struct ReportTask {
     received_at: Timestamp,
     heard_at: Timestamp,
     report: ReportInput,
+    scrub: Scrub,
 }
 
 impl ReportTask {
-    /// Judges the report by the transport checks in its own transaction.
-    async fn run(self) -> Result<IngestOutcome, RepoError> {
+    /// Scrubs the report, then judges it by the transport checks in its own transaction.
+    async fn run(mut self) -> Result<IngestOutcome, RepoError> {
+        scrub_report(&self.scrub, &mut self.report);
         let judge = TransportJudge {
             report: &self.report,
         };
@@ -281,6 +335,51 @@ impl ReportTask {
             heard_at: self.heard_at,
         };
         self.store.ingest(unit, &judge, self.ids.as_ref()).await
+    }
+}
+
+/// Makes a report safe to store, before it is judged (ADR 0015): each record stored as the
+/// agent sent it, and the free text the state machine keeps, a failure's detail and a playlist
+/// warning, which reach the endpoint's reason, checks and memory. The agent redacts all of it
+/// first; this is the server's line behind it, with the values only the server holds.
+pub fn scrub_report(scrub: &Scrub, report: &mut ReportInput) {
+    if scrub.is_noop() {
+        return;
+    }
+    let warnings = |warnings: &mut Vec<SpecWarning>| {
+        for warning in warnings {
+            scrub.text(&mut warning.message);
+        }
+    };
+    for poll in &mut report.polls {
+        if let Some(ladder) = &mut poll.ladder {
+            scrub.record(&mut ladder.stored);
+            match &mut ladder.read.outcome {
+                LadderOutcome::Ok(snapshot) => warnings(&mut snapshot.spec_warnings),
+                LadderOutcome::Failed(failure) => scrub.text(&mut failure.detail),
+            }
+        }
+        for read in &mut poll.renditions {
+            scrub.record(&mut read.stored);
+            match &mut read.read.outcome {
+                ReadOutcome::Ok(snapshot) => warnings(&mut snapshot.spec_warnings),
+                ReadOutcome::Failed(failure) => scrub.text(&mut failure.detail),
+            }
+        }
+    }
+    for sample in &mut report.samples {
+        match scrub {
+            // The sample's request record as a whole: its URL, headers and redirects.
+            Scrub::Withhold => sample.request = None,
+            Scrub::Redact(_) => {
+                if let Some(request) = &mut sample.request {
+                    scrub.record(request);
+                }
+            }
+        }
+        if let SampleOutcome::Failed(failure) = &mut sample.sample.outcome {
+            scrub.text(&mut failure.detail);
+        }
     }
 }
 

@@ -78,8 +78,33 @@ impl ProbeTestRepository for PgProbeTestRepository {
         &self,
         test: &ProbeTest,
         audit: &AuditEntry,
+        max_open: u32,
     ) -> Result<WriteOutcome, RepoError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // The tenant's row, locked so that concurrent requests count one after the other and
+        // cannot pass the limit together. `no key update` leaves the foreign key checks of
+        // other writes, which take `key share`, unblocked.
+        sqlx::query!(
+            "select id from tenants where id = $1 for no key update",
+            test.tenant_id.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        // A test past its deadline no longer counts, whether or not the engine has marked it
+        // expired yet. Served by `probe_tests_open`, which holds only open tests.
+        let open = sqlx::query_scalar!(
+            "select count(*) as \"open!\" from probe_tests
+              where tenant_id = $1 and status in ('pending', 'running') and expires_at > $2",
+            test.tenant_id.as_uuid(),
+            test.created_at.to_sqlx() as _,
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if open >= i64::from(max_open) {
+            return Ok(WriteOutcome::LimitReached { limit: max_open });
+        }
         if let Some(profile) = test.auth_profile_id {
             // Shared lock, as endpoint writes take: a concurrent change of the profile's hosts
             // waits for this test to be queued, and this test is checked against the hosts the

@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::AppError;
 use crate::audit::{AuditActor, AuditEntry};
+use crate::monitoring::RecordScrubber;
 use crate::ports::{
     Clock, IdGenerator, ProbeTest, ProbeTestRepository, ProbeTestStatus, Reference, WriteOutcome,
 };
@@ -26,6 +27,8 @@ pub struct NewProbeTest {
 
 pub struct ProbeTestService {
     tests: Arc<dyn ProbeTestRepository>,
+    /// Scrubs the auth profile's secret values from what the agent reported.
+    scrubber: Arc<RecordScrubber>,
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGenerator>,
     /// How long a test may wait for an agent and run before it expires.
@@ -45,14 +48,23 @@ impl ProbeTestService {
     /// test's fetches are bounded by the fetcher's own limits well inside that.
     pub const DEFAULT_TTL: SignedDuration = SignedDuration::from_secs(30);
 
+    /// The most tests a tenant may have waiting for an agent or running at once. An operator
+    /// tests one stream at a time and a test is over within seconds (30 at most), so ten
+    /// leaves room for several operators onboarding streams together, while a flood of
+    /// requests, or using the agents to fetch arbitrary URLs, is held to ten fetches in
+    /// flight per tenant, about one every three seconds sustained.
+    pub const MAX_OPEN_PER_TENANT: u32 = 10;
+
     pub fn new(
         tests: Arc<dyn ProbeTestRepository>,
+        scrubber: Arc<RecordScrubber>,
         clock: Arc<dyn Clock>,
         ids: Arc<dyn IdGenerator>,
         ttl: SignedDuration,
     ) -> Self {
         Self {
             tests,
+            scrubber,
             clock,
             ids,
             ttl,
@@ -60,7 +72,8 @@ impl ProbeTestService {
     }
 
     /// Queues a test for the agents. The URL's host must be one of the auth profile's allowed
-    /// hosts, as for an endpoint, or the test would send the credential where it may not go.
+    /// hosts, as for an endpoint, or the test would send the credential where it may not go;
+    /// and the tenant may have at most [`Self::MAX_OPEN_PER_TENANT`] tests open.
     pub async fn create(&self, actor: &Actor, spec: NewProbeTest) -> Result<ProbeTest, AppError> {
         actor.require(Permission::ProbeTestsRun)?;
         let now = self.clock.now();
@@ -94,8 +107,13 @@ impl ProbeTestService {
                 "auth_profile_id": test.auth_profile_id.map(|id| id.as_uuid()),
             }),
         };
-        match self.tests.insert(&test, &audit).await? {
+        match self
+            .tests
+            .insert(&test, &audit, Self::MAX_OPEN_PER_TENANT)
+            .await?
+        {
             WriteOutcome::Written => Ok(test),
+            WriteOutcome::LimitReached { limit } => Err(AppError::TooManyProbeTests { limit }),
             WriteOutcome::MissingReference(Reference::AuthProfile) => {
                 Err(ValidationError::new("auth_profile_id", "no such auth profile").into())
             }
@@ -119,13 +137,29 @@ impl ProbeTestService {
         }
     }
 
+    /// A test and what its agent reported, with the auth profile's secret values scrubbed.
+    ///
+    /// Only to the user who asked for it, or an administrator: a test holds a URL nobody saved,
+    /// often with its token, and other operators of the tenant have no need of it. Anyone else
+    /// is told there is no such test, as for another tenant's.
     pub async fn get(&self, actor: &Actor, id: Uuid) -> Result<ProbeTest, AppError> {
         actor.require(Permission::ProbeTestsRun)?;
-        self.tests
+        let mut test = self
+            .tests
             .get(actor.tenant(), id)
             .await?
+            .filter(|test| {
+                test.requested_by == Some(actor.user()) || actor.can(Permission::Administer)
+            })
             .ok_or(AppError::NotFound {
                 entity: "probe test",
-            })
+            })?;
+        if let Some(result) = &mut test.result {
+            self.scrubber
+                .redactor(test.tenant_id, test.auth_profile_id)
+                .await?
+                .scrub(result);
+        }
+        Ok(test)
     }
 }

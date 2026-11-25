@@ -249,6 +249,17 @@ pub(super) async fn observations(
     for reset in &outcome.memory_resets {
         record_memory_reset(reset, "ingest");
     }
+    if !outcome.records_withheld.is_empty() {
+        // Their credential could not be opened to scrub them: status and counts were stored,
+        // the records that could carry a secret value were not (ADR 0015).
+        tracing::warn!(
+            agent_id = %batch.agent_id,
+            endpoints = outcome.records_withheld.len(),
+            "observations stored without their records: the endpoint's credential did not open"
+        );
+        metrics::counter!("stonefly_ingest_records_withheld_total")
+            .increment(u64::try_from(outcome.records_withheld.len()).unwrap_or(u64::MAX));
+    }
     if outcome.refused_too_old > 0 || outcome.refused_too_new > 0 {
         tracing::warn!(
             agent_id = %batch.agent_id,

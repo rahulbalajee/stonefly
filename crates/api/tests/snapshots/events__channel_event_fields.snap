@@ -1,0 +1,15 @@
+---
+source: crates/api/tests/events.rs
+expression: shape
+---
+[
+  "at",
+  "cause",
+  "channel",
+  "channel_id",
+  "endpoint_id",
+  "from",
+  "id",
+  "recorded_at",
+  "to"
+]

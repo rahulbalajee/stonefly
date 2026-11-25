@@ -2778,6 +2778,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "futures-util",
  "http-body-util",
  "insta",
  "jiff",
@@ -2931,12 +2932,15 @@ name = "stonefly-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "clap",
+ "http-body-util",
  "jiff",
  "metrics",
  "secrecy",
  "serde_json",
+ "sqlx",
  "stonefly-api",
  "stonefly-application",
  "stonefly-domain",
@@ -2946,6 +2950,7 @@ dependencies = [
  "stonefly-testkit",
  "tokio",
  "tokio-util",
+ "tower",
  "tracing",
  "uuid",
 ]

@@ -453,6 +453,7 @@ impl EndpointRepository for InMemoryMonitoringStore {
         id: EndpointId,
         expected_version: i64,
         _at: Timestamp,
+        _change_id: Uuid,
         audit: &AuditEntry,
     ) -> Result<WriteOutcome, RepoError> {
         self.ensure_available()?;

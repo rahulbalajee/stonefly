@@ -104,6 +104,7 @@ impl From<AppError> for AgentError {
             AppError::Validation(_)
             | AppError::Forbidden(_)
             | AppError::VersionConflict { .. }
+            | AppError::TooManyProbeTests { .. }
             | AppError::Secrets(_)
             | AppError::Unavailable(_)
             | AppError::Internal(_) => Self::Api(ApiError::from(err)),

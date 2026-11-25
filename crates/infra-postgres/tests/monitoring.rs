@@ -516,6 +516,7 @@ async fn deleting_a_channel_audits_every_endpoint_it_takes_with_it(pool: PgPool)
             retired.id(),
             1,
             now(),
+            Uuid::now_v7(),
             &audit(101, tenant(HOME), "endpoint.deleted"),
         )
         .await
@@ -726,6 +727,7 @@ async fn an_endpoint_update_and_delete_follow_versions_and_names(pool: PgPool) {
                 primary.id(),
                 2,
                 now(),
+                Uuid::now_v7(),
                 &audit(105, tenant(HOME), "endpoint.deleted")
             )
             .await
@@ -825,6 +827,7 @@ async fn another_tenant_can_neither_change_nor_delete_a_row(pool: PgPool) {
                 primary.id(),
                 1,
                 now(),
+                Uuid::now_v7(),
                 &audit(203, tenant(OTHER), "x"),
             )
             .await

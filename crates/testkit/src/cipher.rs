@@ -2,7 +2,7 @@
 //! the real one, so a test sees a wrong context fail and never finds plaintext in the store.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use secrecy::SecretSlice;
@@ -18,6 +18,7 @@ const MASK: u8 = 0x5a;
 pub struct FakeCipher {
     configured: AtomicBool,
     last_context: Mutex<Option<SecretContext>>,
+    opens: AtomicUsize,
 }
 
 impl Default for FakeCipher {
@@ -25,6 +26,7 @@ impl Default for FakeCipher {
         Self {
             configured: AtomicBool::new(true),
             last_context: Mutex::new(None),
+            opens: AtomicUsize::new(0),
         }
     }
 }
@@ -36,6 +38,12 @@ impl FakeCipher {
 
     pub fn set_configured(&self, configured: bool) {
         self.configured.store(configured, Ordering::SeqCst);
+    }
+
+    /// How many opens were asked for, failed ones included: what a cache of opened secrets
+    /// saves.
+    pub fn opens(&self) -> usize {
+        self.opens.load(Ordering::SeqCst)
     }
 
     /// The context of the most recent seal.
@@ -77,6 +85,7 @@ impl Cipher for FakeCipher {
         sealed: &SealedSecret,
         context: &SecretContext,
     ) -> Result<SecretSlice<u8>, CipherError> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
         self.ensure_configured()?;
         if sealed.key_id != KEY_ID {
             return Err(CipherError::UnknownKey(sealed.key_id.clone()));

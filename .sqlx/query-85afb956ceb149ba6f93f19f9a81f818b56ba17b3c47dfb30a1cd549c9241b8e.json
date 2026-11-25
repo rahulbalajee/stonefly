@@ -1,0 +1,39 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select e.id as \"id!\",\n                    (select p.max_lag_ms from probe_polls p\n                      where p.tenant_id = $1 and p.endpoint_id = e.id and p.observed_at >= $3\n                      order by p.observed_at desc limit 1) as lag_ms,\n                    (select s.speed_ratio from segment_samples s\n                      where s.tenant_id = $1 and s.endpoint_id = e.id and s.observed_at >= $3\n                      order by s.observed_at desc limit 1) as speed_ratio\n               from unnest($2::uuid[]) as e (id)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "lag_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "speed_ratio",
+        "type_info": "Float8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "85afb956ceb149ba6f93f19f9a81f818b56ba17b3c47dfb30a1cd549c9241b8e"
+}

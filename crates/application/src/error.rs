@@ -23,6 +23,11 @@ pub enum AppError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// The tenant already has as many probe tests waiting for or running on an agent as it
+    /// may. Retrying once one finishes (within seconds) succeeds.
+    #[error("the tenant already has {limit} probe tests open")]
+    TooManyProbeTests { limit: u32 },
+
     /// A secret could not be sealed or opened. Never carries the secret.
     #[error("secret handling failed")]
     Secrets(#[source] CipherError),

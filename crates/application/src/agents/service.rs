@@ -169,6 +169,7 @@ impl Unopened {
             | AppError::Validation(_)
             | AppError::Forbidden(_)
             | AppError::VersionConflict { .. }
+            | AppError::TooManyProbeTests { .. }
             | AppError::Conflict(_) => Self::Withheld(err.to_string()),
         }
     }

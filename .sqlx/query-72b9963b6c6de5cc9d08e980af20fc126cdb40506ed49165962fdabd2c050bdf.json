@@ -1,0 +1,199 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select e.id, e.channel_id, e.name, e.enabled,\n                    coalesce(s.status, 'unknown') as \"status!\",\n                    s.status_since as \"since?: Timestamp\", s.reason as \"reason?\",\n                    coalesce(s.version, 0) as \"version!\",\n                    s.last_observation_at as \"last_observation_at?: Timestamp\",\n                    s.stale_after as \"stale_after?: Timestamp\",\n                    s.checks as \"checks?\",\n                    a.agent_id as \"agent_id?\", a.unassigned_reason as \"unassigned_reason?\",\n                    a.generation as \"generation?\",\n                    a.changed_at as \"assigned_at?: Timestamp\", e.auth_profile_id\n               from endpoints e\n               left join endpoint_state s on s.endpoint_id = e.id\n               left join assignments a on a.endpoint_id = e.id\n              where e.tenant_id = $1 and e.id = $2 and e.deleted_at is null",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "channel_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "channel_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "enabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "enabled"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "status!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "since?: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "endpoint_state",
+            "name": "status_since"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "reason?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "endpoint_state",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "version!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "last_observation_at?: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "endpoint_state",
+            "name": "last_observation_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "stale_after?: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "endpoint_state",
+            "name": "stale_after"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "checks?",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "endpoint_state",
+            "name": "checks"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "agent_id?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "assignments",
+            "name": "agent_id"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "unassigned_reason?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "assignments",
+            "name": "unassigned_reason"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "generation?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "assignments",
+            "name": "generation"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "assigned_at?: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "assignments",
+            "name": "changed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "auth_profile_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "auth_profile_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null,
+      true,
+      true,
+      null,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "72b9963b6c6de5cc9d08e980af20fc126cdb40506ed49165962fdabd2c050bdf"
+}
