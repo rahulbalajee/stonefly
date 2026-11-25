@@ -1,9 +1,11 @@
 name: deploy
 
 # Images for both architectures, the chart, and the whole stack on kind: the same Helm chart
-# and smoke test a developer runs with `just kind-up && just kind-smoke`. Images are built once:
-# the kind job runs the amd64 images the images job built, handed over as an artifact. The fake
-# origin's image is built for amd64 only, because the kind job is its one consumer in CI.
+# and smoke test a developer runs with `just kind-up && just kind-smoke`, the exit checks E1 to
+# E4 with their budgets among them. Images are built once: the kind job runs the amd64 images
+# the images job built (server, console, probe agent, fake origin), handed over as an artifact.
+# The fake origin's image is built for amd64 only, because the kind job is its one consumer in
+# CI.
 
 on:
   pull_request:
@@ -139,7 +141,9 @@ jobs:
           if [ "$ARCH" = amd64 ]; then docker run --rm stonefly-testorigin:ci --version; fi
       - name: Save the amd64 images for the kind job
         if: matrix.arch == 'amd64'
-        run: docker save -o "$RUNNER_TEMP/images.tar" stonefly-server:ci stonefly-web:ci stonefly-testorigin:ci
+        run: |
+          docker save -o "$RUNNER_TEMP/images.tar" \
+            stonefly-server:ci stonefly-web:ci stonefly-agent:ci stonefly-testorigin:ci
       - if: matrix.arch == 'amd64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -169,7 +173,7 @@ jobs:
       - name: Load the images the images job built
         run: |
           docker load -i "$RUNNER_TEMP/images.tar"
-          for image in stonefly-server stonefly-web stonefly-testorigin; do
+          for image in stonefly-server stonefly-web stonefly-agent stonefly-testorigin; do
             docker tag "${image}:ci" "${image}:dev"
           done
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -187,6 +191,9 @@ jobs:
           pnpm exec playwright install --with-deps chromium
       - name: Cluster, chart and stack
         run: deploy/kind/up.sh
+      # About 2.2 minutes locally, most of it the exit checks E1 to E4, which wait out a stall,
+      # the staleness window and the liveness timeout; their measured times are printed at the
+      # end.
       - name: Smoke test
         run: deploy/kind/smoke.sh
       - name: Cluster state on failure
@@ -195,3 +202,5 @@ jobs:
           kubectl get pods -A -o wide
           kubectl -n stonefly describe pods
           kubectl -n stonefly logs -l app.kubernetes.io/part-of=stonefly --all-containers --tail=200
+          kubectl -n stonefly logs -l app.kubernetes.io/component=agent --all-containers --previous \
+            --tail=100 || true
