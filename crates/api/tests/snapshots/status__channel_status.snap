@@ -37,7 +37,8 @@ expression: channel
       "since": "2027-01-15T07:58:30Z",
       "speed_ratio": 0.18,
       "stale_after": "2027-01-15T08:00:13Z",
-      "status": "up"
+      "status": "up",
+      "version": 5
     },
     {
       "assignment": {
@@ -72,7 +73,8 @@ expression: channel
       "since": "2027-01-15T07:58:30Z",
       "speed_ratio": null,
       "stale_after": "2027-01-15T08:00:13Z",
-      "status": "down"
+      "status": "down",
+      "version": 5
     }
   ],
   "id": "00000000-0000-0000-0000-00000000000a",
@@ -82,5 +84,6 @@ expression: channel
   "name": "Sports 1",
   "reason": "backup: playlist_stalled: no new segment for 31 s",
   "since": "2027-01-15T07:58:30Z",
-  "status": "down"
+  "status": "down",
+  "version": 3
 }

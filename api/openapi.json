@@ -3122,6 +3122,7 @@
           "name",
           "labels",
           "status",
+          "version",
           "reason",
           "endpoints"
         ],
@@ -3162,6 +3163,11 @@
           },
           "status": {
             "$ref": "#/components/schemas/Status"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Moves whenever `status` or `since` moves, and only then. Views of a channel arrive\nfrom reads and from events in any order: show one only when its version is higher than\nthe version shown (events carry the same numbers)."
           }
         }
       },
@@ -3195,6 +3201,7 @@
           "name",
           "labels",
           "status",
+          "version",
           "reason",
           "endpoints"
         ],
@@ -3234,6 +3241,11 @@
           },
           "status": {
             "$ref": "#/components/schemas/Status"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Moves whenever `status` or `since` moves, and only then. Views of a channel arrive\nfrom reads and from events in any order: show one only when its version is higher than\nthe version shown (events carry the same numbers)."
           }
         }
       },
@@ -3585,6 +3597,7 @@
           "enabled",
           "status",
           "reason",
+          "version",
           "checks",
           "assignment"
         ],
@@ -3657,15 +3670,21 @@
           },
           "status": {
             "$ref": "#/components/schemas/Status"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Moves whenever `status`, `since` or `reason` moves, and only then. Views of an endpoint\narrive from reads and from events in any order: show one only when its version is\nhigher than the version shown (events carry the same numbers)."
           }
         }
       },
       "EndpointNowDto": {
         "type": "object",
-        "description": "The endpoint's status now, with its reason.",
+        "description": "The endpoint's status when the event was read, with its reason.",
         "required": [
           "status",
-          "reason"
+          "reason",
+          "version"
         ],
         "properties": {
           "reason": {
@@ -3681,6 +3700,11 @@
           },
           "status": {
             "$ref": "#/components/schemas/Status"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The endpoint's version, as the status reads give it. Events and reads arrive in any\norder: show these fields only when the version is higher than the version shown."
           }
         }
       },
@@ -3693,6 +3717,7 @@
           "enabled",
           "status",
           "reason",
+          "version",
           "strip"
         ],
         "properties": {
@@ -3751,6 +3776,11 @@
               ]
             },
             "description": "The worst status of each minute of the last hour, oldest first; null for a minute\nwithout observations. The first cell starts at the overview's `strip_start`."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Moves whenever `status`, `since` or `reason` moves, and only then. Views of an endpoint\narrive from reads and from events in any order: show one only when its version is\nhigher than the version shown (events carry the same numbers)."
           }
         }
       },
@@ -4496,7 +4526,7 @@
       },
       "StatusChangeEvent": {
         "type": "object",
-        "description": "The data of a `status` event: one recorded status change, and the status of its endpoint\nand channel as they are now. Its event id is the change's id.",
+        "description": "The data of a `status` event: one recorded status change, and the status of its endpoint\nand channel when the event was read. Its event id is the change's id. Apply `endpoint` and\n`channel` each only when its `version` is higher than the one shown: an event read\nearlier can arrive after one read later, or after a newer overview.",
         "required": [
           "id",
           "endpoint_id",
@@ -4609,9 +4639,10 @@
       },
       "StatusNowDto": {
         "type": "object",
-        "description": "The endpoint's or channel's status now, which may already be past the change.",
+        "description": "The channel's status when the event was read, which may already be past the change.",
         "required": [
-          "status"
+          "status",
+          "version"
         ],
         "properties": {
           "since": {
@@ -4624,6 +4655,11 @@
           },
           "status": {
             "$ref": "#/components/schemas/Status"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The channel's version, as the status reads give it. Events and reads arrive in any\norder: show these fields only when the version is higher than the version shown."
           }
         }
       },

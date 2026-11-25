@@ -106,6 +106,7 @@ mod tests {
             status,
             since: None,
             reason: format!("reason {n}"),
+            version: 1,
             last_observation_at: None,
             agent: None,
             unassigned_reason: None,

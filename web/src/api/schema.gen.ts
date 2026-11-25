@@ -538,6 +538,13 @@ export interface components {
              */
             since?: string | null;
             status: components["schemas"]["Status"];
+            /**
+             * Format: int64
+             * @description Moves whenever `status` or `since` moves, and only then. Views of a channel arrive
+             *     from reads and from events in any order: show one only when its version is higher than
+             *     the version shown (events carry the same numbers).
+             */
+            version: number;
         };
         /** @description One page of channels, oldest first. */
         ChannelPage: {
@@ -561,6 +568,13 @@ export interface components {
              */
             since?: string | null;
             status: components["schemas"]["Status"];
+            /**
+             * Format: int64
+             * @description Moves whenever `status` or `since` moves, and only then. Views of a channel arrive
+             *     from reads and from events in any order: show one only when its version is higher than
+             *     the version shown (events carry the same numbers).
+             */
+            version: number;
         };
         /** @description One check and its verdict. */
         Check: {
@@ -734,8 +748,15 @@ export interface components {
              */
             stale_after?: string | null;
             status: components["schemas"]["Status"];
+            /**
+             * Format: int64
+             * @description Moves whenever `status`, `since` or `reason` moves, and only then. Views of an endpoint
+             *     arrive from reads and from events in any order: show one only when its version is
+             *     higher than the version shown (events carry the same numbers).
+             */
+            version: number;
         };
-        /** @description The endpoint's status now, with its reason. */
+        /** @description The endpoint's status when the event was read, with its reason. */
         EndpointNowDto: {
             reason: string;
             /**
@@ -744,6 +765,12 @@ export interface components {
              */
             since?: string | null;
             status: components["schemas"]["Status"];
+            /**
+             * Format: int64
+             * @description The endpoint's version, as the status reads give it. Events and reads arrive in any
+             *     order: show these fields only when the version is higher than the version shown.
+             */
+            version: number;
         };
         /** @description An endpoint in the overview. */
         EndpointOverview: {
@@ -777,6 +804,13 @@ export interface components {
              *     without observations. The first cell starts at the overview's `strip_start`.
              */
             strip: (components["schemas"]["Status"] | null)[];
+            /**
+             * Format: int64
+             * @description Moves whenever `status`, `since` or `reason` moves, and only then. Views of an endpoint
+             *     arrive from reads and from events in any order: show one only when its version is
+             *     higher than the version shown (events carry the same numbers).
+             */
+            version: number;
         };
         /** @description One page of endpoints, oldest first. */
         EndpointPage: {
@@ -1081,7 +1115,9 @@ export interface components {
         };
         /**
          * @description The data of a `status` event: one recorded status change, and the status of its endpoint
-         *     and channel as they are now. Its event id is the change's id.
+         *     and channel when the event was read. Its event id is the change's id. Apply `endpoint` and
+         *     `channel` each only when its `version` is higher than the one shown: an event read
+         *     earlier can arrive after one read later, or after a newer overview.
          */
         StatusChangeEvent: {
             /**
@@ -1124,7 +1160,7 @@ export interface components {
             /** Format: int64 */
             up: number;
         };
-        /** @description The endpoint's or channel's status now, which may already be past the change. */
+        /** @description The channel's status when the event was read, which may already be past the change. */
         StatusNowDto: {
             /**
              * Format: date-time
@@ -1132,6 +1168,12 @@ export interface components {
              */
             since?: string | null;
             status: components["schemas"]["Status"];
+            /**
+             * Format: int64
+             * @description The channel's version, as the status reads give it. Events and reads arrive in any
+             *     order: show these fields only when the version is higher than the version shown.
+             */
+            version: number;
         };
         /**
          * @description One page of the overview: channels in creation order with their endpoints, and the

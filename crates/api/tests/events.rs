@@ -137,11 +137,13 @@ fn event_ago(tenant_n: u128, to: Status, ago: Duration) -> StatusEvent {
         endpoint: StatusNow {
             status: to,
             since: Some(now),
+            version: 6,
         },
         endpoint_reason: "manifest_unreachable: 503 from the origin".to_owned(),
         channel: StatusNow {
             status: to,
             since: Some(now),
+            version: 4,
         },
     }
 }
@@ -414,6 +416,9 @@ async fn a_follower_hears_its_own_tenants_changes_as_they_commit() {
         "manifest_unreachable: 503 from the origin"
     );
     assert_eq!(data["channel"]["status"], "down");
+    // The views of the endpoint and the channel carry the versions a console compares.
+    assert_eq!(data["endpoint"]["version"], 6);
+    assert_eq!(data["channel"]["version"], 4);
     let mut shape: Vec<_> = data.as_object().unwrap().keys().cloned().collect();
     shape.sort();
     insta::assert_json_snapshot!("status_event_fields", shape);

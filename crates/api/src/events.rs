@@ -557,16 +557,19 @@ impl EventHub {
 
 // --- the HTTP side ------------------------------------------------------------------------------
 
-/// The endpoint's or channel's status now, which may already be past the change.
+/// The channel's status when the event was read, which may already be past the change.
 #[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct StatusNowDto {
     status: StatusDto,
     /// RFC 3339, UTC; null before the first judgement.
     #[schema(value_type = Option<String>, format = DateTime)]
     since: Option<Timestamp>,
+    /// The channel's version, as the status reads give it. Events and reads arrive in any
+    /// order: show these fields only when the version is higher than the version shown.
+    version: i64,
 }
 
-/// The endpoint's status now, with its reason.
+/// The endpoint's status when the event was read, with its reason.
 #[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct EndpointNowDto {
     status: StatusDto,
@@ -574,10 +577,15 @@ pub(crate) struct EndpointNowDto {
     #[schema(value_type = Option<String>, format = DateTime)]
     since: Option<Timestamp>,
     reason: String,
+    /// The endpoint's version, as the status reads give it. Events and reads arrive in any
+    /// order: show these fields only when the version is higher than the version shown.
+    version: i64,
 }
 
 /// The data of a `status` event: one recorded status change, and the status of its endpoint
-/// and channel as they are now. Its event id is the change's id.
+/// and channel when the event was read. Its event id is the change's id. Apply `endpoint` and
+/// `channel` each only when its `version` is higher than the one shown: an event read
+/// earlier can arrive after one read later, or after a newer overview.
 #[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct StatusChangeEvent {
     id: Uuid,
@@ -614,10 +622,12 @@ impl From<&StatusEvent> for StatusChangeEvent {
                 status: event.endpoint.status.into(),
                 since: event.endpoint.since,
                 reason: event.endpoint_reason.clone(),
+                version: event.endpoint.version,
             },
             channel: StatusNowDto {
                 status: event.channel.status.into(),
                 since: event.channel.since,
+                version: event.channel.version,
             },
         }
     }

@@ -95,8 +95,10 @@ struct EventRecord {
     endpoint_status: String,
     endpoint_since: Option<Timestamp>,
     endpoint_reason: String,
+    endpoint_version: i64,
     channel_status: String,
     channel_since: Option<Timestamp>,
+    channel_version: i64,
 }
 
 impl TryFrom<EventRecord> for StatusEvent {
@@ -119,11 +121,13 @@ impl TryFrom<EventRecord> for StatusEvent {
             endpoint: StatusNow {
                 status: status_from(&row.endpoint_status)?,
                 since: row.endpoint_since.map(|t| t.to_jiff()),
+                version: row.endpoint_version,
             },
             endpoint_reason: row.endpoint_reason,
             channel: StatusNow {
                 status: status_from(&row.channel_status)?,
                 since: row.channel_since.map(|t| t.to_jiff()),
+                version: row.channel_version,
             },
         })
     }
@@ -156,8 +160,10 @@ impl StatusFeed for PgStatusFeed {
                     coalesce(s.status, 'unknown') as \"endpoint_status!\",
                     s.status_since as \"endpoint_since?: Timestamp\",
                     coalesce(s.reason, '') as \"endpoint_reason!\",
+                    coalesce(s.version, 0) as \"endpoint_version!\",
                     coalesce(cs.status, 'unknown') as \"channel_status!\",
-                    cs.status_since as \"channel_since?: Timestamp\"
+                    cs.status_since as \"channel_since?: Timestamp\",
+                    coalesce(cs.version, 0) as \"channel_version!\"
                from status_changes c
                left join endpoint_state s on s.endpoint_id = c.endpoint_id
                left join channel_state cs on cs.channel_id = c.channel_id
@@ -190,8 +196,10 @@ impl StatusFeed for PgStatusFeed {
                         coalesce(s.status, 'unknown') as \"endpoint_status!\",
                         s.status_since as \"endpoint_since?: Timestamp\",
                         coalesce(s.reason, '') as \"endpoint_reason!\",
+                        coalesce(s.version, 0) as \"endpoint_version!\",
                         coalesce(cs.status, 'unknown') as \"channel_status!\",
-                        cs.status_since as \"channel_since?: Timestamp\"
+                        cs.status_since as \"channel_since?: Timestamp\",
+                        coalesce(cs.version, 0) as \"channel_version!\"
                    from status_changes c
                    left join endpoint_state s on s.endpoint_id = c.endpoint_id
                    left join channel_state cs on cs.channel_id = c.channel_id
@@ -213,8 +221,10 @@ impl StatusFeed for PgStatusFeed {
                         coalesce(s.status, 'unknown') as \"endpoint_status!\",
                         s.status_since as \"endpoint_since?: Timestamp\",
                         coalesce(s.reason, '') as \"endpoint_reason!\",
+                        coalesce(s.version, 0) as \"endpoint_version!\",
                         coalesce(cs.status, 'unknown') as \"channel_status!\",
-                        cs.status_since as \"channel_since?: Timestamp\"
+                        cs.status_since as \"channel_since?: Timestamp\",
+                        coalesce(cs.version, 0) as \"channel_version!\"
                    from status_changes c
                    left join endpoint_state s on s.endpoint_id = c.endpoint_id
                    left join channel_state cs on cs.channel_id = c.channel_id

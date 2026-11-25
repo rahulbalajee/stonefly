@@ -35,6 +35,9 @@ pub struct ChannelStatusRow {
     pub status: Status,
     /// When the channel entered `status`; `None` while nothing was recorded.
     pub since: Option<Timestamp>,
+    /// Moves whenever `status` or `since` moves, and only then: of two views of the channel,
+    /// the one with the higher version is the newer. 0 before anything was recorded.
+    pub version: i64,
 }
 
 /// An endpoint's judged status with who probes it.
@@ -48,6 +51,9 @@ pub struct EndpointStatusRow {
     pub status: Status,
     pub since: Option<Timestamp>,
     pub reason: String,
+    /// Moves whenever `status`, `since` or `reason` moves, and only then: of two views of
+    /// the endpoint, the one with the higher version is the newer. 0 before the first report.
+    pub version: i64,
     pub last_observation_at: Option<Timestamp>,
     /// The agent probing it now; `None` while nobody does.
     pub agent: Option<AgentId>,
@@ -353,6 +359,9 @@ pub trait StatusStore: Send + Sync {
 pub struct StatusNow {
     pub status: Status,
     pub since: Option<Timestamp>,
+    /// As in [`ChannelStatusRow::version`] and [`EndpointStatusRow::version`]: the same
+    /// numbers, so an event's view and a read's compare.
+    pub version: i64,
 }
 
 /// A recorded status change with the state of its endpoint and channel when it was read: the

@@ -48,6 +48,16 @@ replicas. So a resume may repeat a few changes the client has, and never skips o
 event carries the current status of its endpoint and channel, so applying one twice is
 harmless. The stream subscribes before it reads the replay, so nothing falls between them.
 
+**Views carry versions.** An event's view of its endpoint and channel (status, since, and
+the endpoint's reason) is read when the event is read, and events read at different moments
+reach a follower in another order: a replay read now goes out before deliveries read a
+moment earlier, and a console's own overview read can land between any two events. So each
+view carries the row's version, a number that moves whenever what the view shows moves and
+only then (`endpoint_state.version`, `channel_state.version`, kept by triggers so no writer
+can forget it, and exact because row locks serialise the writes of a row). The status reads
+carry the same numbers. A console applies a view only when its version is higher than the
+one it shows; a change's own fields (from, to, at, reason) are history and always apply.
+
 **Never a silent gap.** A resume that cannot be complete is refused in favour of a `resync`
 event, which tells the client to reload what it shows: an id this API did not issue, an id
 older than 15 minutes, or more than 500 changes to replay. The stream goes on after it.

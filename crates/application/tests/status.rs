@@ -65,6 +65,7 @@ fn channel(n: u128, name: &str, status: Status, labels: &[(&str, &str)]) -> Chan
         .unwrap(),
         status,
         since: Some(at(-600)),
+        version: 3,
     }
 }
 
@@ -78,6 +79,7 @@ fn endpoint(n: u128, channel: u128, name: &str, status: Status, reason: &str) ->
             status,
             since: Some(at(-600)),
             reason: reason.to_owned(),
+            version: 5,
             last_observation_at: Some(at(-2)),
             agent: Some(AgentId::from_uuid(Uuid::from_u128(0xa1))),
             unassigned_reason: None,
@@ -563,11 +565,13 @@ fn event(id: Uuid, tenant_n: u128) -> StatusEvent {
         endpoint: StatusNow {
             status: Status::Down,
             since: Some(at(0)),
+            version: 6,
         },
         endpoint_reason: "manifest_unreachable: 503 from the origin".to_owned(),
         channel: StatusNow {
             status: Status::Down,
             since: Some(at(0)),
+            version: 4,
         },
     }
 }

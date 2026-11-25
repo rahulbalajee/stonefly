@@ -817,6 +817,85 @@ async fn the_request_log_and_the_changes_page_newest_first_without_repeats(pool:
     );
 }
 
+// --- versions ---------------------------------------------------------------------------------
+
+/// The versions of the endpoint and of its channel, as the status reads give them.
+async fn versions(store: &PgStatusStore) -> (i64, i64) {
+    let endpoint = store
+        .endpoint(tenant(HOME), endpoint_id(ENDPOINT))
+        .await
+        .unwrap()
+        .unwrap();
+    let channel = store
+        .channel(tenant(HOME), channel_id(CHANNEL))
+        .await
+        .unwrap()
+        .unwrap();
+    (endpoint.status.version, channel.version)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn versions_move_whenever_what_a_console_shows_moves_and_only_then(pool: PgPool) {
+    seed(&pool).await;
+    let store = PgStatusStore::new(pool.clone());
+    let feed = PgStatusFeed::new(pool.clone(), Duration::from_secs(30));
+    assert_eq!(versions(&store).await, (0, 0), "nothing judged yet");
+
+    ingest(
+        &pool,
+        HOME,
+        AGENT,
+        1,
+        &report(ENDPOINT, vec![ok(0.0, 100)], Vec::new()),
+    )
+    .await;
+    let up = versions(&store).await;
+    assert!(up.0 > 0 && up.1 > 0, "{up:?}");
+
+    // Another healthy report: nothing a console shows moves, so neither does the version.
+    ingest(
+        &pool,
+        HOME,
+        AGENT,
+        2,
+        &report(ENDPOINT, vec![ok(1.0, 100)], Vec::new()),
+    )
+    .await;
+    assert_eq!(versions(&store).await, up);
+
+    let failing: Vec<_> = (1..=10).map(|i| failed(1.0 + f64::from(i) * 2.0)).collect();
+    ingest(
+        &pool,
+        HOME,
+        AGENT,
+        3,
+        &report(ENDPOINT, failing, Vec::new()),
+    )
+    .await;
+    let down = versions(&store).await;
+    assert!(down.0 > up.0 && down.1 > up.1, "{up:?} then {down:?}");
+
+    // Events, the overview's reads and the detail reads give the same numbers, so a console
+    // can compare a view from any of them with one from any other.
+    let events = feed
+        .events_since(Some(tenant(HOME)), Uuid::nil(), 10)
+        .await
+        .unwrap();
+    let newest = events.last().unwrap();
+    assert_eq!(newest.endpoint.status, Status::Down);
+    assert_eq!((newest.endpoint.version, newest.channel.version), down);
+    let overview = store
+        .channels(tenant(HOME), &OverviewFilter::default(), page(10))
+        .await
+        .unwrap();
+    assert_eq!(overview.items[0].version, down.1);
+    let endpoints = store
+        .endpoints(tenant(HOME), &[channel_id(CHANNEL)], false)
+        .await
+        .unwrap();
+    assert_eq!(endpoints[0].status.version, down.0);
+}
+
 // --- the feed ---------------------------------------------------------------------------------
 
 /// Kills the backend that listens, as a failover or a network cut would.

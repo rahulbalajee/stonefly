@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select c.id, c.name, c.labels,\n                    coalesce(cs.status, 'unknown') as \"status!\",\n                    cs.status_since as \"since?: Timestamp\"\n               from channels c\n               left join channel_state cs on cs.channel_id = c.id\n              where c.tenant_id = $1 and c.id = $2 and c.deleted_at is null",
+  "query": "select c.id, c.name, c.labels,\n                    coalesce(cs.status, 'unknown') as \"status!\",\n                    cs.status_since as \"since?: Timestamp\",\n                    coalesce(cs.version, 0) as \"version!\"\n               from channels c\n               left join channel_state cs on cs.channel_id = c.id\n              where c.tenant_id = $1 and c.id = $2 and c.deleted_at is null",
   "describe": {
     "columns": [
       {
@@ -52,6 +52,12 @@
             "name": "status_since"
           }
         }
+      },
+      {
+        "ordinal": 5,
+        "name": "version!",
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -65,8 +71,9 @@
       false,
       false,
       null,
-      true
+      true,
+      null
     ]
   },
-  "hash": "ffd9e953fb050ba3c5f45b4d02710f660fb67d25a1d09a3fa692286b0cd598a4"
+  "hash": "533221a3e5db39cf42abbb67050c6febef15df41fb077202e1935c0cfbd35f31"
 }

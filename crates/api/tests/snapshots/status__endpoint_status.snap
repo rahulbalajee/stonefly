@@ -78,5 +78,6 @@ expression: endpoint
   "since": "2027-01-15T07:58:30Z",
   "speed_ratio": null,
   "stale_after": "2027-01-15T08:00:13Z",
-  "status": "down"
+  "status": "down",
+  "version": 5
 }

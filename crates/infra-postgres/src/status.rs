@@ -92,6 +92,7 @@ struct ChannelRecord {
     labels: Value,
     status: String,
     since: Option<Timestamp>,
+    version: i64,
 }
 
 impl TryFrom<ChannelRecord> for ChannelStatusRow {
@@ -104,6 +105,7 @@ impl TryFrom<ChannelRecord> for ChannelStatusRow {
             labels: labels_from_json(row.labels)?,
             status: status_from(&row.status)?,
             since: row.since.map(|t| t.to_jiff()),
+            version: row.version,
         })
     }
 }
@@ -116,6 +118,7 @@ struct EndpointRecord {
     status: String,
     since: Option<Timestamp>,
     reason: Option<String>,
+    version: i64,
     last_observation_at: Option<Timestamp>,
     stale_after: Option<Timestamp>,
     checks: Option<Value>,
@@ -138,6 +141,7 @@ impl TryFrom<EndpointRecord> for EndpointDetailRow {
                 status: status_from(&row.status)?,
                 since: row.since.map(|t| t.to_jiff()),
                 reason: row.reason.unwrap_or_else(|| NO_READ_YET.to_owned()),
+                version: row.version,
                 last_observation_at: row.last_observation_at.map(|t| t.to_jiff()),
                 agent: row.agent_id.map(AgentId::from_uuid),
                 unassigned_reason: row.unassigned_reason,
@@ -496,7 +500,8 @@ impl StatusStore for PgStatusStore {
             ChannelRecord,
             "select c.id, c.name, c.labels,
                     coalesce(cs.status, 'unknown') as \"status!\",
-                    cs.status_since as \"since?: Timestamp\"
+                    cs.status_since as \"since?: Timestamp\",
+                    coalesce(cs.version, 0) as \"version!\"
                from channels c
                left join channel_state cs on cs.channel_id = c.id
               where c.tenant_id = $1 and c.deleted_at is null
@@ -557,7 +562,8 @@ impl StatusStore for PgStatusStore {
             ChannelRecord,
             "select c.id, c.name, c.labels,
                     coalesce(cs.status, 'unknown') as \"status!\",
-                    cs.status_since as \"since?: Timestamp\"
+                    cs.status_since as \"since?: Timestamp\",
+                    coalesce(cs.version, 0) as \"version!\"
                from channels c
                left join channel_state cs on cs.channel_id = c.id
               where c.tenant_id = $1 and c.id = $2 and c.deleted_at is null",
@@ -583,6 +589,7 @@ impl StatusStore for PgStatusStore {
             "select e.id, e.channel_id, e.name, e.enabled,
                     coalesce(s.status, 'unknown') as \"status!\",
                     s.status_since as \"since?: Timestamp\", s.reason as \"reason?\",
+                    coalesce(s.version, 0) as \"version!\",
                     s.last_observation_at as \"last_observation_at?: Timestamp\",
                     s.stale_after as \"stale_after?: Timestamp\",
                     case when $3 then s.checks end as \"checks?\",
@@ -614,6 +621,7 @@ impl StatusStore for PgStatusStore {
             "select e.id, e.channel_id, e.name, e.enabled,
                     coalesce(s.status, 'unknown') as \"status!\",
                     s.status_since as \"since?: Timestamp\", s.reason as \"reason?\",
+                    coalesce(s.version, 0) as \"version!\",
                     s.last_observation_at as \"last_observation_at?: Timestamp\",
                     s.stale_after as \"stale_after?: Timestamp\",
                     s.checks as \"checks?\",

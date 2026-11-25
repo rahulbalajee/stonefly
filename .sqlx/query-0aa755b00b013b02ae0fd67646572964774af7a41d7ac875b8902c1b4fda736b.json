@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select e.id, e.channel_id, e.name, e.enabled,\n                    coalesce(s.status, 'unknown') as \"status!\",\n                    s.status_since as \"since?: Timestamp\", s.reason as \"reason?\",\n                    s.last_observation_at as \"last_observation_at?: Timestamp\",\n                    s.stale_after as \"stale_after?: Timestamp\",\n                    s.checks as \"checks?\",\n                    a.agent_id as \"agent_id?\", a.unassigned_reason as \"unassigned_reason?\",\n                    a.generation as \"generation?\",\n                    a.changed_at as \"assigned_at?: Timestamp\"\n               from endpoints e\n               left join endpoint_state s on s.endpoint_id = e.id\n               left join assignments a on a.endpoint_id = e.id\n              where e.tenant_id = $1 and e.id = $2 and e.deleted_at is null",
+  "query": "select e.id, e.channel_id, e.name, e.enabled,\n                    coalesce(s.status, 'unknown') as \"status!\",\n                    s.status_since as \"since?: Timestamp\", s.reason as \"reason?\",\n                    coalesce(s.version, 0) as \"version!\",\n                    s.last_observation_at as \"last_observation_at?: Timestamp\",\n                    s.stale_after as \"stale_after?: Timestamp\",\n                    case when $3 then s.checks end as \"checks?\",\n                    a.agent_id as \"agent_id?\", a.unassigned_reason as \"unassigned_reason?\",\n                    a.generation as \"generation?\",\n                    a.changed_at as \"assigned_at?: Timestamp\"\n               from endpoints e\n               left join endpoint_state s on s.endpoint_id = e.id\n               left join assignments a on a.endpoint_id = e.id\n              where e.tenant_id = $1 and e.channel_id = any($2) and e.deleted_at is null\n              order by e.channel_id, e.id",
   "describe": {
     "columns": [
       {
@@ -77,6 +77,12 @@
       },
       {
         "ordinal": 7,
+        "name": "version!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
         "name": "last_observation_at?: Timestamp",
         "type_info": "Timestamptz",
         "origin": {
@@ -87,7 +93,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "stale_after?: Timestamp",
         "type_info": "Timestamptz",
         "origin": {
@@ -98,18 +104,13 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "checks?",
         "type_info": "Jsonb",
-        "origin": {
-          "Table": {
-            "table": "endpoint_state",
-            "name": "checks"
-          }
-        }
+        "origin": "Expression"
       },
       {
-        "ordinal": 10,
+        "ordinal": 11,
         "name": "agent_id?",
         "type_info": "Uuid",
         "origin": {
@@ -120,7 +121,7 @@
         }
       },
       {
-        "ordinal": 11,
+        "ordinal": 12,
         "name": "unassigned_reason?",
         "type_info": "Text",
         "origin": {
@@ -131,7 +132,7 @@
         }
       },
       {
-        "ordinal": 12,
+        "ordinal": 13,
         "name": "generation?",
         "type_info": "Int8",
         "origin": {
@@ -142,7 +143,7 @@
         }
       },
       {
-        "ordinal": 13,
+        "ordinal": 14,
         "name": "assigned_at?: Timestamp",
         "type_info": "Timestamptz",
         "origin": {
@@ -156,7 +157,8 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid"
+        "UuidArray",
+        "Bool"
       ]
     },
     "nullable": [
@@ -167,14 +169,15 @@
       null,
       true,
       true,
+      null,
       true,
       true,
-      true,
+      null,
       true,
       true,
       true,
       true
     ]
   },
-  "hash": "ee23281dcb063979992839913c1afef1b0aea077255cf602b83dd7354c0974ff"
+  "hash": "0aa755b00b013b02ae0fd67646572964774af7a41d7ac875b8902c1b4fda736b"
 }

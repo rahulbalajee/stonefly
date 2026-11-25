@@ -131,6 +131,10 @@ pub(crate) struct EndpointOverviewDto {
     since: Option<Timestamp>,
     /// Why it has its status: the failing (or warning) check and its evidence.
     reason: String,
+    /// Moves whenever `status`, `since` or `reason` moves, and only then. Views of an endpoint
+    /// arrive from reads and from events in any order: show one only when its version is
+    /// higher than the version shown (events carry the same numbers).
+    version: i64,
     /// The newest reload round's distance behind the live edge, in milliseconds; null
     /// without a recent round or when the playlist has no timestamps.
     live_edge_lag_ms: Option<i64>,
@@ -152,6 +156,7 @@ impl From<EndpointOverview> for EndpointOverviewDto {
             status: status.status.into(),
             since: status.since,
             reason: status.reason,
+            version: status.version,
             live_edge_lag_ms: millis(endpoint.measures.lag),
             speed_ratio: endpoint.measures.speed_ratio,
             strip: endpoint
@@ -174,6 +179,10 @@ pub(crate) struct ChannelOverviewDto {
     /// RFC 3339, UTC; null before the first judgement.
     #[schema(value_type = Option<String>, format = DateTime)]
     since: Option<Timestamp>,
+    /// Moves whenever `status` or `since` moves, and only then. Views of a channel arrive
+    /// from reads and from events in any order: show one only when its version is higher than
+    /// the version shown (events carry the same numbers).
+    version: i64,
     /// The worst endpoint's name and reason, `primary: playlist_stalled: ...`.
     reason: String,
     endpoints: Vec<EndpointOverviewDto>,
@@ -188,6 +197,7 @@ impl From<ChannelOverview> for ChannelOverviewDto {
             labels: labels_to(&channel.labels),
             status: channel.status.into(),
             since: channel.since,
+            version: channel.version,
             reason: overview.reason,
             endpoints: overview
                 .endpoints
@@ -291,6 +301,10 @@ pub(crate) struct EndpointCurrentDto {
     #[schema(value_type = Option<String>, format = DateTime)]
     since: Option<Timestamp>,
     reason: String,
+    /// Moves whenever `status`, `since` or `reason` moves, and only then. Views of an endpoint
+    /// arrive from reads and from events in any order: show one only when its version is
+    /// higher than the version shown (events carry the same numbers).
+    version: i64,
     /// The newest observation judged, RFC 3339, UTC.
     #[schema(value_type = Option<String>, format = DateTime)]
     last_observation_at: Option<Timestamp>,
@@ -316,6 +330,7 @@ impl EndpointCurrentDto {
             status: status.status.into(),
             since: status.since,
             reason: status.reason,
+            version: status.version,
             last_observation_at: status.last_observation_at,
             stale_after: detail.stale_after,
             checks: detail.checks.into_iter().map(CheckDto::from).collect(),
@@ -342,6 +357,10 @@ pub(crate) struct ChannelStatusResponse {
     /// RFC 3339, UTC; null before the first judgement.
     #[schema(value_type = Option<String>, format = DateTime)]
     since: Option<Timestamp>,
+    /// Moves whenever `status` or `since` moves, and only then. Views of a channel arrive
+    /// from reads and from events in any order: show one only when its version is higher than
+    /// the version shown (events carry the same numbers).
+    version: i64,
     reason: String,
     endpoints: Vec<EndpointCurrentDto>,
 }
@@ -354,6 +373,7 @@ impl From<ChannelDetail> for ChannelStatusResponse {
             labels,
             status,
             since,
+            version,
         } = detail.channel;
         Self {
             id: id.as_uuid(),
@@ -361,6 +381,7 @@ impl From<ChannelDetail> for ChannelStatusResponse {
             labels: labels_to(&labels),
             status: status.into(),
             since,
+            version,
             reason: detail.reason,
             endpoints: detail
                 .endpoints

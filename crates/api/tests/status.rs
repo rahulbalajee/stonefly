@@ -316,6 +316,7 @@ fn channel(n: u128, name: &str, status: Status, labels: &[(&str, &str)]) -> Chan
         .unwrap(),
         status,
         since: (status != Status::Unknown).then(|| at(-90)),
+        version: 3,
     }
 }
 
@@ -342,6 +343,7 @@ fn endpoint(n: u128, channel: u128, name: &str, status: Status, reason: &str) ->
             status,
             since: Some(at(-90)),
             reason: reason.to_owned(),
+            version: 5,
             last_observation_at: Some(at(-2)),
             agent: Some(AgentId::from_uuid(Uuid::from_u128(0xa1))),
             unassigned_reason: None,
