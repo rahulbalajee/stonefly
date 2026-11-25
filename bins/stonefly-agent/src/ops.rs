@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use metrics_exporter_prometheus::PrometheusHandle;
 use serde::Serialize;
-use stonefly_agent_core::health::{Health, Readiness};
+use stonefly_agent_core::health::{Health, Liveness, Readiness};
 use stonefly_protocol::Problem;
 
 #[derive(Clone)]
@@ -32,10 +32,15 @@ struct Status {
     status: &'static str,
 }
 
-/// The process is up. Checks nothing else: a control-plane outage must not make Kubernetes
-/// restart an agent that keeps probing through it.
-async fn livez() -> impl IntoResponse {
-    axum::Json(Status { status: "ok" })
+/// The process is up and every part the agent cannot work without (the assignments poll, the
+/// supervisor, the uploader) still runs: one that ended leaves an agent that looks healthy and
+/// does nothing, so Kubernetes must restart it. A control-plane outage does not count: the
+/// agent keeps probing through it, and a restart would not help.
+async fn livez(State(state): State<OpsState>) -> Response {
+    match state.health.liveness() {
+        Liveness::Alive => axum::Json(Status { status: "ok" }).into_response(),
+        Liveness::Broken(why) => problem(&Problem::new(503, "unavailable", &why)),
+    }
 }
 
 /// Registered and polling in time, and not shutting down.
@@ -134,5 +139,20 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(content_type.starts_with("text/plain"));
         assert_eq!(get(&app, "/nope").await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn livez_fails_once_a_part_the_agent_needs_has_ended() {
+        let health = Health::default();
+        let app = ops_router(OpsState {
+            health: health.clone(),
+            metrics: None,
+        });
+        assert_eq!(get(&app, "/livez").await.0, StatusCode::OK);
+        health.broken("the supervisor ended: it panicked".to_owned());
+        let (status, content_type, body) = get(&app, "/livez").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(content_type, "application/problem+json");
+        assert!(body.contains("the supervisor ended"), "{body}");
     }
 }

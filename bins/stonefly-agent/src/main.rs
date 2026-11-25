@@ -146,22 +146,37 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     .with_graceful_shutdown(shutdown.clone().cancelled_owned());
     let ops = tokio::spawn(ops.into_future());
 
-    stonefly_telemetry::shutdown_signal().await;
-    tracing::info!("shutdown signal: stopping the agent");
-    // `/readyz` turns not ready at once; the operations port stays up while the agent stops.
-    if tokio::time::timeout(cli.shutdown_grace, agent.stop())
-        .await
-        .is_err()
-    {
-        tracing::warn!(
-            grace = ?cli.shutdown_grace,
-            "the agent did not stop within the shutdown grace period"
-        );
-    }
+    // A part of the agent ending on its own leaves a process that looks healthy and does
+    // nothing: it stops as on a signal, and exits as failed so that it is restarted.
+    let failed = tokio::select! {
+        () = stonefly_telemetry::shutdown_signal() => {
+            tracing::info!("shutdown signal: stopping the agent");
+            None
+        }
+        why = agent.failed() => {
+            tracing::error!(reason = %why, "the agent failed: stopping it");
+            Some(why)
+        }
+    };
+    // `/readyz` turns not ready at once (and `/livez` fails when the agent failed); the
+    // operations port stays up while the agent stops.
+    let stopped = match tokio::time::timeout(cli.shutdown_grace, agent.stop()).await {
+        Ok(failure) => failure,
+        Err(_) => {
+            tracing::warn!(
+                grace = ?cli.shutdown_grace,
+                "the agent did not stop within the shutdown grace period"
+            );
+            None
+        }
+    };
     shutdown.cancel();
     match ops.await {
         Ok(result) => result.context("the operations server stopped with an error")?,
         Err(error) => anyhow::bail!("the operations server failed: {error}"),
+    }
+    if let Some(why) = failed.or(stopped) {
+        anyhow::bail!("the agent failed: {why}");
     }
     tracing::info!("stopped");
     Ok(())

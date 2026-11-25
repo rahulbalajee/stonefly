@@ -10,14 +10,14 @@ use std::time::Duration;
 use stonefly_application::ports::Clock;
 use stonefly_protocol::{PROTOCOL_VERSION, RegisterRequest};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::assignments::{poll_assignments, register};
 use crate::clock::ClockOffset;
 use crate::control::ControlPlane;
-use crate::health::Health;
+use crate::health::{Health, Liveness};
 use crate::http::{Http, PLAYLIST_FETCHES_PER_AGENT, PlaylistSlots};
 use crate::link::Link;
 use crate::probe_test::ProbeTests;
@@ -94,10 +94,10 @@ pub struct Agent {
     health: Health,
     uploader: Uploader,
     stop: CancellationToken,
-    upload_stop: CancellationToken,
-    work: JoinHandle<()>,
-    upload: JoinHandle<()>,
-    drain_for: Duration,
+    /// Cancelled when a part the agent cannot work without has ended outside shutdown.
+    failed: CancellationToken,
+    /// Watches the parts and stops them in order; answers why the agent failed, if it did.
+    core: JoinHandle<Option<String>>,
 }
 
 impl Agent {
@@ -141,38 +141,58 @@ impl Agent {
         let uploader = Uploader::new(link.clone(), events.clone(), settings.uploader);
 
         let stop = CancellationToken::new();
+        let failed = CancellationToken::new();
         let upload_stop = CancellationToken::new();
         // The uploader ends when every session has gone (its queue closes) and then sends
         // what it holds; `upload_stop` only cuts that short.
         let upload = tokio::spawn(uploader.clone().run(observations, upload_stop.clone()));
-        let work = tokio::spawn({
+        let supervising = tokio::spawn(supervise(supervisor, events_received, stop.clone()));
+        let polling = tokio::spawn({
             let health = health.clone();
             let stop = stop.clone();
             async move {
-                let supervising =
-                    tokio::spawn(supervise(supervisor, events_received, stop.clone()));
                 if register(&link, &health, &stop).await {
-                    poll_assignments(link, events, health, stop.clone()).await;
+                    poll_assignments(link, events, health, stop).await;
                 }
-                // Polling ends only when stopping; the supervisor then stops every session.
-                stop.cancel();
-                let _ = supervising.await;
             }
         });
+        let core = tokio::spawn(watch(
+            Core {
+                polling: Some(polling),
+                supervising: Some(supervising),
+                upload: Some(upload),
+            },
+            Watch {
+                stop: stop.clone(),
+                upload_stop,
+                failed: failed.clone(),
+                health: health.clone(),
+                drain_for: settings.uploader.drain_for,
+            },
+        ));
         Self {
             agent_id: parts.agent_id,
             health,
             uploader,
             stop,
-            upload_stop,
-            work,
-            upload,
-            drain_for: settings.uploader.drain_for,
+            failed,
+            core,
         }
     }
 
     pub fn agent_id(&self) -> Uuid {
         self.agent_id
+    }
+
+    /// Resolves when a part the agent cannot work without (the assignments poll, the
+    /// supervisor, the uploader) has ended while the agent was not stopping, with why.
+    pub async fn failed(&self) -> String {
+        self.failed.cancelled().await;
+        match self.health.liveness() {
+            Liveness::Broken(why) => why,
+            // The watcher marks the agent broken before it cancels the token.
+            Liveness::Alive => "a part of the agent ended".to_owned(),
+        }
     }
 
     /// What `/readyz` answers.
@@ -185,20 +205,172 @@ impl Agent {
     }
 
     /// Stops in order: not ready, no more polls, sessions stopped, then what is buffered sent
-    /// for a few seconds. Returns once everything has ended.
-    pub async fn stop(self) {
+    /// for a few seconds. Returns once everything has ended, with why the agent failed when a
+    /// part of it had ended before (the process must then exit as failed).
+    pub async fn stop(self) -> Option<String> {
         self.health.stopping();
         self.stop.cancel();
-        let _ = self.work.await;
-        let mut upload = self.upload;
+        let failure = match self.core.await {
+            Ok(failure) => failure,
+            Err(error) => Some(format!("watching the agent failed: {error}")),
+        };
+        tracing::info!(agent_id = %self.agent_id, "the agent stopped");
+        failure
+    }
+}
+
+/// The parts the agent cannot work without, each `None` once it has ended.
+struct Core {
+    polling: Option<JoinHandle<()>>,
+    supervising: Option<JoinHandle<()>>,
+    upload: Option<JoinHandle<()>>,
+}
+
+struct Watch {
+    stop: CancellationToken,
+    upload_stop: CancellationToken,
+    failed: CancellationToken,
+    health: Health,
+    drain_for: Duration,
+}
+
+/// Waits for the agent to stop, or for one of its parts to end first: without the assignments
+/// poll it probes stale assignments forever, without the supervisor it stops probing, and
+/// without the uploader every report is dropped while it still polls, so its endpoints stay on
+/// it and go unknown, all while it looks healthy. A part ending outside shutdown marks the
+/// agent broken (`/livez` fails) and stops the rest. Then stops in order: polls, sessions, and
+/// the uploader after it has sent what it holds. Returns why it failed, if it did.
+async fn watch(mut core: Core, watch: Watch) -> Option<String> {
+    let failure = tokio::select! {
+        biased;
+        () = watch.stop.cancelled() => None,
+        ended = finished(&mut core.polling) => Some(why("the assignments poll", &ended)),
+        ended = finished(&mut core.supervising) => Some(why("the supervisor", &ended)),
+        ended = finished(&mut core.upload) => Some(why("the uploader", &ended)),
+    };
+    if let Some(why) = &failure {
+        tracing::error!(reason = %why, "a part of the agent ended: stopping, to be restarted");
+        metrics::counter!("stonefly_agent_failures_total").increment(1);
+        watch.health.broken(why.clone());
+        watch.failed.cancel();
+    }
+    watch.stop.cancel();
+    if let Some(polling) = core.polling.take() {
+        let _ = polling.await;
+    }
+    // The supervisor stops every session, which closes the uploader's queue.
+    if let Some(supervising) = core.supervising.take() {
+        let _ = supervising.await;
+    }
+    if let Some(mut upload) = core.upload.take() {
         // The uploader drains for `drain_for` once its queue closes; a little more, then cut.
-        if tokio::time::timeout(self.drain_for + Duration::from_secs(1), &mut upload)
+        if tokio::time::timeout(watch.drain_for + Duration::from_secs(1), &mut upload)
             .await
             .is_err()
         {
-            self.upload_stop.cancel();
+            watch.upload_stop.cancel();
             let _ = upload.await;
         }
-        tracing::info!(agent_id = %self.agent_id, "the agent stopped");
+    }
+    failure
+}
+
+/// Waits for a part to end; never, once it has.
+async fn finished(part: &mut Option<JoinHandle<()>>) -> Result<(), JoinError> {
+    let Some(running) = part.as_mut() else {
+        return std::future::pending().await;
+    };
+    let ended = running.await;
+    *part = None;
+    ended
+}
+
+fn why(part: &str, ended: &Result<(), JoinError>) -> String {
+    match ended {
+        Ok(()) => format!("{part} ended"),
+        Err(error) if error.is_panic() => format!("{part} panicked"),
+        Err(_) => format!("{part} was cancelled"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::panic, reason = "tests")]
+
+    use super::*;
+
+    fn watching() -> (Watch, CancellationToken, Health) {
+        let stop = CancellationToken::new();
+        let health = Health::default();
+        (
+            Watch {
+                stop: stop.clone(),
+                upload_stop: CancellationToken::new(),
+                failed: CancellationToken::new(),
+                health: health.clone(),
+                drain_for: Duration::from_secs(5),
+            },
+            stop,
+            health,
+        )
+    }
+
+    /// A part that runs until the agent stops.
+    fn until(stop: &CancellationToken) -> Option<JoinHandle<()>> {
+        let stop = stop.clone();
+        Some(tokio::spawn(async move { stop.cancelled().await }))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_supervisor_or_the_uploader_ending_early_fails_the_agent() {
+        for (which, expected) in [
+            (1, "the supervisor panicked"),
+            (2, "the uploader ended"),
+            (0, "the assignments poll ended"),
+        ] {
+            let (watch_with, stop, health) = watching();
+            let failed = watch_with.failed.clone();
+            let ended: Option<JoinHandle<()>> = Some(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                if which == 1 {
+                    panic!("a bug in the supervisor");
+                }
+            }));
+            let mut parts = [until(&stop), until(&stop), until(&stop)];
+            parts[which] = ended;
+            let [polling, supervising, upload] = parts;
+            let watching = watch(
+                Core {
+                    polling,
+                    supervising,
+                    upload,
+                },
+                watch_with,
+            );
+            // Paused time: a watcher that never notices fails here at once.
+            let failure = tokio::time::timeout(Duration::from_secs(60), watching).await;
+            assert_eq!(failure.ok().flatten().as_deref(), Some(expected));
+            assert!(failed.is_cancelled());
+            assert!(stop.is_cancelled(), "the rest is stopped");
+            assert_eq!(health.liveness(), Liveness::Broken(expected.to_owned()));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parts_ending_because_the_agent_stops_are_no_failure() {
+        let (watch_with, stop, health) = watching();
+        let failed = watch_with.failed.clone();
+        let core = Core {
+            polling: until(&stop),
+            supervising: until(&stop),
+            upload: until(&stop),
+        };
+        let watching = tokio::spawn(watch(core, watch_with));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        stop.cancel();
+        let stopped = tokio::time::timeout(Duration::from_secs(60), watching).await;
+        assert!(matches!(stopped, Ok(Ok(None))), "{stopped:?}");
+        assert!(!failed.is_cancelled());
+        assert_eq!(health.liveness(), Liveness::Alive);
     }
 }

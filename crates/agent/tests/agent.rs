@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use jiff::SignedDuration;
 use stonefly_agent_core::agent::{Agent, AgentParts, AgentSettings, new_agent_id};
 use stonefly_agent_core::control::{ControlError, ControlPlane, PollQuery};
-use stonefly_agent_core::health::Readiness;
+use stonefly_agent_core::health::{Liveness, Readiness};
 use stonefly_agent_core::registry::Registries;
 use stonefly_application::ports::Clock;
 use stonefly_protocol::{
@@ -164,4 +164,87 @@ async fn the_agent_registers_polls_probes_uploads_and_stops_in_order() {
         .map(ObservationBatch::observation_count)
         .sum();
     assert!(delivered > 0);
+}
+
+/// Registers, then panics on the first assignments poll: a bug in polling.
+struct Panicking;
+
+#[async_trait]
+impl ControlPlane for Panicking {
+    async fn register(&self, request: &RegisterRequest) -> Result<RegisterResponse, ControlError> {
+        Ok(RegisterResponse {
+            agent_id: request.agent_id,
+            region: "home".to_owned(),
+            protocol_version: 1,
+            server_time: jiff::Timestamp::UNIX_EPOCH,
+            liveness_timeout: SignedDuration::from_secs(15),
+        })
+    }
+
+    async fn assignments(&self, _query: &PollQuery) -> Result<AssignmentsResponse, ControlError> {
+        panic!("a bug in the assignments poll");
+    }
+
+    async fn observations(&self, _batch: &ObservationBatch) -> Result<BatchReceipt, ControlError> {
+        Ok(BatchReceipt::default())
+    }
+
+    async fn probe_test_result(
+        &self,
+        _agent_id: Uuid,
+        _test: Uuid,
+        _result: &ProbeTestResult,
+    ) -> Result<(), ControlError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_part_that_ends_outside_shutdown_fails_the_agent() {
+    let clock = PausedClock::new();
+    let origin = origin(4, &clock);
+    let agent = Agent::start(AgentParts {
+        agent_id: new_agent_id(),
+        name: "agent-in-test".to_owned(),
+        plane: Arc::new(Panicking),
+        http: Arc::new(OriginHttp::new(&origin, clock.clone())),
+        clock: Arc::new(clock.clone()),
+        registries: Arc::new(Registries::builtin()),
+        settings: AgentSettings::default(),
+    });
+    let why = tokio::time::timeout(Duration::from_secs(10), agent.failed())
+        .await
+        .expect("the agent did not notice its assignments poll had ended");
+    assert!(why.contains("assignments poll"), "{why}");
+    assert!(why.contains("panicked"), "{why}");
+    assert!(matches!(agent.health().liveness(), Liveness::Broken(_)));
+    assert!(matches!(agent.health().readiness(), Readiness::NotReady(_)));
+    // Stopping still stops in order, and says the agent failed, so the process exits non-zero.
+    let stopped = agent.stop().await;
+    assert_eq!(stopped.as_deref(), Some(why.as_str()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_is_not_a_failure() {
+    let clock = PausedClock::new();
+    let origin = origin(4, &clock);
+    let plane = Arc::new(Plane {
+        clock: clock.clone(),
+        registered: Mutex::new(Vec::new()),
+        polls: Mutex::new(Vec::new()),
+        batches: Mutex::new(Vec::new()),
+    });
+    let agent = Agent::start(AgentParts {
+        agent_id: new_agent_id(),
+        name: "agent-in-test".to_owned(),
+        plane,
+        http: Arc::new(OriginHttp::new(&origin, clock.clone())),
+        clock: Arc::new(clock.clone()),
+        registries: Arc::new(Registries::builtin()),
+        settings: AgentSettings::default(),
+    });
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let health = agent.health();
+    assert_eq!(agent.stop().await, None);
+    assert_eq!(health.liveness(), Liveness::Alive);
 }
