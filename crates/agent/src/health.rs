@@ -32,6 +32,10 @@ pub enum Liveness {
 struct State {
     registered: bool,
     last_poll: Option<Instant>,
+    /// Whether the latest poll that ended was answered (not failed).
+    answered_last: bool,
+    /// A poll is in flight that went out right after an answer.
+    held: bool,
     liveness: Option<Duration>,
     last_error: Option<String>,
     /// Why a part the agent cannot work without ended, the first time one did.
@@ -52,17 +56,32 @@ impl Health {
         state.liveness = Some(liveness);
     }
 
+    /// An assignments poll went out. Right after an answer it counts as contact while it is
+    /// held: the server has the request and answers it within its hold, so readiness does not
+    /// lapse during a quiet hold longer than the liveness timeout. One that never comes back
+    /// stops counting when it times out and fails; one sent after a failure counts only once
+    /// it is answered.
+    pub fn poll_sent(&self) {
+        let mut state = self.lock();
+        state.held = state.answered_last;
+    }
+
     /// An assignments poll was answered.
     pub fn polled(&self) {
         let mut state = self.lock();
         state.last_poll = Some(Instant::now());
+        state.answered_last = true;
+        state.held = false;
         state.last_error = None;
     }
 
     /// A call to the control plane failed, with why (never a secret: control errors hold
     /// none).
     pub fn failed(&self, reason: String) {
-        self.lock().last_error = Some(reason);
+        let mut state = self.lock();
+        state.answered_last = false;
+        state.held = false;
+        state.last_error = Some(reason);
     }
 
     /// A part the agent cannot work without (the assignments poll, the supervisor, the
@@ -102,6 +121,9 @@ impl Health {
             return Readiness::NotReady(why("not registered with the control plane"));
         }
         let liveness = state.liveness.unwrap_or(Duration::from_secs(15));
+        if state.held {
+            return Readiness::Ready;
+        }
         match state.last_poll {
             Some(at) if at.elapsed() <= liveness => Readiness::Ready,
             Some(_) => Readiness::NotReady(why(&format!(
@@ -159,6 +181,31 @@ mod tests {
 #[cfg(test)]
 mod broken {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_in_flight_after_an_answer_counts_and_one_after_a_failure_does_not() {
+        let health = Health::default();
+        health.registered(Duration::from_secs(15));
+        health.poll_sent();
+        assert!(
+            matches!(health.readiness(), Readiness::NotReady(_)),
+            "the first poll is not answered yet"
+        );
+        health.polled();
+        // The next poll goes out at once and the server holds it longer than the liveness
+        // timeout: the server has seen the agent, which is waiting on it.
+        health.poll_sent();
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        assert_eq!(health.readiness(), Readiness::Ready);
+        // It fails (a timeout, the connection lost): nothing answered for 40 s.
+        health.failed("the control plane is unavailable: timed out".to_owned());
+        assert!(matches!(health.readiness(), Readiness::NotReady(_)));
+        // A poll after a failure is not contact until it is answered.
+        health.poll_sent();
+        assert!(matches!(health.readiness(), Readiness::NotReady(_)));
+        health.polled();
+        assert_eq!(health.readiness(), Readiness::Ready);
+    }
 
     #[test]
     fn a_broken_agent_is_neither_alive_nor_ready() {

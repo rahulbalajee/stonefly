@@ -166,6 +166,40 @@ async fn the_agent_registers_polls_probes_uploads_and_stops_in_order() {
     assert!(delivered > 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_poll_the_server_holds_longer_than_the_liveness_timeout_keeps_the_agent_ready() {
+    // The plane holds each poll 25 s, its liveness timeout is 15 s: readiness keyed on the
+    // last answer alone would fail for 10 s of every quiet hold.
+    let clock = PausedClock::new();
+    let origin = origin(4, &clock);
+    let plane = Arc::new(Plane {
+        clock: clock.clone(),
+        registered: Mutex::new(Vec::new()),
+        polls: Mutex::new(Vec::new()),
+        batches: Mutex::new(Vec::new()),
+    });
+    let agent = Agent::start(AgentParts {
+        agent_id: new_agent_id(),
+        name: "agent-in-test".to_owned(),
+        plane: plane.clone(),
+        http: Arc::new(OriginHttp::new(&origin, clock.clone())),
+        clock: Arc::new(clock.clone()),
+        registries: Arc::new(Registries::builtin()),
+        settings: AgentSettings::default(),
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut not_ready = Vec::new();
+    for second in 1..=120 {
+        if let Readiness::NotReady(why) = agent.health().readiness() {
+            not_ready.push((second, why));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(plane.polls.lock().unwrap().len() >= 5);
+    assert_eq!(not_ready, [], "not ready while polls were held");
+    agent.stop().await;
+}
+
 /// Registers, then panics on the first assignments poll: a bug in polling.
 struct Panicking;
 

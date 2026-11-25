@@ -56,6 +56,7 @@ pub async fn poll_assignments(
     let mut version: Option<String> = None;
     let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(5));
     loop {
+        health.poll_sent();
         let answer = tokio::select! {
             biased;
             () = stop.cancelled() => return,
