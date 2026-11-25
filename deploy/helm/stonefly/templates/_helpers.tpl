@@ -217,3 +217,62 @@ missing entry stops the pod from starting instead of starting it without its key
       {{- end }}
 {{- end -}}
 {{- end -}}
+
+
+{{/*
+The fake origin's media Service address (testorigin.clusterIP): one IPv4 address, which the
+agents' fetch policy admits as a /32. Refuses what the schema refuses, in case it was bypassed
+or loosened: no address, or anything but a plain IPv4 address (a range would admit every
+Service in it).
+*/}}
+{{- define "stonefly.testorigin.address" -}}
+{{- $address := toString .Values.testorigin.clusterIP -}}
+{{- $octet := "(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])" -}}
+{{- if not (regexMatch (printf "^(%s\\.){3}%s$" $octet $octet) $address) -}}
+{{- fail (printf "testorigin.clusterIP must be one IPv4 address in the cluster's Service range, such as 10.96.0.240, when testorigin.enabled is true: the agents admit exactly that address, got %q" $address) -}}
+{{- end -}}
+{{- $address -}}
+{{- end -}}
+
+{{/*
+The agents' internet (phase plan 4.10): every IPv4 address but those the IANA special-purpose
+registry marks as not globally reachable, and multicast, as the agent's fetch policy refuses
+them (ADR 0016); and IPv6 global unicast only, minus its reserved blocks and 6to4, whose
+embedded IPv4 address a NetworkPolicy cannot judge. So no pod, Service, node, database or
+cloud metadata address, whatever a stream URL resolves to. Fixed, not values: these ranges
+are what the internet is not, everywhere.
+*/}}
+{{- define "stonefly.agentInternet" -}}
+- ipBlock:
+    cidr: 0.0.0.0/0
+    except:
+      # This network, RFC 1918, carrier-grade NAT, loopback and link-local (the cloud
+      # metadata address 169.254.169.254 among them).
+      - 0.0.0.0/8
+      - 10.0.0.0/8
+      - 100.64.0.0/10
+      - 127.0.0.0/8
+      - 169.254.0.0/16
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+      # Protocol assignments, documentation, the deprecated 6to4 relay and benchmarking.
+      - 192.0.0.0/24
+      - 192.0.2.0/24
+      - 192.88.99.0/24
+      - 198.18.0.0/15
+      - 198.51.100.0/24
+      - 203.0.113.0/24
+      # Multicast, reserved and broadcast.
+      - 224.0.0.0/4
+      - 240.0.0.0/4
+- ipBlock:
+    # Global unicast: unique local (fc00::/7), link-local (fe80::/10), loopback and the
+    # IPv4-mapped and NAT64 forms all lie outside it.
+    cidr: 2000::/3
+    except:
+      # Protocol assignments (Teredo among them), 6to4, documentation.
+      - 2001::/23
+      - 2001:db8::/32
+      - 2002::/16
+      - 3fff::/20
+{{- end -}}

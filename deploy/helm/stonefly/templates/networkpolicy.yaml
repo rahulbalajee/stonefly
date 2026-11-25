@@ -4,14 +4,15 @@
 {{- $web := dict "root" . "component" "web" -}}
 {{- $migrate := dict "root" . "component" "migrate" -}}
 {{- $testorigin := dict "root" . "component" "testorigin" -}}
+{{- $agent := dict "root" . "component" "agent" -}}
 # Ingress is closed by default and opened per port, and egress per destination, always to an
 # explicit peer list: a rule without `from` admits every source and one without `to` every
 # destination, inside or outside the cluster.
 #
 # The server, the engine and the migration job reach DNS and PostgreSQL only; the fake origin
-# reaches nothing. The console's egress stays open (it serves static files and connects
-# nowhere), and the agents' egress (the internet minus private ranges, the server's agent port)
-# comes with the agent.
+# reaches nothing; the agents reach DNS, the server's agent port, the fake origin and the
+# internet minus private and special ranges. The console's egress stays open (it serves static
+# files and connects nowhere).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -98,6 +99,58 @@ spec:
   policyTypes: ["Ingress", "Egress"]
   egress:
     {{- include "stonefly.serverEgress" . | nindent 4 }}
+---
+# The probe agents accept connections on their operations port only. They reach DNS, the
+# server's agent port, the fake origin's media port when it runs, and the internet: never
+# PostgreSQL, another pod or a node, whatever a stream URL resolves to. The fetch policy
+# (ADR 0016) refuses the same addresses in the agent itself; this holds should it ever fail.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "stonefly.component" $agent }}
+  labels:
+    {{- include "stonefly.labels" $agent | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "stonefly.selectorLabels" $agent | nindent 6 }}
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - ports:
+        - port: ops
+          protocol: TCP
+      from:
+        {{- include "stonefly.networkPeers" (dict "peers" .Values.networkPolicy.metricsFrom "name" "metricsFrom") | nindent 8 }}
+  egress:
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+      to:
+        {{- include "stonefly.networkPeers" (dict "peers" .Values.networkPolicy.dnsTo "name" "dnsTo") | nindent 8 }}
+    # The control plane: the server's agent listener, through the stonefly-server-agent
+    # Service.
+    - ports:
+        - port: 8081
+          protocol: TCP
+      to:
+        - podSelector:
+            matchLabels:
+              {{- include "stonefly.selectorLabels" $server | nindent 14 }}
+    {{- if .Values.testorigin.enabled }}
+    # The fake origin's playlists and segments, never its control port.
+    - ports:
+        - port: 8080
+          protocol: TCP
+      to:
+        - podSelector:
+            matchLabels:
+              {{- include "stonefly.selectorLabels" $testorigin | nindent 14 }}
+    {{- end }}
+    # Stream origins and CDNs, on any port a stream URL names.
+    - to:
+        {{- include "stonefly.agentInternet" . | nindent 8 }}
 {{- if .Values.testorigin.enabled }}
 ---
 # The fake origin: playlists for readers, the control API for test runners only, and no

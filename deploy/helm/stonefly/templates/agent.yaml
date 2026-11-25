@@ -1,0 +1,194 @@
+{{- $ctx := dict "root" . "component" "agent" -}}
+{{- $a := .Values.agent -}}
+{{- if ge (int $a.shutdownGraceSeconds) (int $a.terminationGracePeriodSeconds) -}}
+{{- fail "agent.shutdownGraceSeconds must be less than agent.terminationGracePeriodSeconds, or Kubernetes kills the agent before it has sent what it holds and deregistered" -}}
+{{- end -}}
+{{- if not $a.token.existingSecret -}}
+{{- fail "agent.token.existingSecret is required: the agent cannot register without its token, which only a Secret created outside the chart holds" -}}
+{{- end -}}
+# The probe agent (stonefly-agent, phase plan 4.2): probes the live streams the control plane
+# assigns it and reports what it sees. It talks to the control plane only through the server's
+# agent Service, never the database, so it gets neither the database Secret nor the secrets
+# key: assignments bring the opened credentials it needs.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "stonefly.component" $ctx }}
+  labels:
+    {{- include "stonefly.labels" $ctx | nindent 4 }}
+spec:
+  replicas: {{ $a.replicas }}
+  revisionHistoryLimit: 5
+  # A new agent registers before an old one stops; the old one deregisters as it stops, so its
+  # endpoints move at the engine's next pass instead of after the liveness timeout.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "stonefly.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "stonefly.labels" $ctx | nindent 8 }}
+      {{- with $a.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "stonefly.component" $ctx }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ $a.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- include "stonefly.podSecurityContext" (dict "uid" 65532) | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "stonefly.selectorLabels" $ctx | nindent 14 }}
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "stonefly.selectorLabels" $ctx | nindent 14 }}
+      containers:
+        - name: agent
+          image: {{ include "stonefly.image" (dict "root" . "image" $a.image) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            # The server's agent listener, through its own Service in this namespace. Plain
+            # HTTP on the cluster network behind the server's NetworkPolicy (ADR 0013) until
+            # agents in other regions bring TLS (Phase 7).
+            - name: STONEFLY_AGENT_CONTROL_PLANE_URL
+              value: {{ printf "http://%s-agent:8081" (include "stonefly.component" (dict "root" . "component" "server")) | quote }}
+            # A file, never a variable: the token stays out of the pod spec and `env` output.
+            - name: STONEFLY_AGENT_TOKEN_FILE
+              value: {{ printf "/var/run/secrets/stonefly-agent/%s" $a.token.key | quote }}
+            - name: STONEFLY_AGENT_OPS_LISTEN
+              value: "0.0.0.0:9090"
+            - name: STONEFLY_AGENT_SHUTDOWN_GRACE
+              value: {{ printf "%ds" (int $a.shutdownGraceSeconds) | quote }}
+            - name: STONEFLY_LOG_FORMAT
+              value: {{ $a.log.format | quote }}
+            - name: STONEFLY_LOG
+              value: {{ $a.log.filter | quote }}
+            {{- if .Values.testorigin.enabled }}
+            # The fetch policy refuses private addresses (ADR 0016). The fake origin's Service
+            # address is admitted, as a /32 and nothing wider; only a local environment has a
+            # fake origin, so a deployed one admits nothing.
+            - name: STONEFLY_AGENT_FETCH_ALLOW_CIDR
+              value: {{ printf "%s/32" (include "stonefly.testorigin.address" .) | quote }}
+            {{- end }}
+            {{- with $a.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: ops
+              containerPort: 9090
+              protocol: TCP
+          # /livez fails when a part the agent needs has ended, so it is restarted. /readyz
+          # says registered and polling in time; no traffic is routed to agents, so it only
+          # tells a rollout (and helm --wait) that the agent reached the control plane.
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: ops
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: ops
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: ops
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          resources:
+            {{- toYaml $a.resources | nindent 12 }}
+          securityContext:
+            {{- include "stonefly.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - name: agent-token
+              mountPath: /var/run/secrets/stonefly-agent
+              readOnly: true
+      volumes:
+        # Only the token's entry is mounted, so a Secret holding more exposes none of it, and
+        # a missing entry keeps the pod from starting instead of starting it without a token.
+        - name: agent-token
+          secret:
+            secretName: {{ $a.token.existingSecret }}
+            # 0400 (decimal 256): Kubernetes adds group read for the pod's fsGroup, the agent's
+            # own group, so the non-root agent can open it.
+            defaultMode: 256
+            items:
+              - key: {{ $a.token.key }}
+                path: {{ $a.token.key }}
+      {{- with $a.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $a.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $a.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+# The agent serves nothing but its operations port, which gets a Service as the server's and
+# the engine's do, so metrics scrapers can target it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "stonefly.component" $ctx }}-ops
+  labels:
+    {{- include "stonefly.labels" $ctx | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "stonefly.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - name: ops
+      port: 9090
+      targetPort: ops
+      protocol: TCP
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "stonefly.component" $ctx }}
+  labels:
+    {{- include "stonefly.labels" $ctx | nindent 4 }}
+automountServiceAccountToken: false
+{{- if $a.podDisruptionBudget.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "stonefly.component" $ctx }}
+  labels:
+    {{- include "stonefly.labels" $ctx | nindent 4 }}
+spec:
+  maxUnavailable: {{ $a.podDisruptionBudget.maxUnavailable }}
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      {{- include "stonefly.selectorLabels" $ctx | nindent 6 }}
+{{- end }}

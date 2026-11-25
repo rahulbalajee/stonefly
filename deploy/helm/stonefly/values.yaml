@@ -126,6 +126,53 @@ engine:
   tolerations: []
   affinity: {}
 
+# The probe agent (`stonefly-agent`, phase plan 4.2 and ADR 0013): reads the live streams the
+# control plane assigns it, like a careful player, and reports what it sees. It reaches the
+# control plane only through the server's agent Service (stonefly-server-agent, port 8081),
+# never the database, and the internet through its fetch policy (ADR 0016). Endpoints are
+# shared among the live agents by rendezvous hashing; one that stops is replaced at the
+# engine's next pass (at once after a graceful stop, after server.agents.livenessTimeout after a
+# crash). Its region is the agent token's: the server names it at registration and an agent
+# cannot choose it, so there is no region setting here; run one Deployment per token.
+agent:
+  image:
+    repository: stonefly-agent
+  # 0 runs no agent, and nothing is probed.
+  replicas: 2
+  # The agent token, mounted as a file from a Secret created outside the chart, so the chart
+  # never sees it: `stonefly-server agent-token create --tenant <slug> --name <name> --region
+  # <region>` prints it once, and deploy/kind/up.sh pipes it straight into this Secret on kind
+  # (External Secrets in AWS). Every replica presents the same token; one token may field
+  # STONEFLY_AGENT_MAX_PER_TOKEN live agents (16), restarts included.
+  token:
+    existingSecret: stonefly-agent-token
+    # Entry of that Secret holding the token: sfa_ and 64 hexadecimal characters.
+    key: token
+  log:
+    format: json
+    filter: info
+  # Seconds after SIGTERM to stop the sessions, send the observations held and deregister, so
+  # the agent's endpoints move to the others at once instead of after the liveness timeout.
+  # Must stay below terminationGracePeriodSeconds.
+  shutdownGraceSeconds: 10
+  terminationGracePeriodSeconds: 20
+  # The upload buffer alone may hold 128 MiB while the control plane is unreachable
+  # (STONEFLY_AGENT_UPLOAD_BUFFER_BYTES); E5 measures the agent under load.
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+  extraEnv: []
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
 web:
   image:
     repository: stonefly-web
@@ -156,6 +203,12 @@ testorigin:
   # Where segment bytes come from: `media` serves the 64 s loop of real MPEG-TS rendered into
   # the image; `synthetic` serves null packets of the right size, for any segment duration.
   segments: media
+  # The media Service's cluster IP, required when enabled. Pinned so the agents' fetch policy
+  # (ADR 0016), which refuses private addresses, can admit this one address as a /32 before
+  # the Service exists: never the Service range, which would open every Service in the
+  # cluster. Pick a free address in the static band (the lowest /24 here) of the cluster's
+  # Service range; deploy/kind/values.yaml does.
+  clusterIP: ""
   log:
     format: json
     filter: info
@@ -211,6 +264,14 @@ networkPolicy:
   # app.kubernetes.io/component=agent in the release's namespace (the agent workload carries
   # that label). A podSelector without a namespaceSelector matches in the policy's own
   # namespace only. Agents in other regions get their own peers with TLS (Phase 7).
+  #
+  # The agents' own egress is fixed by the chart, not by these lists: DNS (dnsTo), the
+  # server's agent port, the fake origin's media port when it is enabled, and the internet:
+  # every IPv4 address but the private and special-purpose ranges (RFC 1918, carrier-grade NAT,
+  # loopback, link-local with the cloud metadata address, documentation, multicast, reserved)
+  # and IPv6 global unicast (2000::/3, so no unique local, link-local or loopback) minus its
+  # reserved blocks. So an agent never reaches PostgreSQL or another pod, whatever a stream
+  # URL resolves to.
   agentFrom:
     - podSelector:
         matchLabels:

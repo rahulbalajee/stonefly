@@ -173,7 +173,7 @@ expect_rejected "the fake origin in production" --set testorigin.enabled=true
 expect_rejected "the fake origin in production (template guard)" \
   --skip-schema-validation --set testorigin.enabled=true
 expect_accepted "the fake origin with a local server" \
-  --set testorigin.enabled=true --set server.environment=local
+  --set testorigin.enabled=true --set server.environment=local --set testorigin.clusterIP=10.96.0.240
 # Faults live in the process's memory: a second replica would answer differently.
 expect_rejected "a replica count for the fake origin" -f "$kind_values" --set testorigin.replicas=2
 expect_rendered "the fake origin runs exactly one replica" yes '^  replicas: 1$' \
@@ -319,14 +319,163 @@ else
   failures=$((failures + 1))
 fi
 
-# Every rendered NetworkPolicy rule, ingress or egress, names its peers: each rule starts
-# with its ports and carries a `from` or a `to` list.
+# --- the probe agent (stonefly-agent) -----------------------------------------------------------
+# Probes the streams the control plane assigns it, which it reaches only through the server's
+# agent Service; its token comes from a Secret as a file, and it never sees the database.
+agent=(--show-only templates/agent.yaml)
+expect_rendered "the agent runs stonefly-agent's image" yes '^ +image: ghcr.io/rahulbalajee/stonefly-agent:' \
+  "${agent[@]}"
+expect_rendered "the agent runs two replicas by default" yes '^  replicas: 2$' "${agent[@]}"
+expect_rendered "the kind values run two agents, which E4 needs" yes '^  replicas: 2$' \
+  -f "$kind_values" "${agent[@]}"
+expect_accepted "no agents at all (0 replicas)" --set agent.replicas=0
+expect_schema_rejected "a negative agent replica count" --set agent.replicas=-1
+expect_schema_rejected "a misspelled agent key" --set agent.replica=3
+expect_env "the agent reaches the control plane through the agent Service" \
+  STONEFLY_AGENT_CONTROL_PLANE_URL 'http://stonefly-server-agent:8081' 1 "${agent[@]}"
+expect_env "the agent reads its token from the mounted file" \
+  STONEFLY_AGENT_TOKEN_FILE /var/run/secrets/stonefly-agent/token 1 "${agent[@]}"
+expect_rendered "the agent token comes from its Secret" yes '^ +secretName: stonefly-agent-token$' \
+  "${agent[@]}"
+expect_rendered "the token Secret's entry is mounted by name" yes '^ +- key: token$' "${agent[@]}"
+expect_rendered "the token file is readable by its owner only (0400)" yes '^ +defaultMode: 256$' \
+  "${agent[@]}"
+expect_rendered "the token is mounted read-only" yes '^ +readOnly: true$' "${agent[@]}"
+expect_rendered "the agent gets no token in its environment" no 'name: STONEFLY_AGENT_TOKEN$' \
+  "${agent[@]}"
+expect_schema_rejected "no agent token Secret" --set agent.token.existingSecret=
+expect_rejected_saying "no agent token Secret (template guard)" 'agent.token.existingSecret is required' \
+  --skip-schema-validation --set agent.token.existingSecret=
+expect_schema_rejected "a token entry name that is not a Secret key" --set agent.token.key=agent/token
+# The agent reaches the control plane only through its API: no database, no secrets key.
+expect_rendered "the agent gets no database URL" no 'DATABASE_URL|stonefly-database' \
+  -f "$kind_values" "${agent[@]}"
+expect_rendered "the agent never sees the secrets key" no 'secrets-key|STONEFLY_SECRETS' \
+  -f "$kind_values" "${agent[@]}"
+expect_env "the agent serves its operations port" STONEFLY_AGENT_OPS_LISTEN 0.0.0.0:9090 1 "${agent[@]}"
+expect_count "the agent listens on its operations port only" 1 '^ +containerPort: ' "${agent[@]}"
+expect_count "the agent is probed on its operations port" 3 '^ +port: ops$' "${agent[@]}"
+expect_rendered "the agent's operations port has a Service for metrics scrapers" yes \
+  '^  name: stonefly-agent-ops$' "${agent[@]}"
+expect_rendered "the agent pods carry the label the agent port admits" yes \
+  '^        app.kubernetes.io/component: agent$' "${agent[@]}"
+expect_env "the agent's shutdown grace reaches it" STONEFLY_AGENT_SHUTDOWN_GRACE 7s 1 \
+  --set agent.shutdownGraceSeconds=7 "${agent[@]}"
+expect_rejected_saying "an agent shutdown grace as long as its termination budget" \
+  'agent.shutdownGraceSeconds must be less' --set agent.shutdownGraceSeconds=20
+expect_schema_rejected "an extra agent env var outside the STONEFLY_ namespace" \
+  --set 'agent.extraEnv[0].name=HTTPS_PROXY' --set 'agent.extraEnv[0].value=x'
+# The hardening every workload has: non-root, read-only root filesystem, no capabilities.
+expect_count "the agent runs as non-root" 2 '^ +runAsNonRoot: true$' "${agent[@]}"
+expect_rendered "the agent's root filesystem is read-only" yes '^ +readOnlyRootFilesystem: true$' \
+  "${agent[@]}"
+expect_rendered "the agent drops every capability" yes '^ +drop: \["ALL"\]$' "${agent[@]}"
+expect_rendered "the agent cannot escalate its privileges" yes '^ +allowPrivilegeEscalation: false$' \
+  "${agent[@]}"
+expect_rendered "the agent mounts no Kubernetes API token" yes '^ +automountServiceAccountToken: false$' \
+  "${agent[@]}"
+
+# --- the agent's fetch allowance: the fake origin's own address, never a range ------------------
+# The agent's fetch policy refuses private addresses (ADR 0016). On kind it admits exactly the
+# fake origin's Service address, pinned so it is known before the Service exists; production
+# admits nothing.
+expect_rendered "the defaults give the agent no fetch allowance" no 'STONEFLY_AGENT_FETCH_ALLOW_CIDR' \
+  "${agent[@]}"
+expect_env "kind admits exactly the fake origin's address" STONEFLY_AGENT_FETCH_ALLOW_CIDR \
+  10.96.0.240/32 1 -f "$kind_values" "${agent[@]}"
+expect_rendered "the fake origin's Service listens on the pinned address" yes '^  clusterIP: 10.96.0.240$' \
+  -f "$kind_values" --show-only templates/testorigin.yaml
+expect_schema_rejected "the fake origin without its address" -f "$kind_values" --set testorigin.clusterIP=
+expect_rejected_saying "the fake origin without its address (template guard)" \
+  'testorigin.clusterIP must be' -f "$kind_values" --skip-schema-validation --set testorigin.clusterIP=
+expect_schema_rejected "the fake origin's address given as a range" -f "$kind_values" \
+  --set testorigin.clusterIP=10.96.0.0/16
+expect_rejected_saying "the fake origin's address given as a range (template guard)" \
+  'testorigin.clusterIP must be' -f "$kind_values" --skip-schema-validation \
+  --set testorigin.clusterIP=10.96.0.0/16
+expect_schema_rejected "a fake origin address that is no IPv4 address" -f "$kind_values" \
+  --set testorigin.clusterIP=10.96.0.256
+expect_schema_rejected "a fake origin address given as a range while it is off" \
+  --set testorigin.clusterIP=10.96.0.0/16
+
+# --- the agent's NetworkPolicy ------------------------------------------------------------------
+# Ingress: its operations port. Egress: DNS, the server's agent port, the fake origin's media
+# port on kind, and the internet minus private and special ranges: never the database, the
+# cluster's other pods or the cloud metadata address.
+agent_policy="$(helm template stonefly "$chart" -f "$kind_values" --show-only templates/networkpolicy.yaml \
+  | document_named stonefly-agent)"
+default_agent_policy="$(helm template stonefly "$chart" --show-only templates/networkpolicy.yaml \
+  | document_named stonefly-agent)"
+agent_ingress="$(printf '%s\n' "$agent_policy" | sed -n '/^  ingress:$/,/^  egress:$/p')"
+agent_egress="$(printf '%s\n' "$agent_policy" | sed -n '/^  egress:$/,$p')"
+policy_case() {
+  local description="$1" ok="$2" detail="$3"
+  if [ "$ok" = yes ]; then
+    echo "rendered as expected: $description"
+  else
+    echo "WRONG RENDER: $description: $detail" >&2
+    failures=$((failures + 1))
+  fi
+}
+has() { if printf '%s\n' "$1" | grep -Eq -- "$2"; then echo yes; else echo no; fi; }
+lacks() { if printf '%s\n' "$1" | grep -Eq -- "$2"; then echo no; else echo yes; fi; }
+policy_case "the agent has a NetworkPolicy limiting ingress and egress" \
+  "$(has "$agent_policy" '^  policyTypes: \["Ingress", "Egress"\]$')" "${agent_policy:-none}"
+policy_case "the agent admits connections on its operations port only" \
+  "$( [ "$(printf '%s\n' "$agent_ingress" | grep -E '^        - port: ' || true)" = "        - port: ops" ] \
+    && echo yes || echo no)" "$agent_ingress"
+policy_case "the agent reaches the server on its agent port" \
+  "$(has "$(printf '%s\n' "$agent_egress" | grep -B2 -A8 -E '^        - port: 8081$')" \
+    '^              app.kubernetes.io/component: server$')" "$agent_egress"
+policy_case "the agent reaches the fake origin's media port on kind" \
+  "$(has "$(printf '%s\n' "$agent_egress" | grep -B2 -A8 -E '^        - port: 8080$')" \
+    '^              app.kubernetes.io/component: testorigin$')" "$agent_egress"
+policy_case "the agent's egress names no fake origin without one" \
+  "$(lacks "$default_agent_policy" 'testorigin|port: 8080$')" "$default_agent_policy"
+policy_case "the agent's egress opens no namespace or pod beyond those" \
+  "$( [ "$(printf '%s\n' "$agent_egress" | grep -Ec 'podSelector:' || true)" = 3 ] \
+    && [ "$(printf '%s\n' "$agent_egress" | grep -c 'namespaceSelector: {}' || true)" = 0 ] \
+    && echo yes || echo no)" "$agent_egress"
+policy_case "the agent reaches the database port nowhere" \
+  "$(lacks "$agent_egress" '^        - port: 5432$')" "$agent_egress"
+policy_case "the agent's internet is every IPv4 address but the ranges below" \
+  "$(has "$agent_egress" '^            cidr: 0\.0\.0\.0/0$')" "$agent_egress"
+policy_case "the agent's internet is IPv6 global unicast only (no ULA, link-local or loopback)" \
+  "$(has "$agent_egress" '^            cidr: 2000::/3$')" "$agent_egress"
+for range in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 \
+  192.0.0.0/24 192.0.2.0/24 192.88.99.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 \
+  203.0.113.0/24 224.0.0.0/4 240.0.0.0/4 2001::/23 2001:db8::/32 2002::/16 3fff::/20; do
+  pattern="^              - ${range//./\\.}$"
+  policy_case "the agent's internet excludes ${range}" "$(has "$agent_egress" "$pattern")" "$agent_egress"
+done
+policy_case "the agent's internet rule is the only ipBlock" \
+  "$( [ "$(printf '%s\n' "$agent_egress" | grep -c 'ipBlock:' || true)" = 2 ] && echo yes || echo no)" \
+  "$agent_egress"
+
+# --- the live events route (Server-Sent Events) --------------------------------------------------
+# Envoy's default route timeout of 15 s would cut every event stream; Gateway API reads a
+# request timeout of 0s as none.
+route=(-f "$kind_values" --show-only templates/httproute.yaml)
+events_rule="$(helm template stonefly "$chart" "${route[@]}" \
+  | awk '/^    - matches:$/ { rule = "" } { rule = rule $0 "\n" } /value: \/api\/v1\/events$/ { found = 1 }
+         found && /^ +port: / { printf "%s", rule; exit }')"
+policy_case "the events route matches /api/v1/events exactly" \
+  "$(has "$events_rule" '^            type: Exact$')" "${events_rule:-none}"
+policy_case "the events route has no request timeout" \
+  "$(has "$events_rule" '^        request: 0s$')" "${events_rule:-none}"
+policy_case "the events route goes to the server's API port" \
+  "$( printf '%s\n' "$events_rule" | grep -A1 -E '^        - name: stonefly-server$' \
+    | grep -Eq '^          port: 8080$' && echo yes || echo no)" "${events_rule:-none}"
+expect_count "no other route goes without a request timeout" 1 '^ +request: 0s$' "${route[@]}"
+
+# Every rendered NetworkPolicy rule, ingress or egress, names its peers: each rule carries a
+# `from` or a `to` list, after its ports or as its first field.
 for values in defaults kind; do
   args=()
   [ "$values" = kind ] && args=(-f "$kind_values")
   rendered="$(helm template stonefly "$chart" "${args[@]+"${args[@]}"}")"
-  rules="$(printf '%s\n' "$rendered" | grep -Ec '^    - ports:$' || true)"
-  peers="$(printf '%s\n' "$rendered" | grep -Ec '^      (from|to):$' || true)"
+  rules="$(printf '%s\n' "$rendered" | grep -Ec '^    - (ports|from|to):$' || true)"
+  peers="$(printf '%s\n' "$rendered" | grep -Ec '^(      |    - )(from|to):$' || true)"
   if [ "$rules" -gt 0 ] && [ "$rules" -eq "$peers" ]; then
     echo "rendered as expected: all ${rules} NetworkPolicy rules with the ${values} values name their peers"
   else

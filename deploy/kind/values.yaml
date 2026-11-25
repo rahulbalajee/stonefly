@@ -27,6 +27,11 @@ web:
 # kind-smoke checks that a pod without the label is refused on the control port.
 testorigin:
   enabled: true
+  # The agents' fetch policy admits this one address (as a /32) and nothing else private. It
+  # sits in the static band (the lowest /24) of the Service range cluster.yaml sets,
+  # 10.96.0.0/16, which Kubernetes hands out dynamically only once the rest is used up;
+  # kube-dns has 10.96.0.10 there.
+  clusterIP: 10.96.0.240
 
 gateway:
   enabled: true

@@ -108,7 +108,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
 ---
-# Playlists, segments and /healthz.
+# Playlists, segments and /healthz, at the pinned address the agents' fetch policy admits.
 apiVersion: v1
 kind: Service
 metadata:
@@ -117,6 +117,7 @@ metadata:
     {{- include "stonefly.labels" $ctx | nindent 4 }}
 spec:
   type: ClusterIP
+  clusterIP: {{ include "stonefly.testorigin.address" . }}
   selector:
     {{- include "stonefly.selectorLabels" $ctx | nindent 4 }}
   ports:

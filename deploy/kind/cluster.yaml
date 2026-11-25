@@ -2,6 +2,10 @@
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 name: stonefly
+# kind's own default, spelled out: deploy/kind/values.yaml pins the fake origin's Service
+# address (testorigin.clusterIP) in this range.
+networking:
+  serviceSubnet: 10.96.0.0/16
 nodes:
   - role: control-plane
     image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5

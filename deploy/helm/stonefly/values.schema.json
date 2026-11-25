@@ -3,7 +3,17 @@
   "title": "Stonefly chart values",
   "type": "object",
   "additionalProperties": false,
-  "required": ["image", "server", "engine", "web", "testorigin", "migrations", "gateway", "networkPolicy"],
+  "required": [
+    "image",
+    "server",
+    "engine",
+    "agent",
+    "web",
+    "testorigin",
+    "migrations",
+    "gateway",
+    "networkPolicy"
+  ],
   "$defs": {
     "duration": {
       "type": "string",
@@ -83,6 +93,11 @@
         "required": ["name"],
         "properties": { "name": { "type": "string", "pattern": "^STONEFLY_[A-Z0-9_]+$" } }
       }
+    },
+    "ipv4Address": {
+      "type": "string",
+      "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$",
+      "description": "One IPv4 address, such as 10.96.0.240: no prefix length, so never a range."
     },
     "peers": {
       "type": "array",
@@ -267,6 +282,49 @@
         "affinity": { "$ref": "#/$defs/scheduling/affinity" }
       }
     },
+    "agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "image",
+        "replicas",
+        "token",
+        "log",
+        "shutdownGraceSeconds",
+        "terminationGracePeriodSeconds",
+        "resources",
+        "podDisruptionBudget"
+      ],
+      "description": "The probe agent (stonefly-agent). It reaches the control plane through the server's agent Service only. Its region is its token's, which the server names at registration, so it has no region setting.",
+      "properties": {
+        "image": { "$ref": "#/$defs/image" },
+        "replicas": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "0 runs no agent: nothing is probed."
+        },
+        "token": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["existingSecret", "key"],
+          "description": "The Secret holding the agent token, created outside the chart (stonefly-server agent-token create prints it once) and mounted as a file.",
+          "properties": {
+            "existingSecret": { "type": "string", "minLength": 1 },
+            "key": { "$ref": "#/$defs/secretKeyName" }
+          }
+        },
+        "log": { "$ref": "#/$defs/log" },
+        "shutdownGraceSeconds": { "type": "integer", "minimum": 1 },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 1 },
+        "resources": { "$ref": "#/$defs/resources" },
+        "podDisruptionBudget": { "$ref": "#/$defs/pdb" },
+        "extraEnv": { "$ref": "#/$defs/extraEnv" },
+        "podAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },
+        "nodeSelector": { "$ref": "#/$defs/scheduling/nodeSelector" },
+        "tolerations": { "$ref": "#/$defs/scheduling/tolerations" },
+        "affinity": { "$ref": "#/$defs/scheduling/affinity" }
+      }
+    },
     "web": {
       "type": "object",
       "additionalProperties": false,
@@ -285,7 +343,7 @@
     "testorigin": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled", "image", "segments", "log", "resources"],
+      "required": ["enabled", "image", "segments", "clusterIP", "log", "resources"],
       "description": "The fake live origin, kind and CI only. No replicas setting: faults live in process memory, so it always runs one.",
       "properties": {
         "enabled": {
@@ -294,6 +352,10 @@
         },
         "image": { "$ref": "#/$defs/image" },
         "segments": { "enum": ["media", "synthetic"] },
+        "clusterIP": {
+          "description": "The media Service's cluster IP, required when enabled: the agents' fetch policy admits exactly this address as a /32.",
+          "anyOf": [{ "const": "" }, { "$ref": "#/$defs/ipv4Address" }]
+        },
         "log": { "$ref": "#/$defs/log" },
         "resources": { "$ref": "#/$defs/resources" },
         "podAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },
@@ -393,6 +455,16 @@
       },
       "then": {
         "properties": { "networkPolicy": { "properties": { "enabled": { "const": true } } } }
+      }
+    },
+    {
+      "$comment": "The agents' fetch policy admits the fake origin by its Service address, so an enabled fake origin needs one.",
+      "if": {
+        "required": ["testorigin"],
+        "properties": { "testorigin": { "required": ["enabled"], "properties": { "enabled": { "const": true } } } }
+      },
+      "then": {
+        "properties": { "testorigin": { "properties": { "clusterIP": { "$ref": "#/$defs/ipv4Address" } } } }
       }
     }
   ]
