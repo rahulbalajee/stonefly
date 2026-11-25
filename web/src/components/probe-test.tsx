@@ -73,6 +73,13 @@ export function EndpointTest({
   const changed =
     tested !== undefined && (tested.url !== url || tested.authProfileId !== authProfileId);
   const empty = url.trim() === "";
+  const line = start.isPending
+    ? "Starting the test."
+    : result === undefined
+      ? ""
+      : gaveUp
+        ? "No result came back. Test again."
+        : progress(result);
   const helpId = `endpoint-${position}-test-help`;
 
   return (
@@ -101,15 +108,12 @@ export function EndpointTest({
             : "An agent reads it once, with the auth profile chosen, before you save."}
         </p>
       </div>
-      {/* One line, said once per step: the details below are read when the operator goes to them. */}
-      <p role="status" className="text-sm empty:hidden">
-        {start.isPending
-          ? "Starting the test."
-          : result === undefined
-            ? ""
-            : gaveUp
-              ? "No result came back. Test again."
-              : progress(result)}
+      {/*
+        One line, said once per step: the details below are read when the operator goes to
+        them. Always in the accessibility tree so each step is announced; hidden while empty.
+      */}
+      <p role="status" className={line === "" ? "sr-only" : "text-sm"}>
+        {line}
       </p>
       {start.isError && (
         <p role="alert" className="text-sm text-danger">

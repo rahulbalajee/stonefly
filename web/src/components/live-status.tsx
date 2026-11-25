@@ -34,8 +34,14 @@ export function LiveIndicator({ live }: { live: LiveSnapshot }) {
 export function LiveBanner({ live }: { live: LiveSnapshot }) {
   const stale = live.connection !== "idle" && live.stale;
   const reloading = !stale && live.resyncPending;
+  // Always in the accessibility tree (never display: none), so the warning is announced when
+  // it appears; visually hidden while empty, so it takes no room.
   return (
-    <div role="status" aria-label="Live updates" className="empty:hidden">
+    <div
+      role="status"
+      aria-label="Live updates"
+      className={stale || reloading ? undefined : "sr-only"}
+    >
       {stale && (
         <div className="flex items-start gap-3 rounded-lg border border-status-degraded/60 bg-status-degraded/10 p-4">
           <CircleAlert className="mt-0.5 size-5 shrink-0 text-status-degraded" aria-hidden="true" />

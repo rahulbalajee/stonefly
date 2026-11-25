@@ -1,0 +1,121 @@
+import { expect, realApi, test } from "./fixtures";
+
+// These play the event stream and the agents' findings through the fake API.
+test.skip(realApi, "needs the in-test fake API");
+
+const STALLED = "playlist_stalled: no new segment for 24 s (4 s target duration)";
+
+test("a status change arrives live on the overview and on the stream's page", async ({
+  page,
+  api,
+  live,
+}) => {
+  const { endpoints } = api.addChannel("Example Sports 1", { tier: "premium" }, [
+    { name: "primary", url: "https://origin.example.com/live/master.m3u8" },
+  ]);
+  const primary = endpoints[0];
+  if (primary === undefined) throw new Error("no endpoint");
+  api.setStatus(primary.id, "up", "all checks pass");
+  api.addChannel("Example News", {}, []);
+
+  await page.goto("/");
+  const row = page.getByRole("row", { name: /Example Sports 1/ });
+  await expect(row.getByRole("cell").first()).toHaveText("Up");
+  await expect(page.getByText("Live", { exact: true })).toBeVisible();
+
+  await live.send(api.setStatus(primary.id, "down", STALLED));
+  await expect(row.getByRole("cell").first()).toHaveText("Down");
+  await expect(row).toContainText(`primary: ${STALLED}`);
+  const counts = page.getByRole("group", { name: "Filter by status" });
+  await expect(counts.getByRole("button", { name: "Down 1" })).toBeVisible();
+  await expect(counts.getByRole("button", { name: "Up 0" })).toBeVisible();
+  await expect(page.getByRole("status", { name: "Status changes" })).toHaveText(
+    "Example Sports 1 is now down.",
+  );
+
+  await row.getByRole("link", { name: "Example Sports 1" }).click();
+  const status = page.getByRole("region", { name: "Status", exact: true });
+  await expect(status).toContainText("Down");
+  await expect(
+    page.getByRole("table", { name: "Endpoints" }).getByRole("row", { name: /primary/ }),
+  ).toContainText("Down");
+
+  await live.send(api.setStatus(primary.id, "up", "all checks pass"));
+  await expect(status).toContainText("Up");
+  await expect(
+    page
+      .getByRole("list", { name: /Status changes of primary/ })
+      .getByRole("listitem")
+      .first(),
+  ).toContainText("all checks pass");
+});
+
+test("the page warns when live updates stop, and stops warning when they resume", async ({
+  page,
+  api,
+  live,
+}) => {
+  await page.clock.install();
+  api.addChannel("Example Sports 1", {}, [
+    { name: "primary", url: "https://origin.example.com/live/master.m3u8" },
+  ]);
+  await page.goto("/");
+  await expect(page.getByText("Live", { exact: true })).toBeVisible();
+  const banner = page.getByRole("status", { name: "Live updates" });
+  await expect(banner).toBeEmpty();
+
+  // Heartbeats come every 15 s; none for over 30 s means what is shown may be out of date.
+  await page.clock.fastForward("00:31");
+  await expect(banner).toContainText("Live updates have stopped");
+  await expect(page.getByText("Not live", { exact: true })).toBeVisible();
+
+  await live.send(api.heartbeat());
+  await expect(banner).toBeEmpty();
+  await expect(page.getByText("Live", { exact: true })).toBeVisible();
+});
+
+test("Test reads the URL before saving and shows the ladder; saving opens the stream", async ({
+  page,
+  api,
+}) => {
+  await page.goto("/streams/new");
+  await page.getByRole("textbox", { name: "Stream name" }).fill("Example Sports 1");
+  const first = page.getByRole("group", { name: "Endpoint 1" });
+  await first
+    .getByRole("textbox", { name: "URL", exact: true })
+    .fill("https://cdn.example.com/live/master.m3u8");
+  await first.getByRole("button", { name: "Test this URL" }).click();
+
+  await expect(first.getByRole("status")).toHaveText("Test passed: a live ladder of 3 renditions.");
+  await expect(first.getByRole("table", { name: "Ladder" }).getByRole("rowheader")).toHaveText([
+    "1080p/index.m3u8",
+    "720p/index.m3u8",
+    "360p/index.m3u8",
+  ]);
+  await expect(first.getByText("Yes: live-edge lag can be measured")).toBeVisible();
+  expect(api.channels.size).toBe(0);
+
+  await page.getByRole("button", { name: "Add stream" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "Example Sports 1" })).toBeVisible();
+  expect(api.channels.size).toBe(1);
+});
+
+test("Settings lists the agents, and filters them by liveness", async ({ page, api }) => {
+  api.addAgent("probe-eu-1", "eu-west-1", { assigned: 42 });
+  api.addAgent("probe-us-1", "us-east-1", { assigned: 38, clockOffsetMs: -1_850 });
+  api.addAgent("probe-eu-old", "eu-west-1", { live: false, secondsAgo: 3_600 });
+
+  await page.goto("/settings");
+  await page
+    .getByRole("navigation", { name: "Settings" })
+    .getByRole("link", { name: "Agents" })
+    .click();
+  const table = page.getByRole("table", { name: "Agents" });
+  await expect(table.getByRole("rowheader")).toHaveCount(3);
+  await expect(table.getByRole("row", { name: /probe-us-1/ })).toContainText("1.9 s behind");
+
+  await page.getByRole("button", { name: "Not live" }).click();
+  await expect(page).toHaveURL(/[?&]live=false/);
+  await expect(table.getByRole("rowheader")).toHaveCount(1);
+  await expect(table.getByRole("row", { name: /probe-eu-old/ })).toContainText("Not seen lately");
+});
