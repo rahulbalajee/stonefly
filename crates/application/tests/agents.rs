@@ -357,6 +357,64 @@ async fn an_agent_must_register_before_it_polls_and_keeps_its_token() {
     ));
 }
 
+/// Only an agent's own token can say it stopped, and once it has, every call of it is an
+/// unknown agent's, a held poll's recheck included; saying it again is harmless. A revoked
+/// token says nothing (ADR 0013).
+#[tokio::test]
+async fn a_deregistered_agent_is_gone_and_only_its_own_token_can_deregister_it() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service.register(&who, registration()).await.unwrap();
+    let other = h
+        .tokens
+        .create(
+            tenant(),
+            AgentName::parse("second").unwrap(),
+            Region::parse("home").unwrap(),
+        )
+        .await
+        .unwrap();
+    let thief = h
+        .tokens
+        .authenticate(other.secret.expose_secret())
+        .await
+        .unwrap()
+        .unwrap();
+    let RegisterAnswer::Registered(theirs) =
+        h.service.register(&thief, registration()).await.unwrap()
+    else {
+        panic!("not registered");
+    };
+    let unknown =
+        |result: Result<_, AppError>| matches!(result, Err(AppError::NotFound { entity: "agent" }));
+
+    assert!(unknown(h.service.deregister(&thief, agent()).await));
+    h.service.poll(&who, agent(), None, None).await.unwrap();
+    for _ in 0..2 {
+        h.service.deregister(&who, agent()).await.unwrap();
+    }
+    assert!(unknown(
+        h.service.poll(&who, agent(), None, None).await.map(|_| ())
+    ));
+    assert!(unknown(
+        h.service.recheck(&who, agent(), None).await.map(|_| ())
+    ));
+    assert!(unknown(h.service.heartbeat(&who, agent(), None).await));
+
+    h.tokens.revoke(tenant(), thief.token_id).await.unwrap();
+    assert!(unknown(h.service.deregister(&thief, theirs.agent_id).await));
+    let records = h.agents.agents();
+    let gone = |id: AgentId| {
+        records
+            .iter()
+            .find(|record| record.id == id)
+            .unwrap()
+            .deregistered_at
+    };
+    assert!(gone(agent()).is_some());
+    assert_eq!(gone(theirs.agent_id), None);
+}
+
 #[tokio::test]
 async fn the_assignment_set_is_sent_whole_when_its_version_changes() {
     let h = harness();

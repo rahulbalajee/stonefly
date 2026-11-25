@@ -359,6 +359,132 @@ async fn a_token_not_of_the_agent_token_form_is_401_without_a_lookup() {
 
 // --- registration -----------------------------------------------------------------------------
 
+fn deregister_body(agent: u128) -> Value {
+    json!({ "agent_id": Uuid::from_u128(agent) })
+}
+
+fn other_tenant() -> TenantId {
+    TenantId::from_uuid(Uuid::from_u128(0xbbbb_0000))
+}
+
+/// A stopping agent deregisters: 204, and 204 again when it repeats the call (a lost answer
+/// may be retried). From then on it is an unknown agent, told to register, whatever it sends;
+/// its endpoints stay assigned to it until the engine's next pass moves them (ADR 0013).
+#[tokio::test]
+async fn a_stopping_agent_deregisters_once_and_is_then_an_unknown_agent() {
+    let l = registered(quick()).await;
+    l.store.assign(endpoint(20, None), Some(agent()), 1, None);
+    let deregistered_at = now(&l);
+    for _ in 0..2 {
+        let (status, _, body) = send(
+            &l.app,
+            post(
+                "/agent/v1/deregister",
+                Some(&l.token),
+                &deregister_body(AGENT),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        l.clock.advance(SignedDuration::from_secs(1));
+    }
+    let record = l
+        .store
+        .agents()
+        .into_iter()
+        .find(|record| record.id == agent())
+        .unwrap();
+    assert_eq!(
+        record.deregistered_at,
+        Some(deregistered_at),
+        "the first one"
+    );
+
+    let (status, _, body) = send(&l.app, get(&assignments_path(None), &l.token)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "unknown_agent");
+    let late = batch(1, vec![report(20, 1, vec![read(now(&l), 1)])]);
+    let (status, _, body) = send(
+        &l.app,
+        post("/agent/v1/observations", Some(&l.token), &late),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "unknown_agent");
+    assert!(
+        l.store
+            .stored(EndpointId::from_uuid(Uuid::from_u128(20)))
+            .is_none()
+    );
+    // A refused request is no heartbeat.
+    let after = l
+        .store
+        .agents()
+        .into_iter()
+        .find(|record| record.id == agent())
+        .unwrap();
+    assert_eq!(after.last_seen_at, record.last_seen_at);
+}
+
+/// Deregistering answers as every other call: an agent of another tenant's token is 404
+/// `unknown_agent` exactly as an id nobody has, and stays registered; a revoked token is 401.
+#[tokio::test]
+async fn deregistering_answers_another_tenants_agent_and_a_revoked_token_as_any_call() {
+    let l = registered(quick()).await;
+    let foreign = l
+        .tokens
+        .create(
+            other_tenant(),
+            AgentName::parse("their agents").unwrap(),
+            Region::parse("home").unwrap(),
+        )
+        .await
+        .unwrap();
+    let foreign = foreign.secret.expose_secret().to_owned();
+    let (status, _, theirs) = send(
+        &l.app,
+        post("/agent/v1/register", Some(&foreign), &register_body(1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let theirs: u128 = theirs["agent_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap()
+        .as_u128();
+
+    let deregister = |agent: u128| {
+        post(
+            "/agent/v1/deregister",
+            Some(&l.token),
+            &deregister_body(agent),
+        )
+    };
+    let nobody = send(&l.app, deregister(0xdead)).await;
+    assert_eq!(nobody.0, StatusCode::NOT_FOUND, "{}", nobody.2);
+    assert_eq!(nobody.2["code"], "unknown_agent");
+    assert_eq!(send(&l.app, deregister(theirs)).await, nobody);
+    let theirs_path = format!("/agent/v1/assignments?agent_id={}", Uuid::from_u128(theirs));
+    let (status, _, body) = send(&l.app, get(&theirs_path, &foreign)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        l.store
+            .agents()
+            .iter()
+            .all(|record| record.deregistered_at.is_none())
+    );
+
+    let id = l.tokens.list(tenant()).await.unwrap()[0].id;
+    l.tokens.revoke(tenant(), id).await.unwrap();
+    let (status, _, body) = send(&l.app, deregister(AGENT)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(
+        body,
+        send(&l.app, get(&assignments_path(None), &l.token)).await.2
+    );
+}
+
 #[tokio::test]
 async fn registration_returns_the_tokens_region_and_refuses_other_protocols() {
     let l = listener(quick()).await;

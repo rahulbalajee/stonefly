@@ -1,0 +1,7 @@
+---
+source: crates/protocol/tests/messages.rs
+expression: "DeregisterRequest { agent_id: id(0xa1) }"
+---
+{
+  "agent_id": "00000000-0000-0000-0000-0000000000a1"
+}

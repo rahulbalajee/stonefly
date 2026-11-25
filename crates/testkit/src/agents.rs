@@ -238,7 +238,9 @@ impl AgentRepository for InMemoryAgentStore {
             .agents
             .values()
             .filter(|agent| {
-                agent.token_id == registration.token_id && agent.last_seen_at >= cap.live_since
+                agent.token_id == registration.token_id
+                    && agent.last_seen_at >= cap.live_since
+                    && agent.deregistered_at.is_none()
             })
             .count();
         if live >= usize::try_from(cap.max).unwrap_or(usize::MAX) {
@@ -258,6 +260,7 @@ impl AgentRepository for InMemoryAgentStore {
                 registered_at: registration.at,
                 last_seen_at: registration.at,
                 clock_offset: None,
+                deregistered_at: None,
                 assigned: 0,
             },
         );
@@ -275,7 +278,9 @@ impl AgentRepository for InMemoryAgentStore {
         let mut state = lock(&self.state);
         let revoked = state.revoked(token);
         match state.agents.get_mut(&agent) {
-            Some(record) if record.token_id == token && !revoked => {
+            Some(record)
+                if record.token_id == token && !revoked && record.deregistered_at.is_none() =>
+            {
                 record.last_seen_at = record.last_seen_at.max(at);
                 if clock_offset.is_some() {
                     record.clock_offset = clock_offset;
@@ -293,7 +298,32 @@ impl AgentRepository for InMemoryAgentStore {
             Some(record) if record.token_id == token => {
                 if state.revoked(token) {
                     Standing::Revoked
+                } else if record.deregistered_at.is_some() {
+                    Standing::Unknown
                 } else {
+                    Standing::Current
+                }
+            }
+            Some(_) | None => Standing::Unknown,
+        })
+    }
+
+    async fn deregister(
+        &self,
+        token: AgentTokenId,
+        agent: AgentId,
+        at: Timestamp,
+    ) -> Result<Standing, RepoError> {
+        self.check()?;
+        let mut state = lock(&self.state);
+        let revoked = state.revoked(token);
+        Ok(match state.agents.get_mut(&agent) {
+            Some(record) if record.token_id == token => {
+                if revoked {
+                    Standing::Revoked
+                } else {
+                    // The first mark stays: a repeated call changes nothing.
+                    record.deregistered_at.get_or_insert(at);
                     Standing::Current
                 }
             }

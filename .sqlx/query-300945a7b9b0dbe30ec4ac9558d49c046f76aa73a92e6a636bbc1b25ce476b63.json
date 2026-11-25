@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select t.revoked_at is not null as \"revoked!\",\n                    g.deregistered_at is not null as \"gone!\"\n               from agents g\n               join agent_tokens t on t.tenant_id = g.tenant_id and t.id = g.token_id\n              where g.token_id = $1 and g.id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revoked!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "gone!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "300945a7b9b0dbe30ec4ac9558d49c046f76aa73a92e6a636bbc1b25ce476b63"
+}

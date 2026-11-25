@@ -655,6 +655,157 @@ async fn a_revoked_tokens_agent_is_neither_touched_nor_live(pool: PgPool) {
     );
 }
 
+/// An agent that deregisters as it stops hands its endpoints over at the engine's next pass,
+/// long before its liveness timeout: each moves with a new generation, so whatever it sends late
+/// is fenced, and each keeps its stored state, so none reads unknown for the handover and the
+/// new owner resumes from it. The agent is gone for its own requests, frees its place under
+/// the token's cap at once, and a repeat changes nothing. Another tenant's token, an id nobody
+/// has, or a revoked token mark nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_deregistered_agent_hands_its_endpoints_over_at_the_next_pass(pool: PgPool) {
+    seed_assigned(&pool, 3).await;
+    register(&pool, AGENT_B, now()).await;
+    let ids = SequentialIds::default();
+    for i in 0..3 {
+        ingest(
+            &pool,
+            AGENT_A,
+            10 + i,
+            &report(ENDPOINT + i, 1, vec![ok(0.0, 100)]),
+            &ids,
+        )
+        .await;
+    }
+    let before = changes(&pool).await;
+    assert_eq!(before.len(), 3);
+    let tokens = PgAgentTokenRepository::new(pool.clone());
+    tokens
+        .insert(
+            &token(TOKEN + 1, OTHER, "their agents"),
+            &hash(8),
+            &audit(201, tenant(OTHER), "agent_token.created"),
+        )
+        .await
+        .unwrap();
+    let theirs = AgentTokenId::from_uuid(Uuid::from_u128(TOKEN + 1));
+    let ours = AgentTokenId::from_uuid(Uuid::from_u128(TOKEN));
+    let agents = PgAgentRepository::new(pool.clone());
+    let a = agent_id(AGENT_A);
+
+    assert_eq!(
+        agents.deregister(theirs, a, plus(1.0)).await.unwrap(),
+        Standing::Unknown
+    );
+    assert_eq!(
+        agents
+            .deregister(ours, agent_id(0xdead), plus(1.0))
+            .await
+            .unwrap(),
+        Standing::Unknown
+    );
+    assert_eq!(agents.standing(ours, a).await.unwrap(), Standing::Current);
+
+    for at in [1.0, 2.0] {
+        assert_eq!(
+            agents.deregister(ours, a, plus(at)).await.unwrap(),
+            Standing::Current
+        );
+    }
+    let deregistered_at = |records: Vec<stonefly_application::ports::AgentRecord>, agent| {
+        records
+            .into_iter()
+            .find(|record| record.id == agent_id(agent))
+            .unwrap()
+            .deregistered_at
+    };
+    let listed = agents.list(tenant(HOME)).await.unwrap();
+    assert_eq!(deregistered_at(listed.clone(), AGENT_A), Some(plus(1.0)));
+    assert_eq!(deregistered_at(listed, AGENT_B), None);
+    assert_eq!(agents.standing(ours, a).await.unwrap(), Standing::Unknown);
+    assert!(!agents.touch(ours, a, plus(2.0), None).await.unwrap());
+    // Its place under the cap is free at once: B and a newcomer fit under a cap of two.
+    let cap = AgentCap {
+        live_since: plus(-15.0),
+        max: 2,
+    };
+    assert_eq!(
+        agents
+            .register(&registration(AGENT_B + 1, plus(2.0)), cap)
+            .await
+            .unwrap(),
+        RegisterOutcome::Registered
+    );
+
+    // Seen two seconds ago, yet not live: the next pass moves all three, to B or the newcomer.
+    let summary = PgEngineStore::new(pool.clone())
+        .rebalance(plus(2.0), plus(-13.0), &RendezvousPlanner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((summary.live_agents, summary.moved), (2, 3));
+    let after = owners(&pool).await;
+    assert!(
+        after
+            .iter()
+            .all(|(_, owner, generation)| *owner != Some(a.as_uuid()) && *generation == 2),
+        "{after:?}"
+    );
+    assert_eq!(
+        ingest(
+            &pool,
+            AGENT_A,
+            20,
+            &report(ENDPOINT, 1, vec![ok(1.0, 101)]),
+            &ids
+        )
+        .await,
+        IngestOutcome::Fenced {
+            current_generation: Some(2)
+        }
+    );
+    for i in 0..3 {
+        assert_eq!(state_row(&pool, ENDPOINT + i).await.0, "up");
+    }
+    assert_eq!(changes(&pool).await, before);
+    // The new owner resumes from the stored state: a healthy read changes nothing.
+    let (_, owner, _) = after[0];
+    let new_owner = owner.unwrap().as_u128();
+    let outcome = ingest(
+        &pool,
+        new_owner,
+        21,
+        &report(ENDPOINT, 2, vec![ok(6.0, 101)]),
+        &ids,
+    )
+    .await;
+    assert!(
+        matches!(&outcome, IngestOutcome::Stored { changes, .. } if changes.is_empty()),
+        "{outcome:?}"
+    );
+
+    // A token revoked meanwhile marks nothing.
+    tokens
+        .revoke(
+            tenant(HOME),
+            ours,
+            plus(3.0),
+            &audit(202, tenant(HOME), "agent_token.revoked"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        agents
+            .deregister(ours, agent_id(AGENT_B), plus(4.0))
+            .await
+            .unwrap(),
+        Standing::Revoked
+    );
+    assert_eq!(
+        deregistered_at(agents.list(tenant(HOME)).await.unwrap(), AGENT_B),
+        None
+    );
+}
+
 /// No index of `agents` covers a column a heartbeat writes, so heartbeats can stay on their
 /// page (HOT updates) instead of touching every index each second per agent.
 #[sqlx::test(migrations = "../../migrations")]

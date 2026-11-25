@@ -111,8 +111,9 @@ pub struct AgentRegistration {
     pub at: Timestamp,
 }
 
-/// How many live agents one token may have: agents seen since `live_since`, at most `max`.
-/// A leaked token can then field a bounded number of agents, not as many as it likes.
+/// How many live agents one token may have: agents seen since `live_since` and not
+/// deregistered, at most `max`. A leaked token can then field a bounded number of agents, not
+/// as many as it likes, and a replica that stopped cleanly frees its place at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentCap {
     pub live_since: Timestamp,
@@ -143,6 +144,9 @@ pub struct AgentRecord {
     pub registered_at: Timestamp,
     pub last_seen_at: Timestamp,
     pub clock_offset: Option<SignedDuration>,
+    /// When it deregistered as it stopped; `None` while it runs, or after it stopped without a
+    /// word (then only `last_seen_at` tells).
+    pub deregistered_at: Option<Timestamp>,
     /// Endpoints assigned to it now.
     pub assigned: i64,
 }
@@ -173,7 +177,8 @@ pub enum Standing {
     Current,
     /// Registered under the token, which was revoked: the agent is refused from now on.
     Revoked,
-    /// No agent with this id belongs to the token.
+    /// No agent with this id belongs to the token, or it deregistered: it must register again
+    /// to act.
     Unknown,
 }
 
@@ -188,8 +193,9 @@ pub trait AgentRepository: Send + Sync {
         cap: AgentCap,
     ) -> Result<RegisterOutcome, RepoError>;
 
-    /// A heartbeat. `false` when no agent with this id belongs to this token, or the token was
-    /// revoked: it must register (again), which a revoked token cannot.
+    /// A heartbeat. `false` when no agent with this id belongs to this token, the token was
+    /// revoked, or the agent deregistered: it must register (again), which a revoked token
+    /// cannot.
     async fn touch(
         &self,
         token: AgentTokenId,
@@ -201,6 +207,19 @@ pub trait AgentRepository: Send + Sync {
     /// Whether the agent may still act under the token, without touching it: what a held poll
     /// checks before each look, since only a request's arrival is a heartbeat.
     async fn standing(&self, token: AgentTokenId, agent: AgentId) -> Result<Standing, RepoError>;
+
+    /// Marks the token's agent gone, as it stops (ADR 0013): from then on it is not live (the
+    /// engine's next pass moves its endpoints, each with a new generation), it no longer counts
+    /// against the token's cap, and its requests are refused as an unknown agent's. Its
+    /// endpoints' stored state is untouched. `Current` when the agent is now marked, the first
+    /// mark kept, so a repeated call changes nothing; otherwise where it stands, nothing written:
+    /// `Revoked` for a token revoked meanwhile, `Unknown` for an id no agent of this token has.
+    async fn deregister(
+        &self,
+        token: AgentTokenId,
+        agent: AgentId,
+        at: Timestamp,
+    ) -> Result<Standing, RepoError>;
 
     /// The endpoints assigned to the agent now, in endpoint id order.
     async fn assignments(
@@ -603,9 +622,10 @@ pub struct RebalanceSummary {
 
 #[async_trait]
 pub trait AssignmentStore: Send + Sync {
-    /// Reads the agents seen since `live_since` and every endpoint that is or was assigned,
-    /// asks `planner` where each belongs, and writes the assignments that change, each with a
-    /// new generation. One engine at a time: `None` when another replica holds the turn.
+    /// Reads the agents seen since `live_since` (of unrevoked tokens, not deregistered) and
+    /// every endpoint that is or was assigned, asks `planner` where each belongs, and writes
+    /// the assignments that change, each with a new generation. One engine at a time: `None`
+    /// when another replica holds the turn.
     async fn rebalance(
         &self,
         now: Timestamp,

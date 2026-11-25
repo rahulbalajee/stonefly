@@ -51,6 +51,11 @@ create table agents (
     last_seen_at     timestamptz not null,
     -- The agent's clock minus the server's, as the agent last measured it.
     clock_offset_ms  bigint,
+    -- Set once, when the agent deregisters as it stops (ADR 0013): from then on it is not live,
+    -- does not count against its token's cap, and its requests are answered as an unknown
+    -- agent's; the engine's next pass moves its endpoints. Null while it runs, and after a stop
+    -- without a word, which only last_seen_at tells.
+    deregistered_at  timestamptz,
     unique (tenant_id, id),
     foreign key (tenant_id, token_id) references agent_tokens (tenant_id, id)
 -- Every request of an agent updates its row: room on each page lets those updates stay on the

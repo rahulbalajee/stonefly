@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select count(*) as \"live!\" from agents\n              where token_id = $1 and last_seen_at >= $2",
+  "query": "select count(*) as \"live!\" from agents\n              where token_id = $1 and last_seen_at >= $2 and deregistered_at is null",
   "describe": {
     "columns": [
       {
@@ -20,5 +20,5 @@
       null
     ]
   },
-  "hash": "e9e4cca886ced6f27058ccea4673aa0abff844314aa00087ae3fb86d1c2b29c5"
+  "hash": "569113095c262c08d179b309c533129cf07a7423e2a166e9ba43b5652303a4a9"
 }

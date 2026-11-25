@@ -1,4 +1,4 @@
-//! Registration: an agent process says who it is and what it can probe.
+//! Registration: an agent process says who it is and what it can probe, and that it stops.
 
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,18 @@ pub struct RegisterResponse {
     pub server_time: Timestamp,
     /// An agent whose last poll is older than this is dead and its endpoints move.
     pub liveness_timeout: SignedDuration,
+}
+
+/// `POST /agent/v1/deregister`, answered 204: the agent stops and hands its endpoints over
+/// now rather than one liveness timeout after its last request. Sent once, on a graceful
+/// shutdown, after the agent's last batch was delivered: from the answer on the server treats
+/// the agent as gone (its requests are answered `unknown_agent`) and moves its endpoints at
+/// the engine's next pass, each with a new generation. Sending it again changes nothing and
+/// is answered 204 again, so a lost answer may be retried.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeregisterRequest {
+    /// The id the agent registered with.
+    pub agent_id: Uuid,
 }
 
 /// The kinds an agent supports, by their stable names. Names, not enums, so an agent that

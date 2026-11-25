@@ -214,9 +214,11 @@ impl AgentRepository for PgAgentRepository {
         if live_token.is_none() {
             return Ok(RegisterOutcome::Revoked);
         }
+        // An agent that deregistered frees its place at once: a replica restarted cleanly is
+        // never refused for the one it replaces.
         let live = sqlx::query_scalar!(
             "select count(*) as \"live!\" from agents
-              where token_id = $1 and last_seen_at >= $2",
+              where token_id = $1 and last_seen_at >= $2 and deregistered_at is null",
             registration.token_id.as_uuid(),
             cap.live_since.to_sqlx() as _,
         )
@@ -259,13 +261,14 @@ impl AgentRepository for PgAgentRepository {
     ) -> Result<bool, RepoError> {
         let offset = clock_offset.map(|offset| i64::try_from(offset.as_millis()).unwrap_or(0));
         // Revocation is checked here too, not only when the request was authenticated: a
-        // token revoked while its agent is live stops it at its next request.
+        // token revoked while its agent is live stops it at its next request. A deregistered
+        // agent is gone: a late request of it never makes it live again.
         let touched = sqlx::query!(
             "update agents g
                 set last_seen_at = greatest(g.last_seen_at, $3),
                     clock_offset_ms = coalesce($4, g.clock_offset_ms)
                from agent_tokens t
-              where g.token_id = $1 and g.id = $2
+              where g.token_id = $1 and g.id = $2 and g.deregistered_at is null
                 and t.tenant_id = g.tenant_id and t.id = g.token_id and t.revoked_at is null",
             token.as_uuid(),
             agent.as_uuid(),
@@ -279,8 +282,9 @@ impl AgentRepository for PgAgentRepository {
     }
 
     async fn standing(&self, token: AgentTokenId, agent: AgentId) -> Result<Standing, RepoError> {
-        let live = sqlx::query_scalar!(
-            "select t.revoked_at is null as \"live!\"
+        let row = sqlx::query!(
+            "select t.revoked_at is not null as \"revoked!\",
+                    g.deregistered_at is not null as \"gone!\"
                from agents g
                join agent_tokens t on t.tenant_id = g.tenant_id and t.id = g.token_id
               where g.token_id = $1 and g.id = $2",
@@ -290,10 +294,44 @@ impl AgentRepository for PgAgentRepository {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx)?;
-        Ok(match live {
-            Some(true) => Standing::Current,
-            Some(false) => Standing::Revoked,
+        Ok(match row {
+            Some(row) if row.revoked => Standing::Revoked,
+            // Deregistered: it must register again to act, as an agent nobody knows.
+            Some(row) if row.gone => Standing::Unknown,
+            Some(_) => Standing::Current,
             None => Standing::Unknown,
+        })
+    }
+
+    async fn deregister(
+        &self,
+        token: AgentTokenId,
+        agent: AgentId,
+        at: jiff::Timestamp,
+    ) -> Result<Standing, RepoError> {
+        // Bound to the token like a heartbeat, so another token's agent (another tenant's
+        // included) is never marked. The first mark is kept: a repeated call writes the same
+        // value, and answers as the first did.
+        let marked = sqlx::query!(
+            "update agents g
+                set deregistered_at = coalesce(g.deregistered_at, $3)
+               from agent_tokens t
+              where g.token_id = $1 and g.id = $2
+                and t.tenant_id = g.tenant_id and t.id = g.token_id and t.revoked_at is null",
+            token.as_uuid(),
+            agent.as_uuid(),
+            at.to_sqlx() as _,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        if marked.rows_affected() == 1 {
+            return Ok(Standing::Current);
+        }
+        // Nothing written: a token revoked meanwhile, or no such agent of this token.
+        Ok(match self.standing(token, agent).await? {
+            Standing::Revoked => Standing::Revoked,
+            Standing::Current | Standing::Unknown => Standing::Unknown,
         })
     }
 
@@ -368,6 +406,7 @@ impl AgentRepository for PgAgentRepository {
                     g.protocol_version, g.source_kinds, g.credential_kinds, g.formats,
                     g.registered_at as \"registered_at: Timestamp\",
                     g.last_seen_at as \"last_seen_at: Timestamp\", g.clock_offset_ms,
+                    g.deregistered_at as \"deregistered_at: Timestamp\",
                     (select count(*) from assignments a where a.agent_id = g.id)
                         as \"assigned!\"
                from agents g
@@ -396,6 +435,7 @@ impl AgentRepository for PgAgentRepository {
                 registered_at: row.registered_at.to_jiff(),
                 last_seen_at: row.last_seen_at.to_jiff(),
                 clock_offset: row.clock_offset_ms.map(SignedDuration::from_millis),
+                deregistered_at: row.deregistered_at.map(|t| t.to_jiff()),
                 assigned: row.assigned,
             })
             .collect())

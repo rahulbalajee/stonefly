@@ -89,6 +89,23 @@ pub(super) async fn register(
     }))
 }
 
+/// `POST /agent/v1/deregister`: the agent stops and hands its endpoints over at the engine's
+/// next pass instead of one liveness timeout after its last request (ADR 0013). 204 every
+/// time, a repeat included; 404 `unknown_agent` for an id no agent of this token has.
+pub(super) async fn deregister(
+    State(state): State<AgentState>,
+    AgentAuth(who): AgentAuth,
+    ApiJson(request): ApiJson<protocol::DeregisterRequest>,
+) -> Result<StatusCode, AgentError> {
+    let agent = AgentId::from_uuid(request.agent_id);
+    state.agents.deregister(&who, agent).await?;
+    tracing::info!(
+        agent_id = %agent,
+        "agent deregistered: its endpoints move at the engine's next pass"
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct AssignmentsQuery {
     agent_id: Uuid,

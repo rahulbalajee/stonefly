@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select g.id, g.tenant_id, g.token_id, g.region, g.name, g.agent_version,\n                    g.protocol_version, g.source_kinds, g.credential_kinds, g.formats,\n                    g.registered_at as \"registered_at: Timestamp\",\n                    g.last_seen_at as \"last_seen_at: Timestamp\", g.clock_offset_ms,\n                    (select count(*) from assignments a where a.agent_id = g.id)\n                        as \"assigned!\"\n               from agents g\n              where g.tenant_id = $1\n              order by g.last_seen_at desc, g.id",
+  "query": "select g.id, g.tenant_id, g.token_id, g.region, g.name, g.agent_version,\n                    g.protocol_version, g.source_kinds, g.credential_kinds, g.formats,\n                    g.registered_at as \"registered_at: Timestamp\",\n                    g.last_seen_at as \"last_seen_at: Timestamp\", g.clock_offset_ms,\n                    g.deregistered_at as \"deregistered_at: Timestamp\",\n                    (select count(*) from assignments a where a.agent_id = g.id)\n                        as \"assigned!\"\n               from agents g\n              where g.tenant_id = $1\n              order by g.last_seen_at desc, g.id",
   "describe": {
     "columns": [
       {
@@ -148,6 +148,17 @@
       },
       {
         "ordinal": 13,
+        "name": "deregistered_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "agents",
+            "name": "deregistered_at"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
         "name": "assigned!",
         "type_info": "Int8",
         "origin": "Expression"
@@ -172,8 +183,9 @@
       false,
       false,
       true,
+      true,
       null
     ]
   },
-  "hash": "b4cc41ed580ee8417cad55e890035c9bab94de7bf263548fa1eb89805b37ebd5"
+  "hash": "2a46f0c1da5a0a20109d5477bce09edad078721972097e97eda391642e21d71b"
 }

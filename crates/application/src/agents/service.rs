@@ -297,6 +297,26 @@ impl AgentService {
         self.look(who, agent, known_version, Look::Arrival).await
     }
 
+    /// The agent stops: it hands its endpoints over now instead of one liveness timeout after
+    /// its last request (ADR 0013). It is marked gone, so it is no longer live for the engine,
+    /// whose next pass moves its endpoints with a new generation (fencing anything it sends
+    /// late), and every later request of it is an unknown agent's. Nothing else is touched:
+    /// the endpoints keep their stored state, and the new owner's reports resume from it.
+    ///
+    /// Repeating it is harmless (a lost answer is retried). Bound to the agent's token like
+    /// every other call: `NotFound` (entity `agent`) for an id no agent of this token has,
+    /// another tenant's included, or a token revoked meanwhile, as a heartbeat answers.
+    pub async fn deregister(&self, who: &AgentPrincipal, agent: AgentId) -> Result<(), AppError> {
+        match self
+            .agents
+            .deregister(who.token_id, agent, self.clock.now())
+            .await?
+        {
+            Standing::Current => Ok(()),
+            Standing::Revoked | Standing::Unknown => Err(AppError::NotFound { entity: "agent" }),
+        }
+    }
+
     /// A held poll looking again. Not a heartbeat: only a request's arrival is one, so a held
     /// poll cannot keep a frozen or partitioned agent alive (ADR 0013). A set that differs
     /// from the agent's only by the endpoints withheld from it is left for its next poll.

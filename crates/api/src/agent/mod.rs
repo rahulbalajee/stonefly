@@ -89,6 +89,7 @@ impl Default for LongPoll {
 pub fn agent_router(state: AgentState, limits: &HttpLimits) -> Router {
     let routes = Router::new()
         .route("/agent/v1/register", post(handlers::register))
+        .route("/agent/v1/deregister", post(handlers::deregister))
         .route("/agent/v1/assignments", get(handlers::assignments))
         .route("/agent/v1/observations", post(handlers::observations))
         .route(

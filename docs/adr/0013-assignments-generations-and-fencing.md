@@ -72,6 +72,26 @@ them within a second, so a dead agent's endpoints are probed again within about 
 last request (it was about 40 s while held polls counted as heartbeats). Its endpoints read
 `unknown` meanwhile once their staleness window passes (ADR 0015), never `down`.
 
+**Deregistration.** An agent that stops on purpose (a rolling restart, a scale-down) says so:
+after its last batch is delivered it sends `POST /agent/v1/deregister` with its id, under its
+token and bound to it as every call is (owner decision, 2026-11-25). The server only marks the
+agent gone (`agents.deregistered_at`, set once: a repeat is answered 204 and changes nothing,
+so a lost answer may be retried). From then on the agent is not live for the engine, its own
+requests are answered `unknown_agent`, and it no longer counts against its token's cap, so the
+replica that replaces it always fits. The engine's next pass moves its endpoints through the
+same rendezvous code as for a dead agent, each with a new generation, so anything the old agent
+still sends is fenced. Their stored state is untouched: the new owner's reports resume judging
+from it, and a handover of about 3 s (at most one 2 s pass, then the new owner's held poll sees
+the change within a second) stays well inside the staleness window, so no endpoint reads
+`unknown` for a graceful restart. An id of another token or tenant, or of nobody, is answered
+404 `unknown_agent`, a revoked token 401, as on every other call.
+
+The move waits for the engine's next pass rather than happening in the request: assignments
+keep one writer, the engine's pass under its advisory lock, which reads agents and endpoints
+and writes generations in one transaction; doing it in the request would run a whole rebalance
+inside an agent's shutdown and contend with the engine for its lock, to gain at most one pass
+interval. An agent that stops without a word is still caught by its liveness timeout.
+
 **Rendezvous hashing.** Every 2 s one engine replica (a transaction advisory lock; the other
 skips its turn) places every endpoint on the live, capable agent of its tenant with the highest
 weight for (agent, endpoint). The weight is a fixed mix of murmur3's 64-bit finaliser over the
@@ -134,15 +154,17 @@ cluster behind a NetworkPolicy; TLS on this path arrives with remote regions in 
 **Versioning.** `/agent/v1` speaks protocol version 1. Messages may gain fields with defaults
 but never rename or drop one within a version; receivers ignore unknown fields; frozen v1
 payloads are decoded by `stonefly-protocol`'s tests. (The register request lost its
-`agent_id` before any v1 agent shipped; an `agent_id` an agent sends anyway is ignored.)
+`agent_id` before any v1 agent shipped; an `agent_id` an agent sends anyway is ignored. The
+deregister call joined v1 before any agent shipped too.)
 
 ## Consequences
 
 - A stalled agent cannot corrupt an endpoint it lost, whatever its timing: fencing is decided
   by row locks in the database, not by clocks.
 - Moving an endpoint loses its session's memory of measurements (the new agent starts fresh),
-  and the endpoint may read `unknown` for up to the staleness window during a handover. The
-  stored state row is not lost: judging continues from it.
+  and the endpoint may read `unknown` for up to the staleness window during a handover after
+  an agent died. The stored state row is not lost: judging continues from it. A graceful stop
+  (deregistration) hands over in about 3 s, inside the window.
 - The engine reads every endpoint every 2 s. At 2,000 endpoints this is one small query; at
   much larger fleets it moves to incremental placement (only endpoints whose candidates changed).
 - Assignment is per tenant: an agent token never sees another tenant's endpoints.

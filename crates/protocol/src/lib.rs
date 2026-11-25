@@ -11,6 +11,7 @@
 //! | `GET /agent/v1/assignments?agent_id=&version=&clock_offset_ms=` (long poll, the heartbeat) | | [`AssignmentsResponse`] |
 //! | `POST /agent/v1/observations` | [`ObservationBatch`] | [`BatchReceipt`], or 409 [`StaleGeneration`] |
 //! | `POST /agent/v1/probe-tests/{id}/result?agent_id=` | [`ProbeTestResult`] | 204 |
+//! | `POST /agent/v1/deregister` (graceful shutdown, after the last batch) | [`DeregisterRequest`] | 204 |
 //!
 //! Every request carries `Authorization: Bearer <agent token>`. Every error is a [`Problem`]
 //! document. The agent token is `sfa_` followed by 64 lowercase hexadecimal characters; a
@@ -53,7 +54,7 @@ pub use probe_tests::{
     ProbeTestFindings, ProbeTestJob, ProbeTestOutcome, ProbeTestResult, RenditionSummary,
 };
 pub use problem::Problem;
-pub use register::{Capabilities, RegisterRequest, RegisterResponse};
+pub use register::{Capabilities, DeregisterRequest, RegisterRequest, RegisterResponse};
 pub use secret::SecretValue;
 
 /// The version of this protocol. A server serves the versions it lists in

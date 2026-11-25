@@ -13,12 +13,12 @@ use stonefly_domain::monitoring::{CredentialKind, SourceKind, StreamFormat};
 use stonefly_domain::probe as domain;
 use stonefly_protocol::MAX_REQUEST_BYTES;
 use stonefly_protocol::{
-    Assignment, AssignmentsResponse, BatchReceipt, Capabilities, Credential, EndpointReport,
-    Failure, FailureKind, FencedEndpoint, Header, LadderOutcome, LadderRead, ObservationBatch,
-    PROTOCOL_VERSION, Poll, ProbeSettings, ProbeTestFindings, ProbeTestJob, ProbeTestOutcome,
-    ProbeTestResult, Problem, ReadOutcome, RegisterRequest, RegisterResponse, RenditionRead,
-    RenditionSelection, RenditionSummary, RequestRecord, Sample, SampleOutcome, Sampling,
-    SecretValue, Snapshot, Source, SpecWarning, StaleGeneration, TimelineBreak,
+    Assignment, AssignmentsResponse, BatchReceipt, Capabilities, Credential, DeregisterRequest,
+    EndpointReport, Failure, FailureKind, FencedEndpoint, Header, LadderOutcome, LadderRead,
+    ObservationBatch, PROTOCOL_VERSION, Poll, ProbeSettings, ProbeTestFindings, ProbeTestJob,
+    ProbeTestOutcome, ProbeTestResult, Problem, ReadOutcome, RegisterRequest, RegisterResponse,
+    RenditionRead, RenditionSelection, RenditionSummary, RequestRecord, Sample, SampleOutcome,
+    Sampling, SecretValue, Snapshot, Source, SpecWarning, StaleGeneration, TimelineBreak,
 };
 use uuid::Uuid;
 
@@ -200,6 +200,10 @@ fn every_message_has_a_reviewed_shape() {
         }
     );
     insta::assert_json_snapshot!(
+        "deregister_request",
+        DeregisterRequest { agent_id: id(0xa1) }
+    );
+    insta::assert_json_snapshot!(
         "assignments_response",
         AssignmentsResponse {
             version: "4c1d2e0f9a8b7c6d".to_owned(),
@@ -315,6 +319,14 @@ fn frozen_version_one_payloads_still_decode() {
     let result: ProbeTestResult =
         serde_json::from_str(include_str!("fixtures/v1/probe_test_result.json")).unwrap();
     assert!(matches!(result.outcome, ProbeTestOutcome::Ok(_)));
+    let deregister: DeregisterRequest =
+        serde_json::from_str(include_str!("fixtures/v1/deregister_request.json")).unwrap();
+    assert_eq!(
+        deregister.agent_id,
+        "0190f5a2-7c1e-7000-8000-00000000a001"
+            .parse::<Uuid>()
+            .unwrap()
+    );
 }
 
 /// A newer peer may send fields this one does not know: they are ignored, not refused, so the

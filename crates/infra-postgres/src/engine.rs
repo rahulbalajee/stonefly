@@ -78,12 +78,15 @@ impl AssignmentStore for PgEngineStore {
             return Ok(None);
         }
         // An agent of a revoked token is not live, however recently it was seen: its
-        // endpoints move at once and it is never handed another credential.
+        // endpoints move at once and it is never handed another credential. Nor is one that
+        // deregistered as it stopped: its endpoints move at this pass, not a liveness timeout
+        // after its last request.
         let agents: Vec<LiveAgent> = sqlx::query!(
             "select g.id, g.tenant_id, g.region, g.source_kinds, g.credential_kinds, g.formats
                from agents g
                join agent_tokens t on t.tenant_id = g.tenant_id and t.id = g.token_id
-              where g.last_seen_at >= $1 and t.revoked_at is null",
+              where g.last_seen_at >= $1 and g.deregistered_at is null
+                and t.revoked_at is null",
             live_since.to_sqlx() as _,
         )
         .fetch_all(&mut *tx)
