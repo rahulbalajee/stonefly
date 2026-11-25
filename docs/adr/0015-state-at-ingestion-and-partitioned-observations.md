@@ -315,7 +315,8 @@ an insert meanwhile is not held up, and the drops complete on the pass after the
   busy ladder), about 1.3 ms of a connection whatever the report carries ("Ingestion's
   throughput"). At 2,000 endpoints reporting every few seconds that is hundreds of transactions
   per second across the replicas; the agent's batching decides how many observations each one
-  carries.
+  carries. While more than 200 observations wait (a backlog after an outage) the agent takes
+  up to the protocol's 500 a batch, so a backlog drains in fewer, fuller batches.
 - Raising `MEMORY_FORMAT` costs every endpoint its measurements once, at its first report
   after the deploy: each reads `unknown` and measures afresh, which takes minutes (the
   live-edge trend needs up to its 150 target duration window). A stream that is down shows

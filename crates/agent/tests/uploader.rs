@@ -1,12 +1,13 @@
-//! The uploader on paused time against a fake control plane that can go down: batches of at
-//! most 200 observations or 2 s, a 5-minute buffer through an outage (3 minutes loses nothing,
-//! 10 drops the oldest and counts them), retries that keep their batch id, the 409
-//! `stale_generation` that stops a fenced session and is otherwise a receipt, and a 400 or 422
-//! that loses only the observation the server cannot take.
+//! The uploader on paused time against a fake control plane that can go down: a batch once
+//! 200 observations wait or after 2 s, up to 500 while more wait, a 5-minute buffer through an
+//! outage (3 minutes loses nothing, 10 drops the oldest and counts them) and how long its
+//! backlog takes to drain against a plane costing what ingestion costs, retries that keep
+//! their batch id, the 409 `stale_generation` that stops a fenced session and is otherwise a
+//! receipt, and a 400 or 422 that loses only the observation the server cannot take.
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,13 +19,13 @@ use stonefly_agent_core::control::{ControlError, ControlPlane, PollQuery};
 use stonefly_agent_core::link::Link;
 use stonefly_agent_core::sink::{Item, ObservationSink, Observed};
 use stonefly_agent_core::supervisor::Event;
-use stonefly_agent_core::uploader::{Uploader, UploaderSettings};
+use stonefly_agent_core::uploader::{UploadStats, Uploader, UploaderSettings};
 use stonefly_application::ports::Clock;
 use stonefly_protocol::{
     AssignmentsResponse, BatchReceipt, Capabilities, EndpointReport, Failure, FailureKind,
-    FencedEndpoint, LadderOutcome, LadderRead, ObservationBatch, Poll, ProbeTestResult,
-    ReadOutcome, RegisterRequest, RegisterResponse, RenditionRead, RequestRecord, Sample,
-    SampleOutcome, StaleGeneration,
+    FencedEndpoint, LadderOutcome, LadderRead, MAX_OBSERVATIONS_PER_BATCH, ObservationBatch, Poll,
+    ProbeTestResult, ReadOutcome, RegisterRequest, RegisterResponse, RenditionRead, RequestRecord,
+    Sample, SampleOutcome, StaleGeneration,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -71,7 +72,9 @@ struct FakePlane {
     /// Every batch is refused as invalid.
     refuse_all: AtomicBool,
     received: Mutex<Vec<Received>>,
-    stored: Mutex<Vec<(Uuid, Uuid)>>,
+    stored: Mutex<HashSet<(Uuid, Uuid)>>,
+    /// What a batch costs to answer; `None` is a flat 50 ms round trip.
+    cost: Mutex<Option<Cost>>,
     /// The sample sequence numbers stored, in the order stored.
     stored_samples: Mutex<Vec<u64>>,
     /// Every report stored, in the order stored.
@@ -92,7 +95,8 @@ impl FakePlane {
             invalid_status: AtomicU16::new(422),
             refuse_all: AtomicBool::new(false),
             received: Mutex::new(Vec::new()),
-            stored: Mutex::new(Vec::new()),
+            stored: Mutex::new(HashSet::new()),
+            cost: Mutex::new(None),
             stored_samples: Mutex::new(Vec::new()),
             stored_reports: Mutex::new(Vec::new()),
         })
@@ -128,8 +132,9 @@ impl ControlPlane for FakePlane {
     }
 
     async fn observations(&self, batch: &ObservationBatch) -> Result<BatchReceipt, ControlError> {
-        // The answer takes 50 ms, as a round trip would.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The answer takes 50 ms, as a round trip would, or what the cost model says.
+        let cost = *self.cost.lock().unwrap();
+        tokio::time::sleep(cost.map_or(Duration::from_millis(50), |cost| cost.of(batch))).await;
         let refusal = {
             let mut refusals = self.refusals.lock().unwrap();
             (!refusals.is_empty()).then(|| refusals.remove(0))
@@ -184,7 +189,7 @@ impl ControlPlane for FakePlane {
                     receipt.duplicates.push(report.endpoint_id);
                     stored_now = false;
                 } else {
-                    stored.push(key);
+                    stored.insert(key);
                     receipt.stored.push(report.endpoint_id);
                     self.stored_samples
                         .lock()
@@ -222,6 +227,34 @@ impl ControlPlane for FakePlane {
         Ok(())
     }
 }
+
+/// What a batch costs ingestion: a round trip, each endpoint's report (its transaction: the
+/// fence, the state row's lock, the state written back) and each observation (judged and
+/// inserted).
+#[derive(Debug, Clone, Copy)]
+struct Cost {
+    base: Duration,
+    per_report: Duration,
+    per_observation: Duration,
+}
+
+impl Cost {
+    fn of(&self, batch: &ObservationBatch) -> Duration {
+        self.base
+            + self.per_report * u32::try_from(batch.reports.len()).unwrap()
+            + self.per_observation * u32::try_from(batch.observation_count()).unwrap()
+    }
+}
+
+/// What a batch cost the real ingestion over PostgreSQL 18 in Docker on a laptop, debug build,
+/// as `what_a_batch_costs_ingestion` (the agent binary's end-to-end tests) measured it: 200
+/// observations over 50 endpoints took 275 to 281 ms, 500 over 50 took 305 to 318 ms, 200
+/// over one took 26 ms and 500 over one 69 ms.
+const INGESTION: Cost = Cost {
+    base: Duration::from_millis(2),
+    per_report: Duration::from_micros(5_300),
+    per_observation: Duration::from_micros(140),
+};
 
 fn sample(sequence: u64, at: Timestamp) -> Sample {
     Sample {
@@ -366,12 +399,13 @@ impl Running {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_trickle_is_sent_every_2_s_and_a_burst_in_batches_of_200() {
+async fn a_trickle_is_sent_every_2_s_and_a_burst_as_soon_as_200_wait() {
     let running = start(UploaderSettings::default());
     // One observation: it waits 2 s for company, then goes alone.
     running.sink.emit(observed(1, 1, 0, running.clock.now()));
     tokio::time::sleep(Duration::from_secs(3)).await;
-    // A burst of 450: two full batches at once, the rest 2 s later.
+    // A burst of 450: a batch as soon as 200 wait, then the 250 that waited behind it in one
+    // batch (up to 500 go together while more than 200 wait).
     for sequence in 1..=450 {
         running
             .sink
@@ -389,7 +423,7 @@ async fn a_trickle_is_sent_every_2_s_and_a_burst_in_batches_of_200() {
             )
         })
         .collect();
-    assert_eq!(shape, [(2_050, 1), (3_050, 200), (3_100, 200), (5_050, 50)]);
+    assert_eq!(shape, [(2_050, 1), (3_050, 200), (3_100, 250)]);
     assert_eq!(plane.stored_sequences(), (0..=450).collect::<Vec<_>>());
     assert_eq!(uploader.stats().delivered, 451);
     assert_eq!(uploader.stats().dropped, 0);
@@ -697,6 +731,91 @@ async fn an_endpoint_has_one_report_in_a_batch_whatever_its_generations() {
     assert_eq!(uploader.stats().delivered, 4);
 }
 
+/// How long after a 5-minute outage of the control plane the agent's fresh observations are
+/// stored again: `endpoints` endpoints making `per_second` observations a second between
+/// them, against a plane that costs what the real ingestion costs. One batch is in flight at
+/// a time, so the first observation made after the outage waits for the backlog before it.
+async fn drain_after_an_outage(
+    settings: UploaderSettings,
+    endpoints: u64,
+    per_second: u64,
+) -> (Duration, UploadStats) {
+    let running = start(settings);
+    *running.plane.cost.lock().unwrap() = Some(INGESTION);
+    let tick = Duration::from_millis(100);
+    let per_tick = per_second / 10;
+    let mut sequence: u64 = 0;
+    let produce = async |sequence: &mut u64, for_how_long: Duration| {
+        let until = tokio::time::Instant::now() + for_how_long;
+        while tokio::time::Instant::now() < until {
+            for _ in 0..per_tick {
+                let endpoint = u128::from(*sequence % endpoints) + 1;
+                running
+                    .sink
+                    .emit(observed(endpoint, 1, *sequence, running.clock.now()));
+                *sequence += 1;
+            }
+            tokio::time::sleep(tick).await;
+        }
+    };
+    produce(&mut sequence, Duration::from_secs(10)).await;
+    running.plane.down.store(true, Ordering::SeqCst);
+    produce(&mut sequence, Duration::from_secs(300)).await;
+    running.plane.down.store(false, Ordering::SeqCst);
+    let recovered = running.plane.start.elapsed();
+    let first_fresh = sequence;
+    let mut stored_at = None;
+    for _ in 0..60 {
+        produce(&mut sequence, Duration::from_secs(10)).await;
+        stored_at = running.plane.received().iter().find_map(|received| {
+            (received.answered
+                && received.batch.reports.iter().any(|report| {
+                    report
+                        .samples
+                        .iter()
+                        .any(|sample| sample.sequence == first_fresh)
+                }))
+            .then_some(received.at)
+        });
+        if stored_at.is_some() {
+            break;
+        }
+    }
+    let (_, uploader) = running.finish().await;
+    (
+        stored_at.map_or(Duration::MAX, |at| at - recovered),
+        uploader.stats(),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_backlog_after_a_5_minute_outage_drains_in_about_a_minute() {
+    // About 100,000 observations wait when the plane comes back: 50 endpoints making 330 a
+    // second between them, as 50 endpoints of 8 playlists at 2 s with every new segment
+    // sampled do. Each endpoint's report is most of what a batch costs, so taking up to 500
+    // a batch while more wait spends each on more observations: measured, 146 s at 200 a
+    // batch and 67 s at up to 500.
+    let one_size = UploaderSettings {
+        backlog_observations: 200,
+        ..UploaderSettings::default()
+    };
+    let mut drained = Vec::new();
+    for settings in [one_size, UploaderSettings::default()] {
+        let (took, stats) = drain_after_an_outage(settings, 50, 330).await;
+        eprintln!(
+            "batches of 200 to {}: the first observation after the outage stored {:.1} s after \
+             it ({} delivered; {} dropped, the fresh ones still held when the test stopped)",
+            settings.backlog_observations,
+            took.as_secs_f64(),
+            stats.delivered,
+            stats.dropped,
+        );
+        drained.push(took);
+    }
+    assert!(drained[0] > Duration::from_secs(140), "{drained:?}");
+    assert!(drained[1] < Duration::from_secs(75), "{drained:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn stopping_sends_what_is_buffered_first() {
     let running = start(UploaderSettings::default());
@@ -838,8 +957,12 @@ async fn a_batch_is_bounded_in_bytes_as_well_as_in_observations() {
 
 #[tokio::test(start_paused = true)]
 async fn a_round_over_the_batch_limit_goes_as_rounds_that_fit() {
-    let running = start(UploaderSettings::default());
-    running.sink.emit(round(450, running.clock.now()));
+    // A setting over the protocol's limit is held to it.
+    let running = start(UploaderSettings {
+        backlog_observations: 2_000,
+        ..UploaderSettings::default()
+    });
+    running.sink.emit(round(1_100, running.clock.now()));
     tokio::time::sleep(Duration::from_secs(5)).await;
     let (plane, uploader) = running.finish().await;
     let counts: Vec<usize> = plane
@@ -847,8 +970,13 @@ async fn a_round_over_the_batch_limit_goes_as_rounds_that_fit() {
         .iter()
         .map(|received| received.batch.observation_count())
         .collect();
-    assert!(counts.iter().all(|count| *count <= 200), "{counts:?}");
-    assert_eq!(counts.iter().sum::<usize>(), 451);
+    assert!(
+        counts
+            .iter()
+            .all(|count| *count <= MAX_OBSERVATIONS_PER_BATCH),
+        "{counts:?}"
+    );
+    assert_eq!(counts.iter().sum::<usize>(), 1_101);
     let reports = plane.stored_reports();
     let polls: Vec<&Poll> = reports.iter().flat_map(|report| &report.polls).collect();
     assert_eq!(polls.iter().filter(|poll| poll.ladder.is_some()).count(), 1);
@@ -856,8 +984,8 @@ async fn a_round_over_the_batch_limit_goes_as_rounds_that_fit() {
         .iter()
         .flat_map(|poll| poll.renditions.iter().map(|read| read.rendition.as_str()))
         .collect();
-    assert_eq!(read.len(), 450, "every read delivered once");
-    assert_eq!(uploader.stats().delivered, 451);
+    assert_eq!(read.len(), 1_100, "every read delivered once");
+    assert_eq!(uploader.stats().delivered, 1_101);
     assert_eq!(uploader.stats().dropped, 0);
 }
 

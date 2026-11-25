@@ -26,7 +26,7 @@ use secrecy::ExposeSecret;
 use serde_json::json;
 use sqlx::PgPool;
 use stonefly_agent_core::agent::{Agent, AgentParts, AgentSettings, new_agent_id};
-use stonefly_agent_core::control::{AgentToken, HttpControlPlane};
+use stonefly_agent_core::control::{AgentToken, ControlPlane, HttpControlPlane, PollQuery};
 use stonefly_agent_core::registry::Registries;
 use stonefly_api::{AgentState, HttpLimits, LongPoll, agent_router};
 use stonefly_application::agents::{
@@ -49,6 +49,10 @@ use stonefly_infra_http::{AddressPolicy, Fetcher};
 use stonefly_infra_postgres::{
     PgAgentRepository, PgAgentTokenRepository, PgAuthProfileRepository, PgChannelRepository,
     PgEngineStore, PgIngestStore, PgProbeTestRepository, PgTenantRepository,
+};
+use stonefly_protocol::{
+    EndpointReport, ObservationBatch, Poll, ReadOutcome, RegisterRequest, RenditionRead, Sample,
+    SampleOutcome, Snapshot,
 };
 use stonefly_testkit::origin::{Fault, Origin, OriginConfig, RunningOrigin, SyntheticSegments};
 use tokio::net::TcpListener;
@@ -79,6 +83,12 @@ fn audit(n: u128, action: &'static str) -> AuditEntry {
 
 /// The tenant, a channel and its one endpoint, probed with the Standard profile.
 async fn seed(pool: &PgPool, url: &str) {
+    seed_endpoints(pool, url, 1).await;
+}
+
+/// The tenant and a channel of `count` endpoints at `url`, the first `ENDPOINT`, probed with
+/// the Standard profile.
+async fn seed_endpoints(pool: &PgPool, url: &str, count: u128) {
     let now = Timestamp::now();
     PgTenantRepository::new(pool.clone())
         .insert(
@@ -100,23 +110,27 @@ async fn seed(pool: &PgPool, url: &str) {
         labels: Labels::default(),
         now,
     });
-    let endpoint = Endpoint::new(NewEndpoint {
-        id: EndpointId::from_uuid(Uuid::from_u128(ENDPOINT)),
-        tenant_id: tenant(),
-        channel_id,
-        name: EndpointName::parse("origin").unwrap(),
-        labels: Labels::default(),
-        format: StreamFormat::Hls,
-        source: EndpointSource::Static {
-            url: PlaybackUrl::parse(url).unwrap(),
-        },
-        auth_profile_id: None,
-        probe_profile_id: ProbeProfileId::STANDARD,
-        enabled: true,
-        now,
-    });
+    let endpoints: Vec<Endpoint> = (0..count)
+        .map(|index| {
+            Endpoint::new(NewEndpoint {
+                id: EndpointId::from_uuid(Uuid::from_u128(ENDPOINT + index)),
+                tenant_id: tenant(),
+                channel_id,
+                name: EndpointName::parse(&format!("origin {index}")).unwrap(),
+                labels: Labels::default(),
+                format: StreamFormat::Hls,
+                source: EndpointSource::Static {
+                    url: PlaybackUrl::parse(url).unwrap(),
+                },
+                auth_profile_id: None,
+                probe_profile_id: ProbeProfileId::STANDARD,
+                enabled: true,
+                now,
+            })
+        })
+        .collect();
     PgChannelRepository::new(pool.clone())
-        .insert(&channel, &[endpoint], &[audit(2, "channel.created")])
+        .insert(&channel, &endpoints, &[audit(2, "channel.created")])
         .await
         .unwrap();
 }
@@ -324,4 +338,147 @@ async fn an_endpoint_goes_up_down_up_and_unknown_end_to_end(pool: PgPool) {
     eprintln!("total {:.1} s", started.elapsed().as_secs_f64());
     stop.cancel();
     running.stop().await.unwrap();
+}
+
+/// One observation of endpoint `endpoint`'s `index`th: three reload rounds of one rendition
+/// read (how per-playlist rounds come) to each segment sample.
+fn observation(report: &mut EndpointReport, index: u64, at: Timestamp) {
+    let sequence = 1_000 + index;
+    if index % 4 == 3 {
+        report.samples.push(Sample {
+            rendition: "360p/index.m3u8".to_owned(),
+            sequence,
+            started_at: at,
+            segment_duration: jiff::SignedDuration::from_secs(2),
+            outcome: SampleOutcome::Downloaded {
+                time_to_first_byte: jiff::SignedDuration::from_millis(40),
+                total: jiff::SignedDuration::from_millis(300),
+                bytes: 500_000,
+            },
+            request: None,
+        });
+        return;
+    }
+    report.polls.push(Poll {
+        ladder: None,
+        renditions: vec![RenditionRead {
+            rendition: "360p/index.m3u8".to_owned(),
+            started_at: at,
+            elapsed: jiff::SignedDuration::from_millis(20),
+            outcome: ReadOutcome::Ok(Snapshot {
+                target_duration: jiff::SignedDuration::from_secs(2),
+                newest_sequence: sequence,
+                segment_count: 6,
+                newest_segment_duration: jiff::SignedDuration::from_secs(2),
+                newest_segment_start: None,
+                mean_segment_duration: jiff::SignedDuration::from_secs(2),
+                cadence_spread: None,
+                ended: false,
+                gaps: None,
+                timeline_breaks: Vec::new(),
+                timeline_breaks_known_from: sequence - 5,
+                spec_warnings: Vec::new(),
+            }),
+            request: None,
+        }],
+    });
+}
+
+/// What one batch costs the real ingestion over PostgreSQL, by its size and by how many
+/// endpoints it reports: the cost model of the uploader's drain test (`tests/uploader.rs` in
+/// the agent core). A measurement, not a check: run it with `--run-ignored only` and read
+/// what it prints.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "a measurement: prints what batches cost, asserts nothing about it"]
+async fn what_a_batch_costs_ingestion(pool: PgPool) {
+    let stop = CancellationToken::new();
+    let endpoints: u128 = 50;
+    seed_endpoints(&pool, "https://cdn.example.com/live/master.m3u8", endpoints).await;
+    let engine = run_engine(&pool, stop.clone());
+    engine.maintain_partitions().await.unwrap();
+    let (listener, token) = serve_agent_listener(&pool, stop.clone()).await;
+    let plane = HttpControlPlane::new(
+        listener,
+        AgentToken::parse(&token.into()).unwrap(),
+        Duration::from_secs(10),
+        Duration::from_secs(40),
+    )
+    .unwrap();
+    let agent_id = new_agent_id();
+    plane
+        .register(&RegisterRequest {
+            agent_id,
+            name: "cost-agent".to_owned(),
+            agent_version: "0.1.0".to_owned(),
+            protocol_version: 1,
+            capabilities: Registries::builtin().capabilities(),
+        })
+        .await
+        .unwrap();
+    let mut assignments = Vec::new();
+    for _ in 0..40 {
+        let answer = plane
+            .assignments(&PollQuery {
+                agent_id,
+                version: None,
+                clock_offset_ms: Some(0),
+            })
+            .await
+            .unwrap();
+        assignments = answer.assignments.unwrap_or_default();
+        if assignments.len() == usize::try_from(endpoints).unwrap() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(assignments.len(), 50, "every endpoint assigned");
+
+    let mut next: u64 = 0;
+    for (size, spread) in [
+        (200, 50),
+        (500, 50),
+        (200, 1),
+        (500, 1),
+        (200, 50),
+        (500, 50),
+    ] {
+        let mut took = Vec::new();
+        for _ in 0..12 {
+            let at = Timestamp::now();
+            let mut reports: Vec<EndpointReport> = assignments
+                .iter()
+                .take(spread)
+                .map(|assignment| EndpointReport {
+                    endpoint_id: assignment.endpoint_id,
+                    generation: assignment.generation,
+                    clock_offset: Some(jiff::SignedDuration::ZERO),
+                    polls: Vec::new(),
+                    samples: Vec::new(),
+                })
+                .collect();
+            for index in 0..size {
+                let report = index % spread;
+                observation(&mut reports[report], next + (index / spread) as u64, at);
+            }
+            next += (size / spread) as u64 + 1;
+            let batch = ObservationBatch {
+                agent_id,
+                batch_id: Uuid::now_v7(),
+                reports,
+            };
+            let started = Instant::now();
+            let receipt = plane.observations(&batch).await.unwrap();
+            took.push(started.elapsed());
+            assert_eq!(receipt.stored.len(), spread);
+        }
+        // The first two warm the pool and the plans.
+        let mut kept: Vec<Duration> = took[2..].to_vec();
+        kept.sort_unstable();
+        eprintln!(
+            "{size} observations over {spread} endpoints: median {:.1} ms, slowest {:.1} ms",
+            kept[kept.len() / 2].as_secs_f64() * 1_000.0,
+            kept[kept.len() - 1].as_secs_f64() * 1_000.0,
+        );
+    }
+    stop.cancel();
 }

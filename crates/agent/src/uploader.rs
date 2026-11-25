@@ -2,10 +2,16 @@
 //!
 //! A batch goes when 200 observations (or 4 MiB of them) are waiting or when the oldest has
 //! waited 2 s, so a busy agent sends full batches and a quiet one is never more than 2 s late.
-//! A round with more reads than a batch holds goes as several rounds. One batch is in
-//! flight at a time, so batches land in the order observed, and a batch that failed is sent
-//! again as it was, under the same batch id, so an answer lost on the way does not store it
-//! twice (ADR 0013). Waits between attempts back off with jitter.
+//! When more than 200 wait (a backlog after an outage, or what arrived while the previous
+//! batch was in flight), a batch takes up to the protocol's 500: each endpoint's report is
+//! most of what a batch costs ingestion (a transaction of its own), so larger batches drain a
+//! backlog in fewer of them. Measured against a plane costing what ingestion costs, the first
+//! observation made after a 5-minute outage of an agent of 50 busy endpoints was stored 146 s
+//! after the plane came back at 200 a batch, 67 s at up to 500. A round with more reads than
+//! 200 goes as several rounds. One batch is in flight at a time, so batches land in the order
+//! observed, and a batch that failed is sent again as it was, under the same batch id, so an
+//! answer lost on the way does not store it twice (ADR 0013). Waits between attempts back off
+//! with jitter.
 //!
 //! Through an outage the buffer keeps the last 5 minutes: older observations would be refused
 //! as too old by ingestion anyway (the staleness window has long passed), so the oldest go
@@ -31,11 +37,15 @@
 //!
 //! A batch reports each endpoint once, with one generation and one clock offset: ingestion
 //! remembers a batch id per endpoint, so a second report of the endpoint in the same batch
-//! would be answered as a duplicate and never stored. Each
-//! observation carries the offset measured when it was made; an observation whose endpoint is
-//! already in the batch under another generation, or with an offset more than
-//! [`OFFSET_AGREEMENT`] away from the report's, ends the batch and goes first in the next, so
-//! nothing is reordered and nothing is judged by another moment's clock.
+//! would be answered as a duplicate and never stored. Each observation carries the offset
+//! measured when it was made; an observation whose endpoint is already in the batch under
+//! another generation, or with an offset more than [`OFFSET_AGREEMENT`] away from the
+//! report's, ends the batch and goes first in the next, so nothing is reordered and nothing is
+//! judged by another moment's clock.
+//!
+//! Nothing fresh goes ahead of a backlog: ingestion judges each endpoint's observations in the
+//! order it receives them, and every endpoint has a backlog after an outage, so fresh
+//! observations first would be judged before the older ones of the same endpoint.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -66,8 +76,8 @@ pub const DEFAULT_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 
 /// Refusals as invalid without a delivery after which a refused batch is no longer halved to
 /// find what was refused, but dropped whole. Isolating one observation in a full batch takes
-/// at most one refusal per halving: 8 halvings of 200 observations, then 7 of a round of 65
-/// reads (the ladder and 64 renditions), 15 in all; this allows two such searches back to back,
+/// at most one refusal per halving: 9 halvings of 500 observations, then 7 of a round of 65
+/// reads (the ladder and 64 renditions), 16 in all; this allows two such searches back to back,
 /// as two invalid observations in one batch need. More than that means the server refuses
 /// everything this agent sends, and halving would only multiply its requests.
 pub const MAX_ISOLATING_REFUSALS: u32 = 32;
@@ -84,8 +94,11 @@ pub const OFFSET_AGREEMENT: SignedDuration = SignedDuration::from_millis(100);
 pub struct UploaderSettings {
     /// The longest an observation waits for company before its batch goes.
     pub flush_after: Duration,
-    /// A batch goes as soon as this many observations wait; never more in one batch.
+    /// A batch goes as soon as this many observations wait.
     pub batch_observations: usize,
+    /// The most one batch takes when more wait (a backlog after an outage, or what arrived
+    /// while the previous batch was in flight); within the protocol's limit.
+    pub backlog_observations: usize,
     /// Observations older than this are dropped instead of sent: ingestion refuses them.
     pub keep_for: Duration,
     /// The most observations buffered; past it the oldest are dropped.
@@ -109,6 +122,7 @@ impl Default for UploaderSettings {
         Self {
             flush_after: Duration::from_secs(2),
             batch_observations: 200,
+            backlog_observations: MAX_OBSERVATIONS_PER_BATCH,
             keep_for: Duration::from_secs(5 * 60),
             max_buffered: 100_000,
             max_buffered_bytes: DEFAULT_BUFFER_BYTES,
@@ -330,7 +344,7 @@ impl Uploader {
         self.prune(state, now);
         if state.pending.is_none() {
             state.pending =
-                state.take_batch(batch_limit(&self.settings), self.settings.batch_bytes);
+                state.take_batch(backlog_limit(&self.settings), self.settings.batch_bytes);
         }
         let pending = state.pending.as_ref()?;
         let batch = ObservationBatch {
@@ -571,10 +585,18 @@ impl Uploader {
     }
 }
 
-/// The most observations one batch holds: the setting, within the protocol's limit.
+/// How many observations waiting send a batch, and the most one round is cut to: the
+/// setting, within the protocol's limit.
 fn batch_limit(settings: &UploaderSettings) -> usize {
     settings
         .batch_observations
+        .clamp(1, MAX_OBSERVATIONS_PER_BATCH)
+}
+
+/// The most observations one batch takes: the backlog setting, within the protocol's limit.
+fn backlog_limit(settings: &UploaderSettings) -> usize {
+    settings
+        .backlog_observations
         .clamp(1, MAX_OBSERVATIONS_PER_BATCH)
 }
 
