@@ -738,7 +738,7 @@ async fn a_credential_that_cannot_be_opened_is_withheld_and_one_unreadable_now_i
     let rendered = metrics.render();
     let withheld = counted(
         &rendered,
-        "stonefly_agent_credentials_withheld_total",
+        "stonefly_assignment_credentials_withheld_total",
         r#"kind="assignment""#,
     );
     assert_eq!(withheld.len(), 1, "{rendered}");
@@ -798,7 +798,7 @@ async fn a_probe_test_whose_credential_cannot_be_opened_is_failed_in_the_protoco
     assert_eq!(
         counted(
             &rendered,
-            "stonefly_agent_credentials_withheld_total",
+            "stonefly_assignment_credentials_withheld_total",
             r#"kind="probe_test""#
         )
         .len(),

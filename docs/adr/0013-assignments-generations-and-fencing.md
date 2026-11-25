@@ -121,7 +121,9 @@ that cannot be read just now (the database or the key source down) fails the pol
 `unavailable`, which the agent retries; the set is never served short of it. One this server
 cannot open (no key for it, another key, a stored form it does not read) is withheld rather
 than sent without it: logged with the reason, never the value, and counted in
-`stonefly_agent_credentials_withheld_total{kind="assignment"}`. The set's version then carries
+`stonefly_assignment_credentials_withheld_total{kind="assignment"}` (no server metric takes
+the `stonefly_agent_` prefix: it is the agent binary's, scraped by the same Prometheus, and a
+test of the server's sources keeps it so). The set's version then carries
 a digest of what was withheld, so the agent never holds a version that claims the whole set and
 the next poll opens the withheld ones again; a held poll does not reopen them on each recheck,
 and a set still lacking the same ones is not news. A probe test whose credential cannot be

@@ -149,8 +149,12 @@ pub(super) async fn assignments(
             reason,
             "assignment withheld: its credential could not be opened"
         );
-        metrics::counter!("stonefly_agent_credentials_withheld_total", "kind" => "assignment")
-            .increment(1);
+        // stonefly_assignment_, never stonefly_agent_: that prefix is the agent binary's.
+        metrics::counter!(
+            "stonefly_assignment_credentials_withheld_total",
+            "kind" => "assignment"
+        )
+        .increment(1);
     }
     for failed in &view.failed_probe_tests {
         tracing::warn!(
@@ -160,8 +164,11 @@ pub(super) async fn assignments(
             reason = %failed.reason,
             "probe test failed: its credential could not be opened"
         );
-        metrics::counter!("stonefly_agent_credentials_withheld_total", "kind" => "probe_test")
-            .increment(1);
+        metrics::counter!(
+            "stonefly_assignment_credentials_withheld_total",
+            "kind" => "probe_test"
+        )
+        .increment(1);
     }
     Ok(Json(protocol::AssignmentsResponse {
         version: view.version,
