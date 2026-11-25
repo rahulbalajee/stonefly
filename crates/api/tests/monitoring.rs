@@ -23,7 +23,7 @@ use stonefly_api::{
 use stonefly_application::agents::{AgentDirectory, ProbeTestService};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::monitoring::{
-    AuthProfileService, ChannelService, EndpointService, ProbeProfileService,
+    AuthProfileService, ChannelService, EndpointService, ProbeProfileService, RecordScrubber,
 };
 use stonefly_application::status::{EventSettings, StatusEvents, StatusService, StatusSettings};
 use stonefly_domain::identity::{Actor, Role, TenantId, UserId};
@@ -80,6 +80,7 @@ impl Api {
     fn app_for(&self, actor: Actor) -> Router {
         let identity_store = Arc::new(InMemoryIdentityStore::default());
         let agents = Arc::new(InMemoryAgentStore::default());
+        let scrubber = Arc::new(RecordScrubber::new(self.store.clone(), self.cipher.clone()));
         let state = AppState {
             identity: Arc::new(IdentityService::new(
                 identity_store.clone(),
@@ -107,6 +108,7 @@ impl Api {
             probe_profiles: Arc::new(ProbeProfileService::new(self.store.clone())),
             status: Arc::new(StatusService::new(
                 Arc::new(InMemoryStatusStore::default()),
+                scrubber.clone(),
                 self.clock.clone(),
                 StatusSettings::default(),
             )),
@@ -125,6 +127,7 @@ impl Api {
             )),
             probe_tests: Arc::new(ProbeTestService::new(
                 agents,
+                scrubber,
                 self.clock.clone(),
                 self.ids.clone(),
                 ProbeTestService::DEFAULT_TTL,

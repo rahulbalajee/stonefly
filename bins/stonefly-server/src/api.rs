@@ -18,6 +18,7 @@ use stonefly_application::identity::IdentityService;
 use stonefly_application::ingest::{IngestService, IngestWindow};
 use stonefly_application::monitoring::{
     AuthProfileService, ChannelService, EndpointService, ProbeProfileService, ProbeSecrets,
+    RecordScrubber,
 };
 use stonefly_application::ports::{Cipher, Clock, IdGenerator};
 use stonefly_application::status::{EventSettings, StatusEvents, StatusService, StatusSettings};
@@ -163,8 +164,9 @@ pub(crate) async fn run(args: ApiArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The agent listener's services over PostgreSQL. The only place `ProbeSecrets` is built:
-/// opened credentials go to agents and nowhere else.
+/// The agent listener's services over PostgreSQL. The only place `ProbeSecrets` is built for a
+/// service to use: opened credentials go to agents and nowhere else (the public reads'
+/// `RecordScrubber` opens them only to replace them).
 fn agent_state(
     pool: &PgPool,
     cipher: Arc<dyn Cipher>,
@@ -248,6 +250,10 @@ fn state(
 ) -> AppState {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let ids: Arc<dyn IdGenerator> = Arc::new(UuidV7Generator);
+    let scrubber = Arc::new(RecordScrubber::new(
+        Arc::new(PgAuthProfileRepository::new(pool.clone())),
+        cipher.clone(),
+    ));
     let events = Arc::new(StatusEvents::new(
         Arc::new(PgStatusFeed::with_pools(
             pool.clone(),
@@ -281,6 +287,7 @@ fn state(
         ))),
         status: Arc::new(StatusService::new(
             Arc::new(PgStatusStore::new(pool.clone())),
+            scrubber.clone(),
             clock.clone(),
             StatusSettings::default(),
         )),
@@ -292,6 +299,7 @@ fn state(
         )),
         probe_tests: Arc::new(ProbeTestService::new(
             Arc::new(PgProbeTestRepository::new(pool.clone())),
+            scrubber,
             clock,
             ids,
             ProbeTestService::DEFAULT_TTL,

@@ -32,7 +32,7 @@ use stonefly_application::engine::{RendezvousPlanner, RetentionPlan};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::ingest::judge_report;
 use stonefly_application::monitoring::{
-    AuthProfileService, ChannelService, EndpointService, ProbeProfileService,
+    AuthProfileService, ChannelService, EndpointService, ProbeProfileService, RecordScrubber,
 };
 use stonefly_application::ports::{
     AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository, AssignmentStore,
@@ -301,6 +301,10 @@ fn server(pool: &PgPool) -> Server {
             ..EventStreamSettings::default()
         },
     );
+    let scrubber = Arc::new(RecordScrubber::new(
+        Arc::new(PgAuthProfileRepository::new(pool.clone())),
+        Arc::new(FakeCipher::default()),
+    ));
     let state = AppState {
         identity: Arc::new(IdentityService::new(
             Arc::new(PgTenantRepository::new(pool.clone())),
@@ -334,6 +338,7 @@ fn server(pool: &PgPool) -> Server {
         ))),
         status: Arc::new(StatusService::new(
             Arc::new(PgStatusStore::new(pool.clone())),
+            scrubber.clone(),
             clock.clone(),
             StatusSettings::default(),
         )),
@@ -345,6 +350,7 @@ fn server(pool: &PgPool) -> Server {
         )),
         probe_tests: Arc::new(ProbeTestService::new(
             Arc::new(PgProbeTestRepository::new(pool.clone())),
+            scrubber,
             clock,
             ids,
             ProbeTestService::DEFAULT_TTL,

@@ -8,7 +8,6 @@ use axum::Json;
 use axum::extract::State;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use stonefly_application::ports::{
     ChangeCursor, ChangeRow, ChangeSource, ChannelStatusRow, EndpointDetailRow, LatestMeasures,
     OverviewFilter, PageRequest, PollCursor, PollRow, SampleCursor, SampleRow, StatusCounts,
@@ -28,6 +27,7 @@ use crate::error::ApiError;
 use crate::extract::{ApiPath, ApiQuery};
 use crate::fields::{DEFAULT_LIMIT, MAX_LIMIT, labels_to, next_cursor, page_request};
 use crate::problems::{GetProblems, HistoryProblems, ListProblems};
+use crate::records::{self, FailureDto, LadderReadDto, RenditionReadDto, RequestRecordDto};
 use crate::state::AppState;
 
 /// A judged status. `unknown`: nothing to judge by (no recent reads, or not yet).
@@ -407,13 +407,10 @@ pub(crate) struct PollDto {
     max_lag_ms: Option<i64>,
     failed_reads: i64,
     bytes: i64,
-    /// The ladder (multivariant playlist) read of the round, when there was one, as the agent
-    /// reported it: URL redacted, timings, server IP and cache headers.
-    #[schema(value_type = Option<Object>)]
-    ladder: Option<Value>,
-    /// Each rendition read, as the agent reported it.
-    #[schema(value_type = Vec<Object>)]
-    renditions: Vec<Value>,
+    /// The ladder (multivariant playlist) read of the round, when there was one.
+    ladder: Option<LadderReadDto>,
+    /// Each rendition read of the round.
+    renditions: Vec<RenditionReadDto>,
 }
 
 impl From<PollRow> for PollDto {
@@ -426,8 +423,12 @@ impl From<PollRow> for PollDto {
             max_lag_ms: millis(row.max_lag),
             failed_reads: row.failed_reads,
             bytes: row.bytes,
-            ladder: row.ladder,
-            renditions: row.renditions,
+            ladder: row.ladder.and_then(records::ladder),
+            renditions: row
+                .renditions
+                .into_iter()
+                .filter_map(records::rendition)
+                .collect(),
         }
     }
 }
@@ -614,17 +615,15 @@ pub(crate) struct SampleDto {
     rendition: String,
     sequence: i64,
     segment_duration_ms: f64,
-    /// Why it failed, as the agent reported it; null when it downloaded.
-    #[schema(value_type = Option<Object>)]
-    failure: Option<Value>,
+    /// Why it failed; null when it downloaded.
+    failure: Option<FailureDto>,
     time_to_first_byte_ms: Option<f64>,
     total_ms: Option<f64>,
     bytes: i64,
     /// Download time over segment duration.
     speed_ratio: Option<f64>,
-    /// The request as the agent reported it: URL redacted, server IP, cache headers.
-    #[schema(value_type = Option<Object>)]
-    request: Option<Value>,
+    /// The request behind it.
+    request: Option<RequestRecordDto>,
 }
 
 impl From<SampleRow> for SampleDto {
@@ -636,12 +635,12 @@ impl From<SampleRow> for SampleDto {
             rendition: row.rendition,
             sequence: row.sequence,
             segment_duration_ms: row.segment_duration_ms,
-            failure: row.failure,
+            failure: row.failure.and_then(records::failure),
             time_to_first_byte_ms: row.time_to_first_byte_ms,
             total_ms: row.total_ms,
             bytes: row.bytes,
             speed_ratio: row.speed_ratio,
-            request: row.request,
+            request: row.request.and_then(records::request),
         }
     }
 }

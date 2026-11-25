@@ -19,7 +19,7 @@ use stonefly_application::ports::{
 use stonefly_domain::ValidationError;
 use stonefly_domain::agents::AgentId;
 use stonefly_domain::identity::TenantId;
-use stonefly_domain::monitoring::{ChannelId, EndpointId, LabelSelector};
+use stonefly_domain::monitoring::{AuthProfileId, ChannelId, EndpointId, LabelSelector};
 use stonefly_domain::probe::{CheckResult, Status};
 use uuid::Uuid;
 
@@ -126,6 +126,7 @@ struct EndpointRecord {
     unassigned_reason: Option<String>,
     generation: Option<i64>,
     assigned_at: Option<Timestamp>,
+    auth_profile_id: Option<Uuid>,
 }
 
 impl TryFrom<EndpointRecord> for EndpointDetailRow {
@@ -150,6 +151,7 @@ impl TryFrom<EndpointRecord> for EndpointDetailRow {
             stale_after: row.stale_after.map(|t| t.to_jiff()),
             generation: row.generation,
             assigned_at: row.assigned_at.map(|t| t.to_jiff()),
+            auth_profile_id: row.auth_profile_id.map(AuthProfileId::from_uuid),
         })
     }
 }
@@ -595,7 +597,7 @@ impl StatusStore for PgStatusStore {
                     case when $3 then s.checks end as \"checks?\",
                     a.agent_id as \"agent_id?\", a.unassigned_reason as \"unassigned_reason?\",
                     a.generation as \"generation?\",
-                    a.changed_at as \"assigned_at?: Timestamp\"
+                    a.changed_at as \"assigned_at?: Timestamp\", e.auth_profile_id
                from endpoints e
                left join endpoint_state s on s.endpoint_id = e.id
                left join assignments a on a.endpoint_id = e.id
@@ -627,7 +629,7 @@ impl StatusStore for PgStatusStore {
                     s.checks as \"checks?\",
                     a.agent_id as \"agent_id?\", a.unassigned_reason as \"unassigned_reason?\",
                     a.generation as \"generation?\",
-                    a.changed_at as \"assigned_at?: Timestamp\"
+                    a.changed_at as \"assigned_at?: Timestamp\", e.auth_profile_id
                from endpoints e
                left join endpoint_state s on s.endpoint_id = e.id
                left join assignments a on a.endpoint_id = e.id

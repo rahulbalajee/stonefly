@@ -21,7 +21,9 @@ use stonefly_application::agents::{
 };
 use stonefly_application::audit::{AuditActor, AuditEntry};
 use stonefly_application::ingest::{IngestService, IngestWindow};
-use stonefly_application::monitoring::{AuthProfileService, CreateAuthProfile, ProbeSecrets};
+use stonefly_application::monitoring::{
+    AuthProfileService, CreateAuthProfile, ProbeSecrets, RecordScrubber,
+};
 use stonefly_application::ports::{
     AgentToken, AgentTokenRepository, AssignedProfile, Clock, MemoryResetCause, TokenMinter,
     WriteOutcome,
@@ -120,6 +122,7 @@ async fn listener(long_poll: LongPoll) -> Listener {
         shutdown,
         tests: ProbeTestService::new(
             store.clone(),
+            Arc::new(RecordScrubber::new(monitoring.clone(), cipher.clone())),
             clock.clone(),
             ids.clone(),
             ProbeTestService::DEFAULT_TTL,

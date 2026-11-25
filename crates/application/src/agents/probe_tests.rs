@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::AppError;
 use crate::audit::{AuditActor, AuditEntry};
+use crate::monitoring::RecordScrubber;
 use crate::ports::{
     Clock, IdGenerator, ProbeTest, ProbeTestRepository, ProbeTestStatus, Reference, WriteOutcome,
 };
@@ -26,6 +27,8 @@ pub struct NewProbeTest {
 
 pub struct ProbeTestService {
     tests: Arc<dyn ProbeTestRepository>,
+    /// Scrubs the auth profile's secret values from what the agent reported.
+    scrubber: Arc<RecordScrubber>,
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGenerator>,
     /// How long a test may wait for an agent and run before it expires.
@@ -47,12 +50,14 @@ impl ProbeTestService {
 
     pub fn new(
         tests: Arc<dyn ProbeTestRepository>,
+        scrubber: Arc<RecordScrubber>,
         clock: Arc<dyn Clock>,
         ids: Arc<dyn IdGenerator>,
         ttl: SignedDuration,
     ) -> Self {
         Self {
             tests,
+            scrubber,
             clock,
             ids,
             ttl,
@@ -119,13 +124,22 @@ impl ProbeTestService {
         }
     }
 
+    /// A test and what its agent reported, with the auth profile's secret values scrubbed.
     pub async fn get(&self, actor: &Actor, id: Uuid) -> Result<ProbeTest, AppError> {
         actor.require(Permission::ProbeTestsRun)?;
-        self.tests
+        let mut test = self
+            .tests
             .get(actor.tenant(), id)
             .await?
             .ok_or(AppError::NotFound {
                 entity: "probe test",
-            })
+            })?;
+        if let Some(result) = &mut test.result {
+            self.scrubber
+                .redactor(test.tenant_id, test.auth_profile_id)
+                .await?
+                .scrub(result);
+        }
+        Ok(test)
     }
 }

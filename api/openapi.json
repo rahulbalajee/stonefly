@@ -3928,6 +3928,44 @@
         ],
         "description": "An endpoint's status now, its checks, and its newest reads."
       },
+      "FetchFailure": {
+        "type": "object",
+        "description": "Why a request produced no usable response.",
+        "required": [
+          "kind",
+          "detail"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string",
+            "description": "What went wrong, in words."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/FetchFailureKind"
+          },
+          "status": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The HTTP status, for `http_status` only.",
+            "minimum": 0
+          }
+        }
+      },
+      "FetchFailureKind": {
+        "type": "string",
+        "description": "How a request or a read failed.",
+        "enum": [
+          "http_status",
+          "timeout",
+          "network",
+          "blocked",
+          "too_large",
+          "invalid"
+        ]
+      },
       "FieldError": {
         "type": "object",
         "description": "One rejected input of a `validation_failed` problem.",
@@ -3943,6 +3981,56 @@
           "reason": {
             "type": "string",
             "description": "The rule it broke, in words an operator can act on. Never echoes a secret."
+          }
+        }
+      },
+      "LadderRead": {
+        "type": "object",
+        "description": "A read of the ladder (the multivariant playlist).",
+        "required": [
+          "started_at",
+          "renditions",
+          "spec_warnings"
+        ],
+        "properties": {
+          "failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FetchFailure",
+                "description": "Why it failed; null when it was read."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "renditions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The rendition keys it lists; empty when it failed."
+          },
+          "request": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestRecord"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "spec_warnings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SpecWarning"
+            }
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
           }
         }
       },
@@ -4080,6 +4168,93 @@
           "agents:read"
         ]
       },
+      "PlaylistSnapshot": {
+        "type": "object",
+        "description": "What a successful read of a rendition's playlist showed.",
+        "required": [
+          "target_duration_ms",
+          "newest_sequence",
+          "segment_count",
+          "newest_segment_duration_ms",
+          "mean_segment_duration_ms",
+          "ended",
+          "timeline_breaks",
+          "timeline_breaks_known_from",
+          "spec_warnings"
+        ],
+        "properties": {
+          "cadence_spread_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The longest minus the shortest segment duration listed, leaving out segments next to a\ndiscontinuity; null with fewer than two."
+          },
+          "ended": {
+            "type": "boolean",
+            "description": "The playlist is closed (`EXT-X-ENDLIST`)."
+          },
+          "gaps": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SegmentGaps"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mean_segment_duration_ms": {
+            "type": "number",
+            "format": "double"
+          },
+          "newest_segment_duration_ms": {
+            "type": "number",
+            "format": "double"
+          },
+          "newest_segment_start": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "RFC 3339, UTC, from the playlist's program date-time; null without one."
+          },
+          "newest_sequence": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "segment_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "spec_warnings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SpecWarning"
+            }
+          },
+          "target_duration_ms": {
+            "type": "number",
+            "format": "double"
+          },
+          "timeline_breaks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TimelineBreak"
+            }
+          },
+          "timeline_breaks_known_from": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The oldest segment from which `timeline_breaks` is complete.",
+            "minimum": 0
+          }
+        }
+      },
       "Poll": {
         "type": "object",
         "description": "One reload round: the renditions read in one go, and the status judged after it.",
@@ -4110,11 +4285,15 @@
             "format": "int64"
           },
           "ladder": {
-            "type": [
-              "object",
-              "null"
-            ],
-            "description": "The ladder (multivariant playlist) read of the round, when there was one, as the agent\nreported it: URL redacted, timings, server IP and cache headers."
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LadderRead",
+                "description": "The ladder (multivariant playlist) read of the round, when there was one."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "max_lag_ms": {
             "type": [
@@ -4132,9 +4311,9 @@
           "renditions": {
             "type": "array",
             "items": {
-              "type": "object"
+              "$ref": "#/components/schemas/RenditionRead"
             },
-            "description": "Each rendition read, as the agent reported it."
+            "description": "Each rendition read of the round."
           },
           "status": {
             "$ref": "#/components/schemas/Status",
@@ -4270,17 +4449,129 @@
             "format": "uuid"
           },
           "result": {
-            "type": [
-              "object",
-              "null"
-            ],
-            "description": "What the agent found, once `completed`: `started_at`, every request it made\n(redacted), and `outcome`, either `ok` with the ladder, target duration, live or VOD,\nprogram date-time, encryption and diagnostics, or `failed` with why."
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProbeTestResult",
+                "description": "What the agent found, once `completed`: every request it made, and either its findings\n(the ladder, target duration, live or VOD, program date-time, encryption and\ndiagnostics) or why it failed. Secret values of the auth profile are replaced by\n`REDACTED`."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "source": {
             "$ref": "#/components/schemas/EndpointSource"
           },
           "status": {
             "$ref": "#/components/schemas/ProbeTestStatus"
+          }
+        }
+      },
+      "ProbeTestFindings": {
+        "type": "object",
+        "description": "What a tested URL turned out to be.",
+        "required": [
+          "manifest",
+          "renditions",
+          "diagnostics",
+          "notes"
+        ],
+        "properties": {
+          "diagnostics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SpecWarning"
+            },
+            "description": "Breaches of the specification that players tolerate."
+          },
+          "encryption": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`none`, or the encryption method the playlist declares."
+          },
+          "live": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "No end-of-stream marker: a live stream."
+          },
+          "manifest": {
+            "type": "string",
+            "description": "`ladder` (a multivariant playlist) or `rendition` (a media playlist)."
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Advice in words, such as a server-side ad insertion URL that would open an ad session\non every reload."
+          },
+          "program_date_time": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether segments carry wall-clock timestamps, which the live-edge check needs."
+          },
+          "renditions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RenditionSummary"
+            }
+          },
+          "target_duration_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          }
+        }
+      },
+      "ProbeTestResult": {
+        "type": "object",
+        "description": "What the agent found when it ran a probe test.",
+        "required": [
+          "started_at",
+          "requests"
+        ],
+        "properties": {
+          "failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FetchFailure",
+                "description": "Why the test failed; null when it succeeded."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "findings": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProbeTestFindings",
+                "description": "What the URL is; null when the test failed."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "requests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RequestRecord"
+            },
+            "description": "Every request the test made, in order."
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
           }
         }
       },
@@ -4337,6 +4628,81 @@
           }
         }
       },
+      "Redirect": {
+        "type": "object",
+        "description": "A redirect the request followed.",
+        "required": [
+          "status",
+          "to"
+        ],
+        "properties": {
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "to": {
+            "type": "string",
+            "description": "Where it pointed, redacted like the request's URL."
+          }
+        }
+      },
+      "RenditionRead": {
+        "type": "object",
+        "description": "One reload of one rendition's playlist.",
+        "required": [
+          "rendition",
+          "started_at",
+          "elapsed_ms"
+        ],
+        "properties": {
+          "elapsed_ms": {
+            "type": "number",
+            "format": "double"
+          },
+          "failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FetchFailure",
+                "description": "Why it failed; null when it was read."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "playlist": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PlaylistSnapshot",
+                "description": "What the playlist showed; null when the read failed."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rendition": {
+            "type": "string",
+            "description": "The rendition's key: its URI as the ladder lists it, without the query."
+          },
+          "request": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestRecord"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339, UTC."
+          }
+        }
+      },
       "RenditionSelection": {
         "type": "string",
         "description": "Which renditions an agent reloads.",
@@ -4344,6 +4710,117 @@
           "top_and_bottom",
           "all"
         ]
+      },
+      "RenditionSummary": {
+        "type": "object",
+        "description": "A rendition a probe test found in the ladder.",
+        "required": [
+          "key"
+        ],
+        "properties": {
+          "bandwidth": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bits per second, as the ladder declares it.",
+            "minimum": 0
+          },
+          "codecs": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "type": "string"
+          },
+          "resolution": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`1280x720`."
+          }
+        }
+      },
+      "RequestRecord": {
+        "type": "object",
+        "description": "The request behind a read or a download: what was asked, which edge answered, how fast, and\nthe response headers kept. Secret values are replaced by `REDACTED`; the request headers\nsent are never recorded.",
+        "required": [
+          "url",
+          "elapsed_ms",
+          "bytes",
+          "headers",
+          "redirects"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Body bytes read, after decompression.",
+            "minimum": 0
+          },
+          "elapsed_ms": {
+            "type": "number",
+            "format": "double"
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResponseHeader"
+            }
+          },
+          "redirects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Redirect"
+            }
+          },
+          "server_ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The address that answered: which edge served it."
+          },
+          "status": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The final status, when a response arrived.",
+            "minimum": 0
+          },
+          "time_to_first_byte_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "ResponseHeader": {
+        "type": "object",
+        "description": "A response header kept for the request log (cache status, age, the serving edge).",
+        "required": [
+          "name",
+          "value"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        }
       },
       "ResyncReason": {
         "type": "string",
@@ -4386,11 +4863,15 @@
             "format": "int64"
           },
           "failure": {
-            "type": [
-              "object",
-              "null"
-            ],
-            "description": "Why it failed, as the agent reported it; null when it downloaded."
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FetchFailure",
+                "description": "Why it failed; null when it downloaded."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "generation": {
             "type": "integer",
@@ -4405,11 +4886,15 @@
             "type": "string"
           },
           "request": {
-            "type": [
-              "object",
-              "null"
-            ],
-            "description": "The request as the agent reported it: URL redacted, server IP, cache headers."
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestRecord",
+                "description": "The request behind it."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "segment_duration_ms": {
             "type": "number",
@@ -4462,6 +4947,26 @@
               "null"
             ],
             "description": "Pass as `cursor` for the next page; null on the last page."
+          }
+        }
+      },
+      "SegmentGaps": {
+        "type": "object",
+        "description": "Segments a playlist declares as having no media (HLS `EXT-X-GAP`).",
+        "required": [
+          "newest_sequence",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "newest_sequence": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
@@ -4524,6 +5029,26 @@
           }
         ],
         "description": "Which segments an agent downloads and times."
+      },
+      "SpecWarning": {
+        "type": "object",
+        "description": "A breach of the playlist specification that players tolerate, with its line.",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "message": {
+            "type": "string"
+          }
+        }
       },
       "Status": {
         "type": "string",
@@ -4871,6 +5396,29 @@
           "truncated": {
             "type": "boolean",
             "description": "More rounds fell in the range than a timeline holds (3,600): the newest are kept."
+          }
+        }
+      },
+      "TimelineBreak": {
+        "type": "object",
+        "description": "Where a playlist says its timeline breaks (HLS `EXT-X-DISCONTINUITY`).",
+        "required": [
+          "sequence"
+        ],
+        "properties": {
+          "sequence": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The first segment after the break.",
+            "minimum": 0
+          },
+          "timestamp_jump_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The start of that segment minus the end of the one before it; null when the playlist\ndoes not timestamp both."
           }
         }
       },

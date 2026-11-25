@@ -29,7 +29,7 @@ use stonefly_api::{
 use stonefly_application::agents::{AgentDirectory, ProbeTestService};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::monitoring::{
-    AuthProfileService, ChannelService, EndpointService, ProbeProfileService,
+    AuthProfileService, ChannelService, EndpointService, ProbeProfileService, RecordScrubber,
 };
 use stonefly_application::ports::{
     Announcement, ChangeRow, ChangeSource, ChannelChangeCause, ChannelChangeRow, ChannelEvent,
@@ -249,6 +249,10 @@ impl Events {
         let agents = Arc::new(InMemoryAgentStore::default());
         let clock: Arc<dyn Clock> = Arc::new(Wall);
         let ids = Arc::new(SequentialIds::default());
+        let scrubber = Arc::new(RecordScrubber::new(
+            monitoring.clone(),
+            Arc::new(FakeCipher::default()),
+        ));
         let state = AppState {
             identity: Arc::new(IdentityService::new(
                 identity_store.clone(),
@@ -276,6 +280,7 @@ impl Events {
             probe_profiles: Arc::new(ProbeProfileService::new(monitoring)),
             status: Arc::new(StatusService::new(
                 Arc::new(InMemoryStatusStore::default()),
+                scrubber.clone(),
                 clock.clone(),
                 StatusSettings::default(),
             )),
@@ -287,6 +292,7 @@ impl Events {
             )),
             probe_tests: Arc::new(ProbeTestService::new(
                 agents,
+                scrubber,
                 clock,
                 ids,
                 ProbeTestService::DEFAULT_TTL,

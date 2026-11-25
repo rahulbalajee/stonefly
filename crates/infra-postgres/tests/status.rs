@@ -29,8 +29,9 @@ use stonefly_application::ports::{
 use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
 use stonefly_domain::identity::{Tenant, TenantId, TenantName, TenantSlug};
 use stonefly_domain::monitoring::{
-    Channel, ChannelId, ChannelName, Endpoint, EndpointId, EndpointName, EndpointSource,
-    LabelSelector, Labels, NewChannel, NewEndpoint, PlaybackUrl, ProbeProfileId, StreamFormat,
+    AuthProfileId, Channel, ChannelId, ChannelName, Endpoint, EndpointId, EndpointName,
+    EndpointSource, LabelSelector, Labels, NewChannel, NewEndpoint, PlaybackUrl, ProbeProfileId,
+    StreamFormat,
 };
 use stonefly_domain::probe::{
     CheckKind, EndpointState, FailureKind, FetchFailure, ProfileKind, ReadOutcome, RenditionKey,
@@ -472,6 +473,42 @@ async fn the_overview_reads_channels_with_their_status_and_counts_across_pages(p
     assert_eq!(detail.checks[0].kind, CheckKind::ManifestUnreachable);
     assert_eq!(detail.generation, Some(1));
     assert!(detail.stale_after.is_some());
+    assert_eq!(detail.auth_profile_id, None);
+    // An endpoint's auth profile comes with it: its secret values are scrubbed from the
+    // endpoint's records.
+    let profile = Uuid::from_u128(50);
+    sqlx::query(
+        "insert into auth_profiles
+            (id, tenant_id, name, allowed_hosts, credential_kind, credential_summary,
+             secret_key_id, secret_ciphertext, secret_generation, created_at, updated_at,
+             version)
+         values ($1, $2, 'CDN token', '{cdn.example.com}', 'static', '{}', 'test:1', '\\x00',
+                 1, $3, $3, 1)",
+    )
+    .bind(profile)
+    .bind(Uuid::from_u128(HOME))
+    .bind(now().to_sqlx())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("update endpoints set auth_profile_id = $1 where id = $2")
+        .bind(profile)
+        .bind(Uuid::from_u128(ENDPOINT + 1))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let secured = Some(AuthProfileId::from_uuid(profile));
+    let detail = store
+        .endpoint(tenant(HOME), endpoint_id(ENDPOINT + 1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.auth_profile_id, secured);
+    let listed = store
+        .endpoints(tenant(HOME), &[channel_id(CHANNEL)], false)
+        .await
+        .unwrap();
+    assert_eq!(listed[1].auth_profile_id, secured);
     // Another tenant's channel and endpoint are not found.
     assert!(
         store

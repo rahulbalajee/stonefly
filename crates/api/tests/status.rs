@@ -16,6 +16,7 @@ use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use http_body_util::BodyExt;
 use jiff::{SignedDuration, Timestamp};
+use secrecy::SecretString;
 use serde_json::{Value, json};
 use stonefly_api::{
     AppState, AuthError, Authenticator, EventHub, EventStreamSettings, HttpLimits, router,
@@ -23,17 +24,23 @@ use stonefly_api::{
 use stonefly_application::agents::{AgentDirectory, ProbeTestService};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::monitoring::{
-    AuthProfileService, ChannelService, EndpointService, ProbeProfileService,
+    AuthProfileService, ChannelService, CreateAuthProfile, EndpointService, ProbeProfileService,
+    RecordScrubber,
 };
 use stonefly_application::ports::{
     AgentRegistration, AgentRepository, Bucket, ChangeRow, ChangeSource, ChannelStatusRow,
-    EndpointDetailRow, EndpointStatusRow, LatestMeasures, PollRow, Resolution, SampleRow,
+    EndpointDetailRow, EndpointStatusRow, LatestMeasures, PollRow, ProbeTestRepository, Resolution,
+    SampleRow,
 };
 use stonefly_application::status::{EventSettings, StatusEvents, StatusService, StatusSettings};
 use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
 use stonefly_domain::identity::{Actor, Role, TenantId, UserId};
-use stonefly_domain::monitoring::{ChannelId, EndpointId, Labels};
+use stonefly_domain::monitoring::{
+    AllowedHosts, AuthProfileId, AuthProfileName, ChannelId, Credential, EndpointId, Labels,
+    StaticCredential,
+};
 use stonefly_domain::probe::{CheckKind, CheckResult, Level, RenditionKey, Status, Verdict};
+use stonefly_protocol as protocol;
 use stonefly_testkit::{
     FakeCipher, FakeStatusFeed, FixedClock, InMemoryAgentStore, InMemoryIdentityStore,
     InMemoryMonitoringStore, InMemoryStatusStore, SequentialIds,
@@ -87,6 +94,8 @@ fn channel_id(n: u128) -> ChannelId {
 struct Api {
     status: Arc<InMemoryStatusStore>,
     agents: Arc<InMemoryAgentStore>,
+    /// Holds the auth profiles whose secret values the reads scrub.
+    monitoring: Arc<InMemoryMonitoringStore>,
     clock: Arc<FixedClock>,
     ids: Arc<SequentialIds>,
 }
@@ -96,6 +105,7 @@ impl Api {
         let api = Self {
             status: Arc::new(InMemoryStatusStore::default()),
             agents: Arc::new(InMemoryAgentStore::default()),
+            monitoring: Arc::new(InMemoryMonitoringStore::default()),
             clock: Arc::new(FixedClock::at(at(0))),
             ids: Arc::new(SequentialIds::default()),
         };
@@ -105,7 +115,11 @@ impl Api {
 
     fn app_for(&self, actor: Actor) -> Router {
         let identity_store = Arc::new(InMemoryIdentityStore::default());
-        let monitoring = Arc::new(InMemoryMonitoringStore::default());
+        let monitoring = self.monitoring.clone();
+        let scrubber = Arc::new(RecordScrubber::new(
+            monitoring.clone(),
+            Arc::new(FakeCipher::default()),
+        ));
         let state = AppState {
             identity: Arc::new(IdentityService::new(
                 identity_store.clone(),
@@ -133,6 +147,7 @@ impl Api {
             probe_profiles: Arc::new(ProbeProfileService::new(monitoring)),
             status: Arc::new(StatusService::new(
                 self.status.clone(),
+                scrubber.clone(),
                 self.clock.clone(),
                 StatusSettings::default(),
             )),
@@ -151,6 +166,7 @@ impl Api {
             )),
             probe_tests: Arc::new(ProbeTestService::new(
                 self.agents.clone(),
+                scrubber,
                 self.clock.clone(),
                 self.ids.clone(),
                 ProbeTestService::DEFAULT_TTL,
@@ -363,6 +379,7 @@ fn endpoint(n: u128, channel: u128, name: &str, status: Status, reason: &str) ->
         stale_after: Some(at(13)),
         generation: Some(3),
         assigned_at: Some(at(-7_200)),
+        auth_profile_id: None,
     }
 }
 
@@ -406,6 +423,55 @@ fn change(
     }
 }
 
+/// A request as an agent records it, answered from the test edge with this cache status.
+fn request_record(url: &str, cache: &str) -> protocol::RequestRecord {
+    protocol::RequestRecord {
+        url: url.to_owned(),
+        status: Some(200),
+        server_ip: Some("192.0.2.10".parse().unwrap()),
+        time_to_first_byte: Some(SignedDuration::from_millis(42)),
+        elapsed: SignedDuration::from_millis(120),
+        bytes: 1_100,
+        headers: vec![protocol::Header {
+            name: "x-cache".to_owned(),
+            value: cache.to_owned(),
+        }],
+        redirects: Vec::new(),
+    }
+}
+
+/// A protocol record as ingestion stores it.
+fn stored(record: &impl serde::Serialize) -> Value {
+    serde_json::to_value(record).unwrap()
+}
+
+fn rendition_read(when: Timestamp, outcome: protocol::ReadOutcome, url: &str) -> Value {
+    stored(&protocol::RenditionRead {
+        rendition: "video/720p.m3u8".to_owned(),
+        started_at: when,
+        elapsed: SignedDuration::from_millis(120),
+        outcome,
+        request: Some(request_record(url, "HIT")),
+    })
+}
+
+fn playlist(when: Timestamp) -> protocol::Snapshot {
+    protocol::Snapshot {
+        target_duration: SignedDuration::from_secs(6),
+        newest_sequence: 1_000,
+        segment_count: 5,
+        newest_segment_duration: SignedDuration::from_secs(6),
+        newest_segment_start: Some(when - SignedDuration::from_secs(37)),
+        mean_segment_duration: SignedDuration::from_secs(6),
+        cadence_spread: Some(SignedDuration::ZERO),
+        ended: false,
+        gaps: None,
+        timeline_breaks: Vec::new(),
+        timeline_breaks_known_from: 996,
+        spec_warnings: Vec::new(),
+    }
+}
+
 fn poll(when: Timestamp, ladder: bool) -> PollRow {
     PollRow {
         observed_at: when,
@@ -415,11 +481,24 @@ fn poll(when: Timestamp, ladder: bool) -> PollRow {
         max_lag: Some(SignedDuration::from_millis(31_200)),
         failed_reads: 0,
         bytes: 1_100,
-        ladder: ladder.then(|| json!({ "url": "https://cdn.example.com/live/[redacted]/master.m3u8", "status": 200 })),
-        renditions: vec![json!({
-            "rendition": "video/720p.m3u8",
-            "request": { "server_ip": "192.0.2.10", "status": 200, "cache": "HIT" }
-        })],
+        ladder: ladder.then(|| {
+            stored(&protocol::LadderRead {
+                started_at: when,
+                outcome: protocol::LadderOutcome::Ok {
+                    renditions: vec!["video/720p.m3u8".to_owned()],
+                    spec_warnings: Vec::new(),
+                },
+                request: Some(request_record(
+                    "https://cdn.example.com/live/master.m3u8",
+                    "HIT",
+                )),
+            })
+        }),
+        renditions: vec![rendition_read(
+            when,
+            protocol::ReadOutcome::Ok(playlist(when)),
+            "https://cdn.example.com/live/video/720p.m3u8",
+        )],
     }
 }
 
@@ -436,7 +515,10 @@ fn sample(when: Timestamp, sequence: i64) -> SampleRow {
         total_ms: Some(1_080.0),
         bytes: 250_000,
         speed_ratio: Some(0.18),
-        request: Some(json!({ "server_ip": "192.0.2.10", "cache": "MISS" })),
+        request: Some(stored(&request_record(
+            &format!("https://cdn.example.com/live/video/{}.ts", 1_000 + sequence),
+            "MISS",
+        ))),
     }
 }
 
@@ -662,6 +744,114 @@ async fn the_request_log_pages_newest_first_and_round_trips_its_cursors() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 }
 
+/// A value of the auth profile `secured` creates, long enough to be scrubbed.
+const SECRET: &str = "s3cr3t-T0ken+value";
+
+impl Api {
+    /// An auth profile with [`SECRET`] as its `token` query parameter.
+    async fn secured(&self) -> AuthProfileId {
+        AuthProfileService::new(
+            self.monitoring.clone(),
+            Arc::new(FakeCipher::default()),
+            self.clock.clone(),
+            self.ids.clone(),
+        )
+        .create(
+            &actor(HOME, Role::Admin),
+            CreateAuthProfile {
+                name: AuthProfileName::parse("CDN token").unwrap(),
+                allowed_hosts: AllowedHosts::parse(&["cdn.example.com"]).unwrap(),
+                credential: Credential::Static(
+                    StaticCredential::new(
+                        Vec::new(),
+                        vec![("token".to_owned(), SecretString::from(SECRET))],
+                        Vec::new(),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            },
+        )
+        .await
+        .unwrap()
+        .id()
+    }
+
+    /// The body of a GET as text, to search for a secret wherever it hides.
+    async fn text(&self, role: Role, path: &str) -> (StatusCode, String) {
+        let response = self
+            .app_for(actor(HOME, role))
+            .oneshot(request("GET", path, None))
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+}
+
+#[tokio::test]
+async fn agent_records_are_typed_and_scrubbed_of_the_endpoints_secret_values() {
+    let api = Api::new().await;
+    let profile = api.secured().await;
+    let mut protected = endpoint(24, 10, "tokenised", Status::Down, "manifest_unreachable");
+    protected.auth_profile_id = Some(profile);
+    api.status.add_endpoint(tenant(HOME), protected);
+    // The value as a URL carries it, where an agent's redaction can miss it: a redirect the
+    // origin echoed it in, a failure's words.
+    let leaked = "https://cdn.example.com/live/video/720p.m3u8?token=s3cr3t-T0ken%2Bvalue";
+    let mut round = poll(at(-3), true);
+    round.renditions = vec![rendition_read(
+        at(-3),
+        protocol::ReadOutcome::Failed(protocol::Failure {
+            kind: protocol::FailureKind::HttpStatus,
+            status: Some(403),
+            detail: format!("403 for token {SECRET}"),
+        }),
+        leaked,
+    )];
+    api.status.add_poll(tenant(HOME), endpoint_id(24), round);
+    let mut download = sample(at(-3), 7);
+    let mut record = request_record("https://cdn.example.com/live/video/1007.ts", "MISS");
+    record.redirects = vec![protocol::Redirect {
+        status: 302,
+        to: leaked.to_owned(),
+    }];
+    download.request = Some(stored(&record));
+    download.failure = Some(json!({ "kind": "timeout", "status": null, "detail": SECRET }));
+    api.status
+        .add_sample(tenant(HOME), endpoint_id(24), download);
+
+    let id = Uuid::from_u128(24);
+    for path in [
+        format!("/api/v1/endpoints/{id}/polls"),
+        format!("/api/v1/endpoints/{id}/samples"),
+        format!("/api/v1/endpoints/{id}/status"),
+    ] {
+        let (status, text) = api.text(Role::Viewer, &path).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {text}");
+        assert!(!text.contains("s3cr3t"), "{path} shows the secret: {text}");
+        assert!(text.contains("REDACTED"), "{path}: {text}");
+    }
+    let (_, polls) = api.get(&format!("/api/v1/endpoints/{id}/polls")).await;
+    let read = &polls["items"][0]["renditions"][0];
+    assert_eq!(read["failure"]["kind"], "http_status");
+    assert_eq!(read["failure"]["status"], 403);
+    assert_eq!(read["failure"]["detail"], "403 for token REDACTED");
+    assert_eq!(read["playlist"], Value::Null);
+    assert_eq!(
+        read["request"]["url"],
+        "https://cdn.example.com/live/video/720p.m3u8?token=REDACTED"
+    );
+    assert_eq!(read["elapsed_ms"], 120.0);
+    let (_, samples) = api.get(&format!("/api/v1/endpoints/{id}/samples")).await;
+    assert_eq!(samples["items"][0]["failure"]["kind"], "timeout");
+    assert_eq!(
+        samples["items"][0]["request"]["redirects"][0]["to"],
+        "https://cdn.example.com/live/video/720p.m3u8?token=REDACTED"
+    );
+}
+
 // --- agents and probe tests --------------------------------------------------------------------
 
 #[tokio::test]
@@ -740,6 +930,93 @@ async fn a_probe_test_is_queued_for_an_agent_and_read_back() {
 }
 
 #[tokio::test]
+async fn a_probe_test_result_is_typed_and_scrubbed_of_its_profiles_secret_values() {
+    let api = Api::new().await;
+    let profile = api.secured().await;
+    let (response, created) = api
+        .call_as(
+            actor(HOME, Role::Operator),
+            request(
+                "POST",
+                "/api/v1/probe-tests",
+                Some(json!({
+                    "source": { "kind": "static", "url": "https://cdn.example.com/live/master.m3u8" },
+                    "auth_profile_id": profile.as_uuid(),
+                })),
+            ),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED, "{created}");
+    let id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+    let agent = AgentId::from_uuid(Uuid::from_u128(0xa1));
+    let claimed = ProbeTestRepository::claim(&*api.agents, tenant(HOME), agent, at(1), 10)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    let result = protocol::ProbeTestResult {
+        started_at: at(1),
+        requests: vec![request_record(
+            &format!("https://cdn.example.com/live/master.m3u8?token={SECRET}"),
+            "MISS",
+        )],
+        outcome: protocol::ProbeTestOutcome::Ok(protocol::ProbeTestFindings {
+            manifest: "ladder".to_owned(),
+            renditions: vec![protocol::RenditionSummary {
+                key: "video/720p.m3u8".to_owned(),
+                bandwidth: Some(3_000_000),
+                resolution: Some("1280x720".to_owned()),
+                codecs: None,
+            }],
+            target_duration: Some(SignedDuration::from_secs(6)),
+            live: Some(true),
+            program_date_time: Some(true),
+            encryption: Some("none".to_owned()),
+            diagnostics: vec![protocol::SpecWarning {
+                line: Some(4),
+                message: format!("the URI carries {SECRET}"),
+            }],
+            notes: Vec::new(),
+        }),
+    };
+    ProbeTestRepository::complete(
+        &*api.agents,
+        tenant(HOME),
+        id,
+        agent,
+        &stored(&result),
+        at(2),
+    )
+    .await
+    .unwrap();
+    let (status, text) = api
+        .text(Role::Operator, &format!("/api/v1/probe-tests/{id}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(
+        !text.contains("s3cr3t"),
+        "the result shows the secret: {text}"
+    );
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["status"], "completed");
+    let result = &body["result"];
+    assert_eq!(
+        result["requests"][0]["url"],
+        "https://cdn.example.com/live/master.m3u8?token=REDACTED"
+    );
+    assert_eq!(result["requests"][0]["time_to_first_byte_ms"], 42.0);
+    assert_eq!(result["findings"]["target_duration_ms"], 6_000.0);
+    assert_eq!(
+        result["findings"]["renditions"][0]["resolution"],
+        "1280x720"
+    );
+    assert_eq!(
+        result["findings"]["diagnostics"][0]["message"],
+        "the URI carries REDACTED"
+    );
+    assert_eq!(result["failure"], Value::Null);
+}
+
+#[tokio::test]
 async fn a_probe_test_needs_its_permission_before_anything_sent_is_read() {
     let api = Api::new().await;
     // A viewer gets 403, not the 422 the body would earn.
@@ -800,10 +1077,28 @@ async fn the_openapi_document_describes_the_status_routes() {
         "StreamReadyEvent",
         "StreamResyncEvent",
         "StreamClosedEvent",
+        "RequestRecord",
+        "LadderRead",
+        "RenditionRead",
+        "PlaylistSnapshot",
+        "FetchFailure",
+        "ProbeTestResult",
     ] {
         assert!(
             spec["components"]["schemas"][schema].is_object(),
             "{schema}"
         );
     }
+    // The agents' records have schemas of their own, so a client gets typed fields.
+    let schemas = &spec["components"]["schemas"];
+    let typed = |value: &Value| value.to_string().contains("#/components/schemas/");
+    assert!(
+        typed(&schemas["Poll"]["properties"]["ladder"]),
+        "{}",
+        schemas["Poll"]
+    );
+    assert!(typed(&schemas["Poll"]["properties"]["renditions"]["items"]));
+    assert!(typed(&schemas["Sample"]["properties"]["request"]));
+    assert!(typed(&schemas["Sample"]["properties"]["failure"]));
+    assert!(typed(&schemas["ProbeTest"]["properties"]["result"]));
 }

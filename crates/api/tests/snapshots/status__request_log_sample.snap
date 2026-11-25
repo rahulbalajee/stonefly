@@ -10,8 +10,19 @@ expression: "seen[0]"
   "observed_at": "2027-01-15T07:59:58Z",
   "rendition": "video/720p.m3u8",
   "request": {
-    "cache": "MISS",
-    "server_ip": "192.0.2.10"
+    "bytes": 1100,
+    "elapsed_ms": 120.0,
+    "headers": [
+      {
+        "name": "x-cache",
+        "value": "MISS"
+      }
+    ],
+    "redirects": [],
+    "server_ip": "192.0.2.10",
+    "status": 200,
+    "time_to_first_byte_ms": 42.0,
+    "url": "https://cdn.example.com/live/video/998.ts"
   },
   "segment_duration_ms": 6000.0,
   "sequence": 998,

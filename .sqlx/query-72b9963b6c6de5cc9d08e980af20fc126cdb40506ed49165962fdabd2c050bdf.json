@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select e.id, e.channel_id, e.name, e.enabled,\n                    coalesce(s.status, 'unknown') as \"status!\",\n                    s.status_since as \"since?: Timestamp\", s.reason as \"reason?\",\n                    coalesce(s.version, 0) as \"version!\",\n                    s.last_observation_at as \"last_observation_at?: Timestamp\",\n                    s.stale_after as \"stale_after?: Timestamp\",\n                    case when $3 then s.checks end as \"checks?\",\n                    a.agent_id as \"agent_id?\", a.unassigned_reason as \"unassigned_reason?\",\n                    a.generation as \"generation?\",\n                    a.changed_at as \"assigned_at?: Timestamp\"\n               from endpoints e\n               left join endpoint_state s on s.endpoint_id = e.id\n               left join assignments a on a.endpoint_id = e.id\n              where e.tenant_id = $1 and e.channel_id = any($2) and e.deleted_at is null\n              order by e.channel_id, e.id",
+  "query": "select e.id, e.channel_id, e.name, e.enabled,\n                    coalesce(s.status, 'unknown') as \"status!\",\n                    s.status_since as \"since?: Timestamp\", s.reason as \"reason?\",\n                    coalesce(s.version, 0) as \"version!\",\n                    s.last_observation_at as \"last_observation_at?: Timestamp\",\n                    s.stale_after as \"stale_after?: Timestamp\",\n                    s.checks as \"checks?\",\n                    a.agent_id as \"agent_id?\", a.unassigned_reason as \"unassigned_reason?\",\n                    a.generation as \"generation?\",\n                    a.changed_at as \"assigned_at?: Timestamp\", e.auth_profile_id\n               from endpoints e\n               left join endpoint_state s on s.endpoint_id = e.id\n               left join assignments a on a.endpoint_id = e.id\n              where e.tenant_id = $1 and e.id = $2 and e.deleted_at is null",
   "describe": {
     "columns": [
       {
@@ -107,7 +107,12 @@
         "ordinal": 10,
         "name": "checks?",
         "type_info": "Jsonb",
-        "origin": "Expression"
+        "origin": {
+          "Table": {
+            "table": "endpoint_state",
+            "name": "checks"
+          }
+        }
       },
       {
         "ordinal": 11,
@@ -152,13 +157,23 @@
             "name": "changed_at"
           }
         }
+      },
+      {
+        "ordinal": 15,
+        "name": "auth_profile_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "auth_profile_id"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
         "Uuid",
-        "UuidArray",
-        "Bool"
+        "Uuid"
       ]
     },
     "nullable": [
@@ -172,12 +187,13 @@
       null,
       true,
       true,
-      null,
+      true,
+      true,
       true,
       true,
       true,
       true
     ]
   },
-  "hash": "0aa755b00b013b02ae0fd67646572964774af7a41d7ac875b8902c1b4fda736b"
+  "hash": "72b9963b6c6de5cc9d08e980af20fc126cdb40506ed49165962fdabd2c050bdf"
 }

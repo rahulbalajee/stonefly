@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use super::timeline::{assign_reasons, worst_endpoint};
 use crate::AppError;
+use crate::monitoring::{RecordScrubber, Redactor};
 use crate::ports::{
     Bucket, ChangeCursor, ChangeRow, ChannelStatusRow, Clock, EndpointDetailRow, EndpointStatusRow,
     LatestMeasures, OverviewFilter, Page, PageRequest, PollCursor, PollRow, Resolution,
@@ -181,6 +182,8 @@ const CHANGES_DEFAULT_SPAN: SignedDuration = SignedDuration::from_hours(24);
 
 pub struct StatusService {
     store: Arc<dyn StatusStore>,
+    /// Scrubs the endpoint's secret values from the agents' records before they are returned.
+    scrubber: Arc<RecordScrubber>,
     clock: Arc<dyn Clock>,
     settings: StatusSettings,
 }
@@ -259,14 +262,27 @@ fn reason_of(endpoints: &[EndpointStatusRow]) -> String {
 impl StatusService {
     pub fn new(
         store: Arc<dyn StatusStore>,
+        scrubber: Arc<RecordScrubber>,
         clock: Arc<dyn Clock>,
         settings: StatusSettings,
     ) -> Self {
         Self {
             store,
+            scrubber,
             clock,
             settings,
         }
+    }
+
+    /// The redactor of the endpoint's auth profile, for its records.
+    async fn redactor(
+        &self,
+        tenant: TenantId,
+        endpoint: &EndpointDetailRow,
+    ) -> Result<Redactor, AppError> {
+        self.scrubber
+            .redactor(tenant, endpoint.auth_profile_id)
+            .await
     }
 
     fn tenant(actor: &Actor) -> Result<TenantId, AppError> {
@@ -433,8 +449,12 @@ impl StatusService {
             .await?
             .remove(&id)
             .unwrap_or_default();
-        let (newest_poll, newest_ladder) =
+        let (mut newest_poll, mut newest_ladder) =
             self.store.newest_polls(tenant, id, self.since(now)).await?;
+        let redactor = self.redactor(tenant, &detail).await?;
+        for poll in newest_poll.iter_mut().chain(newest_ladder.iter_mut()) {
+            scrub_poll(&redactor, poll);
+        }
         Ok(EndpointDetail {
             detail,
             measures,
@@ -481,11 +501,15 @@ impl StatusService {
             LOG_DEFAULT_SPAN,
             Some(LOG_MAX_SPAN),
         )?;
-        self.find(tenant, id).await?;
-        let rows = self
+        let endpoint = self.find(tenant, id).await?;
+        let mut rows = self
             .store
             .polls(tenant, id, range, after, limit.saturating_add(1))
             .await?;
+        let redactor = self.redactor(tenant, &endpoint).await?;
+        for row in &mut rows {
+            scrub_poll(&redactor, row);
+        }
         Ok(Listed::from_rows(rows, limit))
     }
 
@@ -508,11 +532,17 @@ impl StatusService {
             LOG_DEFAULT_SPAN,
             Some(LOG_MAX_SPAN),
         )?;
-        self.find(tenant, id).await?;
-        let rows = self
+        let endpoint = self.find(tenant, id).await?;
+        let mut rows = self
             .store
             .samples(tenant, id, range, after, limit.saturating_add(1))
             .await?;
+        let redactor = self.redactor(tenant, &endpoint).await?;
+        for row in &mut rows {
+            for record in row.failure.iter_mut().chain(row.request.iter_mut()) {
+                redactor.scrub(record);
+            }
+        }
         Ok(Listed::from_rows(rows, limit))
     }
 
@@ -600,6 +630,13 @@ impl StatusService {
             cells,
             truncated,
         })
+    }
+}
+
+/// Every record of a round: its ladder read and each rendition read.
+fn scrub_poll(redactor: &Redactor, poll: &mut PollRow) {
+    for record in poll.ladder.iter_mut().chain(poll.renditions.iter_mut()) {
+        redactor.scrub(record);
     }
 }
 

@@ -10,7 +10,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 use stonefly_domain::agents::AgentId;
 use stonefly_domain::identity::TenantId;
-use stonefly_domain::monitoring::{ChannelId, EndpointId, LabelSelector, Labels};
+use stonefly_domain::monitoring::{AuthProfileId, ChannelId, EndpointId, LabelSelector, Labels};
 use stonefly_domain::probe::{CheckResult, Status};
 use uuid::Uuid;
 
@@ -74,6 +74,8 @@ pub struct EndpointDetailRow {
     pub generation: Option<i64>,
     /// When the endpoint last changed agent (or became nobody's).
     pub assigned_at: Option<Timestamp>,
+    /// The auth profile whose secret values are scrubbed from the endpoint's records.
+    pub auth_profile_id: Option<AuthProfileId>,
 }
 
 /// How many channels are at each status.
@@ -143,7 +145,8 @@ pub struct Bucket {
     pub provisional: bool,
 }
 
-/// One reload round as stored: the reads as the agent sent them, already redacted.
+/// One reload round as stored: the reads as the agent sent them, redacted by the agent. The
+/// status reads scrub the endpoint's secret values from them again before returning them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PollRow {
     pub observed_at: Timestamp,

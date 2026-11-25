@@ -26,6 +26,7 @@ mod ops;
 mod probe_profiles;
 mod probe_tests;
 mod problems;
+mod records;
 mod state;
 mod status;
 

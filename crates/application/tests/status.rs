@@ -7,12 +7,14 @@
 use std::sync::Arc;
 
 use jiff::{SignedDuration, Timestamp};
+use secrecy::SecretString;
 use serde_json::json;
 use stonefly_application::AppError;
+use stonefly_application::monitoring::{AuthProfileService, CreateAuthProfile, RecordScrubber};
 use stonefly_application::ports::{
     Bucket, ChangeRow, ChangeSource, ChannelStatusRow, EndpointDetailRow, EndpointStatusRow,
-    FeedEvent, LatestMeasures, OverviewFilter, PageRequest, PollRow, Resolution, StatusEvent,
-    StatusNow,
+    FeedEvent, LatestMeasures, OverviewFilter, PageRequest, PollRow, Resolution, SampleRow,
+    StatusEvent, StatusNow,
 };
 use stonefly_application::status::{
     EventSettings, GapReplay, Resume, ResyncReason, StatusEvents, StatusService, StatusSettings,
@@ -20,9 +22,15 @@ use stonefly_application::status::{
 };
 use stonefly_domain::agents::AgentId;
 use stonefly_domain::identity::{Actor, Role, TenantId, UserId};
-use stonefly_domain::monitoring::{ChannelId, EndpointId, LabelSelector, Labels};
+use stonefly_domain::monitoring::{
+    AllowedHosts, AuthProfileName, ChannelId, Credential, EndpointId, LabelSelector, Labels,
+    StaticCredential,
+};
 use stonefly_domain::probe::{CheckKind, CheckResult, Level, Status, Verdict};
-use stonefly_testkit::{FakeStatusFeed, FixedClock, InMemoryStatusStore};
+use stonefly_testkit::{
+    FakeCipher, FakeStatusFeed, FixedClock, InMemoryMonitoringStore, InMemoryStatusStore,
+    SequentialIds,
+};
 use uuid::Uuid;
 
 const HOME: u128 = 0xaaaa;
@@ -93,7 +101,16 @@ fn endpoint(n: u128, channel: u128, name: &str, status: Status, reason: &str) ->
         stale_after: Some(at(30)),
         generation: Some(1),
         assigned_at: Some(at(-3_600)),
+        auth_profile_id: None,
     }
+}
+
+/// A scrubber over auth profiles nobody created: nothing to scrub.
+fn no_secrets() -> Arc<RecordScrubber> {
+    Arc::new(RecordScrubber::new(
+        Arc::new(InMemoryMonitoringStore::default()),
+        Arc::new(FakeCipher::default()),
+    ))
 }
 
 fn bucket(endpoint: u128, start: Timestamp, worst: Option<Status>) -> Bucket {
@@ -188,7 +205,12 @@ fn harness() -> Harness {
         tenant(OTHER),
         endpoint(23, 12, "primary", Status::Up, "all checks pass"),
     );
-    let service = StatusService::new(store.clone(), clock, StatusSettings::default());
+    let service = StatusService::new(
+        store.clone(),
+        no_secrets(),
+        clock,
+        StatusSettings::default(),
+    );
     Harness { store, service }
 }
 
@@ -492,6 +514,7 @@ async fn a_timeline_at_poll_resolution_keeps_the_newest_rounds_when_too_many() {
     }
     let service = StatusService::new(
         store,
+        no_secrets(),
         Arc::new(FixedClock::at(at(0))),
         StatusSettings {
             max_timeline_polls: 3,
@@ -542,6 +565,113 @@ async fn the_request_log_says_when_more_rows_follow() {
         .polls(&actor(OTHER), endpoint_id(21), None, None, None, 3)
         .await;
     assert!(matches!(elsewhere, Err(AppError::NotFound { .. })));
+}
+
+/// A value of the auth profile below, long enough to be scrubbed.
+const SECRET: &str = "s3cr3t-T0ken/value";
+
+#[tokio::test]
+async fn the_request_log_and_the_newest_reads_are_scrubbed_of_the_endpoints_secret_values() {
+    let monitoring = Arc::new(InMemoryMonitoringStore::default());
+    let cipher = Arc::new(FakeCipher::default());
+    let clock = Arc::new(FixedClock::at(at(0)));
+    let admin = Actor::new(
+        tenant(HOME),
+        UserId::from_uuid(Uuid::from_u128(1)),
+        Role::Admin,
+    );
+    let profile = AuthProfileService::new(
+        monitoring.clone(),
+        cipher.clone(),
+        clock.clone(),
+        Arc::new(SequentialIds::default()),
+    )
+    .create(
+        &admin,
+        CreateAuthProfile {
+            name: AuthProfileName::parse("CDN token").unwrap(),
+            allowed_hosts: AllowedHosts::parse(&["cdn.example.com"]).unwrap(),
+            credential: Credential::Static(
+                StaticCredential::new(
+                    Vec::new(),
+                    vec![("token".to_owned(), SecretString::from(SECRET))],
+                    Vec::new(),
+                    None,
+                )
+                .unwrap(),
+            ),
+        },
+    )
+    .await
+    .unwrap();
+    let store = Arc::new(InMemoryStatusStore::default());
+    let mut protected = endpoint(21, 10, "backup", Status::Down, "playlist_stalled");
+    protected.auth_profile_id = Some(profile.id());
+    store.add_endpoint(tenant(HOME), protected);
+    // Where an agent's redaction can miss a value: an echoed URL, a redirect, an error.
+    let encoded = "s3cr3t-T0ken%2Fvalue";
+    let url = format!("https://cdn.example.com/live/720p.m3u8?token={encoded}");
+    let mut round = poll(at(-10), Status::Down, true);
+    round.ladder = Some(json!({ "request": { "url": url } }));
+    round.renditions = vec![json!({
+        "request": { "redirects": [{ "status": 302, "to": url }] },
+        "outcome": { "failed": { "kind": "network", "detail": format!("refused {SECRET}") } },
+    })];
+    store.add_poll(tenant(HOME), endpoint_id(21), round);
+    store.add_sample(
+        tenant(HOME),
+        endpoint_id(21),
+        SampleRow {
+            observed_at: at(-10),
+            agent: AgentId::from_uuid(Uuid::from_u128(0xa1)),
+            generation: 1,
+            rendition: "720p.m3u8".to_owned(),
+            sequence: 7,
+            segment_duration_ms: 6_000.0,
+            failure: Some(json!({ "kind": "timeout", "detail": format!("{SECRET} timed out") })),
+            time_to_first_byte_ms: None,
+            total_ms: None,
+            bytes: 0,
+            speed_ratio: None,
+            request: Some(json!({ "url": url })),
+        },
+    );
+    let service = StatusService::new(
+        store,
+        Arc::new(RecordScrubber::new(monitoring, cipher)),
+        clock,
+        StatusSettings::default(),
+    );
+    let polls = service
+        .polls(&actor(HOME), endpoint_id(21), None, None, None, 10)
+        .await
+        .unwrap();
+    let samples = service
+        .samples(&actor(HOME), endpoint_id(21), None, None, None, 10)
+        .await
+        .unwrap();
+    let detail = service
+        .endpoint(&actor(HOME), endpoint_id(21))
+        .await
+        .unwrap();
+    for (what, shown) in [
+        ("polls", format!("{:?}", polls.items)),
+        ("samples", format!("{:?}", samples.items)),
+        ("newest poll", format!("{:?}", detail.newest_poll)),
+        ("newest ladder", format!("{:?}", detail.newest_ladder)),
+    ] {
+        assert!(
+            !shown.contains("s3cr3t"),
+            "{what} shows the secret: {shown}"
+        );
+        assert!(shown.contains("REDACTED"), "{what}: {shown}");
+    }
+    assert_eq!(
+        polls.items[0].ladder,
+        Some(json!({ "request": {
+            "url": "https://cdn.example.com/live/720p.m3u8?token=REDACTED"
+        } }))
+    );
 }
 
 // --- live events ----------------------------------------------------------------------------------

@@ -18,7 +18,9 @@ use stonefly_application::agents::{
     ProbeTestService, RegisterAnswer, Registered, Registration,
 };
 use stonefly_application::ingest::{BatchInput, IngestService, IngestWindow, judge_report};
-use stonefly_application::monitoring::{AuthProfileService, CreateAuthProfile, ProbeSecrets};
+use stonefly_application::monitoring::{
+    AuthProfileService, CreateAuthProfile, ProbeSecrets, RecordScrubber,
+};
 use stonefly_application::ports::{
     AssignedProfile, Clock, IdGenerator, IngestOutcome, IngestStore, IngestUnit, MemoryReset,
     MemoryResetCause, PageRequest, PollInput, ProbeTestStatus, ReadInput, RepoError, ReportInput,
@@ -89,6 +91,7 @@ fn harness() -> Harness {
         ),
         tests: ProbeTestService::new(
             agents.clone(),
+            Arc::new(RecordScrubber::new(monitoring.clone(), cipher.clone())),
             clock.clone(),
             ids.clone(),
             ProbeTestService::DEFAULT_TTL,

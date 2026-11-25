@@ -875,6 +875,22 @@ export interface components {
             newest_ladder?: components["schemas"]["Poll"] | null;
             newest_poll?: components["schemas"]["Poll"] | null;
         };
+        /** @description Why a request produced no usable response. */
+        FetchFailure: {
+            /** @description What went wrong, in words. */
+            detail: string;
+            kind: components["schemas"]["FetchFailureKind"];
+            /**
+             * Format: int32
+             * @description The HTTP status, for `http_status` only.
+             */
+            status?: number | null;
+        };
+        /**
+         * @description How a request or a read failed.
+         * @enum {string}
+         */
+        FetchFailureKind: "http_status" | "timeout" | "network" | "blocked" | "too_large" | "invalid";
         /** @description One rejected input of a `validation_failed` problem. */
         FieldError: {
             /**
@@ -885,6 +901,19 @@ export interface components {
             field: string;
             /** @description The rule it broke, in words an operator can act on. Never echoes a secret. */
             reason: string;
+        };
+        /** @description A read of the ladder (the multivariant playlist). */
+        LadderRead: {
+            failure?: components["schemas"]["FetchFailure"] | null;
+            /** @description The rendition keys it lists; empty when it failed. */
+            renditions: string[];
+            request?: components["schemas"]["RequestRecord"] | null;
+            spec_warnings: components["schemas"]["SpecWarning"][];
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC.
+             */
+            started_at: string;
         };
         /** @description The signed-in user. */
         Me: {
@@ -945,6 +974,40 @@ export interface components {
          * @enum {string}
          */
         Permission: "view_monitoring" | "manage_monitoring" | "manage_alerting" | "administer" | "channels:read" | "channels:write" | "auth_profiles:read" | "auth_profiles:write" | "probe_tests:run" | "agents:read";
+        /** @description What a successful read of a rendition's playlist showed. */
+        PlaylistSnapshot: {
+            /**
+             * Format: double
+             * @description The longest minus the shortest segment duration listed, leaving out segments next to a
+             *     discontinuity; null with fewer than two.
+             */
+            cadence_spread_ms?: number | null;
+            /** @description The playlist is closed (`EXT-X-ENDLIST`). */
+            ended: boolean;
+            gaps?: components["schemas"]["SegmentGaps"] | null;
+            /** Format: double */
+            mean_segment_duration_ms: number;
+            /** Format: double */
+            newest_segment_duration_ms: number;
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC, from the playlist's program date-time; null without one.
+             */
+            newest_segment_start?: string | null;
+            /** Format: int64 */
+            newest_sequence: number;
+            /** Format: int32 */
+            segment_count: number;
+            spec_warnings: components["schemas"]["SpecWarning"][];
+            /** Format: double */
+            target_duration_ms: number;
+            timeline_breaks: components["schemas"]["TimelineBreak"][];
+            /**
+             * Format: int64
+             * @description The oldest segment from which `timeline_breaks` is complete.
+             */
+            timeline_breaks_known_from: number;
+        };
         /** @description One reload round: the renditions read in one go, and the status judged after it. */
         Poll: {
             /** Format: uuid */
@@ -955,11 +1018,7 @@ export interface components {
             failed_reads: number;
             /** Format: int64 */
             generation: number;
-            /**
-             * @description The ladder (multivariant playlist) read of the round, when there was one, as the agent
-             *     reported it: URL redacted, timings, server IP and cache headers.
-             */
-            ladder?: Record<string, never> | null;
+            ladder?: components["schemas"]["LadderRead"] | null;
             /**
              * Format: int64
              * @description The furthest any rendition read was behind the live edge, in milliseconds.
@@ -970,8 +1029,8 @@ export interface components {
              * @description When the round started, RFC 3339, UTC.
              */
             observed_at: string;
-            /** @description Each rendition read, as the agent reported it. */
-            renditions: Record<string, never>[];
+            /** @description Each rendition read of the round. */
+            renditions: components["schemas"]["RenditionRead"][];
             /** @description The endpoint's status judged after this round. */
             status: components["schemas"]["Status"];
         };
@@ -1024,14 +1083,42 @@ export interface components {
             format: components["schemas"]["StreamFormat"];
             /** Format: uuid */
             id: string;
-            /**
-             * @description What the agent found, once `completed`: `started_at`, every request it made
-             *     (redacted), and `outcome`, either `ok` with the ladder, target duration, live or VOD,
-             *     program date-time, encryption and diagnostics, or `failed` with why.
-             */
-            result?: Record<string, never> | null;
+            result?: components["schemas"]["ProbeTestResult"] | null;
             source: components["schemas"]["EndpointSource"];
             status: components["schemas"]["ProbeTestStatus"];
+        };
+        /** @description What a tested URL turned out to be. */
+        ProbeTestFindings: {
+            /** @description Breaches of the specification that players tolerate. */
+            diagnostics: components["schemas"]["SpecWarning"][];
+            /** @description `none`, or the encryption method the playlist declares. */
+            encryption?: string | null;
+            /** @description No end-of-stream marker: a live stream. */
+            live?: boolean | null;
+            /** @description `ladder` (a multivariant playlist) or `rendition` (a media playlist). */
+            manifest: string;
+            /**
+             * @description Advice in words, such as a server-side ad insertion URL that would open an ad session
+             *     on every reload.
+             */
+            notes: string[];
+            /** @description Whether segments carry wall-clock timestamps, which the live-edge check needs. */
+            program_date_time?: boolean | null;
+            renditions: components["schemas"]["RenditionSummary"][];
+            /** Format: double */
+            target_duration_ms?: number | null;
+        };
+        /** @description What the agent found when it ran a probe test. */
+        ProbeTestResult: {
+            failure?: components["schemas"]["FetchFailure"] | null;
+            findings?: components["schemas"]["ProbeTestFindings"] | null;
+            /** @description Every request the test made, in order. */
+            requests: components["schemas"]["RequestRecord"][];
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC.
+             */
+            started_at: string;
         };
         /**
          * @description Where a test is.
@@ -1059,11 +1146,76 @@ export interface components {
             /** @description Always `about:blank`; `code` carries the machine-readable kind. */
             type: string;
         };
+        /** @description A redirect the request followed. */
+        Redirect: {
+            /** Format: int32 */
+            status: number;
+            /** @description Where it pointed, redacted like the request's URL. */
+            to: string;
+        };
+        /** @description One reload of one rendition's playlist. */
+        RenditionRead: {
+            /** Format: double */
+            elapsed_ms: number;
+            failure?: components["schemas"]["FetchFailure"] | null;
+            playlist?: components["schemas"]["PlaylistSnapshot"] | null;
+            /** @description The rendition's key: its URI as the ladder lists it, without the query. */
+            rendition: string;
+            request?: components["schemas"]["RequestRecord"] | null;
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC.
+             */
+            started_at: string;
+        };
         /**
          * @description Which renditions an agent reloads.
          * @enum {string}
          */
         RenditionSelection: "top_and_bottom" | "all";
+        /** @description A rendition a probe test found in the ladder. */
+        RenditionSummary: {
+            /**
+             * Format: int64
+             * @description Bits per second, as the ladder declares it.
+             */
+            bandwidth?: number | null;
+            codecs?: string | null;
+            key: string;
+            /** @description `1280x720`. */
+            resolution?: string | null;
+        };
+        /**
+         * @description The request behind a read or a download: what was asked, which edge answered, how fast, and
+         *     the response headers kept. Secret values are replaced by `REDACTED`; the request headers
+         *     sent are never recorded.
+         */
+        RequestRecord: {
+            /**
+             * Format: int64
+             * @description Body bytes read, after decompression.
+             */
+            bytes: number;
+            /** Format: double */
+            elapsed_ms: number;
+            headers: components["schemas"]["ResponseHeader"][];
+            redirects: components["schemas"]["Redirect"][];
+            /** @description The address that answered: which edge served it. */
+            server_ip?: string | null;
+            /**
+             * Format: int32
+             * @description The final status, when a response arrived.
+             */
+            status?: number | null;
+            /** Format: double */
+            time_to_first_byte_ms?: number | null;
+            url: string;
+        };
+        /** @description A response header kept for the request log (cache status, age, the serving edge). */
+        ResponseHeader: {
+            name: string;
+            value: string;
+        };
         /**
          * @description Why the client must reload what it shows.
          * @enum {string}
@@ -1080,8 +1232,7 @@ export interface components {
             agent_id: string;
             /** Format: int64 */
             bytes: number;
-            /** @description Why it failed, as the agent reported it; null when it downloaded. */
-            failure?: Record<string, never> | null;
+            failure?: components["schemas"]["FetchFailure"] | null;
             /** Format: int64 */
             generation: number;
             /**
@@ -1090,8 +1241,7 @@ export interface components {
              */
             observed_at: string;
             rendition: string;
-            /** @description The request as the agent reported it: URL redacted, server IP, cache headers. */
-            request?: Record<string, never> | null;
+            request?: components["schemas"]["RequestRecord"] | null;
             /** Format: double */
             segment_duration_ms: number;
             /** Format: int64 */
@@ -1112,6 +1262,13 @@ export interface components {
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor?: string | null;
         };
+        /** @description Segments a playlist declares as having no media (HLS `EXT-X-GAP`). */
+        SegmentGaps: {
+            /** Format: int32 */
+            count: number;
+            /** Format: int64 */
+            newest_sequence: number;
+        };
         /** @description Which segments an agent downloads and times. */
         SegmentSampling: {
             /** Format: int64 */
@@ -1126,6 +1283,12 @@ export interface components {
         } | {
             /** @enum {string} */
             mode: "every_new_segment";
+        };
+        /** @description A breach of the playlist specification that players tolerate, with its line. */
+        SpecWarning: {
+            /** Format: int32 */
+            line?: number | null;
+            message: string;
         };
         /**
          * @description A judged status. `unknown`: nothing to judge by (no recent reads, or not yet).
@@ -1300,6 +1463,20 @@ export interface components {
             to: string;
             /** @description More rounds fell in the range than a timeline holds (3,600): the newest are kept. */
             truncated: boolean;
+        };
+        /** @description Where a playlist says its timeline breaks (HLS `EXT-X-DISCONTINUITY`). */
+        TimelineBreak: {
+            /**
+             * Format: int64
+             * @description The first segment after the break.
+             */
+            sequence: number;
+            /**
+             * Format: double
+             * @description The start of that segment minus the end of the one before it; null when the playlist
+             *     does not timestamp both.
+             */
+            timestamp_jump_ms?: number | null;
         };
         /** @description One cell of a timeline. */
         TimelineCell: {

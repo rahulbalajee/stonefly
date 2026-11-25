@@ -13,12 +13,14 @@ mod details;
 mod endpoints;
 mod probe_profiles;
 mod probe_secrets;
+mod redaction;
 
 pub use auth_profiles::{AuthProfileService, CreateAuthProfile, UpdateAuthProfile};
 pub use channels::{ChannelService, CreateChannel, UpdateChannel};
 pub use endpoints::{EndpointService, EndpointSpec, UpdateEndpoint, UpdatedEndpoint};
 pub use probe_profiles::ProbeProfileService;
 pub use probe_secrets::ProbeSecrets;
+pub use redaction::{MIN_SCRUBBED_CHARS, REDACTED, RecordScrubber, Redactor};
 
 use stonefly_domain::ValidationError;
 

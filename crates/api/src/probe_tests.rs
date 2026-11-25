@@ -7,7 +7,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use stonefly_application::agents::NewProbeTest;
 use stonefly_application::ports::{ProbeTest, ProbeTestStatus};
 use stonefly_domain::monitoring::AuthProfileId;
@@ -20,6 +19,7 @@ use crate::endpoints::{SourceDto, StreamFormatDto};
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiPath};
 use crate::problems::{GetProblems, ProbeTestProblems};
+use crate::records::{self, ProbeTestResultDto};
 use crate::state::AppState;
 
 /// Where a test is.
@@ -59,11 +59,11 @@ pub(crate) struct ProbeTestResponse {
     auth_profile_id: Option<Uuid>,
     /// The agent that ran it.
     agent_id: Option<Uuid>,
-    /// What the agent found, once `completed`: `started_at`, every request it made
-    /// (redacted), and `outcome`, either `ok` with the ladder, target duration, live or VOD,
-    /// program date-time, encryption and diagnostics, or `failed` with why.
-    #[schema(value_type = Option<Object>)]
-    result: Option<Value>,
+    /// What the agent found, once `completed`: every request it made, and either its findings
+    /// (the ladder, target duration, live or VOD, program date-time, encryption and
+    /// diagnostics) or why it failed. Secret values of the auth profile are replaced by
+    /// `REDACTED`.
+    result: Option<ProbeTestResultDto>,
     /// RFC 3339, UTC.
     #[schema(value_type = String, format = DateTime)]
     created_at: Timestamp,
@@ -85,7 +85,7 @@ impl From<ProbeTest> for ProbeTestResponse {
             source: SourceDto::from(&test.source),
             auth_profile_id: test.auth_profile_id.map(|id| id.as_uuid()),
             agent_id: test.agent_id.map(|id| id.as_uuid()),
-            result: test.result,
+            result: test.result.and_then(records::probe_test_result),
             created_at: test.created_at,
             claimed_at: test.claimed_at,
             completed_at: test.completed_at,

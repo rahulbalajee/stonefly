@@ -12,12 +12,39 @@ expression: "seen[0]"
   "observed_at": "2027-01-15T07:59:58Z",
   "renditions": [
     {
+      "elapsed_ms": 120.0,
+      "failure": null,
+      "playlist": {
+        "cadence_spread_ms": 0.0,
+        "ended": false,
+        "gaps": null,
+        "mean_segment_duration_ms": 6000.0,
+        "newest_segment_duration_ms": 6000.0,
+        "newest_segment_start": "2027-01-15T07:59:21Z",
+        "newest_sequence": 1000,
+        "segment_count": 5,
+        "spec_warnings": [],
+        "target_duration_ms": 6000.0,
+        "timeline_breaks": [],
+        "timeline_breaks_known_from": 996
+      },
       "rendition": "video/720p.m3u8",
       "request": {
-        "cache": "HIT",
+        "bytes": 1100,
+        "elapsed_ms": 120.0,
+        "headers": [
+          {
+            "name": "x-cache",
+            "value": "HIT"
+          }
+        ],
+        "redirects": [],
         "server_ip": "192.0.2.10",
-        "status": 200
-      }
+        "status": 200,
+        "time_to_first_byte_ms": 42.0,
+        "url": "https://cdn.example.com/live/video/720p.m3u8"
+      },
+      "started_at": "2027-01-15T07:59:58Z"
     }
   ],
   "status": "down"
