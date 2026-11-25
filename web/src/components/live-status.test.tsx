@@ -10,6 +10,7 @@ const OPEN: LiveSnapshot = {
   liveAsOf: "2027-01-15T08:00:00Z",
   resyncPending: false,
   resyncOverdue: false,
+  silent: false,
   lastClosedReason: undefined,
 };
 
@@ -44,6 +45,15 @@ describe("the live status", () => {
     expect(screen.getByRole("status")).toHaveTextContent(
       "The server has not heard new changes for a while.",
     );
+  });
+
+  it("says the connection may be lost when nothing at all arrives", () => {
+    render(<LiveBanner live={{ ...OPEN, stale: true, silent: true }} />);
+    const banner = screen.getByRole("status");
+    expect(banner).toHaveTextContent(
+      "Nothing has arrived from the server for a while, not even a heartbeat, so the connection may be lost. Reconnecting.",
+    );
+    expect(banner).not.toHaveTextContent("has not heard new changes");
   });
 
   it("says when it reloads after missed updates", () => {

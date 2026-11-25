@@ -2,7 +2,7 @@ import { type InfiniteData, QueryClient, QueryObserver } from "@tanstack/react-q
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fakeSources } from "@/test/fake-event-source";
 import type { ChannelOverview, StatusChangePage, StatusOverview } from "./client";
-import { LiveEvents, RESYNC_OVERDUE_MS, STALE_AFTER_MS } from "./events";
+import { LiveEvents, RESYNC_OVERDUE_MS, SILENT_RECONNECT_MS, STALE_AFTER_MS } from "./events";
 import { monitoringKeys } from "./monitoring";
 
 const CHANNEL = "0000000c-0000-4000-8000-000000000001";
@@ -93,22 +93,32 @@ describe("the live event stream", () => {
     vi.useRealTimers();
   });
 
+  /** The server's heartbeat every 15 s for `ms`, each a view newer than the last. */
+  function heartbeatsFor(ms: number) {
+    for (let elapsed = 15_000; elapsed <= ms; elapsed += 15_000) {
+      vi.advanceTimersByTime(15_000);
+      fake.latest().emit("heartbeat", { live_as_of: new Date(Date.now()).toISOString() });
+    }
+  }
+
   it("opens one stream for every page that follows it, and closes it once none has for a while", () => {
     const releaseOverview = live.acquire();
     const releaseBanner = live.acquire();
     expect(fake.sources).toHaveLength(1);
     expect(fake.latest().url).toBe("/api/v1/events");
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
 
     releaseOverview();
     releaseBanner();
     // Moving between pages releases and acquires again at once: keep the stream.
     const releaseDetail = live.acquire();
-    vi.advanceTimersByTime(120_000);
+    heartbeatsFor(120_000);
     expect(fake.latest().closed).toBe(false);
     expect(fake.sources).toHaveLength(1);
 
     releaseDetail();
-    vi.advanceTimersByTime(59_999);
+    heartbeatsFor(45_000);
+    vi.advanceTimersByTime(14_999);
     expect(fake.latest().closed).toBe(false);
     vi.advanceTimersByTime(1);
     expect(fake.latest().closed).toBe(true);
@@ -420,32 +430,120 @@ describe("the live event stream", () => {
     // The next heartbeat says the server has heard nothing new: no proof it is live.
     vi.advanceTimersByTime(15_000);
     source.emit("heartbeat", { live_as_of: "2027-01-15T08:00:10Z" }, "h2");
-    vi.advanceTimersByTime(STALE_AFTER_MS - 15_001);
+    vi.advanceTimersByTime(STALE_AFTER_MS - 15_000);
     expect(live.getSnapshot().stale).toBe(false);
-    vi.advanceTimersByTime(2);
-    expect(live.getSnapshot().stale).toBe(true);
+    // Checked every second.
+    vi.advanceTimersByTime(1_000);
+    expect(live.getSnapshot()).toMatchObject({ stale: true, silent: false });
 
     source.emit("heartbeat", { live_as_of: "2027-01-15T08:00:40Z" }, "h3");
     expect(live.getSnapshot().stale).toBe(false);
   });
 
-  it("turns stale when the heartbeats stop, with or without a connection", () => {
+  it("turns stale when nothing proves the stream live, with or without a connection", () => {
     live.acquire();
     fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
     vi.advanceTimersByTime(STALE_AFTER_MS);
     expect(live.getSnapshot().stale).toBe(false);
-    vi.advanceTimersByTime(1);
+    vi.advanceTimersByTime(1_000);
     expect(live.getSnapshot()).toMatchObject({ stale: true, connection: "open" });
 
     fake.latest().fail();
     expect(live.getSnapshot()).toMatchObject({ stale: true, connection: "reconnecting" });
   });
 
+  it("reopens a stream that has gone silent, from its cursor", () => {
+    live.acquire();
+    const first = fake.latest();
+    first.emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    vi.advanceTimersByTime(15_000);
+    first.emit("heartbeat", { live_as_of: "2027-01-15T08:00:15Z" }, "h1");
+
+    // A half-open connection (a Wi-Fi roam, a load balancer that forgot it): no error, and
+    // nothing arrives, not even the heartbeat due every 15 s.
+    vi.advanceTimersByTime(20_000);
+    expect(live.getSnapshot().silent).toBe(false);
+    vi.advanceTimersByTime(1_000);
+    expect(live.getSnapshot()).toMatchObject({ silent: true, connection: "open" });
+    vi.advanceTimersByTime(SILENT_RECONNECT_MS - 21_000 - 1);
+    expect(first.closed).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(first.closed).toBe(true);
+    expect(live.getSnapshot()).toMatchObject({ connection: "reconnecting", silent: false });
+
+    vi.advanceTimersByTime(1_000);
+    expect(fake.latest()).not.toBe(first);
+    expect(fake.latest().resumedFrom).toBe("h1");
+  });
+
+  it("takes a ready as proof only when its view is newer than any seen", () => {
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    vi.advanceTimersByTime(15_000);
+    fake.latest().emit("heartbeat", { live_as_of: "2027-01-15T08:00:15Z" }, "h1");
+    vi.advanceTimersByTime(5_000);
+    fake.latest().fail();
+    vi.advanceTimersByTime(1_000);
+    // A replica whose own view stopped earlier: its stream opens, but proves nothing new.
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:05Z", replayed: 0 });
+    expect(live.getSnapshot().connection).toBe("open");
+
+    vi.advanceTimersByTime(24_000);
+    expect(live.getSnapshot().stale).toBe(false);
+    vi.advanceTimersByTime(1_000);
+    expect(live.getSnapshot().stale).toBe(true);
+  });
+
+  it("counts time asleep, checking again as soon as the page is shown", () => {
+    live.acquire();
+    const first = fake.latest();
+    first.emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    // The laptop slept for a minute: no timer ran, but the clock moved on.
+    vi.setSystemTime(Date.now() + 60_000);
+    expect(live.getSnapshot().stale).toBe(false);
+
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(live.getSnapshot().stale).toBe(true);
+    // Nothing came all that time: the connection is not trusted, a new one resumes.
+    expect(first.closed).toBe(true);
+  });
+
+  it("checks again as soon as the network is back", () => {
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    vi.setSystemTime(Date.now() + 31_000);
+    window.dispatchEvent(new Event("online"));
+    expect(live.getSnapshot().stale).toBe(true);
+  });
+
+  it("stops listening for the page and the network once it stops, and starts again", () => {
+    const watching = new Set<() => void>();
+    live.stop();
+    live = new LiveEvents({
+      queryClient: client,
+      createSource: fake.create,
+      random: () => 1,
+      watchWakeups: (check) => {
+        watching.add(check);
+        return () => watching.delete(check);
+      },
+    });
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    expect(watching.size).toBe(1);
+    live.stop();
+    expect(watching.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(live.getSnapshot()).toMatchObject({ connection: "idle", stale: false });
+    live.acquire();
+    expect(watching.size).toBe(1);
+  });
+
   it("is stale when the first connection never opens", () => {
     live.acquire();
     expect(live.getSnapshot()).toMatchObject({ stale: false, connection: "connecting" });
     fake.latest().fail();
-    vi.advanceTimersByTime(STALE_AFTER_MS + 1);
+    vi.advanceTimersByTime(STALE_AFTER_MS + 1_000);
     expect(live.getSnapshot().stale).toBe(true);
   });
 });

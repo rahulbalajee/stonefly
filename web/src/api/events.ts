@@ -18,6 +18,11 @@
  *   server sends a heartbeat after every 15 quiet seconds), or heartbeats whose `live_as_of`
  *   stands still (the server has stopped hearing changes). Comparing `live_as_of` with the
  *   previous one, not with this machine's clock, keeps a skewed clock from faking staleness.
+ *   A `ready` counts only when its `live_from` is newer than any view seen, like a heartbeat.
+ * - A connection that carries nothing at all for 35 seconds is closed and reopened from the
+ *   cursor: a half-open connection never reports an error.
+ * - Both are checked every second against the wall clock, and again when the page is shown
+ *   or the network comes back, so time a machine spent asleep counts.
  */
 
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
@@ -62,6 +67,20 @@ export const STALE_AFTER_MS = 30_000;
  * the page must not look merely busy all that time.
  */
 export const RESYNC_OVERDUE_MS = 10_000;
+/**
+ * Nothing at all, not even a heartbeat (due after every 15 quiet seconds), for this long: the
+ * connection is not trusted any more and a new one resumes from the cursor. A half-open TCP
+ * connection (a Wi-Fi roam, a NAT or load balancer that dropped its state, a laptop waking)
+ * never fires `error`, and the browser notices it only minutes later.
+ */
+export const SILENT_RECONNECT_MS = 35_000;
+/** Nothing at all for this long, a heartbeat's gap and some: the connection has gone quiet. */
+const QUIET_AFTER_MS = 20_000;
+/**
+ * Staleness and silence are checked on this beat against the wall clock, not by one long
+ * timer: a timer does not count the time a machine spent asleep, and the wall clock does.
+ */
+const CHECK_EVERY_MS = 1_000;
 const BACKOFF_FIRST_MS = 1_000;
 const BACKOFF_MAX_MS = 30_000;
 /** Pages swap on navigation; keep the stream through that instead of reconnecting. */
@@ -81,6 +100,22 @@ export interface LiveEventsOptions {
   createSource: (url: string) => EventSourceLike;
   /** Spreads reconnects over the backoff range, so a restart does not bring every tab back at once. */
   random?: () => number;
+  /**
+   * Calls `check` whenever time may have passed unseen: the page is shown again, or the
+   * network is back. Returns a function that stops it. The browser's events by default.
+   */
+  watchWakeups?: (check: () => void) => () => void;
+}
+
+/** The page shown again, or the network back: a timer may have slept through either. */
+function browserWakeups(check: () => void): () => void {
+  if (typeof document === "undefined" || typeof window === "undefined") return () => {};
+  document.addEventListener("visibilitychange", check);
+  window.addEventListener("online", check);
+  return () => {
+    document.removeEventListener("visibilitychange", check);
+    window.removeEventListener("online", check);
+  };
 }
 
 export type Connection = "idle" | "connecting" | "open" | "reconnecting";
@@ -100,6 +135,12 @@ export interface LiveSnapshot {
    * shown is known to miss changes, so the page warns as it does when stale.
    */
   resyncOverdue: boolean;
+  /**
+   * The open connection has carried nothing at all for a while, not even a heartbeat: the
+   * connection itself may be lost, not the server's view (it is reopened after
+   * `SILENT_RECONNECT_MS`).
+   */
+  silent: boolean;
   /** Why the server last ended the stream. */
   lastClosedReason: StreamClosedReason | undefined;
 }
@@ -111,6 +152,7 @@ const IDLE: LiveSnapshot = {
   liveAsOf: undefined,
   resyncPending: false,
   resyncOverdue: false,
+  silent: false,
   lastClosedReason: undefined,
 };
 
@@ -130,6 +172,7 @@ export class LiveEvents {
   private readonly client: QueryClient;
   private readonly createSource: (url: string) => EventSourceLike;
   private readonly random: () => number;
+  private readonly watchWakeups: (check: () => void) => () => void;
 
   private source: EventSourceLike | undefined;
   private cursor: string | undefined;
@@ -138,6 +181,8 @@ export class LiveEvents {
   /** When the current wait for proof of life began: a start, or the last proof. */
   private liveSince: number | undefined;
   private newestLiveAsOf = Number.NEGATIVE_INFINITY;
+  /** When the open connection last carried anything, or opened. */
+  private lastEventAt = 0;
   /** Bumped by every resync and every drop while one is pending: a reload of an older one proves nothing. */
   private resyncGeneration = 0;
   private resyncFailures = 0;
@@ -146,7 +191,8 @@ export class LiveEvents {
 
   private reconnectTimer: Timer | undefined;
   private idleTimer: Timer | undefined;
-  private staleTimer: Timer | undefined;
+  private checkTimer: ReturnType<typeof setInterval> | undefined;
+  private unwatchWakeups: (() => void) | undefined;
   private overviewTimer: Timer | undefined;
   private resyncTimer: Timer | undefined;
   private overdueTimer: Timer | undefined;
@@ -155,10 +201,16 @@ export class LiveEvents {
   private readonly listeners = new Set<() => void>();
   private readonly moveListeners = new Set<(move: ChannelMove) => void>();
 
-  constructor({ queryClient, createSource, random = Math.random }: LiveEventsOptions) {
+  constructor({
+    queryClient,
+    createSource,
+    random = Math.random,
+    watchWakeups = browserWakeups,
+  }: LiveEventsOptions) {
     this.client = queryClient;
     this.createSource = createSource;
     this.random = random;
+    this.watchWakeups = watchWakeups;
   }
 
   // ---- for React ----------------------------------------------------------------------------
@@ -200,21 +252,23 @@ export class LiveEvents {
     for (const timer of [
       this.reconnectTimer,
       this.idleTimer,
-      this.staleTimer,
       this.overviewTimer,
       this.resyncTimer,
       this.overdueTimer,
     ]) {
       clearTimeout(timer);
     }
+    clearInterval(this.checkTimer);
+    this.unwatchWakeups?.();
     this.reconnectTimer = undefined;
     this.idleTimer = undefined;
-    this.staleTimer = undefined;
+    this.checkTimer = undefined;
+    this.unwatchWakeups = undefined;
     this.overviewTimer = undefined;
     this.resyncTimer = undefined;
     this.overdueTimer = undefined;
     this.liveSince = undefined;
-    this.set({ connection: "idle", stale: false });
+    this.set({ connection: "idle", stale: false, silent: false });
   }
 
   // ---- the connection -------------------------------------------------------------------------
@@ -237,22 +291,29 @@ export class LiveEvents {
     const resuming = this.cursor !== undefined;
     const source = this.createSource(url);
     this.source = source;
+    this.lastEventAt = Date.now();
     if (this.liveSince === undefined) this.liveSince = Date.now();
     this.set({
       connection: this.snapshot.lastLiveAt === undefined ? "connecting" : "reconnecting",
     });
-    this.watchStaleness();
+    this.checkTimer ??= setInterval(() => this.check(), CHECK_EVERY_MS);
+    this.unwatchWakeups ??= this.watchWakeups(() => this.check());
+    this.check();
     // A resync left pending when the stream was last stopped still has to come due.
     this.watchResync();
 
     const on = <T>(type: string, handle: (data: T) => void) =>
       source.addEventListener(type, (event) => {
         if (this.source !== source) return;
+        // Anything at all, a heartbeat whose view stands still included, shows the
+        // connection itself still carries data.
+        this.lastEventAt = Date.now();
         // An event without an id reports the last one this connection was sent; on a new
         // connection that is none, and the cursor stays where it was.
         if (event.lastEventId !== "") this.cursor = event.lastEventId;
         const data = parse<T>(event);
         if (data !== undefined) handle(data);
+        this.check();
       });
     on<StreamReadyEvent>("ready", (data) => this.ready(data, resuming));
     on<StatusChangeEvent>("status", (data) => this.status(data));
@@ -294,15 +355,25 @@ export class LiveEvents {
   private proof(): void {
     this.liveSince = Date.now();
     this.set({ lastLiveAt: this.liveSince });
-    this.watchStaleness();
+    this.check();
   }
 
-  private watchStaleness(): void {
-    clearTimeout(this.staleTimer);
-    const since = this.liveSince ?? Date.now();
-    const left = since + STALE_AFTER_MS - Date.now();
-    this.set({ stale: left < 0 });
-    if (left >= 0) this.staleTimer = setTimeout(() => this.watchStaleness(), left + 1);
+  /**
+   * Compares the wall clock with the last proof of life and the last thing the connection
+   * carried. Runs every second, on every event, and when the page is shown again or the
+   * network comes back, so the time a machine slept counts.
+   */
+  private check(): void {
+    const now = Date.now();
+    const quietFor = now - this.lastEventAt;
+    if (this.source !== undefined && quietFor >= SILENT_RECONNECT_MS) {
+      // Resumes from the cursor like any drop: the server replays what was missed.
+      this.dropped(undefined);
+    }
+    this.set({
+      stale: now - (this.liveSince ?? now) > STALE_AFTER_MS,
+      silent: this.source !== undefined && quietFor > QUIET_AFTER_MS,
+    });
   }
 
   private liveAsOf(at: string): void {
@@ -319,7 +390,8 @@ export class LiveEvents {
   private ready(data: StreamReadyEvent, resuming: boolean): void {
     this.failures = 0;
     this.set({ connection: "open" });
-    this.proof();
+    // An open stream alone proves nothing: a replica whose own view stopped up to 30 s ago
+    // still opens one. Only a view newer than any seen counts, as for a heartbeat.
     this.liveAsOf(data.live_from);
     if (this.snapshot.resyncPending) {
       void this.reload(this.resyncGeneration);

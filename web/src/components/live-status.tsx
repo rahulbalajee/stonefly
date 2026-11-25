@@ -55,9 +55,11 @@ export function LiveBanner({ live }: { live: LiveSnapshot }) {
           {live.lastLiveAt === undefined
             ? "Statuses here are as last read and may be out of date. "
             : `Statuses here may be out of date: last confirmed live at ${formatTime(live.lastLiveAt)}. `}
-          {live.connection === "open"
-            ? "The server has not heard new changes for a while."
-            : "Trying to reconnect."}
+          {live.connection !== "open"
+            ? "Trying to reconnect."
+            : live.silent
+              ? "Nothing has arrived from the server for a while, not even a heartbeat, so the connection may be lost. Reconnecting."
+              : "The server has not heard new changes for a while."}
         </Warning>
       )}
       {incomplete && (
