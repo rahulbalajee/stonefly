@@ -3847,7 +3847,7 @@
                 }
               ]
             },
-            "description": "The worst status of each minute of the last hour, oldest first; null for a minute\nwithout observations. The first cell starts at the overview's `strip_start`."
+            "description": "The worst status of each minute of the last hour, oldest first; null for a minute\nwithout reload rounds, or one the rollup has not reached that is older than\n`strip_provisional_from`. The first cell starts at the overview's `strip_start`."
           },
           "version": {
             "type": "integer",
@@ -5267,6 +5267,7 @@
           "as_of",
           "counts",
           "strip_start",
+          "strip_provisional_from",
           "items"
         ],
         "properties": {
@@ -5291,6 +5292,19 @@
               "null"
             ],
             "description": "Pass as `cursor` for the next page; null on the last page."
+          },
+          "rollup_lag_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How far the minute rollup is behind `as_of`, in milliseconds: normally 2 to 3.5\nminutes (a minute is rolled up 2 minutes after it closes, every 30 seconds). Null\nbefore the rollup's first pass, when only the newest minutes of a strip have cells."
+          },
+          "strip_provisional_from": {
+            "type": "string",
+            "format": "date-time",
+            "description": "From this minute on, RFC 3339, UTC, strip cells are counted from the raw rounds on this\nread and may still change. Before it every cell is final, or null where the minute\nrollup has not reached it: only the last five minutes are counted from the raw rounds,\nso a rollup that falls behind shows as empty cells, not as a slow overview."
           },
           "strip_start": {
             "type": "string",

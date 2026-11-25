@@ -93,5 +93,7 @@ expression: shown
     }
   ],
   "next_cursor": null,
+  "rollup_lag_ms": 120000,
+  "strip_provisional_from": "2027-01-15T07:58:00Z",
   "strip_start": "2027-01-15T07:01:00Z"
 }

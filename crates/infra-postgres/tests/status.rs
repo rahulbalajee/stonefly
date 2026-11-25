@@ -676,6 +676,19 @@ async fn newest_measures_and_buckets_rolled_up_or_provisional(pool: PgPool) {
         ),
     )
     .await;
+    let store = PgStatusStore::new(pool.clone());
+    let range = TimeRange {
+        from: now(),
+        to: plus(600.0),
+    };
+    // Before the rollup's first pass a strip has cells only from `raw_from` on, however much
+    // older the rounds not rolled up are.
+    let unrolled = store
+        .strips(tenant(HOME), &[endpoint_id(ENDPOINT)], range, plus(60.0))
+        .await
+        .unwrap();
+    assert_eq!(unrolled.rolled_up_to, None);
+    assert!(unrolled.cells.is_empty(), "{unrolled:?}");
     PgEngineStore::new(pool.clone())
         .roll_up(
             plus(300.0),
@@ -693,7 +706,6 @@ async fn newest_measures_and_buckets_rolled_up_or_provisional(pool: PgPool) {
         &report(ENDPOINT, vec![ok(245.0, 140)], Vec::new()),
     )
     .await;
-    let store = PgStatusStore::new(pool.clone());
 
     let measures = store
         .latest_measures(
@@ -725,10 +737,6 @@ async fn newest_measures_and_buckets_rolled_up_or_provisional(pool: PgPool) {
             .is_empty()
     );
 
-    let range = TimeRange {
-        from: now(),
-        to: plus(600.0),
-    };
     let minutes = store
         .buckets(
             tenant(HOME),
@@ -751,6 +759,50 @@ async fn newest_measures_and_buckets_rolled_up_or_provisional(pool: PgPool) {
     );
     assert_eq!(minutes[0].max_speed_ratio, Some(0.5));
     assert_eq!(minutes[0].bytes, 2 * 900 + 2 * 250_000);
+    // The strips: the minute rolled up (through 08:03), and the one after it counted from the
+    // rounds while it is at or after `raw_from`.
+    let cells = |strips: &stonefly_application::ports::Strips| {
+        strips
+            .cells
+            .iter()
+            .map(|cell| (cell.endpoint, cell.minute, cell.worst))
+            .collect::<Vec<_>>()
+    };
+    let strips = store
+        .strips(tenant(HOME), &[endpoint_id(ENDPOINT)], range, plus(240.0))
+        .await
+        .unwrap();
+    assert_eq!(strips.rolled_up_to, Some(plus(180.0)));
+    assert_eq!(
+        cells(&strips),
+        [
+            (endpoint_id(ENDPOINT), now(), Status::Up),
+            (endpoint_id(ENDPOINT), plus(240.0), Status::Up)
+        ]
+    );
+    // Not rolled up and older than `raw_from`: left out.
+    let narrower = store
+        .strips(tenant(HOME), &[endpoint_id(ENDPOINT)], range, plus(300.0))
+        .await
+        .unwrap();
+    assert_eq!(
+        cells(&narrower),
+        [(endpoint_id(ENDPOINT), now(), Status::Up)]
+    );
+    // A page without endpoints still learns the rollup's progress; another tenant reads none.
+    let empty = store
+        .strips(tenant(HOME), &[], range, plus(240.0))
+        .await
+        .unwrap();
+    assert_eq!(
+        (empty.cells.len(), empty.rolled_up_to),
+        (0, Some(plus(180.0)))
+    );
+    let foreign = store
+        .strips(tenant(OTHER), &[endpoint_id(ENDPOINT)], range, plus(240.0))
+        .await
+        .unwrap();
+    assert!(foreign.cells.is_empty());
     // The hour is not closed: provisional, from the minutes rolled up so far.
     let hours = store
         .buckets(
@@ -1469,6 +1521,10 @@ async fn every_status_query_is_served_by_an_index(pool: PgPool) {
             .await
             .unwrap();
     }
+    store
+        .strips(tenant(HOME), &[endpoint], range, range.from)
+        .await
+        .unwrap();
     let cursor = PollCursor {
         observed_at: now(),
         agent: Uuid::nil(),

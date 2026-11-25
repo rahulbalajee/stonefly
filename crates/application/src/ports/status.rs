@@ -145,6 +145,23 @@ pub struct Bucket {
     pub provisional: bool,
 }
 
+/// The worst status judged in one minute of an endpoint, a cell of the overview's strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StripCell {
+    pub endpoint: EndpointId,
+    pub minute: Timestamp,
+    pub worst: Status,
+}
+
+/// The strips' cells of a range, and how far the minute rollup had got when they were read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Strips {
+    /// Only minutes with a reload round in them.
+    pub cells: Vec<StripCell>,
+    /// Every minute before this is rolled up; `None` before the rollup's first pass.
+    pub rolled_up_to: Option<Timestamp>,
+}
+
 /// One reload round as stored: the reads as the agent sent them, redacted by the agent. The
 /// status reads scrub the endpoint's secret values from them again before returning them.
 #[derive(Debug, Clone, PartialEq)]
@@ -305,6 +322,19 @@ pub trait StatusStore: Send + Sync {
         resolution: Resolution,
         range: TimeRange,
     ) -> Result<Vec<Bucket>, RepoError>;
+
+    /// The worst status of each minute in `range` with a reload round in it, of these
+    /// endpoints, for the overview's strips. Minutes the rollup has done are read from it; of
+    /// the others only those from `raw_from` on are counted from the raw rounds, and older ones
+    /// are left out, so a rollup that lags or never ran costs a read of a few minutes of rounds,
+    /// never of the whole range.
+    async fn strips(
+        &self,
+        tenant: TenantId,
+        endpoints: &[EndpointId],
+        range: TimeRange,
+        raw_from: Timestamp,
+    ) -> Result<Strips, RepoError>;
 
     /// Polls of an endpoint in `range`, newest first, after the cursor, at most `limit`.
     async fn polls(

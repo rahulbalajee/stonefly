@@ -289,6 +289,8 @@ impl Api {
             status.add_poll(home, endpoint_id(21), poll(at(second), second == -6));
             status.add_sample(home, endpoint_id(21), sample(at(second), second));
         }
+        // The minute rollup two minutes behind, as it normally is.
+        status.set_rolled_up_to(Some(at(-120)));
         for (agent, seen) in [(0xa1, at(-5)), (0xa2, at(-600))] {
             self.agents
                 .register(&AgentRegistration {

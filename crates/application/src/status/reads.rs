@@ -25,6 +25,10 @@ use crate::ports::{
 pub struct StatusSettings {
     /// Minutes in the overview's status strip, the current one last.
     pub strip_minutes: u32,
+    /// The newest minutes of the strip that are counted from the raw rounds when the rollup
+    /// has not done them yet. Older minutes it has not done are shown empty: counting them
+    /// would read up to an hour of rounds of every endpoint of a page on every read.
+    pub strip_provisional_minutes: u32,
     /// The newest lag, speed ratio and reads shown must be at most this old: older ones
     /// describe a stream nobody is probing now.
     pub measures_window: SignedDuration,
@@ -38,6 +42,11 @@ impl Default for StatusSettings {
     fn default() -> Self {
         Self {
             strip_minutes: 60,
+            // The rollup settles a minute 2 minutes after it closes and runs every 30 s, so the
+            // minutes it has not done are normally the current one and the 2 or 3 before it.
+            // Five leaves a missed pass or two of margin; beyond that the rollup is behind,
+            // which the overview reports as its lag.
+            strip_provisional_minutes: 5,
             measures_window: SignedDuration::from_mins(5),
             max_timeline_changes: 5_000,
             max_timeline_polls: 3_600,
@@ -89,6 +98,11 @@ pub struct Overview {
     pub counts: StatusCounts,
     /// The first minute of every endpoint's strip.
     pub strip_start: Timestamp,
+    /// From this minute on the strip is counted from the raw rounds on this read and may still
+    /// change; before it, each minute is final, or empty where the rollup has not reached it.
+    pub strip_provisional_from: Timestamp,
+    /// How far the minute rollup is behind `as_of`; `None` before its first pass.
+    pub rollup_lag: Option<SignedDuration>,
     pub channels: Vec<ChannelOverview>,
     pub next_after: Option<Uuid>,
 }
@@ -336,35 +350,42 @@ impl StatusService {
         let strip_len = self.settings.strip_minutes.max(1);
         let strip_end = floor_minute(now).checked_add(minutes(1)).unwrap_or(now);
         let strip_start = strip_end.checked_sub(minutes(strip_len)).unwrap_or(now);
+        let raw_from = strip_end
+            .checked_sub(minutes(self.settings.strip_provisional_minutes))
+            .unwrap_or(strip_start)
+            .max(strip_start);
+        // Read even for a page without endpoints, for the rollup's progress.
+        let read = self
+            .store
+            .strips(
+                tenant,
+                &endpoint_ids,
+                TimeRange {
+                    from: strip_start,
+                    to: strip_end,
+                },
+                raw_from,
+            )
+            .await?;
+        let rolled_up_to = read.rolled_up_to;
         let mut strips: HashMap<EndpointId, Vec<Option<Status>>> = HashMap::new();
-        if !endpoint_ids.is_empty() {
-            let buckets = self
-                .store
-                .buckets(
-                    tenant,
-                    &endpoint_ids,
-                    Resolution::Minute,
-                    TimeRange {
-                        from: strip_start,
-                        to: strip_end,
-                    },
-                )
-                .await?;
-            let cells = usize::try_from(strip_len).unwrap_or(usize::MAX);
-            for bucket in buckets {
-                let index = bucket.start.duration_since(strip_start).as_secs() / 60;
-                let Ok(index) = usize::try_from(index) else {
-                    continue;
-                };
-                if let Some(cell) = strips
-                    .entry(bucket.endpoint)
-                    .or_insert_with(|| vec![None; cells])
-                    .get_mut(index)
-                {
-                    *cell = bucket.worst;
-                }
+        let cells = usize::try_from(strip_len).unwrap_or(usize::MAX);
+        for cell in read.cells {
+            let index = cell.minute.duration_since(strip_start).as_secs() / 60;
+            let Ok(index) = usize::try_from(index) else {
+                continue;
+            };
+            if let Some(slot) = strips
+                .entry(cell.endpoint)
+                .or_insert_with(|| vec![None; cells])
+                .get_mut(index)
+            {
+                *slot = Some(cell.worst);
             }
         }
+        let strip_provisional_from = rolled_up_to
+            .map_or(raw_from, |done| done.max(raw_from))
+            .clamp(strip_start, strip_end);
 
         let mut by_channel: HashMap<ChannelId, Vec<EndpointOverview>> = HashMap::new();
         for endpoint in endpoints {
@@ -397,6 +418,8 @@ impl StatusService {
             as_of: now,
             counts,
             strip_start,
+            strip_provisional_from,
+            rollup_lag: rolled_up_to.map(|done| now.duration_since(done)),
             channels,
             next_after,
         })

@@ -847,7 +847,8 @@ export interface components {
             status: components["schemas"]["Status"];
             /**
              * @description The worst status of each minute of the last hour, oldest first; null for a minute
-             *     without observations. The first cell starts at the overview's `strip_start`.
+             *     without reload rounds, or one the rollup has not reached that is older than
+             *     `strip_provisional_from`. The first cell starts at the overview's `strip_start`.
              */
             strip: (components["schemas"]["Status"] | null)[];
             /**
@@ -1402,6 +1403,21 @@ export interface components {
             items: components["schemas"]["ChannelOverview"][];
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor?: string | null;
+            /**
+             * Format: int64
+             * @description How far the minute rollup is behind `as_of`, in milliseconds: normally 2 to 3.5
+             *     minutes (a minute is rolled up 2 minutes after it closes, every 30 seconds). Null
+             *     before the rollup's first pass, when only the newest minutes of a strip have cells.
+             */
+            rollup_lag_ms?: number | null;
+            /**
+             * Format: date-time
+             * @description From this minute on, RFC 3339, UTC, strip cells are counted from the raw rounds on this
+             *     read and may still change. Before it every cell is final, or null where the minute
+             *     rollup has not reached it: only the last five minutes are counted from the raw rounds,
+             *     so a rollup that falls behind shows as empty cells, not as a slow overview.
+             */
+            strip_provisional_from: string;
             /**
              * Format: date-time
              * @description The start of the first minute of every strip, RFC 3339, UTC.

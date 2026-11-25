@@ -14,7 +14,8 @@ use sqlx::PgPool;
 use stonefly_application::ports::{
     Bucket, ChangeCursor, ChangeRow, ChangeSource, ChannelStatusRow, EndpointDetailRow,
     EndpointStatusRow, LatestMeasures, OverviewFilter, Page, PageRequest, PollCursor, PollRow,
-    RepoError, Resolution, SampleCursor, SampleRow, StatusCounts, StatusStore, TimeRange,
+    RepoError, Resolution, SampleCursor, SampleRow, StatusCounts, StatusStore, StripCell, Strips,
+    TimeRange,
 };
 use stonefly_domain::ValidationError;
 use stonefly_domain::agents::AgentId;
@@ -71,6 +72,16 @@ fn worst(
         Ok(None)
     } else {
         status_from(stored).map(Some)
+    }
+}
+
+/// A status from its rank in the rollup's aggregation (`down` 3, `degraded` 2, `up` 1).
+fn status_of_rank(rank: i32) -> Status {
+    match rank {
+        3 => Status::Down,
+        2 => Status::Degraded,
+        1 => Status::Up,
+        _ => Status::Unknown,
     }
 }
 
@@ -697,6 +708,85 @@ impl StatusStore for PgStatusStore {
         };
         buckets.sort_by_key(|bucket| (bucket.endpoint.as_uuid(), bucket.start));
         Ok(buckets)
+    }
+
+    async fn strips(
+        &self,
+        tenant: TenantId,
+        endpoints: &[EndpointId],
+        range: TimeRange,
+        raw_from: jiff::Timestamp,
+    ) -> Result<Strips, RepoError> {
+        let done = self.done_through("minute").await?;
+        let ids = uuids(endpoints.iter().map(EndpointId::as_uuid));
+        let mut cells = Vec::new();
+        if ids.is_empty() {
+            return Ok(Strips {
+                cells,
+                rolled_up_to: done,
+            });
+        }
+        // Rolled up: [from, min(to, done)), the worst status alone.
+        let rolled_to = done.map_or(range.from, |done| done.min(range.to));
+        if rolled_to > range.from {
+            let rows = sqlx::query!(
+                "select endpoint_id, minute as \"minute: Timestamp\", worst_status
+                   from endpoint_minute
+                  where tenant_id = $1 and endpoint_id = any($2)
+                    and minute >= $3 and minute < $4
+                    and polls_up + polls_degraded + polls_down + polls_unknown > 0",
+                tenant.as_uuid(),
+                &ids,
+                range.from.to_sqlx() as _,
+                rolled_to.to_sqlx() as _,
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+            for row in rows {
+                cells.push(StripCell {
+                    endpoint: EndpointId::from_uuid(row.endpoint_id),
+                    minute: row.minute.to_jiff(),
+                    worst: status_from(&row.worst_status)?,
+                });
+            }
+        }
+        // Not rolled up yet: only from `raw_from` on, from the rounds' statuses alone (the
+        // rollup's aggregation, without the samples and sums a strip does not show).
+        let fresh_from = done
+            .map_or(raw_from, |done| done.max(raw_from))
+            .max(range.from);
+        if range.to > fresh_from {
+            let rows = sqlx::query!(
+                "select endpoint_id,
+                        date_trunc('minute', observed_at, 'UTC') as \"minute!: Timestamp\",
+                        max(case status when 'down' then 3 when 'degraded' then 2
+                                        when 'up' then 1 else 0 end) as \"worst!\"
+                   from probe_polls
+                  where tenant_id = $1 and endpoint_id = any($2)
+                    and observed_at >= $3 and observed_at < $4
+                  group by 1, 2",
+                tenant.as_uuid(),
+                &ids,
+                fresh_from.to_sqlx() as _,
+                range.to.to_sqlx() as _,
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+            for row in rows {
+                cells.push(StripCell {
+                    endpoint: EndpointId::from_uuid(row.endpoint_id),
+                    minute: row.minute.to_jiff(),
+                    worst: status_of_rank(row.worst),
+                });
+            }
+        }
+        cells.sort_by_key(|cell| (cell.endpoint.as_uuid(), cell.minute));
+        Ok(Strips {
+            cells,
+            rolled_up_to: done,
+        })
     }
 
     async fn polls(

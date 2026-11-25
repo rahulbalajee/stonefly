@@ -13,7 +13,7 @@ use stonefly_application::ports::{
     Announcement, Bucket, ChangeCursor, ChangeRow, ChannelStatusRow, EndpointDetailRow, FeedEvent,
     FeedScope, LatestMeasures, OverviewFilter, Page, PageRequest, PollCursor, PollRow, RepoError,
     Resolution, SampleCursor, SampleRow, StatusCounts, StatusFeed, StatusListener, StatusStore,
-    TimeRange,
+    StripCell, Strips, TimeRange,
 };
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{ChannelId, EndpointId, LabelSelector};
@@ -32,6 +32,8 @@ struct Data {
     polls: Vec<(TenantId, EndpointId, PollRow)>,
     samples: Vec<(TenantId, EndpointId, SampleRow)>,
     changes: Vec<(TenantId, ChangeRow)>,
+    /// How far the minute rollup has got: minute buckets before it are rolled up.
+    rolled_up_to: Option<Timestamp>,
 }
 
 #[derive(Debug)]
@@ -95,6 +97,13 @@ impl InMemoryStatusStore {
 
     pub fn add_change(&self, tenant: TenantId, row: ChangeRow) {
         lock(&self.data).changes.push((tenant, row));
+    }
+
+    /// Sets how far the minute rollup has got; `None` (the default) before its first pass.
+    /// The strips read minute buckets before it as rolled up and count newer ones only from
+    /// the raw rounds' window on, as the PostgreSQL adapter does.
+    pub fn set_rolled_up_to(&self, done: Option<Timestamp>) {
+        lock(&self.data).rolled_up_to = done;
     }
 }
 
@@ -260,6 +269,42 @@ impl StatusStore for InMemoryStatusStore {
             .collect();
         rows.sort_by_key(|bucket| (bucket.endpoint.as_uuid(), bucket.start));
         Ok(rows)
+    }
+
+    async fn strips(
+        &self,
+        tenant: TenantId,
+        endpoints: &[EndpointId],
+        range: TimeRange,
+        raw_from: Timestamp,
+    ) -> Result<Strips, RepoError> {
+        self.check()?;
+        let data = lock(&self.data);
+        let done = data.rolled_up_to;
+        let fresh_from = done.map_or(raw_from, |done| done.max(raw_from));
+        let mut cells: Vec<StripCell> = data
+            .buckets
+            .iter()
+            .filter(|(owner, at, bucket)| {
+                *owner == tenant
+                    && *at == Resolution::Minute
+                    && endpoints.contains(&bucket.endpoint)
+                    && within(range, bucket.start)
+                    && (done.is_some_and(|done| bucket.start < done) || bucket.start >= fresh_from)
+            })
+            .filter_map(|(_, _, bucket)| {
+                bucket.worst.map(|worst| StripCell {
+                    endpoint: bucket.endpoint,
+                    minute: bucket.start,
+                    worst,
+                })
+            })
+            .collect();
+        cells.sort_by_key(|cell| (cell.endpoint.as_uuid(), cell.minute));
+        Ok(Strips {
+            cells,
+            rolled_up_to: done,
+        })
     }
 
     async fn polls(

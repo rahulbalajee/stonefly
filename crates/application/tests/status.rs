@@ -243,7 +243,9 @@ async fn the_overview_explains_each_channel_by_its_worst_endpoint_with_fresh_mea
             speed_ratio: None,
         },
     );
-    // The current minute is the strip's last cell; 59 minutes before it, its first.
+    // The current minute is the strip's last cell; 59 minutes before it, its first. The rollup
+    // is two minutes behind, as it normally is.
+    h.store.set_rolled_up_to(Some(at(-120)));
     h.store.add_bucket(
         tenant(HOME),
         Resolution::Minute,
@@ -268,6 +270,8 @@ async fn the_overview_explains_each_channel_by_its_worst_endpoint_with_fresh_mea
 
     assert_eq!(overview.as_of, at(0));
     assert_eq!(overview.strip_start, at(-59 * 60));
+    assert_eq!(overview.rollup_lag, Some(SignedDuration::from_mins(2)));
+    assert_eq!(overview.strip_provisional_from, at(-120));
     let counts = overview.counts;
     assert_eq!(
         (counts.up, counts.down, counts.degraded, counts.unknown),
@@ -396,6 +400,61 @@ async fn a_store_outage_is_unavailable() {
         matches!(result, Err(AppError::Unavailable(_))),
         "{result:?}"
     );
+}
+
+/// A strip counts from the raw rounds only the newest minutes the rollup has not done, so a
+/// rollup that lags or never ran leaves older cells empty instead of making every overview read
+/// an hour of rounds; the overview says how far behind it is.
+#[tokio::test]
+async fn a_strip_counts_only_its_newest_minutes_from_the_rounds_and_reports_the_rollup_lag() {
+    let h = harness();
+    for minute in -59..=0 {
+        h.store.add_bucket(
+            tenant(HOME),
+            Resolution::Minute,
+            bucket(20, at(minute * 60), Some(Status::Up)),
+        );
+    }
+    let strip_of = |overview: &stonefly_application::status::Overview| {
+        overview.channels[0].endpoints[0]
+            .strip
+            .iter()
+            .map(Option::is_some)
+            .collect::<Vec<_>>()
+    };
+    // `cells(n, m)`: the first n cells shown, the next m empty, the rest shown.
+    let cells = |shown: usize, gap: usize| {
+        let mut cells = vec![true; shown];
+        cells.extend(vec![false; gap]);
+        cells.extend(vec![true; 60 - shown - gap]);
+        cells
+    };
+    let read = || async {
+        h.service
+            .overview(&actor(HOME), &OverviewFilter::default(), first_page())
+            .await
+            .unwrap()
+    };
+
+    // Never ran: only the last five minutes.
+    let never = read().await;
+    assert_eq!(never.rollup_lag, None);
+    assert_eq!(never.strip_provisional_from, at(-4 * 60));
+    assert_eq!(strip_of(&never), cells(0, 55));
+
+    // Half an hour behind: the minutes rolled up, a gap, the last five.
+    h.store.set_rolled_up_to(Some(at(-30 * 60)));
+    let behind = read().await;
+    assert_eq!(behind.rollup_lag, Some(SignedDuration::from_mins(30)));
+    assert_eq!(behind.strip_provisional_from, at(-4 * 60));
+    assert_eq!(strip_of(&behind), cells(29, 26));
+
+    // Caught up: every minute, provisional only from where the rollup stopped.
+    h.store.set_rolled_up_to(Some(at(-2 * 60)));
+    let caught_up = read().await;
+    assert_eq!(caught_up.rollup_lag, Some(SignedDuration::from_mins(2)));
+    assert_eq!(caught_up.strip_provisional_from, at(-2 * 60));
+    assert_eq!(strip_of(&caught_up), cells(60, 0));
 }
 
 // --- history ------------------------------------------------------------------------------------
