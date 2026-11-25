@@ -9,10 +9,11 @@ use axum::http::{HeaderName, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use jiff::{SignedDuration, Timestamp};
+use secrecy::SecretString;
 use stonefly_domain::probe::FailureKind;
 use stonefly_infra_http::{
-    CredentialError, CredentialKind, CredentialScheme, Fetcher, HostResolver, OutgoingRequest,
-    Redaction,
+    CredentialError, CredentialKind, CredentialScheme, CredentialSpec, Fetcher, HostResolver,
+    OutgoingRequest, Redaction, StaticCredentials,
 };
 use stonefly_testkit::FixedClock;
 
@@ -246,5 +247,88 @@ async fn urls_and_the_redirect_chain_are_recorded_redacted() {
     assert_eq!(
         kept.record.redirects[0].to.as_str(),
         format!("{base}/edge/wmt:REDACTED/index.m3u8?sig=abc&r=1")
+    );
+}
+
+#[tokio::test]
+async fn the_url_after_redirects_is_kept_for_resolving_and_shown_nowhere() {
+    // A session redirect that changes the path, as packagers do to pin a viewer session: the
+    // body's relative URIs are relative to where it was served from, not to where we asked.
+    let server = serve(
+        Router::new()
+            .route(
+                "/entry/master.m3u8",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(
+                            header::LOCATION,
+                            "/session/abc/master.m3u8?sig=s3ss10n-s3cret",
+                        )],
+                    )
+                }),
+            )
+            .route("/session/abc/master.m3u8", get(|| async { PLAYLIST }))
+            .route(
+                "/entry/gone.m3u8",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "/session/gone.m3u8")],
+                    )
+                }),
+            ),
+    )
+    .await;
+    let base = format!("http://{server}");
+    let credentials = CredentialSpec::Static(
+        StaticCredentials::new()
+            .query("token", SecretString::from("cr3dential-s3cret"))
+            .unwrap(),
+    )
+    .into_scheme();
+    let request = playlist(url(server, "/entry/master.m3u8#start")).credentials(credentials);
+    let fetch = fetcher(&no_dns()).fetch(&request).await;
+    assert!(fetch.outcome.is_ok(), "{fetch:?}");
+    // Where the body came from, as the server wrote it, without what the scheme adds.
+    assert_eq!(
+        fetch.final_url().as_str(),
+        format!("{base}/session/abc/master.m3u8?sig=s3ss10n-s3cret")
+    );
+    assert_eq!(
+        fetch.final_url().join("720p/index.m3u8").unwrap().as_str(),
+        format!("{base}/session/abc/720p/index.m3u8")
+    );
+    // The record keeps the URL asked for and the redirect, both redacted, and Debug shows
+    // neither the final URL nor any secret in it.
+    assert_eq!(
+        fetch.record.url.as_str(),
+        format!("{base}/entry/master.m3u8")
+    );
+    assert_eq!(
+        fetch.record.redirects[0].to.as_str(),
+        format!("{base}/session/abc/master.m3u8?sig=REDACTED")
+    );
+    let shown = format!("{fetch:?}");
+    for secret in ["s3ss10n-s3cret", "cr3dential-s3cret"] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
+
+    // Without a redirect it is the URL asked for, without its fragment.
+    let plain = fetcher(&no_dns())
+        .fetch(&playlist(url(server, "/session/abc/master.m3u8#x")))
+        .await;
+    assert_eq!(
+        plain.final_url().as_str(),
+        format!("{base}/session/abc/master.m3u8")
+    );
+    // A failure after a redirect names the last URL requested.
+    let failed = fetcher(&no_dns())
+        .fetch(&playlist(url(server, "/entry/gone.m3u8")))
+        .await;
+    assert_eq!(kind(&failed), FailureKind::HttpStatus(404));
+    assert_eq!(
+        failed.final_url().as_str(),
+        format!("{base}/session/gone.m3u8")
     );
 }

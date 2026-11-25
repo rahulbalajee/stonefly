@@ -122,10 +122,35 @@ impl fmt::Debug for FetchRequest {
 pub struct Fetch {
     pub record: FetchRecord,
     pub outcome: Result<Bytes, FetchFailure>,
+    /// The last URL requested, after every redirect followed, as written: what the body came
+    /// from on success. Unredacted, without the credential scheme's additions.
+    final_url: Url,
+}
+
+impl Fetch {
+    pub fn new(record: FetchRecord, outcome: Result<Bytes, FetchFailure>, final_url: Url) -> Self {
+        Self {
+            record,
+            outcome,
+            final_url,
+        }
+    }
+
+    /// The URL the response came from, after redirects: the base for the relative URIs its
+    /// body lists (RFC 3986 section 5.1.3, as every player resolves them). A redirect that
+    /// changes the path (`master.m3u8` to `/session/abc/master.m3u8`) moves every rendition
+    /// and segment with it, so resolving against the URL asked for would read the wrong ones.
+    ///
+    /// It may carry a token the server put there, so it is for requests only: never log it or
+    /// put it in a record. `Debug` leaves it out, and the record keeps its redacted copy.
+    pub fn final_url(&self) -> &Url {
+        &self.final_url
+    }
 }
 
 /// Shows the body's length, never the body: a media playlist lists segment URIs, and those
-/// carry the stream's tokens. Debug output ends up in logs and test failures.
+/// carry the stream's tokens. Debug output ends up in logs and test failures. The final URL is
+/// left out too: the record shows each redirect, redacted.
 impl fmt::Debug for Fetch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let outcome = self
@@ -296,6 +321,8 @@ impl Fetcher {
         let scheme = request.credentials.as_deref();
         let redaction = request.shown_by();
         let mut record = FetchRecord::new(started_at, request.kind, redaction.url(&request.url));
+        let mut location = request.url.clone();
+        location.set_fragment(None);
         let mut attempt = Attempt {
             fetcher: self,
             kind: request.kind,
@@ -306,8 +333,9 @@ impl Fetcher {
             total,
             deadline: after(start, total),
             sent: Secrets::default(),
+            location,
         };
-        let outcome = attempt.run(&request.url, &mut record).await;
+        let outcome = attempt.run(&mut record).await;
         record.elapsed = signed(start.elapsed());
         // Servers chose much of what the record and the failure hold (headers, Location
         // URLs, host names, error texts), and may have echoed a secret the fetch sent.
@@ -315,7 +343,7 @@ impl Fetcher {
         let outcome = outcome.map_err(|failure| {
             FetchFailure::new(failure.kind, attempt.sent.scrub(&failure.detail))
         });
-        Fetch { record, outcome }
+        Fetch::new(record, outcome, attempt.location)
     }
 }
 
@@ -331,12 +359,14 @@ struct Attempt<'a> {
     deadline: Instant,
     /// Every secret value sent so far: the scheme's and those redaction hides in each URL.
     sent: Secrets,
+    /// The URL requested last, as the chain wrote it (never with the scheme's additions):
+    /// the fetch's final URL.
+    location: Url,
 }
 
 impl Attempt<'_> {
-    async fn run(&mut self, url: &Url, record: &mut FetchRecord) -> Result<Bytes, FetchFailure> {
-        let mut current = url.clone();
-        current.set_fragment(None);
+    async fn run(&mut self, record: &mut FetchRecord) -> Result<Bytes, FetchFailure> {
+        let mut current = self.location.clone();
         check_target(&current, &self.fetcher.policy).map_err(|rejection| blocked(&rejection))?;
         let origin = current.origin();
         // Once the chain leaves the endpoint's origin, credentials stay off for the rest of
@@ -353,6 +383,7 @@ impl Attempt<'_> {
             }
             visited.push(next.clone());
             record.response = None;
+            self.location.clone_from(&next);
             current = next;
         };
         self.read_body(response, record).await

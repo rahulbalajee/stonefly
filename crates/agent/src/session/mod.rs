@@ -275,7 +275,8 @@ impl Session {
                         outcome: domain::LadderOutcome::Ok(view.snapshot.clone()),
                     };
                     poll.ladder = Some(LadderRead::from_domain(&read, request));
-                    self.plan.ladder_read(started, &self.url, &view);
+                    // Renditions are relative to where the ladder came from, after redirects.
+                    self.plan.ladder_read(started, fetch.final_url(), &view);
                     return;
                 }
                 Ok(ManifestView::Rendition(_)) if self.plan.is_unknown() => {
@@ -376,7 +377,8 @@ impl Session {
             RenditionRead::from_domain(&read, Some(request_record(&fetch.record))),
             RoundRead {
                 key: target.key,
-                url: target.url,
+                // Its segments are relative to where the playlist came from, after redirects.
+                url: fetch.final_url().clone(),
                 read: kept,
             },
         )

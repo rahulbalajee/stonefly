@@ -154,9 +154,9 @@ impl ProbeTests {
             .fetch(&url, RequestKind::Playlist, ASSUMED_TARGET)
             .await;
         requests.push(request_record(&fetch.record));
-        let body = match fetch.outcome {
-            Ok(body) => body,
-            Err(failure) => return failed(started_at, requests, &failure),
+        let body = match &fetch.outcome {
+            Ok(body) => body.clone(),
+            Err(failure) => return failed(started_at, requests, failure),
         };
         let mut notes = advice(&url);
         let findings = match reader.view(&body) {
@@ -175,8 +175,15 @@ impl ProbeTests {
                 findings("rendition", renditions, None, &[(key, view)], notes)
             }
             Ok(ManifestView::Ladder(ladder)) => {
-                let (views, failures) =
-                    read_renditions(&requester, reader, &url, &ladder, &mut requests).await;
+                // Relative to where the ladder came from, after redirects.
+                let (views, failures) = read_renditions(
+                    &requester,
+                    reader,
+                    fetch.final_url(),
+                    &ladder,
+                    &mut requests,
+                )
+                .await;
                 notes.extend(failures);
                 let renditions = ladder
                     .renditions

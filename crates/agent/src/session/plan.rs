@@ -43,7 +43,7 @@ pub(crate) struct PlanSettings {
 enum Mode {
     /// Nothing read yet.
     Unknown,
-    /// A ladder, read from `base`.
+    /// A ladder, served from `base` (after redirects), which its URIs are relative to.
     Ladder {
         base: Url,
         entries: Vec<LadderEntry>,
@@ -72,6 +72,7 @@ pub(crate) struct Target {
 #[derive(Debug, Clone)]
 pub(crate) struct RoundRead {
     pub(crate) key: RenditionKey,
+    /// Where the read was served from, after redirects: the base of its segments' URIs.
     pub(crate) url: Url,
     /// The view and a digest of the body, when the read succeeded.
     pub(crate) read: Option<(RenditionView, u64)>,
@@ -81,7 +82,8 @@ pub(crate) struct RoundRead {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SampleOrder {
     pub(crate) key: RenditionKey,
-    /// The URL of the playlist that lists it, which its URI is relative to.
+    /// The URL the playlist that lists it was served from (after redirects), which its URI
+    /// is relative to.
     pub(crate) playlist: Url,
     pub(crate) segment: SegmentLink,
 }

@@ -87,8 +87,8 @@ impl Requester {
 
     /// The failed fetch of a request the fetcher refused to build.
     pub(crate) fn refused(&self, url: &Url, kind: RequestKind, invalid: &InvalidLimits) -> Fetch {
-        Fetch {
-            record: FetchRecord {
+        Fetch::new(
+            FetchRecord {
                 started_at: self.clock.now(),
                 kind,
                 url: Redaction::new().url(url),
@@ -96,8 +96,9 @@ impl Requester {
                 elapsed: SignedDuration::ZERO,
                 response: None,
             },
-            outcome: Err(FetchFailure::new(FailureKind::Blocked, invalid.to_string())),
-        }
+            Err(FetchFailure::new(FailureKind::Blocked, invalid.to_string())),
+            url.clone(),
+        )
     }
 }
 

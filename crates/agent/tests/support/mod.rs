@@ -139,7 +139,7 @@ impl Http for OriginHttp {
         } else {
             Ok(body)
         };
-        Fetch { record, outcome }
+        Fetch::new(record, outcome, url.clone())
     }
 
     fn limits(&self) -> Limits {
