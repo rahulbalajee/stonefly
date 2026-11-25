@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use support::{OriginHttp, PausedClock, START, assignment, origin, profile, split};
+use support::{LadderHttp, OriginHttp, PausedClock, START, assignment, origin, profile, split};
 
 const MASTER: &str = "http://origin.example/live/demo/master.m3u8";
 
@@ -520,4 +520,66 @@ async fn a_source_that_expires_is_resolved_again_and_kept_when_that_fails() {
         ]
     );
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ladder_over_the_limit_is_read_as_far_as_the_limit_and_says_so() {
+    let clock = PausedClock::new();
+    let http = Arc::new(LadderHttp::new(&clock, 100, Duration::from_millis(10)));
+    let (sink, mut receiver) = ObservationSink::channel(100_000);
+    let sessions = ProbeSessions::new(
+        Arc::new(Registries::builtin()),
+        http.clone(),
+        Arc::new(clock.clone()),
+        sink,
+        SessionSettings::default(),
+    );
+    let stop = CancellationToken::new();
+    let task = sessions.start(
+        assignment(
+            "http://origin.example/master.m3u8",
+            profile("standard"),
+            None,
+            &[],
+        ),
+        stop.clone(),
+    );
+    sleep(10.0).await;
+    stop.cancel();
+    task.await.unwrap();
+    let mut observed = Vec::new();
+    while let Ok(item) = receiver.try_recv() {
+        observed.push(item);
+    }
+    let (polls, _) = split(&observed);
+
+    let read: BTreeSet<String> = polls
+        .iter()
+        .flat_map(|poll| poll.renditions.iter().map(|read| read.rendition.clone()))
+        .collect();
+    assert_eq!(read.len(), 64);
+    assert!(read.contains("r63/index.m3u8") && !read.contains("r64/index.m3u8"));
+    let requested: BTreeSet<String> = http
+        .served()
+        .into_iter()
+        .filter(|path| path.ends_with("index.m3u8"))
+        .collect();
+    assert_eq!(requested.len(), 64, "nothing past the limit is requested");
+
+    let ladder = polls.iter().find_map(|poll| poll.ladder.as_ref()).unwrap();
+    let LadderOutcome::Ok {
+        renditions,
+        spec_warnings,
+    } = &ladder.outcome
+    else {
+        panic!("the ladder failed");
+    };
+    // The ladder read lists what is probed, so the checks can still call the endpoint down,
+    // and says what was left out, so they never call it up.
+    assert_eq!(renditions.len(), 64);
+    assert_eq!(spec_warnings.len(), 1);
+    assert!(
+        spec_warnings[0].message.contains("lists 100 renditions"),
+        "{spec_warnings:?}"
+    );
 }

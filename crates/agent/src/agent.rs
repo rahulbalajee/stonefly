@@ -128,7 +128,8 @@ impl Agent {
             parts.clock,
             link.clone(),
             settings.probe_tests_at_once,
-        );
+        )
+        .max_renditions(settings.sessions.max_renditions);
         let supervisor = Supervisor::new(Arc::new(sessions), Arc::new(tests));
         let uploader = Uploader::new(link.clone(), events.clone(), settings.uploader);
 

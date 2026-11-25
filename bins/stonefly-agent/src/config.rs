@@ -94,6 +94,13 @@ pub(crate) struct Cli {
           value_parser = clap::value_parser!(u32).range(1_000..=10_000_000))]
     pub(crate) upload_buffer: u32,
 
+    /// The most renditions of one ladder the agent reads, in ladder order. A ladder that lists
+    /// more is probed as far as this and its endpoint reads degraded, saying how many were
+    /// left out. Real ladders list about 30 at most; raise it only for one that lists more.
+    #[arg(long, env = "STONEFLY_AGENT_MAX_RENDITIONS", default_value_t = 64,
+          value_parser = clap::value_parser!(u32).range(8..=256))]
+    pub(crate) max_renditions: u32,
+
     /// Probe tests (the console's Test button) run at once; more wait their turn.
     #[arg(long, env = "STONEFLY_AGENT_PROBE_TESTS_AT_ONCE", default_value_t = 4,
           value_parser = clap::value_parser!(u32).range(1..=64))]
@@ -279,6 +286,7 @@ mod tests {
         assert_eq!(cli.poll_timeout, Duration::from_secs(40));
         assert_eq!(cli.upload_buffer, 100_000);
         assert_eq!(cli.probe_tests_at_once, 4);
+        assert_eq!(cli.max_renditions, 64);
         assert_eq!(cli.shutdown_grace, Duration::from_secs(10));
         assert_eq!(cli.validate(), Ok(()));
         let policy = cli.address_policy().unwrap();
@@ -352,6 +360,8 @@ mod tests {
         assert!(parse(&["--request-timeout", "-5s"]).is_err());
         assert!(parse(&["--request-timeout", "soon"]).is_err());
         assert!(parse(&["--upload-buffer", "10"]).is_err());
+        assert!(parse(&["--max-renditions", "4"]).is_err());
+        assert!(parse(&["--max-renditions", "1000"]).is_err());
         for url in [
             "ftp://api:8081",
             "http://user:pass@api:8081",

@@ -45,6 +45,7 @@ fn help_lists_every_setting_with_its_variable() {
         ("--fetch-deny-cidr", "STONEFLY_AGENT_FETCH_DENY_CIDR"),
         ("--fetch-nat64-prefix", "STONEFLY_AGENT_FETCH_NAT64_PREFIX"),
         ("--upload-buffer", "STONEFLY_AGENT_UPLOAD_BUFFER"),
+        ("--max-renditions", "STONEFLY_AGENT_MAX_RENDITIONS"),
         (
             "--probe-tests-at-once",
             "STONEFLY_AGENT_PROBE_TESTS_AT_ONCE",

@@ -23,6 +23,7 @@ pub mod clock;
 pub mod control;
 pub mod health;
 pub mod http;
+pub mod ladder;
 pub mod link;
 pub mod probe_test;
 pub mod registry;

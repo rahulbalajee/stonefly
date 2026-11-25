@@ -26,6 +26,7 @@ use url::Url;
 use crate::backoff::Backoff;
 use crate::control::ControlError;
 use crate::http::{Http, Requester};
+use crate::ladder;
 use crate::link::Link;
 use crate::records::request_record;
 use crate::registry::{Registries, Unusable};
@@ -43,6 +44,7 @@ pub struct ProbeTests {
     clock: Arc<dyn Clock>,
     link: Arc<Link>,
     running: Arc<Semaphore>,
+    max_renditions: usize,
 }
 
 impl std::fmt::Debug for ProbeTests {
@@ -69,7 +71,15 @@ impl ProbeTests {
             clock,
             link,
             running: Arc::new(Semaphore::new(at_once.max(1))),
+            max_renditions: ladder::DEFAULT_MAX_RENDITIONS,
         }
+    }
+
+    /// The most renditions of one ladder a test reads ([`crate::ladder`]), as sessions do.
+    #[must_use]
+    pub fn max_renditions(mut self, most: usize) -> Self {
+        self.max_renditions = most;
+        self
     }
 
     async fn run(self, job: ProbeTestJob) {
@@ -175,6 +185,7 @@ impl ProbeTests {
                 findings("rendition", renditions, None, &[(key, view)], notes)
             }
             Ok(ManifestView::Ladder(ladder)) => {
+                let ladder = ladder::within(ladder, self.max_renditions);
                 // Relative to where the ladder came from, after redirects.
                 let (views, failures) = read_renditions(
                     &requester,

@@ -26,6 +26,7 @@ use uuid::Uuid;
 use self::plan::{Plan, PlanSettings, RoundRead, SampleOrder, Target};
 use crate::backoff::Backoff;
 use crate::http::{Http, Requester, record_fetch};
+use crate::ladder;
 use crate::records::request_record;
 use crate::registry::{Registries, Unusable};
 use crate::sink::{Item, ObservationSink, Observed};
@@ -43,6 +44,8 @@ pub struct SessionSettings {
     pub max_samples_in_flight: usize,
     /// The most new segments one read samples under `every new segment`.
     pub max_new_segments: usize,
+    /// The most renditions of one ladder a session reads ([`crate::ladder`]).
+    pub max_renditions: usize,
 }
 
 impl Default for SessionSettings {
@@ -52,6 +55,7 @@ impl Default for SessionSettings {
             default_target: Duration::from_secs(6),
             max_samples_in_flight: 8,
             max_new_segments: 4,
+            max_renditions: ladder::DEFAULT_MAX_RENDITIONS,
         }
     }
 }
@@ -270,6 +274,7 @@ impl Session {
             Err(failure) => failure.clone(),
             Ok(body) => match self.reader.view(body) {
                 Ok(ManifestView::Ladder(view)) => {
+                    let view = ladder::within(view, self.parts.settings.max_renditions);
                     let read = domain::LadderRead {
                         started_at: fetch.record.started_at,
                         outcome: domain::LadderOutcome::Ok(view.snapshot.clone()),

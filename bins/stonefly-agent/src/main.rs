@@ -14,6 +14,7 @@ use clap::Parser;
 use stonefly_agent_core::agent::{Agent, AgentParts, AgentSettings, new_agent_id};
 use stonefly_agent_core::control::HttpControlPlane;
 use stonefly_agent_core::registry::Registries;
+use stonefly_agent_core::session::SessionSettings;
 use stonefly_agent_core::uploader::UploaderSettings;
 use stonefly_application::system::SystemClock;
 use stonefly_infra_http::Fetcher;
@@ -98,6 +99,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     )
     .context("cannot build the control-plane client")?;
     let settings = AgentSettings {
+        sessions: SessionSettings {
+            max_renditions: usize::try_from(cli.max_renditions)
+                .context("max renditions too large")?,
+            ..SessionSettings::default()
+        },
         uploader: UploaderSettings {
             max_buffered: usize::try_from(cli.upload_buffer).context("upload buffer too large")?,
             ..UploaderSettings::default()

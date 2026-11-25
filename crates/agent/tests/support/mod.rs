@@ -4,6 +4,7 @@
 
 #![allow(dead_code, reason = "each test binary uses part of the support")]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -222,4 +223,108 @@ pub(crate) fn split(
         }
     }
     (polls, samples)
+}
+
+/// A ladder of `renditions` variants (`r0/index.m3u8`, ...) at `/master.m3u8`, behind the
+/// session's HTTP port, whose media playlists never change. Every playlist answer takes
+/// `delay`; the most playlist fetches in flight at once is kept, and each path served.
+pub(crate) struct LadderHttp {
+    clock: PausedClock,
+    renditions: usize,
+    delay: Duration,
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
+    served: Mutex<Vec<String>>,
+}
+
+impl LadderHttp {
+    pub(crate) fn new(clock: &PausedClock, renditions: usize, delay: Duration) -> Self {
+        Self {
+            clock: clock.clone(),
+            renditions,
+            delay,
+            in_flight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            served: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The most playlist fetches that were in flight at once.
+    pub(crate) fn peak(&self) -> usize {
+        self.peak.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn served(&self) -> Vec<String> {
+        self.served.lock().unwrap().clone()
+    }
+
+    fn body(&self, path: &str) -> Option<String> {
+        if path == "/master.m3u8" {
+            let mut body = String::from("#EXTM3U\n");
+            for index in 0..self.renditions {
+                body.push_str(&format!(
+                    "#EXT-X-STREAM-INF:BANDWIDTH={}\nr{index}/index.m3u8\n",
+                    100_000 * (index + 1)
+                ));
+            }
+            return Some(body);
+        }
+        let index: usize = path
+            .strip_prefix("/r")?
+            .strip_suffix("/index.m3u8")?
+            .parse()
+            .ok()?;
+        (index < self.renditions).then(|| {
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:1\n\
+             #EXTINF:4.0,\n1.ts\n#EXTINF:4.0,\n2.ts\n#EXTINF:4.0,\n3.ts\n"
+                .to_owned()
+        })
+    }
+}
+
+#[async_trait]
+impl Http for LadderHttp {
+    async fn fetch(&self, request: &FetchRequest) -> Fetch {
+        let started_at = self.clock.now();
+        let url = request.url();
+        self.served.lock().unwrap().push(url.path().to_owned());
+        let playlist = request.kind() == RequestKind::Playlist;
+        if playlist {
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
+        let body = if playlist {
+            self.body(url.path())
+        } else {
+            Some(String::new())
+        };
+        let status: u16 = if body.is_some() { 200 } else { 404 };
+        let record = FetchRecord {
+            started_at,
+            kind: request.kind(),
+            url: Redaction::new().url(url),
+            redirects: Vec::new(),
+            elapsed: SignedDuration::try_from(self.delay).unwrap(),
+            response: Some(ResponseRecord {
+                status,
+                server_ip: None,
+                headers: Vec::new(),
+                time_to_first_byte: SignedDuration::ZERO,
+                bytes: body
+                    .as_ref()
+                    .map_or(0, |body| u64::try_from(body.len()).unwrap()),
+            }),
+        };
+        let outcome = match body {
+            Some(body) => Ok(Bytes::from(body)),
+            None => Err(FetchFailure::new(FailureKind::HttpStatus(404), "")),
+        };
+        Fetch::new(record, outcome, url.clone())
+    }
+
+    fn limits(&self) -> Limits {
+        Limits::default()
+    }
 }

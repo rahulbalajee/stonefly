@@ -27,7 +27,7 @@ use stonefly_protocol::{
 use stonefly_testkit::origin::{Fault, Target};
 use uuid::Uuid;
 
-use support::{OriginHttp, PausedClock, origin};
+use support::{LadderHttp, OriginHttp, PausedClock, origin};
 
 /// Records each result posted; the first `failures` posts fail as an unreachable server would.
 #[derive(Default)]
@@ -89,12 +89,8 @@ struct Harness {
     tests: ProbeTests,
 }
 
-fn harness() -> Harness {
-    let clock = PausedClock::new();
-    let origin = origin(4, &clock);
-    let http = Arc::new(OriginHttp::new(&origin, clock.clone()));
-    let results = Arc::new(Results::default());
-    let link = Arc::new(Link::new(
+fn link(clock: &PausedClock, results: &Arc<Results>) -> Arc<Link> {
+    Arc::new(Link::new(
         Arc::new(Plane {
             clock: clock.clone(),
             results: results.clone(),
@@ -108,12 +104,35 @@ fn harness() -> Harness {
             capabilities: Capabilities::default(),
         },
         ClockOffset::default(),
-    ));
+    ))
+}
+
+fn job(clock: &PausedClock, url: &str) -> ProbeTestJob {
+    ProbeTestJob {
+        id: Uuid::from_u128(0x7e57),
+        format: "hls".to_owned(),
+        source: Source::Static {
+            url: url.to_owned(),
+        },
+        credential: None,
+        allowed_hosts: Vec::new(),
+        deadline: clock
+            .now()
+            .checked_add(SignedDuration::from_secs(30))
+            .unwrap(),
+    }
+}
+
+fn harness() -> Harness {
+    let clock = PausedClock::new();
+    let origin = origin(4, &clock);
+    let http = Arc::new(OriginHttp::new(&origin, clock.clone()));
+    let results = Arc::new(Results::default());
     let tests = ProbeTests::new(
         Arc::new(Registries::builtin()),
         http.clone(),
         Arc::new(clock.clone()),
-        link,
+        link(&clock, &results),
         4,
     );
     Harness {
@@ -127,20 +146,7 @@ fn harness() -> Harness {
 
 impl Harness {
     fn job(&self, url: &str) -> ProbeTestJob {
-        ProbeTestJob {
-            id: Uuid::from_u128(0x7e57),
-            format: "hls".to_owned(),
-            source: Source::Static {
-                url: url.to_owned(),
-            },
-            credential: None,
-            allowed_hosts: Vec::new(),
-            deadline: self
-                .clock
-                .now()
-                .checked_add(SignedDuration::from_secs(30))
-                .unwrap(),
-        }
+        job(&self.clock, url)
     }
 
     async fn run(&self, job: ProbeTestJob) -> Vec<(Uuid, Uuid, ProbeTestResult)> {
@@ -344,4 +350,39 @@ async fn a_result_is_posted_again_until_the_deadline_and_never_after() {
     assert!(left > 900, "{} posts", 1_000 - left);
     tokio::time::sleep(Duration::from_secs(120)).await;
     assert_eq!(harness.results.failures.load(Ordering::SeqCst), left);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ladder_over_the_limit_is_tested_as_far_as_the_limit_and_says_so() {
+    let clock = PausedClock::new();
+    let http = Arc::new(LadderHttp::new(&clock, 100, Duration::from_millis(10)));
+    let results = Arc::new(Results::default());
+    let tests = ProbeTests::new(
+        Arc::new(Registries::builtin()),
+        http.clone(),
+        Arc::new(clock.clone()),
+        link(&clock, &results),
+        4,
+    );
+    tests.launch(job(&clock, "http://origin.example/master.m3u8"));
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    let posted = results.posted.lock().unwrap().clone();
+    let ProbeTestOutcome::Ok(findings) = &posted[0].2.outcome else {
+        panic!("the test failed");
+    };
+    assert_eq!(findings.renditions.len(), 64);
+    assert_eq!(
+        posted[0].2.requests.len(),
+        65,
+        "the ladder and 64 renditions"
+    );
+    assert_eq!(http.served().len(), 65);
+    assert!(
+        findings
+            .diagnostics
+            .iter()
+            .any(|warning| warning.message.contains("lists 100 renditions")),
+        "{:?}",
+        findings.diagnostics
+    );
 }
