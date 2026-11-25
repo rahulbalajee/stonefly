@@ -901,6 +901,31 @@ async fn the_request_log_and_the_changes_page_newest_first_without_repeats(pool:
             .unwrap()
             .is_empty()
     );
+    // A timeline's rounds: the same rounds in the same order, without their reads.
+    let full = store
+        .polls(tenant(HOME), endpoint_id(ENDPOINT), range, None, 3)
+        .await
+        .unwrap();
+    let summaries = store
+        .poll_summaries(tenant(HOME), endpoint_id(ENDPOINT), range, 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        summaries
+            .iter()
+            .map(|s| (s.observed_at, s.status, s.max_lag, s.failed_reads, s.bytes))
+            .collect::<Vec<_>>(),
+        full.iter()
+            .map(|p| (p.observed_at, p.status, p.max_lag, p.failed_reads, p.bytes))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        store
+            .poll_summaries(tenant(OTHER), endpoint_id(ENDPOINT), range, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Samples of two renditions at one instant, paged one at a time.
     let mut samples = report(
@@ -1536,6 +1561,10 @@ async fn every_status_query_is_served_by_an_index(pool: PgPool) {
         .unwrap();
     store
         .newest_polls(tenant(HOME), endpoint, range.from)
+        .await
+        .unwrap();
+    store
+        .poll_summaries(tenant(HOME), endpoint, range, 50)
         .await
         .unwrap();
     let cursor = SampleCursor {

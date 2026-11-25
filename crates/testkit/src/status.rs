@@ -11,9 +11,9 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use stonefly_application::ports::{
     Announcement, Bucket, ChangeCursor, ChangeRow, ChannelStatusRow, EndpointDetailRow, FeedEvent,
-    FeedScope, LatestMeasures, OverviewFilter, Page, PageRequest, PollCursor, PollRow, RepoError,
-    Resolution, SampleCursor, SampleRow, StatusCounts, StatusFeed, StatusListener, StatusStore,
-    StripCell, Strips, TimeRange,
+    FeedScope, LatestMeasures, OverviewFilter, Page, PageRequest, PollCursor, PollRow, PollSummary,
+    RepoError, Resolution, SampleCursor, SampleRow, StatusCounts, StatusFeed, StatusListener,
+    StatusStore, StripCell, Strips, TimeRange,
 };
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{ChannelId, EndpointId, LabelSelector};
@@ -40,6 +40,8 @@ struct Data {
 pub struct InMemoryStatusStore {
     data: Mutex<Data>,
     available: Mutex<bool>,
+    /// Reads of polls with their ladder and rendition records.
+    full_poll_reads: AtomicUsize,
 }
 
 impl Default for InMemoryStatusStore {
@@ -47,6 +49,7 @@ impl Default for InMemoryStatusStore {
         Self {
             data: Mutex::new(Data::default()),
             available: Mutex::new(true),
+            full_poll_reads: AtomicUsize::new(0),
         }
     }
 }
@@ -54,6 +57,12 @@ impl Default for InMemoryStatusStore {
 impl InMemoryStatusStore {
     pub fn set_available(&self, available: bool) {
         *lock(&self.available) = available;
+    }
+
+    /// How many reads asked for polls with their records (`polls`), which a reader that needs
+    /// only the rounds' status should not.
+    pub fn full_poll_reads(&self) -> usize {
+        self.full_poll_reads.load(Ordering::SeqCst)
     }
 
     fn check(&self) -> Result<(), RepoError> {
@@ -316,6 +325,7 @@ impl StatusStore for InMemoryStatusStore {
         limit: u32,
     ) -> Result<Vec<PollRow>, RepoError> {
         self.check()?;
+        self.full_poll_reads.fetch_add(1, Ordering::SeqCst);
         let key = |row: &PollRow| (row.observed_at, row.agent.as_uuid(), row.generation);
         let mut rows: Vec<PollRow> = lock(&self.data)
             .polls
@@ -330,6 +340,36 @@ impl StatusStore for InMemoryStatusStore {
             .collect();
         rows.sort_by_key(|row| std::cmp::Reverse(key(row)));
         Ok(limited(rows, limit))
+    }
+
+    async fn poll_summaries(
+        &self,
+        tenant: TenantId,
+        endpoint: EndpointId,
+        range: TimeRange,
+        limit: u32,
+    ) -> Result<Vec<PollSummary>, RepoError> {
+        self.check()?;
+        let key = |row: &PollRow| (row.observed_at, row.agent.as_uuid(), row.generation);
+        let mut rows: Vec<PollRow> = lock(&self.data)
+            .polls
+            .iter()
+            .filter(|(owner, id, row)| {
+                *owner == tenant && *id == endpoint && within(range, row.observed_at)
+            })
+            .map(|(_, _, row)| row.clone())
+            .collect();
+        rows.sort_by_key(|row| std::cmp::Reverse(key(row)));
+        Ok(limited(rows, limit)
+            .into_iter()
+            .map(|row| PollSummary {
+                observed_at: row.observed_at,
+                status: row.status,
+                max_lag: row.max_lag,
+                failed_reads: row.failed_reads,
+                bytes: row.bytes,
+            })
+            .collect())
     }
 
     async fn newest_polls(

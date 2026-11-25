@@ -16,8 +16,8 @@ use crate::AppError;
 use crate::monitoring::{RecordScrubber, Redactor};
 use crate::ports::{
     Bucket, ChangeCursor, ChangeRow, ChannelStatusRow, Clock, EndpointDetailRow, EndpointStatusRow,
-    LatestMeasures, OverviewFilter, Page, PageRequest, PollCursor, PollRow, Resolution,
-    SampleCursor, SampleRow, StatusCounts, StatusStore, TimeRange,
+    LatestMeasures, OverviewFilter, Page, PageRequest, PollCursor, PollRow, PollSummary,
+    Resolution, SampleCursor, SampleRow, StatusCounts, StatusStore, TimeRange,
 };
 
 /// Sizes and windows of the status reads.
@@ -592,9 +592,11 @@ impl StatusService {
         let (mut cells, truncated) = match resolution {
             TimelineResolution::Poll => {
                 let cap = self.settings.max_timeline_polls;
+                // The rounds' status and counts only: up to 3,601 rounds, whose reads are not
+                // shown here.
                 let mut polls = self
                     .store
-                    .polls(tenant, id, range, None, cap.saturating_add(1))
+                    .poll_summaries(tenant, id, range, cap.saturating_add(1))
                     .await?;
                 let truncated = polls.len() > usize::try_from(cap).unwrap_or(usize::MAX);
                 polls.truncate(usize::try_from(cap).unwrap_or(usize::MAX));
@@ -663,7 +665,7 @@ fn scrub_poll(redactor: &Redactor, poll: &mut PollRow) {
     }
 }
 
-fn poll_cell(poll: &PollRow) -> TimelineCell {
+fn poll_cell(poll: &PollSummary) -> TimelineCell {
     let one = |status: Status| i64::from(poll.status == status);
     TimelineCell {
         start: poll.observed_at,

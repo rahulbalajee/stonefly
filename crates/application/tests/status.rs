@@ -572,7 +572,7 @@ async fn a_timeline_at_poll_resolution_keeps_the_newest_rounds_when_too_many() {
         );
     }
     let service = StatusService::new(
-        store,
+        store.clone(),
         no_secrets(),
         Arc::new(FixedClock::at(at(0))),
         StatusSettings {
@@ -593,6 +593,8 @@ async fn a_timeline_at_poll_resolution_keeps_the_newest_rounds_when_too_many() {
     assert!(timeline.truncated);
     let starts: Vec<_> = timeline.cells.iter().map(|cell| cell.start).collect();
     assert_eq!(starts, [at(-98), at(-97), at(-96)]);
+    // Up to 3,601 rounds are read for a timeline: their status and counts, never their reads.
+    assert_eq!(store.full_poll_reads(), 0);
 }
 
 #[tokio::test]

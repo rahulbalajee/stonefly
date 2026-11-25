@@ -14,8 +14,8 @@ use sqlx::PgPool;
 use stonefly_application::ports::{
     Bucket, ChangeCursor, ChangeRow, ChangeSource, ChannelStatusRow, EndpointDetailRow,
     EndpointStatusRow, LatestMeasures, OverviewFilter, Page, PageRequest, PollCursor, PollRow,
-    RepoError, Resolution, SampleCursor, SampleRow, StatusCounts, StatusStore, StripCell, Strips,
-    TimeRange,
+    PollSummary, RepoError, Resolution, SampleCursor, SampleRow, StatusCounts, StatusStore,
+    StripCell, Strips, TimeRange,
 };
 use stonefly_domain::ValidationError;
 use stonefly_domain::agents::AgentId;
@@ -823,6 +823,44 @@ impl StatusStore for PgStatusStore {
         .await
         .map_err(map_sqlx)?;
         rows.into_iter().map(PollRow::try_from).collect()
+    }
+
+    async fn poll_summaries(
+        &self,
+        tenant: TenantId,
+        endpoint: EndpointId,
+        range: TimeRange,
+        limit: u32,
+    ) -> Result<Vec<PollSummary>, RepoError> {
+        // In the request log's order, without the ladder and rendition records.
+        let rows = sqlx::query!(
+            "select observed_at as \"observed_at: Timestamp\", status, max_lag_ms, failed_reads,
+                    bytes
+               from probe_polls
+              where tenant_id = $1 and endpoint_id = $2
+                and observed_at >= $3 and observed_at < $4
+              order by observed_at desc, agent_id desc, generation desc
+              limit $5",
+            tenant.as_uuid(),
+            endpoint.as_uuid(),
+            range.from.to_sqlx() as _,
+            range.to.to_sqlx() as _,
+            i64::from(limit),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(PollSummary {
+                    observed_at: row.observed_at.to_jiff(),
+                    status: status_from(&row.status)?,
+                    max_lag: millis(row.max_lag_ms),
+                    failed_reads: i64::from(row.failed_reads),
+                    bytes: row.bytes,
+                })
+            })
+            .collect()
     }
 
     async fn newest_polls(

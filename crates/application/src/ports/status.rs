@@ -177,6 +177,16 @@ pub struct PollRow {
     pub renditions: Vec<Value>,
 }
 
+/// A reload round without its reads: what a poll timeline's cell shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PollSummary {
+    pub observed_at: Timestamp,
+    pub status: Status,
+    pub max_lag: Option<SignedDuration>,
+    pub failed_reads: i64,
+    pub bytes: i64,
+}
+
 /// One timed segment download as stored.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SampleRow {
@@ -345,6 +355,16 @@ pub trait StatusStore: Send + Sync {
         after: Option<PollCursor>,
         limit: u32,
     ) -> Result<Vec<PollRow>, RepoError>;
+
+    /// Polls of an endpoint in `range` without their reads, newest first, at most `limit`: a
+    /// timeline needs a round's status and counts, not its ladder and rendition records.
+    async fn poll_summaries(
+        &self,
+        tenant: TenantId,
+        endpoint: EndpointId,
+        range: TimeRange,
+        limit: u32,
+    ) -> Result<Vec<PollSummary>, RepoError>;
 
     /// The newest poll since `since`, and the newest one with a ladder read.
     async fn newest_polls(
