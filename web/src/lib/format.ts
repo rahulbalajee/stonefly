@@ -1,7 +1,9 @@
 /** Dates in the operator's locale and time zone, as the API sends RFC 3339 in UTC. */
 const DATE_TIME = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const TIME = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
-const SHORT_TIME = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+// timeStyle "short", like the other two, so a strip's minute reads "1:26 PM" beside "6:04:46 PM"
+// rather than "01:26 PM".
+const SHORT_TIME = new Intl.DateTimeFormat(undefined, { timeStyle: "short" });
 
 export function formatDateTime(iso: string): string {
   const date = new Date(iso);
