@@ -260,7 +260,8 @@ impl Cost {
 /// report whatever it carries, 20 microseconds an observation, and 4 ms for the round trip and
 /// decoding the batch. It fits every cut the benchmark priced within 8 %: a live batch of 60
 /// of 8 observations (89 ms measured with decoding), a backlog batch of 30 reports of 16 (51
-/// ms), one of 126 reports of 4 before option 1 (194 ms).
+/// ms), one of 126 reports of 4 before option 1 (194 ms). Ingestion's scrub of the records
+/// (ADR 0015) left it there: 91 to 94 ms live and 51 ms in a backlog, with a credential.
 const INGESTION: Cost = Cost {
     base: Duration::from_millis(4),
     per_report: Duration::from_micros(1_300),

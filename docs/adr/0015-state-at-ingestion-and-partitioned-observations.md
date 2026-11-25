@@ -137,7 +137,7 @@ the transaction that records the change, and it is the live event stream's event
 transactions commit in either order, so a change can become visible after one with a later id
 was already read: "every change with `id > X`" misses it. A reader resuming after event X
 therefore reads from X's time less a lookback window (60 s) and drops the changes it already
-has (ADR 0017, on the event stream's branch). That holds only while every change commits within
+has (ADR 0017). That holds only while every change commits within
 the window after its id's time, so the window rests on a bound, not on luck: every transaction
 that may record a change (ingestion, the staleness pass, an endpoint update or delete) runs
 under `SET LOCAL transaction_timeout` at `STATUS_TRANSACTION_TIMEOUT`, 15 s
@@ -276,16 +276,24 @@ into one report (its 2 s window, about 8 observations; in a backlog up to 20, th
 taking turns oldest first; ADR 0013's batches of up to 500 are unchanged). Its batches, replayed
 by the benchmark as the agent's uploader cuts them (8.3 observations a report and 60 reports a
 batch live, 16.4 and 30 in a backlog, the shapes the agent's own tests measure from the same
-load), at 6 connections over two runs: live, 4,984 to 5,763 observations a second with audio
-apart (4.0 to 4.6 times the load, about 150 reports a second against 597 to 691 the server took)
-and 5,293 to 5,603 in step (4.2 to 4.5 times); in a backlog, 9,070 to 10,180 (7.3 to 8.1 times).
-A real 5-minute backlog (374,700 observations) drained in 39.0 to 41.6 s of ingestion, so with
-1,250 a second still arriving the queue empties 45 to 48 s after the agent starts sending. On
-the same server the cut before (200 in arrival order live, 500 in a backlog) managed 1.7 and 2.1
-times and a 280 s drain; backlog reports of 8 or 40 instead of 20 managed 6.2 and 13.5 times. In
-production the round trip to a managed PostgreSQL in the same region is similar or longer and
-there is no virtual machine in between; budget by the per-report figure (about 1.3 to 1.8 ms of
-a connection for each report, whatever it carries).
+load), into ingestion built as the server builds it, its scrub included (every endpoint on an
+auth profile whose static credential has a query value, a header, a cookie and a bearer token,
+so every record is looked through for each), at 6 connections over two runs: live, 5,451 to
+5,629 observations a second with audio apart (4.4 to 4.5 times the load, about 150 reports a
+second against 653 to 675 the server took) and 5,217 to 5,634 in step (4.2 to 4.5 times); in a
+backlog, 10,041 to 10,314 (8.0 to 8.3 times). A real 5-minute backlog (374,700 observations)
+drained in 38.9 and 39.5 s of ingestion, so with 1,250 a second still arriving the queue empties
+45 to 46 s after the agent starts sending. Before the scrub the same cut measured 4.0 to 4.6
+times live, 7.3 to 8.1 in a backlog and a 39.0 to 41.6 s drain: the scrub (about 11
+microseconds a report, and one statement a batch for the endpoints' credential generations, 0.4
+to 0.5 ms) is inside the run-to-run noise. The machine's other load moves these figures more
+than the scrub does: runs while other builds loaded it fell, with and without a credential alike,
+as low as 3.0 times live and to drains of 70 and 96 s. Without the scrub, the cut before (200 in
+arrival order live, 500 in a backlog) managed 1.7 and 2.1 times and a 280 s drain; backlog
+reports of 8 or 40 instead of 20 managed 6.2 and 13.5 times. In production the round trip to a
+managed PostgreSQL in the same region is similar or longer and there is no virtual machine in
+between; budget by the per-report figure (about 1.3 to 1.8 ms of a connection for each report,
+whatever it carries).
 
 **Partitions.** The engine creates partitions from two days behind to three days ahead, and
 drops a partition once its whole range is past retention: retention is a `DROP TABLE`, never a

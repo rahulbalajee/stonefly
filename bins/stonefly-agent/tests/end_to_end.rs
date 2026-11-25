@@ -17,12 +17,13 @@
 //! s after the stall; measured over ten runs, 4.9 to 7.0 s. The test allows the 7.5 s the
 //! design bounds, plus 0.5 s for ingestion and for this test's own polling.
 //!
-//! Five runs after the agent adopted PR #13's protocol (server-minted ids, the 10 s hold,
-//! deregistration) measured: up 3.1 to 3.2 s after the agents started; down 5.0 to 7.0 s
-//! after the stall; up 2.0 s after the recovery; on a graceful stop, the endpoint moved to the
-//! other agent 0.2 to 0.3 s after the stop began and its first report was stored 2.4 to 2.9 s
-//! after, never unknown; unknown 12.4 to 14.5 s after the crash (under the 15 s window, which
-//! counts from the last report stored, up to a flush interval before the crash).
+//! Five runs with each endpoint's 2 s window gathered into one report, against ingestion that
+//! scrubs records before storing them (ADR 0015), measured: up 3.1 to 3.3 s after the agents
+//! started; down 5.0 to 7.0 s after the stall (5.0 s in four runs); up 2.0 s after the
+//! recovery; on a graceful stop, the endpoint moved to the other agent 0.1 to 0.4 s after the
+//! stop began and its first report was stored 2.4 to 3.0 s after, never unknown; unknown 13.2
+//! to 13.5 s after the crash (under the 15 s window, which counts from the last report stored,
+//! up to a flush interval before the crash).
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
