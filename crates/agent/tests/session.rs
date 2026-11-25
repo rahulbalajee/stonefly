@@ -18,8 +18,13 @@ use stonefly_agent_core::registry::{Registries, Resolved, SourceResolver, Unusab
 use stonefly_agent_core::session::{ProbeSessions, SessionSettings};
 use stonefly_agent_core::sink::{Item, ObservationSink, Observed};
 use stonefly_agent_core::supervisor::SessionFactory;
+use stonefly_domain::probe::{
+    CheckKind, CheckSet, EndpointState, Level, ProbeProfile, ProfileKind, Status,
+};
 use stonefly_infra_http::{Fetch, FetchRequest, Limits};
-use stonefly_protocol::{Assignment, LadderOutcome, ReadOutcome, SampleOutcome, Source};
+use stonefly_protocol::{
+    Assignment, EndpointReport, LadderOutcome, ReadOutcome, SampleOutcome, Source,
+};
 use stonefly_testkit::origin::{Fault, Name, Origin, Target};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -680,6 +685,85 @@ async fn a_ladder_over_the_limit_is_read_as_far_as_the_limit_and_says_so() {
         spec_warnings[0].message.contains("lists 100 renditions"),
         "{spec_warnings:?}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ladder_over_the_limit_whose_probed_renditions_all_fail_goes_down() {
+    // A ladder of 100 renditions on an agent that reads 64: the first 64 fail, the 36 it
+    // leaves out would play. The owner's rule: the first 64 are judged as the whole ladder, so
+    // the endpoint goes down, with the warning that renditions were left out. The ladder read
+    // must list exactly what is read: a listed key nobody reads keeps every failure a warning
+    // (ADR 0012), the blind spot where down is impossible.
+    let clock = PausedClock::new();
+    let http = Arc::new(LadderHttp::new(&clock, 100, Duration::from_millis(10)).failing(64));
+    let (sink, mut receiver) = ObservationSink::channel(100_000);
+    let sessions = ProbeSessions::new(
+        Arc::new(Registries::builtin()),
+        http.clone(),
+        Arc::new(clock.clone()),
+        sink,
+        SessionSettings::default(),
+    );
+    let stop = CancellationToken::new();
+    let task = sessions.start(
+        assignment(
+            "http://origin.example/master.m3u8",
+            profile("standard"),
+            None,
+            &[],
+        ),
+        stop.clone(),
+    );
+    sleep(40.0).await;
+    stop.cancel();
+    task.await.unwrap();
+    let mut observed = Vec::new();
+    while let Ok(item) = receiver.try_recv() {
+        observed.push(item);
+    }
+
+    // Judged as ingestion judges them, one observation after another in the order reported.
+    let thresholds = ProbeProfile::builtin(ProfileKind::Standard).thresholds;
+    let mut state = EndpointState::new();
+    for item in &observed {
+        let mut report = EndpointReport {
+            endpoint_id: item.endpoint_id,
+            generation: item.generation,
+            clock_offset: item.clock_offset,
+            polls: Vec::new(),
+            samples: Vec::new(),
+        };
+        match &item.item {
+            Item::Poll(poll) => report.polls.push(poll.clone()),
+            Item::Sample(sample) => report.samples.push(sample.clone()),
+        }
+        state.apply(
+            &report.observations().unwrap(),
+            &CheckSet::transport(),
+            &thresholds,
+        );
+    }
+    assert_eq!(state.status(), Status::Down, "{}", state.reason());
+    let unreachable = state.result(CheckKind::ManifestUnreachable).unwrap();
+    assert_eq!(unreachable.verdict.level, Level::Fail, "{unreachable:?}");
+    // Every rendition the ladder lists, as the agent reports it, was read.
+    let history = state.history();
+    let listed = history.ladder().baseline().unwrap();
+    assert_eq!(listed.len(), 64);
+    assert!(listed.iter().all(|key| history.rendition(key).is_some()));
+    // The warning stays: the endpoint's verdicts say renditions were left out.
+    let invalid = state.result(CheckKind::ManifestInvalid).unwrap();
+    assert_eq!(invalid.verdict.level, Level::Warn, "{invalid:?}");
+    assert!(
+        invalid.verdict.summary.contains("lists 100 renditions"),
+        "{invalid:?}"
+    );
+    let requested: BTreeSet<String> = http
+        .served()
+        .into_iter()
+        .filter(|path| path.ends_with("index.m3u8"))
+        .collect();
+    assert_eq!(requested.len(), 64, "nothing past the limit is requested");
 }
 
 #[tokio::test(start_paused = true)]

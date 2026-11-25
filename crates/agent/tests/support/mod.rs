@@ -236,6 +236,8 @@ pub(crate) struct LadderHttp {
     live: bool,
     segment_delay: Duration,
     unresolvable: Option<usize>,
+    /// Renditions below this index answer 404.
+    failing: usize,
     in_flight: AtomicUsize,
     peak: AtomicUsize,
     served: Mutex<Vec<String>>,
@@ -250,10 +252,18 @@ impl LadderHttp {
             live: false,
             segment_delay: Duration::ZERO,
             unresolvable: None,
+            failing: 0,
             in_flight: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             served: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The first `count` renditions the ladder lists answer 404, as when their encoder outputs
+    /// or origin paths fail.
+    pub(crate) fn failing(mut self, count: usize) -> Self {
+        self.failing = count;
+        self
     }
 
     /// The ladder lists rendition `index` at a URI that does not resolve (an IPv6 host left
@@ -310,7 +320,7 @@ impl LadderHttp {
         } else {
             3
         };
-        (index < self.renditions).then(|| {
+        (index < self.renditions && index >= self.failing).then(|| {
             let mut body = format!(
                 "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{}\n",
                 newest - 2
