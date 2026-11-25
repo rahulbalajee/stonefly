@@ -29,6 +29,39 @@ expect_accepted() {
   fi
 }
 
+# Like expect_rejected, but the values schema must be what refuses, so each schema rule is
+# proven on its own, apart from any template guard behind it.
+expect_schema_rejected() {
+  local description="$1" output
+  shift
+  if output="$(helm template stonefly "$chart" "$@" 2>&1)"; then
+    echo "NOT REJECTED: $description" >&2
+    failures=$((failures + 1))
+  elif printf '%s\n' "$output" | grep -q "values don't meet the specifications of the schema"; then
+    echo "rejected by the schema as expected: $description"
+  else
+    echo "NOT REJECTED BY THE SCHEMA: $description: $output" >&2
+    failures=$((failures + 1))
+  fi
+}
+
+# Like expect_rejected, with the refusal saying what is wrong: its message must match an
+# extended regular expression, so a guard that only an unrelated rule happens to back up
+# still fails its case when removed.
+expect_rejected_saying() {
+  local description="$1" pattern="$2" output
+  shift 2
+  if output="$(helm template stonefly "$chart" "$@" 2>&1)"; then
+    echo "NOT REJECTED: $description" >&2
+    failures=$((failures + 1))
+  elif printf '%s\n' "$output" | grep -Eq -- "$pattern"; then
+    echo "rejected as expected: $description"
+  else
+    echo "REJECTED FOR ANOTHER REASON: $description: $output" >&2
+    failures=$((failures + 1))
+  fi
+}
+
 # Renders with the given arguments and checks whether the output has a line matching an
 # extended regular expression: `yes` when it must, `no` when it must not.
 expect_rendered() {
@@ -46,6 +79,55 @@ expect_rendered() {
     echo "WRONG RENDER: $description (pattern '$pattern' found: $found)" >&2
     failures=$((failures + 1))
   fi
+}
+
+# Renders with the given arguments and counts the lines matching an extended regular
+# expression, which must come to exactly `want`.
+expect_count() {
+  local description="$1" want="$2" pattern="$3" rendered found
+  shift 3
+  if ! rendered="$(helm template stonefly "$chart" "$@" 2>&1)"; then
+    echo "RENDER FAILED: $description: $rendered" >&2
+    failures=$((failures + 1))
+    return
+  fi
+  found="$(printf '%s\n' "$rendered" | grep -Ec -- "$pattern" || true)"
+  if [ "$found" = "$want" ]; then
+    echo "rendered as expected: $description"
+  else
+    echo "WRONG RENDER: $description (pattern '$pattern' found $found times, want $want)" >&2
+    failures=$((failures + 1))
+  fi
+}
+
+# Renders with the given arguments and counts the container env entries named `name` whose
+# value is `value`, which must come to exactly `want`.
+expect_env() {
+  local description="$1" name="$2" value="$3" want="$4" rendered found
+  shift 4
+  if ! rendered="$(helm template stonefly "$chart" "$@" 2>&1)"; then
+    echo "RENDER FAILED: $description: $rendered" >&2
+    failures=$((failures + 1))
+    return
+  fi
+  found="$(printf '%s\n' "$rendered" | grep -A1 -E "^ +- name: ${name}$" \
+    | grep -Ec "^ +value: \"${value}\"$" || true)"
+  if [ "$found" = "$want" ]; then
+    echo "rendered as expected: $description"
+  else
+    echo "WRONG RENDER: $description (${name}=${value} found $found times, want $want)" >&2
+    failures=$((failures + 1))
+  fi
+}
+
+# One rendered document, the one whose metadata name is $1, from the manifests on stdin.
+document_named() {
+  awk -v name="$1" '
+    function flush() { if (keep) printf "%s", buf; buf = ""; keep = 0 }
+    /^---$/ { flush(); next }
+    { buf = buf $0 "\n"; if ($0 == "  name: " name) keep = 1 }
+    END { flush() }
+  '
 }
 
 expect_accepted "the defaults"
@@ -128,6 +210,114 @@ expect_accepted "a peer narrowed to one namespace" \
   --set-json 'networkPolicy.ingressFrom=[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"gw"}}}]'
 expect_rendered "the server's egress is limited" yes '^  policyTypes: \["Ingress", "Egress"\]$' \
   --show-only templates/networkpolicy.yaml
+
+# --- the engine (stonefly-server engine) -------------------------------------------------------
+# Two replicas side by side with no leader: every loop claims its work with a lock.
+engine=(--show-only templates/engine.yaml)
+expect_rendered "the engine runs stonefly-server engine" yes '^ +args: \["engine"\]$' "${engine[@]}"
+expect_rendered "the engine runs two replicas by default" yes '^  replicas: 2$' "${engine[@]}"
+expect_rendered "the engine serves its operations port" yes '^ +containerPort: 9090$' "${engine[@]}"
+expect_count "the engine listens on no other port" 1 '^ +containerPort: ' "${engine[@]}"
+expect_count "the engine is probed on its operations port like the server" 3 '^ +port: ops$' "${engine[@]}"
+expect_rendered "the engine reads the database Secret" yes '^ +name: stonefly-database$' "${engine[@]}"
+expect_env "the engine has its own pool" STONEFLY_DB_MAX_CONNECTIONS 9 1 \
+  --set engine.database.maxConnections=9 "${engine[@]}"
+# The engine never opens a credential, so the key is not readable there.
+expect_rendered "the engine does not mount the secrets key" no 'secrets-key|STONEFLY_SECRETS' "${engine[@]}"
+# A Helm hook would race the migration job; a plain Deployment starts after it.
+expect_rendered "the engine is no Helm hook, so it starts after the migration job" no 'helm.sh/hook' \
+  "${engine[@]}"
+expect_rendered "the engine's operations port has a Service for metrics scrapers" yes \
+  '^  name: stonefly-engine-ops$' "${engine[@]}"
+expect_schema_rejected "zero engine replicas" --set engine.replicas=0
+expect_schema_rejected "a misspelled engine key" --set engine.replica=3
+expect_schema_rejected "an engine pool of no connections" --set engine.database.maxConnections=0
+expect_rejected_saying "an engine shutdown grace longer than its termination budget" \
+  'engine.shutdownGraceSeconds must be less' --set engine.shutdownGraceSeconds=40
+expect_schema_rejected "an extra engine env var outside the STONEFLY_ namespace" \
+  --set 'engine.extraEnv[0].name=DATABASE_URL' --set 'engine.extraEnv[0].value=x'
+
+# --- ingestion's share of the API's pool (ADR 0015) ---------------------------------------------
+# The API refuses to start unless ingestion leaves 2 connections of the pool and a batch runs
+# within ingestion's connections; the chart refuses to render that first.
+server=(--show-only templates/server.yaml)
+expect_env "ingestion's connections reach the API" STONEFLY_INGEST_CONNECTIONS 5 1 \
+  --set server.ingest.connections=5 --set server.ingest.batchConcurrency=3 "${server[@]}"
+expect_env "a batch's concurrency reaches the API" STONEFLY_INGEST_BATCH_CONCURRENCY 3 1 \
+  --set server.ingest.connections=5 --set server.ingest.batchConcurrency=3 "${server[@]}"
+# The schema cannot compare two values, so the templates refuse these with the schema on.
+expect_rejected_saying "a pool that leaves ingestion's 6 connections no reserve of 2" \
+  'must leave at least 2 of server.database.maxConnections' --set server.database.maxConnections=7
+expect_accepted "a smaller pool with ingestion's share lowered to match" \
+  --set server.database.maxConnections=4 --set server.ingest.connections=2 \
+  --set server.ingest.batchConcurrency=2
+expect_rejected_saying "a batch concurrency above ingestion's connections" \
+  'batchConcurrency \(7\) must be at most' --set server.ingest.batchConcurrency=7
+expect_schema_rejected "a pool too small for any ingestion" --set server.database.maxConnections=2 \
+  --set server.ingest.connections=1 --set server.ingest.batchConcurrency=1
+expect_schema_rejected "no ingestion connections" --set server.ingest.connections=0
+expect_schema_rejected "no batch concurrency" --set server.ingest.batchConcurrency=0
+expect_schema_rejected "a misspelled ingest key" --set server.ingest.connection=6
+
+# --- the agent listener (/agent/v1, port 8081) ---------------------------------------------------
+# Assignments carry opened credentials: its own Service, never on the Gateway, and only agent
+# pods of the release's namespace admitted.
+expect_env "the API listens for agents on 8081" STONEFLY_AGENT_LISTEN 0.0.0.0:8081 1 "${server[@]}"
+expect_rendered "the agent listener has a Service of its own" yes '^  name: stonefly-server-agent$' \
+  "${server[@]}"
+expect_count "only the agent Service exposes 8081" 1 '^ +port: 8081$' "${server[@]}"
+expect_rendered "no HTTPRoute sends anything to the agent listener" no 'stonefly-server-agent|8081' \
+  -f "$kind_values" --show-only templates/httproute.yaml
+expect_schema_rejected "an empty agentFrom" --set-json 'networkPolicy.agentFrom=[]'
+expect_rejected_saying "an empty agentFrom (template guard)" 'networkPolicy.agentFrom must list' \
+  --skip-schema-validation --set-json 'networkPolicy.agentFrom=[]'
+agent_rule="$(helm template stonefly "$chart" --show-only templates/networkpolicy.yaml \
+  | document_named stonefly-server | grep -A6 -E '^        - port: agent$' || true)"
+if printf '%s\n' "$agent_rule" | grep -Eq '^              app.kubernetes.io/component: agent$' \
+  && ! printf '%s\n' "$agent_rule" | grep -q 'namespaceSelector'; then
+  echo "rendered as expected: the agent port admits only agent pods of the release's namespace"
+else
+  echo "WRONG RENDER: the agent port's peers are not the release namespace's agent pods: ${agent_rule}" >&2
+  failures=$((failures + 1))
+fi
+
+# One liveness timeout for the API (which holds polls for it less 5 s) and the engine (which
+# declares agents dead after it): two different values would let a held poll outlast it.
+expect_env "the API and the engine read the same liveness timeout" \
+  STONEFLY_AGENT_LIVENESS_TIMEOUT 20s 2 --set server.agents.livenessTimeout=20s
+expect_count "no other workload is told a liveness timeout" 2 \
+  '^ +- name: STONEFLY_AGENT_LIVENESS_TIMEOUT$' -f "$kind_values"
+expect_schema_rejected "a liveness timeout of 5 s, which leaves a held poll no time" \
+  --set server.agents.livenessTimeout=5s
+expect_rejected_saying "a liveness timeout of 5 s (template guard)" 'must be above 5s' \
+  --skip-schema-validation --set server.agents.livenessTimeout=5s
+expect_schema_rejected "a liveness timeout not in whole seconds" --set server.agents.livenessTimeout=1m
+expect_rejected_saying "a liveness timeout not in whole seconds (template guard)" 'whole seconds' \
+  --skip-schema-validation --set server.agents.livenessTimeout=15000ms
+expect_accepted "a liveness timeout of 6 s" --set server.agents.livenessTimeout=6s
+expect_schema_rejected "a misspelled agents key" --set server.agents.liveness=15s
+
+# --- the engine's NetworkPolicy -----------------------------------------------------------------
+# The operations port only, and the server's egress: DNS and PostgreSQL, nothing else.
+policies="$(helm template stonefly "$chart" -f "$kind_values" --show-only templates/networkpolicy.yaml)"
+engine_policy="$(printf '%s\n' "$policies" | document_named stonefly-engine)"
+server_egress="$(printf '%s\n' "$policies" | document_named stonefly-server | sed -n '/^  egress:$/,$p')"
+engine_egress="$(printf '%s\n' "$engine_policy" | sed -n '/^  egress:$/,$p')"
+if [ -n "$engine_egress" ] && [ "$engine_egress" = "$server_egress" ] \
+  && printf '%s\n' "$engine_policy" | grep -q '^  policyTypes: \["Ingress", "Egress"\]$'; then
+  echo "rendered as expected: the engine's egress is the server's (DNS and PostgreSQL)"
+else
+  echo "WRONG RENDER: the engine's egress differs from the server's: ${engine_egress:-none}" >&2
+  failures=$((failures + 1))
+fi
+engine_ports="$(printf '%s\n' "$engine_policy" | sed -n '/^  ingress:$/,/^  egress:$/p' \
+  | grep -E '^        - port: ' || true)"
+if [ "$engine_ports" = "        - port: ops" ]; then
+  echo "rendered as expected: the engine admits connections on its operations port only"
+else
+  echo "WRONG RENDER: the engine admits connections on: ${engine_ports:-nothing}" >&2
+  failures=$((failures + 1))
+fi
 
 # Every rendered NetworkPolicy rule, ingress or egress, names its peers: each rule starts
 # with its ports and carries a `from` or a `to` list.

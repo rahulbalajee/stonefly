@@ -18,6 +18,8 @@ server:
   # test clusters included, is `production`; the server refuses dev auth there.
   environment: production
   auth: dev
+  # The image, database Secret and log settings are those of every stonefly-server process:
+  # the API here, the engine (engine:) and the migration job.
   log:
     format: json
     filter: info,sqlx=warn
@@ -26,10 +28,32 @@ server:
     # a dev manifest on kind), so the chart never sees credentials.
     existingSecret: stonefly-database
     urlKey: url
-    # Each replica's pool. The API gives ingestion 6 of them by default
-    # (STONEFLY_INGEST_CONNECTIONS) and refuses to start unless 2 are left for the rest, so 8 at
-    # least (ADR 0015, "Ingestion's throughput").
+    # Each API replica's pool. Ingestion takes ingest.connections of it, and the API refuses to
+    # start unless 2 are left for the public API and the agents' polls (ADR 0015, "Ingestion's
+    # throughput"); the chart refuses to render that first. Size the database's
+    # max_connections for server.replicas times this, engine.replicas times
+    # engine.database.maxConnections, the migration job and some for administration.
     maxConnections: 10
+  # How ingestion shares the API's pool (ADR 0015). Each endpoint report is one transaction on
+  # one connection: `connections` is how many ingestion may hold at once across every agent's
+  # batches (STONEFLY_INGEST_CONNECTIONS, at most maxConnections minus 2), and
+  # `batchConcurrency` how many reports of one batch run at once
+  # (STONEFLY_INGEST_BATCH_CONCURRENCY, at most `connections`, so one agent's backlog cannot
+  # take every connection).
+  ingest:
+    connections: 6
+    batchConcurrency: 6
+  # The agent protocol (/agent/v1, ADR 0013). The API serves it on port 8081 through a Service
+  # of its own that no HTTPRoute references, since assignments carry opened credentials, and
+  # its NetworkPolicy rule admits only networkPolicy.agentFrom. Plain HTTP inside the cluster
+  # until agents in other regions bring TLS (Phase 7).
+  agents:
+    # An agent not heard from for this long is dead, and the engine moves its endpoints to the
+    # live ones. The API holds an agent's assignments poll for this less 5 s, so its next poll
+    # arrives in time; the engine judges with the same value. One setting for both
+    # (STONEFLY_AGENT_LIVENESS_TIMEOUT), because a poll held longer than the engine waits would
+    # see its agent declared dead while it waits. Whole seconds, above 5.
+    livenessTimeout: 15s
   # The key that encrypts auth profile credentials at rest (ADR 0014), mounted as files from a
   # Secret created outside the chart (External Secrets in AWS, deploy/kind/up.sh on kind), so
   # the chart never sees key material. Required when environment is production: the schema
@@ -56,6 +80,37 @@ server:
   terminationGracePeriodSeconds: 30
   # Lets load balancers stop routing to the pod before it stops accepting connections.
   preStopSleepSeconds: 5
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+  extraEnv: []
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# The engine (`stonefly-server engine`, phase plan 4.5): agent liveness and assignment,
+# staleness, rollups, partitions and probe-test expiry. Each loop claims its work with a row or
+# advisory lock, so replicas run side by side with no leader. It runs server.image with
+# server.database's Secret, server.log and server.agents.livenessTimeout; it accepts
+# connections on its operations port only and reaches only DNS and PostgreSQL. It never opens
+# a credential, so the secrets key is not mounted here.
+engine:
+  replicas: 2
+  database:
+    # Each replica's pool: its five loops hold at most one connection each, plus the readiness
+    # check.
+    maxConnections: 6
+  # Seconds a running loop may finish its turn after SIGTERM. Must stay below
+  # terminationGracePeriodSeconds. No traffic is routed to the engine, so no preStop pause.
+  shutdownGraceSeconds: 20
+  terminationGracePeriodSeconds: 30
   resources:
     requests:
       cpu: 100m
@@ -148,15 +203,23 @@ networkPolicy:
   # API and console ports (8080).
   ingressFrom:
     - namespaceSelector: {}
-  # The operations port (9090): /metrics and /readyz. Unauthenticated, so keep it to the
-  # metrics scraper's namespace once one exists.
+  # The operations port (9090): /metrics and /readyz, on the server and the engine.
+  # Unauthenticated, so keep it to the metrics scraper's namespace once one exists.
   metricsFrom:
     - namespaceSelector: {}
+  # The API's agent port (8081): probe agents only, the pods labelled
+  # app.kubernetes.io/component=agent in the release's namespace (the agent workload carries
+  # that label). A podSelector without a namespaceSelector matches in the policy's own
+  # namespace only. Agents in other regions get their own peers with TLS (Phase 7).
+  agentFrom:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/component: agent
   #
-  # Egress of the server and the migration job: DNS and PostgreSQL, nothing else. The API
-  # never fetches stream URLs (agents do), so it needs no route to the internet. These lists
-  # follow the same rule as the ones above: never empty, because an empty `to` admits every
-  # destination.
+  # Egress of the server, the engine and the migration job: DNS and PostgreSQL, nothing else.
+  # They never fetch stream URLs (agents do), so they need no route to the internet. These
+  # lists follow the same rule as the ones above: never empty, because an empty `to` admits
+  # every destination.
   #
   # CoreDNS carries the label k8s-app=kube-dns on kind and on EKS alike.
   dnsTo:

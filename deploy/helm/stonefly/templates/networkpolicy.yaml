@@ -1,5 +1,6 @@
 {{- if .Values.networkPolicy.enabled -}}
 {{- $server := dict "root" . "component" "server" -}}
+{{- $engine := dict "root" . "component" "engine" -}}
 {{- $web := dict "root" . "component" "web" -}}
 {{- $migrate := dict "root" . "component" "migrate" -}}
 {{- $testorigin := dict "root" . "component" "testorigin" -}}
@@ -7,10 +8,10 @@
 # explicit peer list: a rule without `from` admits every source and one without `to` every
 # destination, inside or outside the cluster.
 #
-# The server and the migration job reach DNS and PostgreSQL only; the fake origin reaches
-# nothing. The console's egress stays open (it serves static files and connects nowhere), and
-# the agents' egress (the internet minus private ranges, the server's agent port) comes with
-# the agent.
+# The server, the engine and the migration job reach DNS and PostgreSQL only; the fake origin
+# reaches nothing. The console's egress stays open (it serves static files and connects
+# nowhere), and the agents' egress (the internet minus private ranges, the server's agent port)
+# comes with the agent.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -28,6 +29,34 @@ spec:
           protocol: TCP
       from:
         {{- include "stonefly.networkPeers" (dict "peers" .Values.networkPolicy.ingressFrom "name" "ingressFrom") | nindent 8 }}
+    - ports:
+        - port: ops
+          protocol: TCP
+      from:
+        {{- include "stonefly.networkPeers" (dict "peers" .Values.networkPolicy.metricsFrom "name" "metricsFrom") | nindent 8 }}
+    # The agent protocol: opened credentials go out on this port, so probe agents only.
+    - ports:
+        - port: agent
+          protocol: TCP
+      from:
+        {{- include "stonefly.networkPeers" (dict "peers" .Values.networkPolicy.agentFrom "name" "agentFrom") | nindent 8 }}
+  egress:
+    {{- include "stonefly.serverEgress" . | nindent 4 }}
+---
+# The engine accepts connections on its operations port only and reaches what the server
+# reaches.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "stonefly.component" $engine }}
+  labels:
+    {{- include "stonefly.labels" $engine | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "stonefly.selectorLabels" $engine | nindent 6 }}
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
     - ports:
         - port: ops
           protocol: TCP

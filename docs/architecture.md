@@ -24,8 +24,8 @@ Decisions with lasting effect are recorded in [adr/](adr/).
 
 | Component | Binary and role | Scales by | State |
 |---|---|---|---|
-| api | `stonefly-server api`: public API, and the agent listener (port 8081, never on the Gateway) | replicas behind the Gateway | none (PostgreSQL) |
-| engine | `stonefly-server engine` | 2 replicas; loops claim work with row locks | none (PostgreSQL) |
+| api | `stonefly-server api`: public API, and the agent listener (port 8081, a Service of its own that no route names) | replicas behind the Gateway | none (PostgreSQL) |
+| engine | `stonefly-server engine`: agent liveness and assignment, staleness, rollups, partitions, probe-test expiry | 2 replicas; loops claim work with row or advisory locks | none (PostgreSQL) |
 | probe agent | `stonefly-agent probe` | replicas per region | in-memory session state |
 | analyze agent | `stonefly-agent analyze` | replicas, CPU bound | in-memory |
 | web | static files on unprivileged nginx | replicas | none |
@@ -134,10 +134,15 @@ each stream.
 - Audit entry for every mutation, written in the same transaction.
 - Containers run as non-root with a read-only root filesystem, no capabilities and the
   default seccomp profile, under the restricted Pod Security level. NetworkPolicies close
-  ingress by default and admit named peers per port; the server and the migration job reach
-  only DNS and PostgreSQL, and the fake origin (kind and CI only) reaches nothing.
-- The secrets key is mounted from a Kubernetes Secret the chart never creates; the chart
-  refuses a production install without one.
+  ingress by default and admit named peers per port; the server, the engine and the migration
+  job reach only DNS and PostgreSQL, and the fake origin (kind and CI only) reaches nothing.
+- The agent listener hands out opened credentials, so it is never on the Gateway: it has a
+  ClusterIP Service of its own that no HTTPRoute names, and its port admits only pods labelled
+  `app.kubernetes.io/component=agent` in the release's namespace. It is plain HTTP inside the
+  cluster until agents in other regions bring TLS (Phase 7).
+- The secrets key is mounted from a Kubernetes Secret the chart never creates, into the API
+  only, the one process that seals and opens credentials; the chart refuses a production
+  install without one.
 - The console is served with a strict Content Security Policy (no inline scripts or styles).
 - Pinned toolchain, pinned actions and base-image digests, `cargo deny`, Dependabot.
 

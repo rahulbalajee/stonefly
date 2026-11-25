@@ -3,7 +3,7 @@
   "title": "Stonefly chart values",
   "type": "object",
   "additionalProperties": false,
-  "required": ["image", "server", "web", "testorigin", "migrations", "gateway", "networkPolicy"],
+  "required": ["image", "server", "engine", "web", "testorigin", "migrations", "gateway", "networkPolicy"],
   "$defs": {
     "duration": {
       "type": "string",
@@ -76,6 +76,14 @@
       "tolerations": { "type": "array", "items": { "type": "object" } },
       "affinity": { "type": "object" }
     },
+    "extraEnv": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "properties": { "name": { "type": "string", "pattern": "^STONEFLY_[A-Z0-9_]+$" } }
+      }
+    },
     "peers": {
       "type": "array",
       "minItems": 1,
@@ -129,6 +137,8 @@
         "auth",
         "log",
         "database",
+        "ingest",
+        "agents",
         "secretsKey",
         "http",
         "shutdownGraceSeconds",
@@ -150,7 +160,34 @@
           "properties": {
             "existingSecret": { "type": "string", "minLength": 1 },
             "urlKey": { "type": "string", "minLength": 1 },
-            "maxConnections": { "type": "integer", "minimum": 8, "maximum": 500 }
+            "maxConnections": {
+              "type": "integer",
+              "minimum": 3,
+              "maximum": 500,
+              "description": "Each API replica's pool: ingest.connections plus at least 2, which the templates check (the smallest is 1 for ingestion and 2 for the rest)."
+            }
+          }
+        },
+        "ingest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["connections", "batchConcurrency"],
+          "description": "Ingestion's share of the API's pool (ADR 0015). The templates refuse connections above database.maxConnections minus 2 and batchConcurrency above connections, as the API does at start.",
+          "properties": {
+            "connections": { "type": "integer", "minimum": 1, "maximum": 500 },
+            "batchConcurrency": { "type": "integer", "minimum": 1, "maximum": 500 }
+          }
+        },
+        "agents": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["livenessTimeout"],
+          "properties": {
+            "livenessTimeout": {
+              "type": "string",
+              "pattern": "^([6-9]|[1-9][0-9]+)s$",
+              "description": "STONEFLY_AGENT_LIVENESS_TIMEOUT of the API and the engine alike, in whole seconds above 5: the API holds a poll for it less 5 s."
+            }
           }
         },
         "secretsKey": {
@@ -182,14 +219,7 @@
         "preStopSleepSeconds": { "type": "integer", "minimum": 0 },
         "resources": { "$ref": "#/$defs/resources" },
         "podDisruptionBudget": { "$ref": "#/$defs/pdb" },
-        "extraEnv": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "required": ["name"],
-            "properties": { "name": { "type": "string", "pattern": "^STONEFLY_[A-Z0-9_]+$" } }
-          }
-        },
+        "extraEnv": { "$ref": "#/$defs/extraEnv" },
         "podAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },
         "nodeSelector": { "$ref": "#/$defs/scheduling/nodeSelector" },
         "tolerations": { "$ref": "#/$defs/scheduling/tolerations" },
@@ -202,6 +232,39 @@
       "then": {
         "$comment": "A production server refuses to start without its secrets key.",
         "properties": { "secretsKey": { "properties": { "existingSecret": { "minLength": 1 } } } }
+      }
+    },
+    "engine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "replicas",
+        "database",
+        "shutdownGraceSeconds",
+        "terminationGracePeriodSeconds",
+        "resources",
+        "podDisruptionBudget"
+      ],
+      "description": "The engine (stonefly-server engine). It runs server.image with server.database's Secret, server.log and server.agents.livenessTimeout.",
+      "properties": {
+        "replicas": { "type": "integer", "minimum": 1 },
+        "database": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["maxConnections"],
+          "properties": {
+            "maxConnections": { "type": "integer", "minimum": 1, "maximum": 500 }
+          }
+        },
+        "shutdownGraceSeconds": { "type": "integer", "minimum": 1 },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 1 },
+        "resources": { "$ref": "#/$defs/resources" },
+        "podDisruptionBudget": { "$ref": "#/$defs/pdb" },
+        "extraEnv": { "$ref": "#/$defs/extraEnv" },
+        "podAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },
+        "nodeSelector": { "$ref": "#/$defs/scheduling/nodeSelector" },
+        "tolerations": { "$ref": "#/$defs/scheduling/tolerations" },
+        "affinity": { "$ref": "#/$defs/scheduling/affinity" }
       }
     },
     "web": {
@@ -280,6 +343,7 @@
         "enabled",
         "ingressFrom",
         "metricsFrom",
+        "agentFrom",
         "dnsTo",
         "databaseTo",
         "databasePort",
@@ -289,6 +353,7 @@
         "enabled": { "type": "boolean" },
         "ingressFrom": { "$ref": "#/$defs/peers" },
         "metricsFrom": { "$ref": "#/$defs/peers" },
+        "agentFrom": { "$ref": "#/$defs/peers" },
         "dnsTo": { "$ref": "#/$defs/peers" },
         "databaseTo": { "$ref": "#/$defs/peers" },
         "databasePort": { "type": "integer", "minimum": 1, "maximum": 65535 },
