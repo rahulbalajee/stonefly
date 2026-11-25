@@ -223,27 +223,35 @@ function TimelineSection({
           onRetry={() => void timeline.refetch()}
         />
       ) : (
-        <div
-          role="img"
-          aria-label={timelineSummary(timeline.data)}
-          className="flex h-6 items-stretch gap-px overflow-hidden rounded-sm"
-        >
-          {slots(timeline.data).map((cell, index) => (
-            <span
-              // biome-ignore lint/suspicious/noArrayIndexKey: a slot is its place in time
-              key={index}
-              title={cell === null ? undefined : cellTitle(cell, resolution)}
-              data-status={cell?.status ?? "none"}
-              className={cn(
-                "min-w-px flex-1",
-                cell === null || cell.status === null || cell.status === undefined
-                  ? "bg-line"
-                  : STATUS_FILL[cell.status],
-                cell?.provisional === true && "strip-provisional",
-              )}
-            />
-          ))}
-        </div>
+        <>
+          <div
+            role="img"
+            aria-label={timelineSummary(timeline.data)}
+            className="flex h-6 items-stretch gap-px overflow-hidden rounded-sm"
+          >
+            {slots(timeline.data).map((cell, index) => (
+              <span
+                // biome-ignore lint/suspicious/noArrayIndexKey: a slot is its place in time
+                key={index}
+                title={cell === null ? undefined : cellTitle(cell, resolution)}
+                data-status={cell?.status ?? "none"}
+                className={cn(
+                  "min-w-px flex-1",
+                  cell === null || cell.status === null || cell.status === undefined
+                    ? "bg-line"
+                    : STATUS_FILL[cell.status],
+                  cell?.provisional === true && "strip-provisional",
+                )}
+              />
+            ))}
+          </div>
+          {/* The bar's summary is read out already; this one is for the eye only. */}
+          {timeline.data.cells.length === 0 && (
+            <p aria-hidden="true" className="text-sm text-muted">
+              No reads in this range.
+            </p>
+          )}
+        </>
       )}
     </section>
   );

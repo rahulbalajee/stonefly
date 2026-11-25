@@ -131,6 +131,8 @@ describe("a stream's page", () => {
     const sent = fake.requests.filter((r) => r.url.includes("/timeline")).at(-1);
     expect(new URL(sent?.url ?? "").searchParams.get("resolution")).toBe("hour");
     expect(await within(history).findByRole("img")).toHaveAccessibleName("No reads in this range.");
+    // Said in words on screen too, not only to screen readers: an empty bar alone explains nothing.
+    expect(within(history).getByText("No reads in this range.")).toBeVisible();
   });
 
   it("lists status changes and pages the request log, which shows the edge and never a secret", async () => {
