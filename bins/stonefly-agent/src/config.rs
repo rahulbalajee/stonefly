@@ -14,7 +14,7 @@ use secrecy::SecretString;
 use stonefly_agent_core::control::AgentToken;
 use stonefly_infra_http::{AddressPolicy, Nat64Prefix};
 use stonefly_telemetry::{LogConfig, LogFormat};
-use url::Url;
+use url::{Host, Url};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -271,6 +271,39 @@ fn parse_control_plane_url(raw: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+/// A warning when the control plane is reached over plain http across a network: the agent
+/// token, the assignments with their opened credentials and every report would cross it in
+/// clear. Plain http stays quiet on this host (development, tests) and to a cluster Service
+/// name (one label, or under `.svc`), which ADR 0013 accepts inside the cluster behind its
+/// NetworkPolicy until the agent path gets TLS (Phase 7). The agent cannot tell kind from
+/// another cluster, so the Service name is what it goes by.
+pub(crate) fn plain_http_warning(url: &Url) -> Option<String> {
+    if url.scheme() != "http" {
+        return None;
+    }
+    let on_this_host = match url.host()? {
+        Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+        Host::Ipv4(address) => address.is_loopback(),
+        Host::Ipv6(address) => address.is_loopback(),
+    };
+    let service = match url.host()? {
+        Host::Domain(name) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            !name.contains('.') || name.ends_with(".svc") || name.ends_with(".svc.cluster.local")
+        }
+        Host::Ipv4(_) | Host::Ipv6(_) => false,
+    };
+    if on_this_host || service {
+        return None;
+    }
+    Some(format!(
+        "the control plane is reached over plain http at {}: the agent token, the opened \
+         credentials of every assignment and every report cross the network in clear. Use \
+         https, or a cluster Service name behind the agent listener's NetworkPolicy (ADR 0013)",
+        url.host_str().unwrap_or_default()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, reason = "tests")]
@@ -400,5 +433,32 @@ mod tests {
         assert_eq!(cli.agent_name(), "probe-eu-1");
         let cli = parse(&["--token", TOKEN]).unwrap();
         assert!(!cli.agent_name().is_empty());
+    }
+
+    #[test]
+    fn plain_http_is_warned_about_unless_it_stays_on_the_cluster_or_the_host() {
+        let warning = |raw: &str| plain_http_warning(&Url::parse(raw).unwrap());
+        // On the cluster network behind its NetworkPolicy (ADR 0013), or on this host.
+        for quiet in [
+            "https://control.example.com",
+            "http://stonefly-agent-api:8081",
+            "http://stonefly-agent-api.stonefly.svc:8081",
+            "http://stonefly-agent-api.stonefly.svc.cluster.local:8081",
+            "http://127.0.0.1:8081",
+            "http://[::1]:8081",
+            "http://localhost:8081",
+        ] {
+            assert_eq!(warning(quiet), None, "{quiet}");
+        }
+        // Anywhere else the token and the opened credentials would cross a network in clear.
+        for loud in [
+            "http://control.example.com:8081",
+            "http://192.0.2.10:8081",
+            "http://[2001:db8::1]:8081",
+        ] {
+            let text = warning(loud).unwrap_or_default();
+            assert!(text.contains("in clear"), "{loud}: {text}");
+            assert!(text.contains("https"), "{loud}: {text}");
+        }
     }
 }

@@ -8,7 +8,7 @@ use std::fmt;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, LOCATION};
 use reqwest::{Method, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
@@ -169,6 +169,11 @@ impl HttpControlPlane {
             // The agent listener is reached directly, never through a proxy from the
             // environment, which would see the token and the opened credentials.
             .no_proxy()
+            // Never followed: a 302 or 303 turns POST /observations into a GET whose answer
+            // would read as a receipt for a batch never stored, and a 307 would post the
+            // batch and the token wherever the Location says. The address is configured, so
+            // a redirect means it is wrong; the call fails saying so.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| ClientError::Client(error.without_url().to_string()))?;
         Ok(Self {
@@ -211,6 +216,14 @@ impl HttpControlPlane {
             .await
             .map_err(|error| ControlError::Unavailable(describe(&error)))?;
         let status = response.status();
+        if status.is_redirection() {
+            let location = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            return Err(redirected(status, location.as_deref()));
+        }
         let bytes = response
             .bytes()
             .await
@@ -239,6 +252,22 @@ fn describe(error: &reqwest::Error) -> String {
         source = cause.source();
     }
     text
+}
+
+/// A redirect from the control plane: never followed, and sending again cannot help.
+fn redirected(status: StatusCode, location: Option<&str>) -> ControlError {
+    // Cut: the detail is logged, and whatever answered may not be the control plane.
+    let to = location.map_or_else(String::new, |location| {
+        format!(" to {}", location.chars().take(200).collect::<String>())
+    });
+    ControlError::Refused {
+        status: status.as_u16(),
+        code: "redirect".to_owned(),
+        detail: format!(
+            "the control plane answered with a redirect{to}, which the agent never follows: \
+             check STONEFLY_AGENT_CONTROL_PLANE_URL (http where only https is served?)"
+        ),
+    }
 }
 
 /// What a refused request means for the agent, from its status and problem document.

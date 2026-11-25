@@ -259,6 +259,68 @@ async fn refusals_read_as_what_the_agent_must_do() {
 }
 
 #[tokio::test]
+async fn a_redirect_is_never_followed_and_refuses_the_call() {
+    // A 302 turns POST /observations into a GET elsewhere, whose answer would read as a
+    // receipt for a batch never stored; a 307 would post the batch, token and all, wherever
+    // the Location says. The control plane's URL is configured: a redirect means it is wrong.
+    let moved = Arc::new(Mutex::new(Vec::<String>::new()));
+    let statuses = Arc::new(Mutex::new(vec![302_u16, 307]));
+    let app = Router::new()
+        .route(
+            "/agent/v1/observations",
+            post({
+                let statuses = statuses.clone();
+                move || async move {
+                    let status = statuses.lock().unwrap().remove(0);
+                    (
+                        StatusCode::from_u16(status).unwrap(),
+                        [(header::LOCATION, "/agent/v1/moved")],
+                    )
+                }
+            }),
+        )
+        .route(
+            "/agent/v1/moved",
+            get({
+                let moved = moved.clone();
+                move || async move {
+                    moved.lock().unwrap().push("GET".to_owned());
+                    json!({ "stored": [Uuid::from_u128(7)] }).to_string()
+                }
+            })
+            .post({
+                let moved = moved.clone();
+                move || async move {
+                    moved.lock().unwrap().push("POST".to_owned());
+                    json!({ "stored": [Uuid::from_u128(7)] }).to_string()
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let batch = ObservationBatch {
+        agent_id: Uuid::from_u128(0xa1),
+        batch_id: Uuid::from_u128(0xb3),
+        reports: Vec::new(),
+    };
+    let plane = client(Url::parse(&format!("http://{address}")).unwrap());
+    for expected in [302, 307] {
+        let error = plane.observations(&batch).await.unwrap_err();
+        let ControlError::Refused { status, detail, .. } = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(*status, expected, "{error:?}");
+        assert!(detail.contains("redirect"), "{detail}");
+    }
+    assert!(
+        moved.lock().unwrap().is_empty(),
+        "{:?}",
+        moved.lock().unwrap()
+    );
+}
+
+#[tokio::test]
 async fn an_unreachable_control_plane_is_unavailable_and_never_shows_the_token() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

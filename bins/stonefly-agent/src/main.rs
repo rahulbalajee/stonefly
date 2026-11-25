@@ -21,7 +21,7 @@ use stonefly_infra_http::Fetcher;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::Cli;
+use crate::config::{Cli, plain_http_warning};
 use crate::ops::{OpsState, ops_router};
 
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -77,6 +77,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         control_plane = %cli.control_plane_url,
         "starting"
     );
+    if let Some(warning) = plain_http_warning(&cli.control_plane_url) {
+        tracing::warn!("{warning}");
+    }
     // ADR 0016: the lists that widen or narrow the fetch policy are logged at start.
     tracing::info!(
         allowed = ?policy.allowed(),
