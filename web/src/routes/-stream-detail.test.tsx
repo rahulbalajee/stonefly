@@ -160,6 +160,10 @@ describe("a stream's page", () => {
 
     const rounds = await screen.findByRole("table", { name: "Reload rounds, newest first" });
     expect(within(rounds).getAllByRole("row")).toHaveLength(3);
+    // The log is read on a beat, and says when: "the last hour" of when it was read.
+    expect(
+      screen.getByText(/^The last hour, as read at \d{1,2}:\d{2}:\d{2}/, { exact: false }),
+    ).toBeVisible();
     expect(within(rounds).getAllByRole("row")[1]).toHaveTextContent("2 read, 1 failed");
     await userEvent.click(screen.getByRole("button", { name: "Show older rounds" }));
     await waitFor(() => expect(within(rounds).getAllByRole("row")).toHaveLength(4));

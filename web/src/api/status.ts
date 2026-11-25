@@ -146,9 +146,11 @@ export const timelineQuery = (api: ApiClient, endpointId: string, resolution: Ti
 /** Pages of history an operator reads a screen at a time. */
 export const HISTORY_PAGE_SIZE = 20;
 /**
- * The status changes are read again on this beat. Live changes go to the top of the first
- * page, which is kept to a page's size; the read puts back what that trimmed and anything
- * the paging moved, so a page left open for days stays both bounded and right.
+ * History is read again on this beat. Live changes go to the top of the status changes' first
+ * page, which is kept to a page's size; the read puts back what that trimmed and anything the
+ * paging moved, so a page left open for days stays both bounded and right. The request logs
+ * have no events at all: without the beat, "the last hour" would be the hour before the page
+ * was opened.
  */
 export const HISTORY_REFRESH_MS = 60_000;
 
@@ -187,6 +189,7 @@ export const pollsQuery = (api: ApiClient, endpointId: string) =>
       ),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (page) => page.next_cursor ?? undefined,
+    refetchInterval: HISTORY_REFRESH_MS,
   });
 
 /** The request log's timed segment downloads, newest first. */
@@ -202,4 +205,5 @@ export const samplesQuery = (api: ApiClient, endpointId: string) =>
       ),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (page) => page.next_cursor ?? undefined,
+    refetchInterval: HISTORY_REFRESH_MS,
   });

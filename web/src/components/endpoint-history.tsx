@@ -372,16 +372,25 @@ function RequestLog({
           ]}
         />
       </div>
-      <p className="text-sm text-muted">
-        The last hour. Secret values in URLs were replaced by REDACTED before they were stored; the
-        headers the agent sent are never kept.
-      </p>
       {log === "polls" ? (
         <PollLog endpointId={endpointId} />
       ) : (
         <SampleLog endpointId={endpointId} />
       )}
     </section>
+  );
+}
+
+/**
+ * What the log covers, and as of when: it is read again every minute, not moved by events, so
+ * "the last hour" is the hour before that read.
+ */
+function LogNote({ readAt }: { readAt: number }) {
+  return (
+    <p className="text-sm text-muted">
+      The last hour, as read at {formatTime(readAt)}. Secret values in URLs were replaced by
+      REDACTED before they were stored; the headers the agent sent are never kept.
+    </p>
   );
 }
 
@@ -428,9 +437,15 @@ function PollLog({ endpointId }: { endpointId: string }) {
     );
   }
   if (items.length === 0)
-    return <p className="text-sm text-muted">No reload rounds in the last hour.</p>;
+    return (
+      <>
+        <LogNote readAt={polls.dataUpdatedAt} />
+        <p className="text-sm text-muted">No reload rounds in the last hour.</p>
+      </>
+    );
   return (
     <>
+      <LogNote readAt={polls.dataUpdatedAt} />
       <LogTable
         caption="Reload rounds, newest first"
         headers={["Started", "Status after", "Reads", "Furthest behind", "Size", "Requests"]}
@@ -568,9 +583,15 @@ function SampleLog({ endpointId }: { endpointId: string }) {
     );
   }
   if (items.length === 0)
-    return <p className="text-sm text-muted">No segment downloads in the last hour.</p>;
+    return (
+      <>
+        <LogNote readAt={samples.dataUpdatedAt} />
+        <p className="text-sm text-muted">No segment downloads in the last hour.</p>
+      </>
+    );
   return (
     <>
+      <LogNote readAt={samples.dataUpdatedAt} />
       <LogTable
         caption="Segment downloads, newest first"
         headers={[

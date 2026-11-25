@@ -1,8 +1,19 @@
 import { type InfiniteData, InfiniteQueryObserver, QueryClient } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
 import { json } from "@/test/render";
-import { type ChannelOverview, createApiClient, type StatusOverview } from "./client";
-import { HISTORY_REFRESH_MS, statusChangesQuery, statusOverviewQuery } from "./status";
+import {
+  type ApiClient,
+  type ChannelOverview,
+  createApiClient,
+  type StatusOverview,
+} from "./client";
+import {
+  HISTORY_REFRESH_MS,
+  pollsQuery,
+  samplesQuery,
+  statusChangesQuery,
+  statusOverviewQuery,
+} from "./status";
 
 function page(status: ChannelOverview["status"], version: number): StatusOverview {
   return {
@@ -30,31 +41,49 @@ function page(status: ChannelOverview["status"], version: number): StatusOvervie
   };
 }
 
-describe("the status change history", () => {
-  it("is read again on a beat, so a page left open for days stays bounded and right", async () => {
-    vi.useFakeTimers();
-    try {
-      let reads = 0;
-      const api = createApiClient({
-        baseUrl: "http://stonefly.test",
-        fetch: async () => {
-          reads += 1;
-          return json({ items: [], next_cursor: null });
-        },
-      });
-      const client = new QueryClient();
-      const observer = new InfiniteQueryObserver(client, statusChangesQuery(api, "e1"));
-      const unsubscribe = observer.subscribe(() => {});
-      await vi.advanceTimersByTimeAsync(10);
-      expect(reads).toBe(1);
-      await vi.advanceTimersByTimeAsync(HISTORY_REFRESH_MS);
-      expect(reads).toBe(2);
-      unsubscribe();
-      client.clear();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+describe("the status change history and the request logs", () => {
+  type Observe = (
+    client: QueryClient,
+    api: ApiClient,
+  ) => { subscribe: (f: () => void) => () => void };
+  const observe: [string, Observe][] = [
+    [
+      "status changes",
+      (client, api) => new InfiniteQueryObserver(client, statusChangesQuery(api, "e1")),
+    ],
+    ["reload rounds", (client, api) => new InfiniteQueryObserver(client, pollsQuery(api, "e1"))],
+    [
+      "segment downloads",
+      (client, api) => new InfiniteQueryObserver(client, samplesQuery(api, "e1")),
+    ],
+  ];
+  it.each(observe)(
+    "read the %s again on a beat, so a page left open for days stays right",
+    async (_, start) => {
+      vi.useFakeTimers();
+      try {
+        let reads = 0;
+        const api = createApiClient({
+          baseUrl: "http://stonefly.test",
+          fetch: async () => {
+            reads += 1;
+            return json({ items: [], next_cursor: null });
+          },
+        });
+        const client = new QueryClient();
+        const observer = start(client, api);
+        const unsubscribe = observer.subscribe(() => {});
+        await vi.advanceTimersByTimeAsync(10);
+        expect(reads).toBe(1);
+        await vi.advanceTimersByTimeAsync(HISTORY_REFRESH_MS);
+        expect(reads).toBe(2);
+        unsubscribe();
+        client.clear();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 });
 
 describe("the overview query", () => {
