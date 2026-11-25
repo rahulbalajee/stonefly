@@ -2903,8 +2903,11 @@ dependencies = [
  "stonefly-application",
  "stonefly-domain",
  "stonefly-infra-crypto",
+ "stonefly-protocol",
  "stonefly-testkit",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

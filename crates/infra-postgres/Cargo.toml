@@ -22,10 +22,13 @@ uuid.workspace = true
 
 [dev-dependencies]
 stonefly-infra-crypto.workspace = true
+stonefly-protocol.workspace = true
 stonefly-testkit.workspace = true
 metrics-exporter-prometheus.workspace = true
 secrecy.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
