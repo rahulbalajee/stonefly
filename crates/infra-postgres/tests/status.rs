@@ -1579,6 +1579,7 @@ async fn every_status_query_is_served_by_an_index(pool: PgPool) {
             .await
             .unwrap();
     let mut explained = 0;
+    let mut reasons_checked = false;
     for statement in statements
         .iter()
         .filter(|s| WATCHED.iter().any(|table| s.contains(table)))
@@ -1611,9 +1612,20 @@ async fn every_status_query_is_served_by_an_index(pool: PgPool) {
                 "{statement}\nindexes: {used:?}"
             );
         }
+        // A timeline's reasons find the newest change into each status with one probe, also
+        // for a status the endpoint never entered.
+        if statement.contains("cross join lateral") && statement.contains("to_status = s.status") {
+            let used = indexes(&mut conn, statement).await;
+            assert!(
+                used.iter().any(|name| name == "status_changes_reason"),
+                "{statement}\nindexes: {used:?}"
+            );
+            reasons_checked = true;
+        }
         explained += 1;
     }
 
+    assert!(reasons_checked, "{statements:#?}");
     // Every store, feed and agent list statement above.
     assert!(
         explained >= 22,

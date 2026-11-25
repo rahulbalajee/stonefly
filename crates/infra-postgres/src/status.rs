@@ -1,8 +1,8 @@
 //! Reads of the judged status and the observations behind it (PR 1.4.8).
 //!
 //! Every query filters on the tenant, and every one is served by an index: the channel and
-//! endpoint keys, the state rows' primary keys, `status_changes (tenant_id, endpoint_id, at)`,
-//! and the observation tables' `(endpoint_id, observed_at)` and rollups' `(endpoint_id,
+//! endpoint keys, the state rows' primary keys, `status_changes (tenant_id, endpoint_id, at)`
+//! and `(tenant_id, endpoint_id, to_status, at)`, and the observation tables' `(endpoint_id, observed_at)` and rollups' `(endpoint_id,
 //! minute|hour)` within the time range (`crates/infra-postgres/tests/status.rs` checks the
 //! plans on a seeded database).
 
@@ -948,7 +948,8 @@ impl StatusStore for PgStatusStore {
         endpoint: EndpointId,
         before: jiff::Timestamp,
     ) -> Result<Vec<(Status, String)>, RepoError> {
-        // Per status, one backward walk of the endpoint's changes to the newest into it.
+        // Per status, one probe of `status_changes_reason` for the newest change into it, also
+        // for a status the endpoint never entered (no walk of its whole history).
         let rows = sqlx::query!(
             "select s.status as \"status!\", c.reason as \"reason!\"
                from unnest(array['up', 'degraded', 'down', 'unknown']) as s (status)
