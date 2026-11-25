@@ -1,5 +1,6 @@
 //! The control-plane client against a fake agent listener on loopback: what each call sends
-//! (bearer token, query parameters, JSON), and how each refusal reads.
+//! (bearer token, query parameters, JSON), how each refusal reads, and that a 503 from
+//! ingestion is sent again under the same batch id.
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
@@ -15,14 +16,22 @@ use axum::routing::{get, post};
 use jiff::{SignedDuration, Timestamp};
 use secrecy::SecretString;
 use serde_json::{Value, json};
+use stonefly_agent_core::clock::ClockOffset;
 use stonefly_agent_core::control::{
     AgentToken, ControlError, ControlPlane, HttpControlPlane, PollQuery,
 };
+use stonefly_agent_core::link::Link;
+use stonefly_agent_core::sink::{Item, ObservationSink, Observed};
+use stonefly_agent_core::uploader::{Uploader, UploaderSettings};
+use stonefly_application::system::SystemClock;
 use stonefly_protocol::{
     BatchReceipt, Capabilities, DeregisterRequest, FencedEndpoint, ObservationBatch,
-    ProbeTestOutcome, ProbeTestResult, Problem, RegisterRequest, StaleGeneration,
+    ProbeTestOutcome, ProbeTestResult, Problem, RegisterRequest, Sample, SampleOutcome,
+    StaleGeneration,
 };
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
@@ -95,7 +104,11 @@ fn client(base: Url) -> HttpControlPlane {
 }
 
 fn problem(status: u16, code: &str) -> Value {
-    serde_json::to_value(Problem::new(status, code, "detail from the server")).unwrap()
+    problem_with(status, code, "detail from the server")
+}
+
+fn problem_with(status: u16, code: &str, detail: &str) -> Value {
+    serde_json::to_value(Problem::new(status, code, detail)).unwrap()
 }
 
 fn registration() -> RegisterRequest {
@@ -433,4 +446,120 @@ async fn an_opaque_version_with_a_plus_comes_back_to_the_server_as_it_was() {
         decoded.contains(&("version".to_owned(), "v12+9f3a".to_owned())),
         "{decoded:?}"
     );
+}
+
+#[tokio::test]
+async fn a_503_from_ingestion_is_retried_under_the_same_batch_id_with_backoff() {
+    // Ingestion answers 503 while its connections are taken, when a status change
+    // transaction is cut at its time bound, and during a rollout that brings a newer memory
+    // format: each time nothing of the batch was stored, so it goes again as it was.
+    let posts: Arc<Mutex<Vec<(std::time::Instant, Value)>>> = Arc::default();
+    let app = Router::new()
+        .route(
+            "/agent/v1/register",
+            post(|| async {
+                json!({
+                    "agent_id": Uuid::from_u128(0xa1),
+                    "region": "home",
+                    "protocol_version": 1,
+                    "server_time": Timestamp::now(),
+                    "liveness_timeout": "PT15S",
+                })
+                .to_string()
+            }),
+        )
+        .route(
+            "/agent/v1/observations",
+            post({
+                let posts = posts.clone();
+                move |body: Bytes| async move {
+                    let batch: Value = serde_json::from_slice(&body).unwrap();
+                    let attempt = {
+                        let mut posts = posts.lock().unwrap();
+                        posts.push((std::time::Instant::now(), batch.clone()));
+                        posts.len()
+                    };
+                    let detail = match attempt {
+                        1 => "ingestion's connections are all taken: try again",
+                        2 => "a status change took longer than its bound: try again",
+                        3 => "the endpoint's memory has a newer format: try again",
+                        _ => {
+                            let endpoints: Vec<Value> = batch["reports"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|report| report["endpoint_id"].clone())
+                                .collect();
+                            return (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "application/json")],
+                                json!({ "stored": endpoints }).to_string(),
+                            );
+                        }
+                    };
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        problem_with(503, "unavailable", detail).to_string(),
+                    )
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let link = Arc::new(Link::new(
+        Arc::new(client(Url::parse(&format!("http://{address}")).unwrap())),
+        Arc::new(SystemClock),
+        registration(),
+        ClockOffset::default(),
+    ));
+    let (sink, receiver) = ObservationSink::channel(100);
+    let (events, _events) = mpsc::unbounded_channel();
+    let settings = UploaderSettings {
+        flush_after: Duration::from_millis(10),
+        retry_min: Duration::from_millis(100),
+        retry_max: Duration::from_millis(800),
+        ..UploaderSettings::default()
+    };
+    let uploader = Uploader::new(link, events, settings);
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(uploader.clone().run(receiver, stop.clone()));
+    assert!(sink.emit(Observed {
+        endpoint_id: Uuid::from_u128(0xe1),
+        generation: 3,
+        item: Item::Sample(Sample {
+            rendition: "360p/index.m3u8".to_owned(),
+            sequence: 7,
+            started_at: Timestamp::now(),
+            segment_duration: SignedDuration::from_secs(4),
+            outcome: SampleOutcome::Downloaded {
+                time_to_first_byte: SignedDuration::from_millis(40),
+                total: SignedDuration::from_millis(300),
+                bytes: 500_000,
+            },
+            request: None,
+        }),
+        clock_offset: None,
+    }));
+    let started = std::time::Instant::now();
+    while posts.lock().unwrap().len() < 4 && started.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stop.cancel();
+    task.await.unwrap();
+
+    let posts = posts.lock().unwrap().clone();
+    assert_eq!(posts.len(), 4, "three 503s, then stored");
+    let ids: Vec<&Value> = posts.iter().map(|(_, batch)| &batch["batch_id"]).collect();
+    assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+    // The waits back off: each at least half its step, the steps doubling from 100 ms.
+    let waits: Vec<Duration> = posts.windows(2).map(|pair| pair[1].0 - pair[0].0).collect();
+    for (wait, step) in waits.iter().zip([100, 200, 400]) {
+        let step = Duration::from_millis(step);
+        assert!(*wait >= step / 2 && *wait <= step * 3, "{waits:?}");
+    }
+    let stats = uploader.stats();
+    assert_eq!((stats.delivered, stats.dropped), (1, 0), "{stats:?}");
 }

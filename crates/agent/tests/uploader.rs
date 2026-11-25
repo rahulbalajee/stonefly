@@ -591,6 +591,75 @@ async fn a_stale_generation_stops_the_session_and_the_rest_counts_as_delivered()
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_configuration_change_drops_the_old_sessions_buffered_reports_on_the_409() {
+    // A probe configuration change moves the assignment to a new generation with the same
+    // agent (PR #13). Until the old session learns of it, it keeps reporting under the old
+    // generation; batches take 2 s here, so its reports pile up behind the batch in flight.
+    let mut running = start(UploaderSettings::default());
+    *running.plane.cost.lock().unwrap() = Some(Cost {
+        base: Duration::from_secs(2),
+        per_report: Duration::ZERO,
+        per_observation: Duration::ZERO,
+    });
+    running.produce(0, 3).await;
+    *running.plane.fence.lock().unwrap() = Some(FencedEndpoint {
+        endpoint_id: Uuid::from_u128(1),
+        current_generation: Some(2),
+    });
+    // The old session's reports (generation 1), then the new session's (generation 2).
+    running.produce(3, 4).await;
+    for sequence in 100..104 {
+        assert!(
+            running
+                .sink
+                .emit(observed(1, 2, sequence, running.clock.now()))
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(10)).await;
+
+    let Event::Fenced(fence) = running.events.try_recv().unwrap() else {
+        panic!("not a fence");
+    };
+    assert_eq!((fence.refused, fence.current_generation), (1, Some(2)));
+    let (plane, uploader) = running.finish().await;
+    // Only the batch in flight when the configuration changed carried generation 1: on its
+    // 409 the reports buffered behind it were dropped, and what the old session emitted
+    // after was dropped before it was sent. Nothing went again, under either generation.
+    let generations: Vec<Vec<i64>> = plane
+        .received()
+        .iter()
+        .map(|received| {
+            received
+                .batch
+                .reports
+                .iter()
+                .map(|report| report.generation)
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        generations
+            .iter()
+            .filter(|batch| batch.contains(&1))
+            .count(),
+        1,
+        "{generations:?}"
+    );
+    assert!(
+        generations[1..].iter().all(|batch| batch == &[2]),
+        "{generations:?}"
+    );
+    assert_eq!(plane.stored_sequences(), [100, 101, 102, 103]);
+    let stats = uploader.stats();
+    assert_eq!(
+        (stats.delivered, stats.fenced, stats.dropped),
+        (4, 7, 0),
+        "{stats:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn observations_lost_before_the_uploader_took_them_count_as_dropped() {
     let plane = FakePlane::new();
     let clock = plane.clock.clone();

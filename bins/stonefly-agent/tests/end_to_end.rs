@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ipnet::IpNet;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use secrecy::ExposeSecret;
 use serde_json::json;
 use sqlx::PgPool;
@@ -263,6 +263,21 @@ async fn wait_for(pool: &PgPool, wanted: &str, limit: Duration) -> Duration {
     }
 }
 
+/// A stream `demo` of two renditions and 1 s segments, on the system clock.
+fn demo_origin() -> Origin {
+    let config = OriginConfig::from_json(
+        r#"{"streams": [{
+            "name": "demo", "segment_duration": "1s", "window": 6,
+            "renditions": [
+                {"name": "720p", "bandwidth": 2800000, "resolution": "1280x720", "codecs": "avc1.64001f,mp4a.40.2"},
+                {"name": "360p", "bandwidth": 800000, "resolution": "640x360", "codecs": "avc1.4d401e,mp4a.40.2"}
+            ]
+        }]}"#,
+    )
+    .unwrap();
+    Origin::new(config, Arc::new(SystemClock), Arc::new(SyntheticSegments)).unwrap()
+}
+
 /// The agent's control-plane client with a switch that cuts it off, as a crash or a lost
 /// network would: from then on no request of the agent reaches the server, a deregistration
 /// included.
@@ -390,17 +405,7 @@ async fn an_endpoint_goes_up_down_up_moves_on_a_graceful_stop_and_turns_unknown_
     pool: PgPool,
 ) {
     let stop = CancellationToken::new();
-    let config = OriginConfig::from_json(
-        r#"{"streams": [{
-            "name": "demo", "segment_duration": "1s", "window": 6,
-            "renditions": [
-                {"name": "720p", "bandwidth": 2800000, "resolution": "1280x720", "codecs": "avc1.64001f,mp4a.40.2"},
-                {"name": "360p", "bandwidth": 800000, "resolution": "640x360", "codecs": "avc1.4d401e,mp4a.40.2"}
-            ]
-        }]}"#,
-    )
-    .unwrap();
-    let origin = Origin::new(config, Arc::new(SystemClock), Arc::new(SyntheticSegments)).unwrap();
+    let origin = demo_origin();
     let running = RunningOrigin::start(origin.clone()).await.unwrap();
     seed(&pool, &running.media_url("/live/demo/master.m3u8")).await;
     let engine = run_engine(&pool, stop.clone());
@@ -529,6 +534,79 @@ async fn an_endpoint_goes_up_down_up_moves_on_a_graceful_stop_and_turns_unknown_
     running.stop().await.unwrap();
 }
 
+/// The system clock running `ahead` of the server's, as on a host whose clock is wrong.
+#[derive(Debug)]
+struct SkewedClock {
+    ahead: SignedDuration,
+}
+
+impl Clock for SkewedClock {
+    fn now(&self) -> Timestamp {
+        SystemClock.now().checked_add(self.ahead).unwrap()
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_agent_whose_clock_runs_ahead_is_judged_on_the_servers_clock(pool: PgPool) {
+    // The clock offset is the agent's clock minus the server's (ADR 0013) and ingestion
+    // subtracts it. An agent 40 s ahead stamps its observations 40 s in the future, past the
+    // 30 s ingestion takes: only the right sign, end to end, gets them stored, and at the
+    // server's time.
+    let stop = CancellationToken::new();
+    let origin = demo_origin();
+    let running = RunningOrigin::start(origin).await.unwrap();
+    seed(&pool, &running.media_url("/live/demo/master.m3u8")).await;
+    let engine = run_engine(&pool, stop.clone());
+    engine.maintain_partitions().await.unwrap();
+    let (listener, token) = serve_agent_listener(&pool, stop.clone()).await;
+    let (agent, _plane) = start_agent(
+        &listener,
+        &token,
+        "e2e-agent-ahead",
+        Arc::new(SkewedClock {
+            ahead: SignedDuration::from_secs(40),
+        }),
+    );
+    wait_until(Duration::from_secs(20), "a stored report", || async {
+        sqlx::query_scalar::<_, i64>("select count(*) from probe_polls where endpoint_id = $1")
+            .bind(Uuid::from_u128(ENDPOINT))
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            > 0
+    })
+    .await;
+    let agent_id = agent.agent_id().unwrap();
+    let offset: Option<i64> =
+        sqlx::query_scalar("select clock_offset_ms from agents where id = $1")
+            .bind(agent_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let behind: f64 = sqlx::query_scalar(
+        "select extract(epoch from now() - last_heard_at)::float8 from endpoint_state
+          where endpoint_id = $1",
+    )
+    .bind(Uuid::from_u128(ENDPOINT))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let stats = agent.upload_stats();
+    agent.stop().await;
+    eprintln!(
+        "E2E an agent 40 s ahead: offset reported {offset:?} ms; last heard {behind:.1} s \
+         before the server's clock"
+    );
+    assert!(
+        offset.is_some_and(|offset| (39_000..=41_000).contains(&offset)),
+        "{offset:?}"
+    );
+    assert!((-1.0..=5.0).contains(&behind), "last heard {behind} s ago");
+    assert_eq!(stats.dropped, 0, "{stats:?}");
+    stop.cancel();
+    running.stop().await.unwrap();
+}
+
 /// One observation of endpoint `endpoint`'s `index`th: three reload rounds of one rendition
 /// read (how per-playlist rounds come) to each segment sample.
 fn observation(report: &mut EndpointReport, index: u64, at: Timestamp) {
@@ -538,10 +616,10 @@ fn observation(report: &mut EndpointReport, index: u64, at: Timestamp) {
             rendition: "360p/index.m3u8".to_owned(),
             sequence,
             started_at: at,
-            segment_duration: jiff::SignedDuration::from_secs(2),
+            segment_duration: SignedDuration::from_secs(2),
             outcome: SampleOutcome::Downloaded {
-                time_to_first_byte: jiff::SignedDuration::from_millis(40),
-                total: jiff::SignedDuration::from_millis(300),
+                time_to_first_byte: SignedDuration::from_millis(40),
+                total: SignedDuration::from_millis(300),
                 bytes: 500_000,
             },
             request: None,
@@ -553,14 +631,14 @@ fn observation(report: &mut EndpointReport, index: u64, at: Timestamp) {
         renditions: vec![RenditionRead {
             rendition: "360p/index.m3u8".to_owned(),
             started_at: at,
-            elapsed: jiff::SignedDuration::from_millis(20),
+            elapsed: SignedDuration::from_millis(20),
             outcome: ReadOutcome::Ok(Snapshot {
-                target_duration: jiff::SignedDuration::from_secs(2),
+                target_duration: SignedDuration::from_secs(2),
                 newest_sequence: sequence,
                 segment_count: 6,
-                newest_segment_duration: jiff::SignedDuration::from_secs(2),
+                newest_segment_duration: SignedDuration::from_secs(2),
                 newest_segment_start: None,
-                mean_segment_duration: jiff::SignedDuration::from_secs(2),
+                mean_segment_duration: SignedDuration::from_secs(2),
                 cadence_spread: None,
                 ended: false,
                 gaps: None,
@@ -639,7 +717,7 @@ async fn what_a_batch_costs_ingestion(pool: PgPool) {
                 .map(|assignment| EndpointReport {
                     endpoint_id: assignment.endpoint_id,
                     generation: assignment.generation,
-                    clock_offset: Some(jiff::SignedDuration::ZERO),
+                    clock_offset: Some(SignedDuration::ZERO),
                     polls: Vec::new(),
                     samples: Vec::new(),
                 })

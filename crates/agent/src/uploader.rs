@@ -10,8 +10,10 @@
 //! after the plane came back at 200 a batch, 67 s at up to 500. A round with more reads than
 //! 200 goes as several rounds. One batch is in flight at a time, so batches land in the order
 //! observed, and a batch that failed is sent again as it was, under the same batch id, so an
-//! answer lost on the way does not store it twice (ADR 0013). Waits between attempts back off
-//! with jitter.
+//! answer lost on the way does not store it twice (ADR 0013). A 503 is retried the same way:
+//! ingestion answers it when its connections stay taken, when a status change outlives its
+//! time bound, and during a rollout for an endpoint whose stored memory has a newer format.
+//! Waits between attempts back off with jitter.
 //!
 //! Through an outage the buffer keeps the last 5 minutes: older observations would be refused
 //! as too old by ingestion anyway (the staleness window has long passed), so the oldest go
