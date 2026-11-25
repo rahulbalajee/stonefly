@@ -7,7 +7,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use jiff::SignedDuration;
 use serde::Deserialize;
-use stonefly_application::agents::{RegisterAnswer, Registration};
+use stonefly_application::agents::{PollView, RegisterAnswer, Registration};
 use stonefly_application::ingest::BatchInput;
 use stonefly_application::ports::MemoryReset;
 use stonefly_domain::ValidationError;
@@ -145,6 +145,12 @@ pub(super) async fn assignments(
         .agents
         .poll(&who, agent, query.version.as_deref(), offset)
         .await?;
+    // Every look is recorded before a recheck replaces it: a look that withholds an assignment
+    // or fails a probe test can still have no news (an agent already in step), and the hold
+    // would otherwise drop what it did unlogged and uncounted. Each failure is in one look
+    // only (a failed test is completed, and a recheck does not reopen what the agent's version
+    // says was withheld), so each is recorded once.
+    record_unopened(agent, &view);
     while !view.has_news() && started.elapsed() + state.long_poll.recheck <= state.long_poll.hold {
         tokio::select! {
             // Shutting down: answer now with the unchanged version, and the agent polls again
@@ -157,9 +163,24 @@ pub(super) async fn assignments(
             .recheck(&who, agent, query.version.as_deref())
             .await?
             .ok_or(AgentError::Unauthenticated)?;
+        record_unopened(agent, &view);
     }
+    Ok(Json(protocol::AssignmentsResponse {
+        version: view.version,
+        server_time: view.server_time,
+        assignments: view
+            .assignments
+            .as_ref()
+            .map(|set| set.iter().map(convert::assignment).collect()),
+        probe_tests: view.probe_tests.iter().map(convert::probe_test).collect(),
+    }))
+}
+
+/// Logs and counts what one look could not hand out because a credential did not open: the
+/// assignments it withheld and the probe tests it failed. Never the value.
+fn record_unopened(agent: AgentId, view: &PollView) {
     for (endpoint, reason) in &view.withheld {
-        // The endpoint turns unknown once its reports stop; this says why. Never the value.
+        // The endpoint turns unknown once its reports stop; this says why.
         tracing::warn!(
             agent_id = %agent,
             endpoint_id = %endpoint,
@@ -187,15 +208,6 @@ pub(super) async fn assignments(
         )
         .increment(1);
     }
-    Ok(Json(protocol::AssignmentsResponse {
-        version: view.version,
-        server_time: view.server_time,
-        assignments: view
-            .assignments
-            .as_ref()
-            .map(|set| set.iter().map(convert::assignment).collect()),
-        probe_tests: view.probe_tests.iter().map(convert::probe_test).collect(),
-    }))
 }
 
 /// `POST /agent/v1/observations`.

@@ -843,6 +843,26 @@ fn counted(rendered: &str, name: &str, label: &str) -> Vec<String> {
         .collect()
 }
 
+/// `stonefly_assignment_credentials_withheld_total` for one `kind`, 0 before its first count.
+fn withheld_count(metrics: &PrometheusHandle, kind: &str) -> u64 {
+    let rendered = metrics.render();
+    let lines = counted(
+        &rendered,
+        "stonefly_assignment_credentials_withheld_total",
+        &format!(r#"kind="{kind}""#),
+    );
+    assert!(lines.len() <= 1, "{rendered}");
+    lines
+        .first()
+        .map_or(0, |line| line.rsplit(' ').next().unwrap().parse().unwrap())
+}
+
+/// A query value as the agent's client sends it: a version may hold `+`, which a query would
+/// otherwise read as a space.
+fn encoded(version: &str) -> String {
+    version.replace('+', "%2B")
+}
+
 /// An assignment whose credential cannot be opened is withheld, logged and counted; one whose
 /// credential cannot be read just now answers 503, which the agent retries.
 #[tokio::test]
@@ -861,14 +881,21 @@ async fn a_credential_that_cannot_be_opened_is_withheld_and_one_unreadable_now_i
     let (status, _, body) = send(&l.app, get(&assignments_path(None), &l.token)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["assignments"].as_array().unwrap().len(), 1);
-    let rendered = metrics.render();
-    let withheld = counted(
-        &rendered,
-        "stonefly_assignment_credentials_withheld_total",
-        r#"kind="assignment""#,
-    );
-    assert_eq!(withheld.len(), 1, "{rendered}");
-    assert!(withheld[0].ends_with(" 1"), "{rendered}");
+    assert_eq!(withheld_count(metrics, "assignment"), 1);
+
+    // The agent's next poll opens the credential again (ADR 0013) and fails again: that attempt
+    // is no news, so the poll is held, and its rechecks must not replace the view before its
+    // withholding is logged and counted. The rechecks do not reopen it, so it counts once.
+    let version = body["version"].as_str().unwrap();
+    assert!(version.contains('+'), "{version}");
+    let (status, _, body) = send(
+        &l.app,
+        get(&assignments_path(Some(&encoded(version))), &l.token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["assignments"], Value::Null, "{body}");
+    assert_eq!(withheld_count(metrics, "assignment"), 2);
 
     l.cipher.set_configured(true);
     l.monitoring.set_available(false);
@@ -876,6 +903,30 @@ async fn a_credential_that_cannot_be_opened_is_withheld_and_one_unreadable_now_i
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(content_type, "application/problem+json");
     assert_eq!(body["code"], "unavailable");
+}
+
+/// A probe test of the stream with this auth profile, queued by an operator.
+async fn queue_test(
+    l: &Listener,
+    profile: stonefly_domain::monitoring::AuthProfileId,
+) -> stonefly_application::ports::ProbeTest {
+    l.tests
+        .create(
+            &Actor::new(
+                tenant(),
+                UserId::from_uuid(Uuid::from_u128(0xbbbb)),
+                Role::Operator,
+            ),
+            NewProbeTest {
+                format: StreamFormat::Hls,
+                source: EndpointSource::Static {
+                    url: PlaybackUrl::parse("https://cdn.example.com/live/master.m3u8").unwrap(),
+                },
+                auth_profile_id: Some(profile),
+            },
+        )
+        .await
+        .unwrap()
 }
 
 /// A probe test whose credential cannot be opened is failed by the server with a result in the
@@ -920,17 +971,52 @@ async fn a_probe_test_whose_credential_cannot_be_opened_is_failed_in_the_protoco
     };
     assert_eq!(failure.kind, stonefly_protocol::FailureKind::Blocked);
     assert!(failure.detail.starts_with("not run:"), "{}", failure.detail);
-    let rendered = metrics.render();
+    assert_eq!(withheld_count(metrics, "probe_test"), 1);
+
+    // An agent already in step with its set: a poll that fails a test is no news, so it is
+    // held, and its rechecks must not replace the view before the failure is logged and
+    // counted. The rechecks claim nothing more, so it counts once.
+    let second = queue_test(&l, profile.id).await;
+    let version = body["version"].as_str().unwrap();
+    let (status, _, body) = send(
+        &l.app,
+        get(&assignments_path(Some(&encoded(version))), &l.token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        counted(
-            &rendered,
-            "stonefly_assignment_credentials_withheld_total",
-            r#"kind="probe_test""#
-        )
-        .len(),
-        1,
-        "{rendered}"
+        (&body["assignments"], &body["probe_tests"]),
+        (&Value::Null, &json!([])),
+        "{body}"
     );
+    let failed = stonefly_application::ports::ProbeTestRepository::get(
+        l.store.as_ref(),
+        tenant(),
+        second.id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(failed.result.is_some(), "{failed:?}");
+    assert_eq!(withheld_count(metrics, "probe_test"), 2);
+
+    // A test queued while a poll is held is claimed by one of its rechecks and failed there:
+    // that look has no news either, and is recorded before the next recheck replaces it.
+    let path = assignments_path(Some(&encoded(body["version"].as_str().unwrap())));
+    let (app, token) = (l.app.clone(), l.token.clone());
+    let held = tokio::spawn(async move { send(&app, get(&path, &token)).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let third = queue_test(&l, profile.id).await;
+    let (status, _, body) = held.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["probe_tests"], json!([]), "{body}");
+    let failed =
+        stonefly_application::ports::ProbeTestRepository::get(l.store.as_ref(), tenant(), third.id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(failed.result.is_some(), "{failed:?}");
+    assert_eq!(withheld_count(metrics, "probe_test"), 3);
 }
 
 /// A probe test's result is taken only from the agent that claimed it, under the token it
