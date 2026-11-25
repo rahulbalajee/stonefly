@@ -47,7 +47,7 @@ use uuid::Uuid;
 use crate::backoff::Backoff;
 use crate::control::ControlError;
 use crate::link::Link;
-use crate::sink::{Item, Observed};
+use crate::sink::{Item, ObservationSink, Observed, QueueDrops};
 use crate::supervisor::Event;
 
 /// The default of `STONEFLY_AGENT_UPLOAD_BUFFER_BYTES`. A rendition read with its request
@@ -109,7 +109,8 @@ impl Default for UploaderSettings {
 pub struct UploadStats {
     /// Taken by the control plane (stored, or already stored under the same batch id).
     pub delivered: u64,
-    /// Dropped before delivery: too old, the buffer full, or refused for good.
+    /// Dropped before delivery: too old, the buffer full, refused for good, or lost before
+    /// the uploader took them (the queue from the sessions full, or the uploader gone).
     pub dropped: u64,
     /// Dropped because their session was fenced.
     pub fenced: u64,
@@ -128,6 +129,8 @@ pub struct Uploader {
     events: mpsc::UnboundedSender<Event>,
     settings: UploaderSettings,
     counters: Arc<Counters>,
+    /// What the sessions' sink dropped before the uploader took it.
+    queue: QueueDrops,
 }
 
 impl Uploader {
@@ -141,13 +144,25 @@ impl Uploader {
             events,
             settings,
             counters: Arc::new(Counters::default()),
+            queue: QueueDrops::default(),
         }
+    }
+
+    /// Counts what `sink` drops (its queue full, or this uploader gone) in these stats.
+    #[must_use]
+    pub fn counting_drops_of(mut self, sink: &ObservationSink) -> Self {
+        self.queue = sink.drops();
+        self
     }
 
     pub fn stats(&self) -> UploadStats {
         UploadStats {
             delivered: self.counters.delivered.load(Ordering::SeqCst),
-            dropped: self.counters.dropped.load(Ordering::SeqCst),
+            dropped: self
+                .counters
+                .dropped
+                .load(Ordering::SeqCst)
+                .saturating_add(self.queue.get()),
             fenced: self.counters.fenced.load(Ordering::SeqCst),
         }
     }

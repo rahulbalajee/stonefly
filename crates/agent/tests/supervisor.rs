@@ -438,3 +438,27 @@ async fn a_failed_poll_is_retried_within_seconds_and_probe_tests_are_launched() 
     assert_eq!(rig.health.readiness(), Readiness::Ready);
     rig.finish().await;
 }
+
+/// Sessions that never end, whatever their stop token says: a bug, or a read that ignores it.
+struct Stuck;
+
+impl SessionFactory for Stuck {
+    fn start(&self, _assignment: Assignment, _stop: CancellationToken) -> JoinHandle<()> {
+        tokio::spawn(std::future::pending())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_waits_for_every_session_together_not_each_in_turn() {
+    let mut supervisor = Supervisor::new(Arc::new(Stuck), Arc::new(RecordingTests::default()));
+    supervisor.apply(
+        (1..=3)
+            .map(|endpoint| assignment(endpoint, 1, "1"))
+            .collect(),
+    );
+    let started = tokio::time::Instant::now();
+    // Paused time: a stop that waited 5 s for each session would take 15 s here.
+    supervisor.stop_all().await;
+    assert_eq!(started.elapsed(), Duration::from_secs(5));
+    assert!(supervisor.running().is_empty());
+}

@@ -184,14 +184,17 @@ impl Supervisor {
         }
     }
 
-    /// Stops every session and waits for them, up to a few seconds.
+    /// Stops every session and waits for them all together, up to a few seconds: one deadline
+    /// for all, not a wait per session in turn, which would let a few stuck sessions use up
+    /// the agent's whole shutdown grace before the uploader sends what it holds.
     pub async fn stop_all(&mut self) {
         let stopping: Vec<Running> = self.running.drain().map(|(_, running)| running).collect();
         for running in &stopping {
             running.stop.cancel();
         }
+        let deadline = tokio::time::Instant::now() + STOP_WAIT;
         for running in stopping {
-            let _ = tokio::time::timeout(STOP_WAIT, running.task).await;
+            let _ = tokio::time::timeout_at(deadline, running.task).await;
         }
     }
 }

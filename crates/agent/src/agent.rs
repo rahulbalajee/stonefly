@@ -119,6 +119,8 @@ impl Agent {
         let settings = parts.settings;
         let (sink, observations) = ObservationSink::channel(settings.queue);
         let (events, events_received) = mpsc::unbounded_channel();
+        let uploader =
+            Uploader::new(link.clone(), events.clone(), settings.uploader).counting_drops_of(&sink);
         let slots = PlaylistSlots::new(settings.playlist_fetches_at_once);
         let sessions = ProbeSessions::new(
             parts.registries.clone(),
@@ -138,7 +140,6 @@ impl Agent {
         .max_renditions(settings.sessions.max_renditions)
         .sharing(slots);
         let supervisor = Supervisor::new(Arc::new(sessions), Arc::new(tests));
-        let uploader = Uploader::new(link.clone(), events.clone(), settings.uploader);
 
         let stop = CancellationToken::new();
         let failed = CancellationToken::new();

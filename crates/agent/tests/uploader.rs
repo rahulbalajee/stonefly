@@ -546,6 +546,40 @@ async fn a_stale_generation_stops_the_session_and_the_rest_counts_as_delivered()
 }
 
 #[tokio::test(start_paused = true)]
+async fn observations_lost_before_the_uploader_took_them_count_as_dropped() {
+    let plane = FakePlane::new();
+    let clock = plane.clock.clone();
+    let link = Arc::new(Link::new(
+        plane.clone(),
+        Arc::new(clock.clone()),
+        RegisterRequest {
+            agent_id: Uuid::from_u128(0xa1),
+            name: "agent-1".to_owned(),
+            agent_version: "0.1.0".to_owned(),
+            protocol_version: 1,
+            capabilities: Capabilities::default(),
+        },
+        ClockOffset::default(),
+    ));
+    let (sink, receiver) = ObservationSink::channel(1);
+    let (events, _events) = mpsc::unbounded_channel();
+    let uploader =
+        Uploader::new(link, events, UploaderSettings::default()).counting_drops_of(&sink);
+    // The queue holds one: the uploader has not run yet, so two of three are lost there.
+    for sequence in 0..3 {
+        sink.emit(observed(1, 1, sequence, clock.now()));
+    }
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(uploader.clone().run(receiver, stop.clone()));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    stop.cancel();
+    task.await.unwrap();
+    assert_eq!(plane.stored_sequences(), [0]);
+    let stats = uploader.stats();
+    assert_eq!((stats.delivered, stats.dropped), (1, 2));
+}
+
+#[tokio::test(start_paused = true)]
 async fn stopping_sends_what_is_buffered_first() {
     let running = start(UploaderSettings::default());
     running.sink.emit(observed(1, 1, 0, running.clock.now()));
