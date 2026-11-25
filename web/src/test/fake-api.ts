@@ -16,12 +16,17 @@
 import type {
   AuthProfile,
   Channel,
+  ChannelOverview,
+  Check,
   CredentialInput,
   Endpoint,
   FieldError,
   Me,
   Permission,
   ProbeProfile,
+  Status,
+  StatusChange,
+  StatusChangeEvent,
 } from "../api/client";
 
 export interface FakeRequest {
@@ -35,6 +40,33 @@ export interface FakeResponse {
   body?: unknown;
 }
 
+/** An event of the live stream, as the server would send it. */
+export interface FakeEvent {
+  type: "ready" | "status" | "channel" | "heartbeat" | "resync" | "closed";
+  /** The SSE id; none on a resumed stream's `ready` and on `closed`. */
+  id?: string;
+  data: unknown;
+}
+
+/** What the fake knows of an endpoint's health, as ingestion would have judged it. */
+export interface FakeEndpointHealth {
+  status: Status;
+  reason: string;
+  since: string | null;
+  version: number;
+  checks: Check[];
+  lagMs: number | null;
+  speedRatio: number | null;
+  /** The last hour, a status per minute, oldest first. */
+  strip: (Status | null)[];
+}
+
+const STRIP_MINUTES = 60;
+/** The newest minutes of a strip, counted from raw rounds and still open. */
+const PROVISIONAL_MINUTES = 5;
+const RANK: Readonly<Record<Status, number>> = { unknown: 0, up: 1, degraded: 2, down: 3 };
+export const STATUS_NAMES: readonly Status[] = ["up", "degraded", "down", "unknown"];
+
 export const ALL_PERMISSIONS: Permission[] = [
   "view_monitoring",
   "manage_monitoring",
@@ -44,6 +76,8 @@ export const ALL_PERMISSIONS: Permission[] = [
   "channels:write",
   "auth_profiles:read",
   "auth_profiles:write",
+  "probe_tests:run",
+  "agents:read",
 ];
 
 export const DEV_USER: Me = {
@@ -169,8 +203,19 @@ export class FakeApi {
   me: Me = DEV_USER;
   /** The most items a page holds. */
   pageSize = 200;
+  /** Each endpoint's health; a new endpoint starts unknown, as on the server. */
+  readonly health = new Map<string, FakeEndpointHealth>();
+  readonly channelHealth = new Map<
+    string,
+    { status: Status; since: string | null; version: number }
+  >();
+  /** Every recorded status change, oldest first. */
+  readonly changes: StatusChange[] = [];
+  /** How far the minute rollup is behind, in ms (normally 2 to 3.5 min); null before its first pass. */
+  rollupLagMs: number | null = 200_000;
 
   private lastId = 0;
+  private lastEventId = 0;
   private now = Date.parse("2027-01-15T08:00:00Z");
   private overrides: Override[] = [];
 
@@ -186,7 +231,131 @@ export class FakeApi {
 
   private tick(): string {
     this.now += 1000;
-    return new Date(this.now).toISOString().replace(".000Z", "Z");
+    return this.stamp();
+  }
+
+  private stamp(at = this.now): string {
+    return new Date(at).toISOString().replace(".000Z", "Z");
+  }
+
+  private nextEventId(): string {
+    this.lastEventId += 1;
+    return `01950000-0000-7000-8000-${String(this.lastEventId).padStart(12, "0")}`;
+  }
+
+  // ---- health, as ingestion judges it --------------------------------------------------------
+
+  healthOf(endpointId: string): FakeEndpointHealth {
+    let health = this.health.get(endpointId);
+    if (health === undefined) {
+      health = {
+        status: "unknown",
+        reason: "no read yet",
+        since: null,
+        version: 1,
+        checks: [],
+        lagMs: null,
+        speedRatio: null,
+        strip: new Array<Status | null>(STRIP_MINUTES).fill(null),
+      };
+      this.health.set(endpointId, health);
+    }
+    return health;
+  }
+
+  private channelHealthOf(channelId: string) {
+    let health = this.channelHealth.get(channelId);
+    if (health === undefined) {
+      health = { status: "unknown" as Status, since: null, version: 1 };
+      this.channelHealth.set(channelId, health);
+    }
+    return health;
+  }
+
+  private channelEndpoints(channelId: string): Endpoint[] {
+    return [...this.endpoints.values()].filter((e) => e.channel_id === channelId);
+  }
+
+  /** The worst endpoint explains the channel; the first of equals wins, as on the server. */
+  private worst(channelId: string): Endpoint | undefined {
+    let worst: Endpoint | undefined;
+    for (const endpoint of this.channelEndpoints(channelId)) {
+      if (
+        worst === undefined ||
+        RANK[this.healthOf(endpoint.id).status] > RANK[this.healthOf(worst.id).status]
+      ) {
+        worst = endpoint;
+      }
+    }
+    return worst;
+  }
+
+  /** A channel takes its worst endpoint's status; its version moves when that moves. */
+  private judgeChannel(channelId: string) {
+    const current = this.channelHealthOf(channelId);
+    const worst = this.worst(channelId);
+    const status = worst === undefined ? "unknown" : this.healthOf(worst.id).status;
+    if (status === current.status) return current;
+    const next = { status, since: this.stamp(), version: current.version + 1 };
+    this.channelHealth.set(channelId, next);
+    return next;
+  }
+
+  /**
+   * Ingestion judges an endpoint: its health moves on, the change is recorded, and the
+   * returned event is what the live stream sends about it.
+   */
+  setStatus(
+    endpointId: string,
+    status: Status,
+    reason: string,
+    extra: Partial<Pick<FakeEndpointHealth, "checks" | "lagMs" | "speedRatio" | "strip">> = {},
+  ): FakeEvent {
+    const endpoint = this.endpoints.get(endpointId);
+    if (endpoint === undefined) throw new Error(`no endpoint ${endpointId}`);
+    const before = this.healthOf(endpointId);
+    const at = this.tick();
+    const next: FakeEndpointHealth = {
+      ...before,
+      ...extra,
+      status,
+      reason,
+      since: before.status === status ? before.since : at,
+      version: before.version + 1,
+    };
+    this.health.set(endpointId, next);
+    const channel = this.judgeChannel(endpoint.channel_id);
+    const change: StatusChange = {
+      id: this.nextEventId(),
+      endpoint_id: endpointId,
+      channel_id: endpoint.channel_id,
+      from: before.status,
+      to: status,
+      at,
+      reason,
+      source: "ingest",
+      recorded_at: at,
+    };
+    this.changes.push(change);
+    const data: StatusChangeEvent = {
+      ...change,
+      endpoint: { status, reason, since: next.since, version: next.version },
+      channel: { status: channel.status, since: channel.since, version: channel.version },
+    };
+    return { type: "status", id: change.id, data };
+  }
+
+  /** What reads show that moves without a status change: strips, lag, speed, checks. */
+  setHealth(
+    endpointId: string,
+    changes: Partial<Pick<FakeEndpointHealth, "checks" | "lagMs" | "speedRatio" | "strip">>,
+  ): void {
+    this.health.set(endpointId, { ...this.healthOf(endpointId), ...changes });
+  }
+
+  /** A heartbeat: the server has heard every change up to now. */
+  heartbeat(): FakeEvent {
+    return { type: "heartbeat", id: this.nextEventId(), data: { live_as_of: this.stamp() } };
   }
 
   // ---- seeding and other operators' changes, for tests -------------------------------------
@@ -314,6 +483,7 @@ export class FakeApi {
     if (method === "GET" && path === `${API}/probe-profiles`) {
       return { status: 200, body: PROBE_PROFILES };
     }
+    if (method === "GET" && path === `${API}/status`) return this.statusOverview(query);
 
     if (path === `${API}/channels`) {
       if (method === "GET") return this.listChannels(query);
@@ -398,6 +568,84 @@ export class FakeApi {
       Object.entries(selected.terms).every(([k, v]) => c.labels[k] === v),
     );
     return this.page(items, query);
+  }
+
+  private channelOverview(channel: Channel): ChannelOverview {
+    const health = this.judgeChannel(channel.id);
+    const endpoints = this.channelEndpoints(channel.id).map((endpoint) => {
+      const h = this.healthOf(endpoint.id);
+      return {
+        id: endpoint.id,
+        name: endpoint.name,
+        enabled: endpoint.enabled,
+        status: h.status,
+        reason: h.reason,
+        since: h.since,
+        version: h.version,
+        strip: h.strip,
+        live_edge_lag_ms: h.lagMs,
+        speed_ratio: h.speedRatio,
+      };
+    });
+    const worst = this.worst(channel.id);
+    return {
+      id: channel.id,
+      name: channel.name,
+      labels: channel.labels,
+      status: health.status,
+      since: health.since,
+      version: health.version,
+      reason:
+        worst === undefined ? "no endpoints" : `${worst.name}: ${this.healthOf(worst.id).reason}`,
+      endpoints,
+    };
+  }
+
+  /** `GET /status`: counts over the label filter only, so they can serve as status filters. */
+  private statusOverview(query: URLSearchParams): FakeResponse {
+    const selected = this.selector(query.get("labels"));
+    if ("refused" in selected) return selected.refused;
+    const raw = query.get("status") ?? "";
+    const wanted = raw === "" ? [] : raw.split(",").map((s) => s.trim());
+    const unknown = wanted.find((s) => !(STATUS_NAMES as readonly string[]).includes(s));
+    if (unknown !== undefined) {
+      return validation([
+        {
+          field: "status",
+          reason: `unknown status ${JSON.stringify(unknown)}: use up, degraded, down or unknown`,
+        },
+      ]);
+    }
+    const labelled = [...this.channels.values()].filter((c) =>
+      Object.entries(selected.terms).every(([k, v]) => c.labels[k] === v),
+    );
+    const counts = { up: 0, degraded: 0, down: 0, unknown: 0 };
+    for (const channel of labelled) counts[this.judgeChannel(channel.id).status] += 1;
+    const matching = labelled.filter(
+      (c) => wanted.length === 0 || wanted.includes(this.judgeChannel(c.id).status),
+    );
+    const limit = Math.min(Number(query.get("limit") ?? this.pageSize), this.pageSize);
+    const start = Number(query.get("cursor") ?? 0);
+    const stripEnd = Math.floor(this.now / 60_000) * 60_000 + 60_000;
+    const rawFrom = stripEnd - PROVISIONAL_MINUTES * 60_000;
+    // The rollup finishes whole minutes, so what it has reached ends on a minute.
+    const rolledUpTo =
+      this.rollupLagMs === null
+        ? null
+        : Math.floor((this.now - this.rollupLagMs) / 60_000) * 60_000;
+    const provisionalFrom = rolledUpTo === null ? rawFrom : Math.max(rolledUpTo, rawFrom);
+    return {
+      status: 200,
+      body: {
+        as_of: this.stamp(),
+        counts,
+        strip_start: this.stamp(stripEnd - STRIP_MINUTES * 60_000),
+        strip_provisional_from: this.stamp(provisionalFrom),
+        rollup_lag_ms: this.rollupLagMs,
+        items: matching.slice(start, start + limit).map((c) => this.channelOverview(c)),
+        next_cursor: start + limit < matching.length ? String(start + limit) : null,
+      },
+    };
   }
 
   private listEndpoints(query: URLSearchParams): FakeResponse {
@@ -631,6 +879,9 @@ export class FakeApi {
     const conflict = this.stale(current, query.get("version"), "endpoint");
     if (conflict !== undefined) return conflict;
     this.endpoints.delete(id);
+    this.health.delete(id);
+    // The channel's status follows its remaining endpoints (a `channel` event on the server).
+    this.judgeChannel(current.channel_id);
     return { status: 204 };
   }
 

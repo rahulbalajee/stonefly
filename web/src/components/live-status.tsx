@@ -35,7 +35,7 @@ export function LiveBanner({ live }: { live: LiveSnapshot }) {
   const stale = live.connection !== "idle" && live.stale;
   const reloading = !stale && live.resyncPending;
   return (
-    <div role="status" className="empty:hidden">
+    <div role="status" aria-label="Live updates" className="empty:hidden">
       {stale && (
         <div className="flex items-start gap-3 rounded-lg border border-status-degraded/60 bg-status-degraded/10 p-4">
           <CircleAlert className="mt-0.5 size-5 shrink-0 text-status-degraded" aria-hidden="true" />

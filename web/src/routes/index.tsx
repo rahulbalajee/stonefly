@@ -1,77 +1,205 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { Plus, Radio } from "lucide-react";
+import { Info, Plus, Radio } from "lucide-react";
 import { useEffect, useState } from "react";
-import { ApiError } from "@/api/client";
+import {
+  ApiError,
+  type ChannelOverview,
+  type Status,
+  type StatusCounts,
+  type StatusOverview,
+} from "@/api/client";
 import { useApiClient } from "@/api/context";
-import { channelListQuery, useCan } from "@/api/monitoring";
+import { useLiveEvents } from "@/api/events";
+import { useCan } from "@/api/monitoring";
+import { STATUSES, statusOverviewQuery } from "@/api/status";
 import { ErrorPanel } from "@/components/error-panel";
+import { LabelChips } from "@/components/label-chips";
+import { LiveBanner, LiveIndicator } from "@/components/live-status";
 import { PageHeader } from "@/components/page-header";
-import { StreamTable } from "@/components/stream-table";
+import { StatusAnnouncer } from "@/components/status-announcer";
+import { STATUS_WORD, StatusBadge, StatusIcon } from "@/components/status-badge";
+import { StatusStrip, StripLegend } from "@/components/status-strip";
+import { type StreamColumn, StreamTable } from "@/components/stream-table";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import { formatMs, formatRatio, formatShortTime } from "@/lib/format";
+import { provisionalIndex, worstStrip } from "@/lib/strip";
+import { cn } from "@/lib/utils";
 
 interface OverviewSearch {
   /** A label selector, `key=value` terms separated by commas, passed to the API as is. */
   labels?: string;
+  /** Statuses to show, comma-separated, as the API takes them: `down,degraded`. */
+  status?: string;
+}
+
+/** Statuses from the address, known ones only, in the order the filter shows them. */
+function parseStatuses(raw: unknown): Status[] {
+  if (typeof raw !== "string") return [];
+  const wanted = new Set(raw.split(",").map((s) => s.trim()));
+  return STATUSES.filter((status) => wanted.has(status));
 }
 
 export const Route = createFileRoute("/")({
-  // The filter lives in the address, so a filtered view can be bookmarked and shared.
+  // Both filters live in the address, so a filtered view can be bookmarked and shared.
   validateSearch: (search: Record<string, unknown>): OverviewSearch => {
     const labels = search["labels"];
-    return typeof labels === "string" && labels.trim() !== "" ? { labels: labels.trim() } : {};
+    const statuses = parseStatuses(search["status"]);
+    return {
+      ...(typeof labels === "string" && labels.trim() !== "" ? { labels: labels.trim() } : {}),
+      ...(statuses.length === 0 ? {} : { status: statuses.join(",") }),
+    };
   },
   component: Overview,
 });
 
-/**
- * The stream list. PR 1.6b adds the status counts, the status filter and the live columns to
- * this page; the label filter, paging and table here are what they build on.
- */
+/** A rollup further behind than this leaves empty cells before the newest minutes. */
+const ROLLUP_LAG_NOTE_MS = 5 * 60_000;
+
+/** Every stream's status at a glance, kept live by the event stream. */
 function Overview() {
   const canWrite = useCan("channels:write");
+  const live = useLiveEvents(useCan("channels:read"));
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
         title="Overview"
         description="Live stream health at a glance."
         actions={
-          canWrite ? (
-            <Link to="/streams/new" className={buttonVariants({ variant: "primary" })}>
-              <Plus aria-hidden="true" />
-              Add stream
-            </Link>
-          ) : undefined
+          <>
+            <LiveIndicator live={live} />
+            {canWrite && (
+              <Link to="/streams/new" className={buttonVariants({ variant: "primary" })}>
+                <Plus aria-hidden="true" />
+                Add stream
+              </Link>
+            )}
+          </>
         }
       />
+      <LiveBanner live={live} />
+      <StatusAnnouncer />
       <StreamList />
     </div>
   );
 }
 
+/** The worst of a stream's endpoints for a measure, with the endpoint it comes from. */
+function worstMeasure(
+  channel: ChannelOverview,
+  pick: (endpoint: ChannelOverview["endpoints"][number]) => number | null | undefined,
+): { value: number; endpoint: string } | undefined {
+  let worst: { value: number; endpoint: string } | undefined;
+  for (const endpoint of channel.endpoints) {
+    const value = pick(endpoint);
+    if (value !== null && value !== undefined && (worst === undefined || value > worst.value)) {
+      worst = { value, endpoint: endpoint.name };
+    }
+  }
+  return worst;
+}
+
+function Measure({
+  measure,
+  format,
+}: {
+  measure: { value: number; endpoint: string } | undefined;
+  format: (value: number) => string;
+}) {
+  if (measure === undefined) return <span className="text-muted">None</span>;
+  return (
+    <span title={`${measure.endpoint}: ${format(measure.value)}`}>{format(measure.value)}</span>
+  );
+}
+
+function overviewColumns(page: StatusOverview): StreamColumn<ChannelOverview>[] {
+  const openFrom = provisionalIndex(page.strip_start, page.strip_provisional_from);
+  return [
+    {
+      header: "Status",
+      cell: (channel) => <StatusBadge status={channel.status} />,
+    },
+    {
+      header: "Stream",
+      cell: (channel) => (
+        <div className="flex flex-col gap-1.5">
+          <Link
+            to="/streams/$id"
+            params={{ id: channel.id }}
+            className="font-medium text-accent underline-offset-4 hover:underline"
+          >
+            {channel.name}
+          </Link>
+          {Object.keys(channel.labels).length > 0 && <LabelChips labels={channel.labels} />}
+        </div>
+      ),
+    },
+    {
+      header: "Reason",
+      className: "max-w-sm break-words text-muted",
+      cell: (channel) => channel.reason,
+    },
+    {
+      header: "Last hour",
+      className: "min-w-48",
+      cell: (channel) => (
+        <StatusStrip
+          cells={worstStrip(channel.endpoints.map((e) => e.strip))}
+          start={page.strip_start}
+          provisionalFrom={openFrom}
+        />
+      ),
+    },
+    {
+      header: "Live-edge lag",
+      className: "whitespace-nowrap tabular-nums",
+      cell: (channel) => (
+        <Measure measure={worstMeasure(channel, (e) => e.live_edge_lag_ms)} format={formatMs} />
+      ),
+    },
+    {
+      header: "Speed",
+      className: "whitespace-nowrap tabular-nums",
+      cell: (channel) => (
+        <Measure measure={worstMeasure(channel, (e) => e.speed_ratio)} format={formatRatio} />
+      ),
+    },
+  ];
+}
+
 function StreamList() {
-  const { labels = "" } = Route.useSearch();
+  const { labels = "", status = "" } = Route.useSearch();
+  const statuses = parseStatuses(status);
   const navigate = Route.useNavigate();
   const api = useApiClient();
-  const list = useInfiniteQuery(channelListQuery(api, labels));
+  const list = useInfiniteQuery(statusOverviewQuery(api, labels, statuses));
   const [filter, setFilter] = useState(labels);
 
   // Follow the address when it changes under the form (back and forward buttons).
   useEffect(() => setFilter(labels), [labels]);
 
-  const applyFilter = (value: string) =>
-    void navigate({ search: value.trim() === "" ? {} : { labels: value.trim() } });
+  const search = (next: { labels?: string; statuses?: readonly Status[] }): OverviewSearch => {
+    const nextLabels = (next.labels ?? labels).trim();
+    const nextStatuses = next.statuses ?? statuses;
+    return {
+      ...(nextLabels === "" ? {} : { labels: nextLabels }),
+      ...(nextStatuses.length === 0 ? {} : { status: nextStatuses.join(",") }),
+    };
+  };
+  const applyFilter = (value: string) => void navigate({ search: search({ labels: value }) });
 
   // A selector the API refuses is the operator's typing, not an outage: say so at the field.
   const selectorErrors =
     list.error instanceof ApiError && list.error.status === 422
       ? list.error.fieldErrors.map((e) => e.reason)
       : [];
+  const first = list.data?.pages[0];
   const channels = list.data?.pages.flatMap((page) => page.items) ?? [];
+  const filtered = labels !== "" || statuses.length > 0;
 
   return (
     <Card aria-labelledby="streams-heading">
@@ -79,6 +207,11 @@ function StreamList() {
         <h2 id="streams-heading" className="text-base font-semibold">
           Streams
         </h2>
+        <StatusFilter
+          counts={first?.counts}
+          selected={statuses}
+          onChange={(next) => void navigate({ search: search({ statuses: next }) })}
+        />
         <search>
           <form
             aria-label="Filter streams"
@@ -123,6 +256,7 @@ function StreamList() {
             </div>
           </form>
         </search>
+        {first !== undefined && <RollupNote page={first} />}
       </div>
       {list.isPending ? (
         <div className="flex flex-col gap-2 p-5">
@@ -140,13 +274,14 @@ function StreamList() {
             />
           </div>
         )
-      ) : channels.length === 0 ? (
-        <EmptyStreams filtered={labels !== ""} />
+      ) : channels.length === 0 || first === undefined ? (
+        <EmptyStreams filtered={filtered} />
       ) : (
         <>
-          <StreamTable channels={channels} />
+          <StripLegend className="px-5 pt-3" />
+          <StreamTable rows={channels} columns={overviewColumns(first)} />
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-5 py-3">
-            <p role="status" className="text-sm text-muted">
+            <p className="text-sm text-muted">
               Showing {channels.length} {channels.length === 1 ? "stream" : "streams"}
               {list.hasNextPage ? ", more to load" : ""}
             </p>
@@ -175,17 +310,85 @@ function StreamList() {
   );
 }
 
+/**
+ * The counts by status, which are also the status filter: each toggles its status in the
+ * address. The counts cover every page and ignore the status filter, so they stay put while
+ * the operator narrows the list.
+ */
+function StatusFilter({
+  counts,
+  selected,
+  onChange,
+}: {
+  counts: StatusCounts | undefined;
+  selected: readonly Status[];
+  onChange: (next: Status[]) => void;
+}) {
+  const total =
+    counts === undefined ? undefined : STATUSES.reduce((sum, status) => sum + counts[status], 0);
+  // The address puts them in the filter's own order (validateSearch).
+  const toggle = (status: Status) =>
+    onChange(
+      selected.includes(status) ? selected.filter((s) => s !== status) : [...selected, status],
+    );
+  const pill = (pressed: boolean) =>
+    cn(
+      "h-auto min-h-9 gap-2 px-3 py-1.5",
+      pressed && "border-accent bg-accent/10 text-foreground ring-1 ring-accent",
+    );
+  return (
+    <fieldset className="flex min-w-0 flex-wrap gap-2">
+      <legend className="sr-only">Filter by status</legend>
+      <Button
+        aria-pressed={selected.length === 0}
+        className={pill(selected.length === 0)}
+        onClick={() => onChange([])}
+      >
+        All <span className="tabular-nums text-muted">{total ?? ""}</span>
+      </Button>
+      {STATUSES.map((status) => (
+        <Button
+          key={status}
+          aria-pressed={selected.includes(status)}
+          className={pill(selected.includes(status))}
+          onClick={() => toggle(status)}
+        >
+          <StatusIcon status={status} />
+          {STATUS_WORD[status]}{" "}
+          <span className="tabular-nums text-muted">{counts?.[status] ?? ""}</span>
+        </Button>
+      ))}
+    </fieldset>
+  );
+}
+
+/** Says when the minute history lags, so empty cells are not read as missing probes. */
+function RollupNote({ page }: { page: StatusOverview }) {
+  const lag = page.rollup_lag_ms;
+  if (lag !== null && lag !== undefined && lag <= ROLLUP_LAG_NOTE_MS) return null;
+  return (
+    <p className="flex items-start gap-2 text-sm text-muted">
+      <Info className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+      {lag === null || lag === undefined
+        ? "The minute history has not been rolled up yet: only the newest minutes of each strip have cells."
+        : `The minute history is ${formatMs(lag)} behind: minutes before ${formatShortTime(
+            page.strip_provisional_from,
+          )} may show as empty until it catches up.`}
+    </p>
+  );
+}
+
 function EmptyStreams({ filtered }: { filtered: boolean }) {
   const canWrite = useCan("channels:write");
   return (
     <div className="flex flex-col items-center gap-3 px-5 py-12 text-center">
       <Radio className="size-8 text-muted" aria-hidden="true" />
       <p className="font-medium">
-        {filtered ? "No streams match these labels" : "No streams are monitored yet"}
+        {filtered ? "No streams match these filters" : "No streams are monitored yet"}
       </p>
       <p className="max-w-md text-sm text-muted">
         {filtered
-          ? "Check the filter, or clear it to see every stream."
+          ? "Check the filters, or clear them to see every stream."
           : "Streams you add appear here with their live status."}
       </p>
       {!filtered && canWrite && (

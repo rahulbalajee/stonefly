@@ -74,7 +74,7 @@ describe("app shell", () => {
     await screen.findByText("Could not load the streams");
     const paths = requests.map((r) => new URL(r.url).pathname);
     expect(paths.filter((p) => p === "/api/v1/me")).toHaveLength(1);
-    expect(paths.filter((p) => p === "/api/v1/channels")).toHaveLength(1);
+    expect(paths.filter((p) => p === "/api/v1/status")).toHaveLength(1);
   });
 
   it("mounts and applies display settings when browser storage is blocked", async () => {

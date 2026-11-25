@@ -67,6 +67,14 @@
   --color-status-unknown: var(--status-unknown);
 }
 
+/*
+ * A strip cell still counting (its minute is open, or the rollup has not reached it): striped
+ * with the page background, so it reads as "not final" in either theme and without colour.
+ */
+@utility strip-provisional {
+  background-image: repeating-linear-gradient(135deg, transparent 0 2px, var(--background) 2px 4px);
+}
+
 @layer base {
   html {
     -webkit-text-size-adjust: 100%;
