@@ -2,6 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import type { Status } from "@/api/client";
+import { monitoringKeys } from "@/api/monitoring";
 import { ATTENTION_CAP } from "@/api/status";
 import { ANNOUNCE_AFTER_MS } from "@/components/status-announcer";
 import { listen } from "@/test/announcements";
@@ -416,6 +417,53 @@ describe("the overview", () => {
       ),
     ).toBeInTheDocument();
     expect(needingAttention()).toHaveLength(ATTENTION_CAP);
+  });
+
+  it("keeps showing the streams when reading them again fails, and says when they were read", async () => {
+    const { fake } = seed();
+    const answer = fetchHandler(fake);
+    let failing = false;
+    const { queryClient } = renderApp(async (request) => {
+      if (failing && new URL(request.url).pathname === "/api/v1/status") {
+        return new Response(
+          JSON.stringify({
+            type: "about:blank",
+            title: "Unavailable",
+            status: 503,
+            code: "unavailable",
+            detail: "the database is failing over",
+          }),
+          { status: 503, headers: { "content-type": "application/problem+json" } },
+        );
+      }
+      return answer(request);
+    }, "/");
+    await screen.findByRole("table", { name: "Streams" });
+    expect(screen.queryByText(/could not be read again/)).not.toBeInTheDocument();
+
+    failing = true;
+    await queryClient.invalidateQueries({ queryKey: monitoringKeys.statusOverviews });
+    const streams = screen.getByRole("region", { name: "Streams" });
+    expect(
+      await within(streams).findByText(
+        /The streams could not be read again: the database is failing over\. The list, its strips, live-edge lag and speed are as read at \d/,
+      ),
+    ).toBeVisible();
+    // Nothing is taken away: the rows stay, with their strips.
+    expect(within(rowOf("Example Sports 1")).getByRole("img")).toBeInTheDocument();
+    const attention = screen.getByRole("region", { name: /Needs attention/ });
+    expect(
+      within(attention).getByText(
+        /The streams that need attention could not be read again: .* as read at \d/,
+      ),
+    ).toBeVisible();
+    expect(within(attention).getByRole("table")).toBeInTheDocument();
+
+    failing = false;
+    await queryClient.invalidateQueries({ queryKey: monitoringKeys.statusOverviews });
+    await waitFor(() =>
+      expect(screen.queryByText(/could not be read again/)).not.toBeInTheDocument(),
+    );
   });
 
   it("notes a minute history far behind, and one not rolled up yet", async () => {

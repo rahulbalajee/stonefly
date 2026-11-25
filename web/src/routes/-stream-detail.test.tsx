@@ -1,6 +1,7 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
+import { monitoringKeys } from "@/api/monitoring";
 import { listen } from "@/test/announcements";
 import { EXAMPLE_EDGE, examplePoll, exampleSample, FakeApi, fetchHandler } from "@/test/fake-api";
 import { renderApp } from "@/test/render";
@@ -261,6 +262,47 @@ describe("a stream's page", () => {
     release();
     await waitFor(() => expect(within(header).getByText("Live")).toBeInTheDocument());
     expect(status).not.toHaveTextContent(/as of/);
+  });
+
+  it("keeps showing the stream's status when reading it again fails, and says when it was read", async () => {
+    const { fake, channel } = seed();
+    const answer = fetchHandler(fake);
+    const statusPath = `/api/v1/channels/${channel.id}/status`;
+    let failing = false;
+    const { queryClient } = renderApp(async (request) => {
+      if (failing && new URL(request.url).pathname === statusPath) {
+        return new Response(
+          JSON.stringify({
+            type: "about:blank",
+            title: "Unavailable",
+            status: 503,
+            code: "unavailable",
+            detail: "the database is failing over",
+          }),
+          { status: 503, headers: { "content-type": "application/problem+json" } },
+        );
+      }
+      return answer(request);
+    }, `/streams/${channel.id}`);
+    const status = await screen.findByRole("region", { name: "Status" });
+
+    failing = true;
+    await queryClient.invalidateQueries({ queryKey: monitoringKeys.channelStatus(channel.id) });
+    expect(
+      await screen.findByText(
+        /This stream's status could not be read again: the database is failing over\. The checks below are as read at \d/,
+      ),
+    ).toBeVisible();
+    // Not replaced by an error panel: the status and every endpoint's checks stay.
+    expect(screen.queryByText("Could not load this stream's status")).not.toBeInTheDocument();
+    expect(status).toHaveTextContent("Down");
+    expect(screen.getByRole("region", { name: "Endpoint cdn-b" })).toBeInTheDocument();
+
+    failing = false;
+    await queryClient.invalidateQueries({ queryKey: monitoringKeys.channelStatus(channel.id) });
+    await waitFor(() =>
+      expect(screen.queryByText(/could not be read again/)).not.toBeInTheDocument(),
+    );
   });
 
   it("pauses an endpoint through its enabled flag, with the version it read", async () => {

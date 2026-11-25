@@ -29,6 +29,7 @@ import { LabelChips } from "@/components/label-chips";
 import { LiveBanner } from "@/components/live-status";
 import { NotLive, shownAsOf } from "@/components/not-live";
 import { Crumb, PageHeader } from "@/components/page-header";
+import { ReadFailed } from "@/components/read-failed";
 import { StatusAnnouncer } from "@/components/status-announcer";
 import { StatusBadge } from "@/components/status-badge";
 import { StreamGone } from "@/components/stream-gone";
@@ -102,14 +103,25 @@ function StreamDetail() {
       <StatusAnnouncer channels={status.data === undefined ? undefined : [status.data]} />
       {status.isPending ? (
         <Skeleton className="h-28 w-full" />
-      ) : status.isError ? (
+      ) : status.data === undefined ? (
         <ErrorPanel
           title="Could not load this stream's status"
           error={status.error}
           onRetry={() => void status.refetch()}
         />
       ) : (
-        <StreamHealth status={status.data} asOf={asOf} />
+        <>
+          {/* One failed read in the background takes nothing away from what is shown. */}
+          {status.isRefetchError && (
+            <ReadFailed
+              subject="This stream's status"
+              shown="The checks below are"
+              error={status.error}
+              readAt={status.dataUpdatedAt}
+            />
+          )}
+          <StreamHealth status={status.data} asOf={asOf} />
+        </>
       )}
       <Card aria-labelledby="endpoints-heading">
         <CardHeader className="pb-3">

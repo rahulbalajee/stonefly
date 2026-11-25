@@ -19,6 +19,7 @@ import { LabelChips } from "@/components/label-chips";
 import { LiveBanner } from "@/components/live-status";
 import { NotLive, shownAsOf } from "@/components/not-live";
 import { PageHeader } from "@/components/page-header";
+import { ReadFailed } from "@/components/read-failed";
 import { StatusAnnouncer, shownStatuses } from "@/components/status-announcer";
 import { STATUS_WORD, StatusBadge, StatusIcon } from "@/components/status-badge";
 import { StatusStrip, StripLegend } from "@/components/status-strip";
@@ -141,6 +142,16 @@ function NeedsAttention({ live }: { live: LiveSnapshot }) {
           Needs attention
         </h2>
         <p className="text-sm text-muted">Down, degraded and unknown streams, worst first.</p>
+        {attention.isRefetchError && first !== undefined && (
+          <div className="basis-full">
+            <ReadFailed
+              subject="The streams that need attention"
+              shown="The streams listed, their strips, live-edge lag and speed are"
+              error={attention.error}
+              readAt={first.as_of}
+            />
+          </div>
+        )}
       </div>
       {attention.isPending ? (
         <div className="p-5">
@@ -388,6 +399,14 @@ function StreamList({ live }: { live: LiveSnapshot }) {
           </form>
         </search>
         {first !== undefined && <RollupNote page={first} />}
+        {list.isRefetchError && first !== undefined && (
+          <ReadFailed
+            subject="The streams"
+            shown="The list, its strips, live-edge lag and speed are"
+            error={list.error}
+            readAt={first.as_of}
+          />
+        )}
       </div>
       {list.isPending ? (
         <div className="flex flex-col gap-2 p-5">
