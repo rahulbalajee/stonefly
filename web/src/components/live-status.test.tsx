@@ -1,0 +1,60 @@
+import { render, screen } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import type { LiveSnapshot } from "@/api/events";
+import { LiveBanner, LiveIndicator } from "./live-status";
+
+const OPEN: LiveSnapshot = {
+  connection: "open",
+  stale: false,
+  lastLiveAt: Date.parse("2027-01-15T08:00:00Z"),
+  liveAsOf: "2027-01-15T08:00:00Z",
+  resyncPending: false,
+  lastClosedReason: undefined,
+};
+
+describe("the live status", () => {
+  it("says nothing while the stream is live", () => {
+    render(
+      <>
+        <LiveIndicator live={OPEN} />
+        <LiveBanner live={OPEN} />
+      </>,
+    );
+    expect(screen.getByText("Live")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+  });
+
+  it("warns that what is shown may be out of date once the stream is stale", () => {
+    const live = { ...OPEN, connection: "reconnecting" as const, stale: true };
+    render(
+      <>
+        <LiveIndicator live={live} />
+        <LiveBanner live={live} />
+      </>,
+    );
+    expect(screen.getByText("Not live")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Live updates have stopped");
+    expect(screen.getByRole("status")).toHaveTextContent(/last confirmed live at/);
+    expect(screen.getByRole("status")).toHaveTextContent("Trying to reconnect.");
+  });
+
+  it("tells a server that stopped hearing changes from a lost connection", () => {
+    render(<LiveBanner live={{ ...OPEN, stale: true }} />);
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "The server has not heard new changes for a while.",
+    );
+  });
+
+  it("says when it reloads after missed updates", () => {
+    render(<LiveBanner live={{ ...OPEN, resyncPending: true }} />);
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Some live updates were missed; reloading.",
+    );
+  });
+
+  it("shows nothing when the page does not follow the stream", () => {
+    const idle = { ...OPEN, connection: "idle" as const, stale: true };
+    const { container } = render(<LiveIndicator live={idle} />);
+    expect(container).toBeEmptyDOMElement();
+  });
+});

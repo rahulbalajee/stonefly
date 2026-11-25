@@ -27,6 +27,45 @@ export type CredentialInput = Schemas["CredentialInput"];
 export type CredentialSummary = Schemas["CredentialSummary"];
 export type ProbeProfile = Schemas["ProbeProfile"];
 
+export type Status = Schemas["Status"];
+export type StatusCounts = Schemas["StatusCountsDto"];
+export type StatusOverview = Schemas["StatusOverview"];
+export type ChannelOverview = Schemas["ChannelOverview"];
+export type EndpointOverview = Schemas["EndpointOverview"];
+export type ChannelStatus = Schemas["ChannelStatus"];
+export type EndpointCurrentStatus = Schemas["EndpointCurrentStatus"];
+export type EndpointStatus = Schemas["EndpointStatus"];
+export type Check = Schemas["Check"];
+export type CheckLevel = Schemas["CheckLevel"];
+export type StatusChange = Schemas["StatusChange"];
+export type StatusChangePage = Schemas["StatusChangePage"];
+export type Timeline = Schemas["Timeline"];
+export type TimelineCell = Schemas["TimelineCell"];
+export type TimelineResolution = Schemas["TimelineResolution"];
+export type Poll = Schemas["Poll"];
+export type PollPage = Schemas["PollPage"];
+export type Sample = Schemas["Sample"];
+export type SamplePage = Schemas["SamplePage"];
+export type RenditionRead = Schemas["RenditionRead"];
+export type RequestRecord = Schemas["RequestRecord"];
+export type FetchFailure = Schemas["FetchFailure"];
+export type SpecWarning = Schemas["SpecWarning"];
+export type Agent = Schemas["Agent"];
+export type AgentPage = Schemas["AgentPage"];
+export type NewProbeTest = Schemas["NewProbeTest"];
+export type ProbeTest = Schemas["ProbeTest"];
+export type ProbeTestResult = Schemas["ProbeTestResult"];
+export type ProbeTestFindings = Schemas["ProbeTestFindings"];
+
+/** The events of `GET /api/v1/events`, by their SSE event name. */
+export type StatusChangeEvent = Schemas["StatusChangeEvent"];
+export type ChannelChangeEvent = Schemas["ChannelChangeEvent"];
+export type StreamReadyEvent = Schemas["StreamReadyEvent"];
+export type StreamHeartbeatEvent = Schemas["StreamHeartbeatEvent"];
+export type StreamResyncEvent = Schemas["StreamResyncEvent"];
+export type StreamClosedEvent = Schemas["StreamClosedEvent"];
+export type StreamClosedReason = Schemas["StreamClosedReason"];
+
 export type ApiClient = Client<paths>;
 
 export interface ApiClientOptions {

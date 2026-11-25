@@ -32,6 +32,28 @@ export const monitoringKeys = {
   authProfileAll: ["auth-profiles", "all"] as const,
   authProfile: (id: string) => ["auth-profiles", "detail", id] as const,
   probeProfiles: ["probe-profiles"] as const,
+
+  /**
+   * Status reads. Everything under `status` is what the live event stream keeps current, and
+   * what a `resync` reloads.
+   */
+  status: ["status"] as const,
+  statusOverviews: ["status", "overview"] as const,
+  /** `statuses` is the status filter as the API takes it, comma-separated. */
+  statusOverview: (labels: string, statuses: string) =>
+    ["status", "overview", { labels, statuses }] as const,
+  channelStatus: (channelId: string) => ["status", "channel", channelId] as const,
+  endpointStatus: (endpointId: string) => ["status", "endpoint", endpointId] as const,
+  statusChanges: (endpointId: string) => ["status", "changes", endpointId] as const,
+  endpointHistory: (endpointId: string) => ["status", "history", endpointId] as const,
+  timeline: (endpointId: string, resolution: string) =>
+    ["status", "history", endpointId, "timeline", resolution] as const,
+  polls: (endpointId: string) => ["status", "history", endpointId, "polls"] as const,
+  samples: (endpointId: string) => ["status", "history", endpointId, "samples"] as const,
+
+  agents: ["agents"] as const,
+  agentList: (live: string) => ["agents", "list", { live }] as const,
+  probeTest: (id: string) => ["probe-tests", id] as const,
 };
 
 /** Follows `next_cursor` until the last page. */

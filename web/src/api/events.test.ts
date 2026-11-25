@@ -1,0 +1,363 @@
+import { type InfiniteData, QueryClient, QueryObserver } from "@tanstack/react-query";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { fakeSources } from "@/test/fake-event-source";
+import type { ChannelOverview, StatusChangePage, StatusOverview } from "./client";
+import { LiveEvents, STALE_AFTER_MS } from "./events";
+import { monitoringKeys } from "./monitoring";
+
+const CHANNEL = "0000000c-0000-4000-8000-000000000001";
+const ENDPOINT = "0000000e-0000-4000-8000-000000000002";
+const OVERVIEW_KEY = monitoringKeys.statusOverview("", "");
+
+function row(status: ChannelOverview["status"], version: number, endpointVersion: number) {
+  return {
+    id: CHANNEL,
+    name: "Example Sports 1",
+    labels: {},
+    status,
+    since: null,
+    version,
+    reason: `primary: ${status}`,
+    endpoints: [
+      {
+        id: ENDPOINT,
+        name: "primary",
+        enabled: true,
+        status,
+        reason: status,
+        since: null,
+        version: endpointVersion,
+        strip: [],
+      },
+    ],
+  } satisfies ChannelOverview;
+}
+
+function overview(items: ChannelOverview[]): InfiniteData<StatusOverview, string | undefined> {
+  return {
+    pages: [
+      {
+        as_of: "2027-01-15T08:00:00Z",
+        counts: { up: 1, degraded: 0, down: 0, unknown: 0 },
+        strip_start: "2027-01-15T07:01:00Z",
+        strip_provisional_from: "2027-01-15T07:56:00Z",
+        items,
+        next_cursor: null,
+      },
+    ],
+    pageParams: [undefined],
+  };
+}
+
+function change(
+  id: string,
+  to: ChannelOverview["status"],
+  endpointVersion: number,
+  channelVersion: number,
+) {
+  return {
+    id,
+    endpoint_id: ENDPOINT,
+    channel_id: CHANNEL,
+    from: "up",
+    to,
+    at: "2027-01-15T08:00:05Z",
+    reason: `${to} now`,
+    source: "ingest",
+    recorded_at: "2027-01-15T08:00:05Z",
+    endpoint: { status: to, reason: `${to} now`, since: null, version: endpointVersion },
+    channel: { status: to, since: null, version: channelVersion },
+  };
+}
+
+function shownRow(client: QueryClient) {
+  return client.getQueryData<InfiniteData<StatusOverview>>(OVERVIEW_KEY)?.pages[0]?.items[0];
+}
+
+describe("the live event stream", () => {
+  let client: QueryClient;
+  let fake: ReturnType<typeof fakeSources>;
+  let live: LiveEvents;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ now: Date.parse("2027-01-15T08:00:00Z") });
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    fake = fakeSources();
+    // A fixed draw makes every backoff the upper end of its range.
+    live = new LiveEvents({ queryClient: client, createSource: fake.create, random: () => 1 });
+  });
+
+  afterEach(() => {
+    live.stop();
+    client.clear();
+    vi.useRealTimers();
+  });
+
+  it("opens one stream for every page that follows it, and closes it once none has for a while", () => {
+    const releaseOverview = live.acquire();
+    const releaseBanner = live.acquire();
+    expect(fake.sources).toHaveLength(1);
+    expect(fake.latest().url).toBe("/api/v1/events");
+
+    releaseOverview();
+    releaseBanner();
+    // Moving between pages releases and acquires again at once: keep the stream.
+    const releaseDetail = live.acquire();
+    vi.advanceTimersByTime(120_000);
+    expect(fake.latest().closed).toBe(false);
+    expect(fake.sources).toHaveLength(1);
+
+    releaseDetail();
+    vi.advanceTimersByTime(59_999);
+    expect(fake.latest().closed).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(fake.latest().closed).toBe(true);
+    expect(live.getSnapshot().connection).toBe("idle");
+  });
+
+  it("applies a status event's views only when they are newer than the ones shown", () => {
+    client.setQueryData(OVERVIEW_KEY, overview([row("up", 5, 7)]));
+    live.acquire();
+    const source = fake.latest();
+    source.emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+
+    source.emit("status", change("c2", "down", 9, 6), "c2");
+    expect(shownRow(client)).toMatchObject({ status: "down", version: 6 });
+
+    // An event read earlier arrives later: its views are older and change nothing.
+    source.emit("status", change("c1", "degraded", 8, 5), "c1");
+    expect(shownRow(client)).toMatchObject({ status: "down", version: 6 });
+    expect(shownRow(client)?.endpoints[0]).toMatchObject({ status: "down", version: 9 });
+  });
+
+  it("records every change in the history, an older one included", () => {
+    const historyKey = monitoringKeys.statusChanges(ENDPOINT);
+    client.setQueryData<InfiniteData<StatusChangePage, string | undefined>>(historyKey, {
+      pages: [{ items: [], next_cursor: null }],
+      pageParams: [undefined],
+    });
+    live.acquire();
+    const source = fake.latest();
+    source.emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    source.emit("status", change("c2", "down", 9, 6), "c2");
+    source.emit("status", change("c1", "degraded", 8, 5), "c1");
+    const history = client.getQueryData<InfiniteData<StatusChangePage>>(historyKey);
+    expect(history?.pages[0]?.items.map((c) => c.id).sort()).toEqual(["c1", "c2"]);
+  });
+
+  it("tells listeners when a shown stream's status moves", () => {
+    client.setQueryData(OVERVIEW_KEY, overview([row("up", 5, 7)]));
+    const moves: unknown[] = [];
+    live.onChannelMove((move) => moves.push(move));
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    fake.latest().emit("status", change("c2", "down", 9, 6), "c2");
+    fake.latest().emit("status", change("c2", "down", 9, 6), "c2");
+    expect(moves).toEqual([
+      { channelId: CHANNEL, name: "Example Sports 1", from: "up", to: "down" },
+    ]);
+  });
+
+  it("resumes from the last event id after a drop, backing off longer each failed try", () => {
+    live.acquire();
+    const first = fake.latest();
+    expect(first.resumedFrom).toBeNull();
+    first.emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    first.emit("status", change("c1", "down", 8, 6), "c1");
+    first.fail();
+    expect(first.closed).toBe(true);
+    expect(live.getSnapshot().connection).toBe("reconnecting");
+
+    // The first retry waits up to a second.
+    vi.advanceTimersByTime(999);
+    expect(fake.sources).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(fake.sources).toHaveLength(2);
+    expect(fake.latest().resumedFrom).toBe("c1");
+
+    // Refused (429 or 503 end an EventSource at once): wait twice as long.
+    fake.latest().fail();
+    vi.advanceTimersByTime(1_999);
+    expect(fake.sources).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    expect(fake.sources).toHaveLength(3);
+
+    // A resumed stream's ready has no id: the cursor stays where it was.
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:10Z", replayed: 1 });
+    expect(live.getSnapshot().connection).toBe("open");
+    fake.latest().fail();
+    // A stream that opened resets the backoff.
+    vi.advanceTimersByTime(1_000);
+    expect(fake.sources).toHaveLength(4);
+    expect(fake.latest().resumedFrom).toBe("c1");
+  });
+
+  it("caps the backoff and spreads reconnects over its range", () => {
+    const random = vi.fn(() => 0);
+    live.stop();
+    live = new LiveEvents({ queryClient: client, createSource: fake.create, random });
+    live.acquire();
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      fake.latest().fail();
+      vi.runOnlyPendingTimers();
+    }
+    const before = fake.sources.length;
+    fake.latest().fail();
+    // At the lowest draw the wait is half the cap.
+    vi.advanceTimersByTime(14_999);
+    expect(fake.sources).toHaveLength(before);
+    vi.advanceTimersByTime(1);
+    expect(fake.sources).toHaveLength(before + 1);
+  });
+
+  it("reconnects from the cursor when the server ends the stream", () => {
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    fake.latest().emit("heartbeat", { live_as_of: "2027-01-15T08:00:15Z" }, "h1");
+    fake.latest().emit("closed", { reason: "shutting_down" });
+    expect(fake.latest().closed).toBe(true);
+    expect(live.getSnapshot().lastClosedReason).toBe("shutting_down");
+    vi.advanceTimersByTime(1_000);
+    expect(fake.latest().resumedFrom).toBe("h1");
+  });
+
+  it("reloads what is shown on a fresh stream, not on a resumed one", async () => {
+    // The page's first read is still on its way when the stream opens: it may predate it.
+    const queryFn = vi
+      .fn<() => Promise<InfiniteData<StatusOverview>>>()
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockImplementation(async () => overview([row("up", 5, 7)]));
+    const observer = new QueryObserver(client, { queryKey: OVERVIEW_KEY, queryFn });
+    const unsubscribe = observer.subscribe(() => {});
+    expect(queryFn).toHaveBeenCalledTimes(1);
+
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    await vi.waitFor(() => expect(queryFn).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(observer.getCurrentResult().isSuccess).toBe(true));
+
+    fake.latest().fail();
+    vi.advanceTimersByTime(1_000);
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:01Z", replayed: 0 });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(queryFn).toHaveBeenCalledTimes(2);
+    unsubscribe();
+  });
+
+  it("keeps a resync pending until a reload succeeds, whatever ids follow", async () => {
+    let failing = true;
+    const queryFn = vi.fn(async () => {
+      if (failing) throw new Error("unavailable");
+      return overview([row("up", 5, 7)]);
+    });
+    client.setQueryData(OVERVIEW_KEY, overview([row("up", 5, 7)]));
+    const observer = new QueryObserver(client, {
+      queryKey: OVERVIEW_KEY,
+      queryFn,
+      staleTime: Infinity,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+
+    live.acquire();
+    const source = fake.latest();
+    source.emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    await vi.advanceTimersByTimeAsync(10);
+    const callsAfterReady = queryFn.mock.calls.length;
+    source.emit("resync", { reason: "too_old" }, "r1");
+    expect(live.getSnapshot().resyncPending).toBe(true);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(queryFn.mock.calls.length).toBe(callsAfterReady + 1);
+    expect(live.getSnapshot().resyncPending).toBe(true);
+
+    // A later event id is no sign the reload happened.
+    source.emit("heartbeat", { live_as_of: "2027-01-15T08:00:20Z" }, "h2");
+    expect(live.getSnapshot().resyncPending).toBe(true);
+
+    // The failed reload is tried again after a backoff, and this time it lands.
+    failing = false;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(queryFn.mock.calls.length).toBe(callsAfterReady + 2);
+    expect(live.getSnapshot().resyncPending).toBe(false);
+    unsubscribe();
+  });
+
+  it("reloads again after a reconnect when the stream dropped before the reload landed", async () => {
+    let release: (() => void) | undefined;
+    const queryFn = vi.fn(
+      () =>
+        new Promise<InfiniteData<StatusOverview>>((resolve) => {
+          release = () => resolve(overview([row("up", 5, 7)]));
+        }),
+    );
+    client.setQueryData(OVERVIEW_KEY, overview([row("up", 5, 7)]));
+    const observer = new QueryObserver(client, {
+      queryKey: OVERVIEW_KEY,
+      queryFn,
+      staleTime: Infinity,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    release?.();
+    await vi.advanceTimersByTimeAsync(10);
+    fake.latest().emit("resync", { reason: "server_gap" }, "r1");
+    await vi.advanceTimersByTimeAsync(10);
+    const calls = queryFn.mock.calls.length;
+    fake.latest().fail();
+    // The reload that was on its way when the stream dropped proves nothing.
+    release?.();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(live.getSnapshot().resyncPending).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(fake.latest().resumedFrom).toBe("r1");
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:02Z", replayed: 0 });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(queryFn.mock.calls.length).toBe(calls + 1);
+    release?.();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(live.getSnapshot().resyncPending).toBe(false);
+    unsubscribe();
+  });
+
+  it("turns stale when the server's view stops moving for 30 seconds", () => {
+    live.acquire();
+    const source = fake.latest();
+    source.emit("ready", { live_from: "2027-01-15T07:59:58Z", replayed: 0 }, "c0");
+    expect(live.getSnapshot()).toMatchObject({ stale: false, liveAsOf: "2027-01-15T07:59:58Z" });
+
+    vi.advanceTimersByTime(15_000);
+    source.emit("heartbeat", { live_as_of: "2027-01-15T08:00:10Z" }, "h1");
+    // The next heartbeat says the server has heard nothing new: no proof it is live.
+    vi.advanceTimersByTime(15_000);
+    source.emit("heartbeat", { live_as_of: "2027-01-15T08:00:10Z" }, "h2");
+    vi.advanceTimersByTime(STALE_AFTER_MS - 15_001);
+    expect(live.getSnapshot().stale).toBe(false);
+    vi.advanceTimersByTime(2);
+    expect(live.getSnapshot().stale).toBe(true);
+
+    source.emit("heartbeat", { live_as_of: "2027-01-15T08:00:40Z" }, "h3");
+    expect(live.getSnapshot().stale).toBe(false);
+  });
+
+  it("turns stale when the heartbeats stop, with or without a connection", () => {
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    vi.advanceTimersByTime(STALE_AFTER_MS);
+    expect(live.getSnapshot().stale).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(live.getSnapshot()).toMatchObject({ stale: true, connection: "open" });
+
+    fake.latest().fail();
+    expect(live.getSnapshot()).toMatchObject({ stale: true, connection: "reconnecting" });
+  });
+
+  it("is stale when the first connection never opens", () => {
+    live.acquire();
+    expect(live.getSnapshot()).toMatchObject({ stale: false, connection: "connecting" });
+    fake.latest().fail();
+    vi.advanceTimersByTime(STALE_AFTER_MS + 1);
+    expect(live.getSnapshot().stale).toBe(true);
+  });
+});

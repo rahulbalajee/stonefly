@@ -1,0 +1,457 @@
+/**
+ * The live event stream (`GET /api/v1/events`, ADR 0017): one `EventSource` per tab, shared by
+ * every page that shows status, keeping the status reads in the query cache current.
+ *
+ * - Views apply only when their version is higher than the one shown (`live-cache.ts`), and
+ *   the status queries merge their reads the same way, so neither order of arrival can show
+ *   an older status over a newer one.
+ * - The stream resumes from the last event id it was sent. The browser's own reconnect only
+ *   covers dropped connections: an error status (429 `too_many_streams`, 503) ends an
+ *   `EventSource` for good, and so does the server's `closed`. So every drop is handled here
+ *   the same way: close, wait a backoff, open a new stream with `?last_event_id=`.
+ * - A `resync` means changes were lost: reload every status read, and keep the resync pending
+ *   until a reload has succeeded. Its id moves the cursor past the loss, so a later event id
+ *   proves nothing about the reload.
+ * - The stream is stale when nothing has shown it live for 30 seconds: no event at all (the
+ *   server sends a heartbeat after every 15 quiet seconds), or heartbeats whose `live_as_of`
+ *   stands still (the server has stopped hearing changes). Comparing `live_as_of` with the
+ *   previous one, not with this machine's clock, keeps a skewed clock from faking staleness.
+ */
+
+import type { InfiniteData, QueryClient } from "@tanstack/react-query";
+import {
+  createContext,
+  createElement,
+  type ReactNode,
+  use,
+  useEffect,
+  useSyncExternalStore,
+} from "react";
+import type {
+  ChannelChangeEvent,
+  ChannelStatus,
+  EndpointStatus,
+  StatusChangeEvent,
+  StatusChangePage,
+  StatusOverview,
+  StreamClosedEvent,
+  StreamClosedReason,
+  StreamHeartbeatEvent,
+  StreamReadyEvent,
+} from "./client";
+import {
+  type Applied,
+  applyChannelEvent,
+  applyStatusEvent,
+  applyToChannelStatus,
+  applyToEndpointStatus,
+  type ChannelMove,
+  changeOf,
+  prependChange,
+} from "./live-cache";
+import { monitoringKeys } from "./monitoring";
+
+export const EVENTS_PATH = "/api/v1/events";
+/** Nothing has shown the stream live for this long: what is shown may be out of date. */
+export const STALE_AFTER_MS = 30_000;
+const BACKOFF_FIRST_MS = 1_000;
+const BACKOFF_MAX_MS = 30_000;
+/** Pages swap on navigation; keep the stream through that instead of reconnecting. */
+const IDLE_CLOSE_MS = 60_000;
+/** Events about streams the overview has not loaded change its counts: read them again. */
+const OVERVIEW_REFRESH_MS = 2_000;
+
+/** The part of `EventSource` this uses, so tests can play the server. */
+export interface EventSourceLike {
+  readonly readyState: number;
+  addEventListener(type: string, listener: (event: MessageEvent<string>) => void): void;
+  close(): void;
+}
+
+export interface LiveEventsOptions {
+  queryClient: QueryClient;
+  createSource: (url: string) => EventSourceLike;
+  /** Spreads reconnects over the backoff range, so a restart does not bring every tab back at once. */
+  random?: () => number;
+}
+
+export type Connection = "idle" | "connecting" | "open" | "reconnecting";
+
+export interface LiveSnapshot {
+  connection: Connection;
+  /** Nothing has shown the stream live for `STALE_AFTER_MS`. */
+  stale: boolean;
+  /** When something last showed the stream live, on this machine's clock (ms). */
+  lastLiveAt: number | undefined;
+  /** How far the server says its view is complete, RFC 3339. */
+  liveAsOf: string | undefined;
+  /** A `resync` came and no reload has succeeded since. */
+  resyncPending: boolean;
+  /** Why the server last ended the stream. */
+  lastClosedReason: StreamClosedReason | undefined;
+}
+
+const IDLE: LiveSnapshot = {
+  connection: "idle",
+  stale: false,
+  lastLiveAt: undefined,
+  liveAsOf: undefined,
+  resyncPending: false,
+  lastClosedReason: undefined,
+};
+
+function parse<T>(event: MessageEvent<string>): T | undefined {
+  try {
+    return JSON.parse(event.data) as T;
+  } catch {
+    // A malformed event cannot be applied; the next read or resync makes up for it.
+    return undefined;
+  }
+}
+
+type Timer = ReturnType<typeof setTimeout>;
+type Overview = InfiniteData<StatusOverview, string | undefined>;
+
+export class LiveEvents {
+  private readonly client: QueryClient;
+  private readonly createSource: (url: string) => EventSourceLike;
+  private readonly random: () => number;
+
+  private source: EventSourceLike | undefined;
+  private cursor: string | undefined;
+  private failures = 0;
+  private users = 0;
+  /** When the current wait for proof of life began: a start, or the last proof. */
+  private liveSince: number | undefined;
+  private newestLiveAsOf = Number.NEGATIVE_INFINITY;
+  /** Bumped by every resync and every drop while one is pending: a reload of an older one proves nothing. */
+  private resyncGeneration = 0;
+  private resyncFailures = 0;
+
+  private reconnectTimer: Timer | undefined;
+  private idleTimer: Timer | undefined;
+  private staleTimer: Timer | undefined;
+  private overviewTimer: Timer | undefined;
+  private resyncTimer: Timer | undefined;
+
+  private snapshot: LiveSnapshot = IDLE;
+  private readonly listeners = new Set<() => void>();
+  private readonly moveListeners = new Set<(move: ChannelMove) => void>();
+
+  constructor({ queryClient, createSource, random = Math.random }: LiveEventsOptions) {
+    this.client = queryClient;
+    this.createSource = createSource;
+    this.random = random;
+  }
+
+  // ---- for React ----------------------------------------------------------------------------
+
+  readonly subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  readonly getSnapshot = (): LiveSnapshot => this.snapshot;
+
+  /** Calls `listener` whenever a shown stream's status moves. */
+  onChannelMove(listener: (move: ChannelMove) => void): () => void {
+    this.moveListeners.add(listener);
+    return () => this.moveListeners.delete(listener);
+  }
+
+  /** A page that shows status follows the stream until the returned function is called. */
+  acquire(): () => void {
+    this.users += 1;
+    clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+    if (this.source === undefined && this.reconnectTimer === undefined) this.connect();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.users -= 1;
+      if (this.users === 0) {
+        this.idleTimer = setTimeout(() => this.stop(), IDLE_CLOSE_MS);
+      }
+    };
+  }
+
+  /** Closes the stream and forgets every timer. The cursor stays, to resume from later. */
+  stop(): void {
+    this.source?.close();
+    this.source = undefined;
+    for (const timer of [
+      this.reconnectTimer,
+      this.idleTimer,
+      this.staleTimer,
+      this.overviewTimer,
+      this.resyncTimer,
+    ]) {
+      clearTimeout(timer);
+    }
+    this.reconnectTimer = undefined;
+    this.idleTimer = undefined;
+    this.staleTimer = undefined;
+    this.overviewTimer = undefined;
+    this.resyncTimer = undefined;
+    this.liveSince = undefined;
+    this.set({ connection: "idle", stale: false });
+  }
+
+  // ---- the connection -------------------------------------------------------------------------
+
+  private set(changes: Partial<LiveSnapshot>): void {
+    const next = { ...this.snapshot, ...changes };
+    const keys = Object.keys(changes) as (keyof LiveSnapshot)[];
+    if (keys.every((key) => next[key] === this.snapshot[key])) return;
+    this.snapshot = next;
+    for (const listener of this.listeners) listener();
+  }
+
+  private connect(): void {
+    this.reconnectTimer = undefined;
+    const url =
+      this.cursor === undefined
+        ? EVENTS_PATH
+        : `${EVENTS_PATH}?last_event_id=${encodeURIComponent(this.cursor)}`;
+    // Resuming is the browser's own `Last-Event-ID` on a new stream; a fresh stream has none.
+    const resuming = this.cursor !== undefined;
+    const source = this.createSource(url);
+    this.source = source;
+    if (this.liveSince === undefined) this.liveSince = Date.now();
+    this.set({
+      connection: this.snapshot.lastLiveAt === undefined ? "connecting" : "reconnecting",
+    });
+    this.watchStaleness();
+
+    const on = <T>(type: string, handle: (data: T) => void) =>
+      source.addEventListener(type, (event) => {
+        if (this.source !== source) return;
+        // An event without an id reports the last one this connection was sent; on a new
+        // connection that is none, and the cursor stays where it was.
+        if (event.lastEventId !== "") this.cursor = event.lastEventId;
+        const data = parse<T>(event);
+        if (data !== undefined) handle(data);
+      });
+    on<StreamReadyEvent>("ready", (data) => this.ready(data, resuming));
+    on<StatusChangeEvent>("status", (data) => this.status(data));
+    on<ChannelChangeEvent>("channel", (data) => this.channel(data));
+    on<StreamHeartbeatEvent>("heartbeat", (data) => this.heartbeat(data.live_as_of));
+    on<{ reason: string }>("resync", () => this.resync());
+    on<StreamClosedEvent>("closed", (data) => this.dropped(data.reason));
+    source.addEventListener("error", () => {
+      if (this.source === source) this.dropped(undefined);
+    });
+  }
+
+  private dropped(reason: StreamClosedReason | undefined): void {
+    this.source?.close();
+    this.source = undefined;
+    if (this.snapshot.resyncPending) {
+      // The stream dropped before the reload landed: reload again once it is back.
+      this.resyncGeneration += 1;
+      clearTimeout(this.resyncTimer);
+    }
+    const delay = this.backoff(this.failures);
+    this.failures += 1;
+    this.reconnectTimer = setTimeout(() => this.connect(), delay);
+    this.set({
+      connection: this.snapshot.lastLiveAt === undefined ? "connecting" : "reconnecting",
+      ...(reason === undefined ? {} : { lastClosedReason: reason }),
+    });
+  }
+
+  /** Doubles from a second to 30 seconds, drawn from the upper half of the range. */
+  private backoff(failures: number): number {
+    const ceiling = Math.min(BACKOFF_MAX_MS, BACKOFF_FIRST_MS * 2 ** failures);
+    return Math.round(ceiling * (0.5 + this.random() * 0.5));
+  }
+
+  // ---- staleness ----------------------------------------------------------------------------
+
+  /** Something showed the stream live now. */
+  private proof(): void {
+    this.liveSince = Date.now();
+    this.set({ lastLiveAt: this.liveSince });
+    this.watchStaleness();
+  }
+
+  private watchStaleness(): void {
+    clearTimeout(this.staleTimer);
+    const since = this.liveSince ?? Date.now();
+    const left = since + STALE_AFTER_MS - Date.now();
+    this.set({ stale: left < 0 });
+    if (left >= 0) this.staleTimer = setTimeout(() => this.watchStaleness(), left + 1);
+  }
+
+  private liveAsOf(at: string): void {
+    const ms = Date.parse(at);
+    this.set({ liveAsOf: at });
+    // A server that has heard nothing new since the last heartbeat proves nothing.
+    if (Number.isNaN(ms) || ms <= this.newestLiveAsOf) return;
+    this.newestLiveAsOf = ms;
+    this.proof();
+  }
+
+  // ---- events -------------------------------------------------------------------------------
+
+  private ready(data: StreamReadyEvent, resuming: boolean): void {
+    this.failures = 0;
+    this.set({ connection: "open" });
+    this.proof();
+    this.liveAsOf(data.live_from);
+    if (this.snapshot.resyncPending) {
+      void this.reload(this.resyncGeneration);
+    } else if (!resuming) {
+      // A fresh stream follows changes from now on: a read sent before it may have missed
+      // some, even one still on its way (so cancel it rather than wait for it). A resumed
+      // stream is replayed what it missed instead.
+      void this.client
+        .cancelQueries({ queryKey: monitoringKeys.status })
+        .then(() => this.client.invalidateQueries({ queryKey: monitoringKeys.status }));
+    }
+  }
+
+  private heartbeat(liveAsOf: string): void {
+    this.liveAsOf(liveAsOf);
+  }
+
+  private status(event: StatusChangeEvent): void {
+    this.proof();
+    let moved = this.applyEverywhere(event, (overview) => applyStatusEvent(overview, event));
+    this.client.setQueryData<EndpointStatus>(
+      monitoringKeys.endpointStatus(event.endpoint_id),
+      (shown) => {
+        if (shown === undefined) return shown;
+        const next = applyToEndpointStatus(shown, event);
+        if (next !== shown) moved = true;
+        return next;
+      },
+    );
+    this.client.setQueryData<InfiniteData<StatusChangePage, string | undefined>>(
+      monitoringKeys.statusChanges(event.endpoint_id),
+      (shown) => (shown === undefined ? shown : prependChange(shown, changeOf(event))),
+    );
+    // The checks and the evidence behind a new status come with reads only. A replayed event
+    // that moves nothing costs no read.
+    if (moved) {
+      for (const queryKey of [
+        monitoringKeys.channelStatus(event.channel_id),
+        monitoringKeys.endpointStatus(event.endpoint_id),
+        monitoringKeys.endpointHistory(event.endpoint_id),
+      ]) {
+        void this.client.invalidateQueries({ queryKey });
+      }
+    }
+  }
+
+  private channel(event: ChannelChangeEvent): void {
+    this.proof();
+    this.applyEverywhere(event, (overview) => applyChannelEvent(overview, event));
+    // An endpoint was deleted: the lists that held it are read again.
+    void this.client.invalidateQueries({
+      queryKey: monitoringKeys.channelStatus(event.channel_id),
+    });
+    this.refreshOverviewSoon();
+  }
+
+  /**
+   * Applies an event to every overview and to the stream's own status. Returns whether any
+   * view moved. Overviews that do not hold the stream are read again shortly, for their counts.
+   */
+  private applyEverywhere(
+    event: StatusChangeEvent | ChannelChangeEvent,
+    toOverview: (overview: Overview) => Applied<Overview>,
+  ): boolean {
+    const moves = new Map<string, ChannelMove>();
+    let missing = false;
+    let moved = false;
+    for (const [key, data] of this.client.getQueriesData<Overview>({
+      queryKey: monitoringKeys.statusOverviews,
+    })) {
+      if (data === undefined) continue;
+      const applied = toOverview(data);
+      if (!applied.found) missing = true;
+      if (applied.data !== data) {
+        moved = true;
+        this.client.setQueryData(key, applied.data);
+      }
+      for (const move of applied.moves) moves.set(move.channelId, move);
+    }
+    this.client.setQueryData<ChannelStatus>(
+      monitoringKeys.channelStatus(event.channel_id),
+      (shown) => {
+        if (shown === undefined) return shown;
+        const applied = applyToChannelStatus(shown, event);
+        if (applied.data !== shown) moved = true;
+        for (const move of applied.moves) moves.set(move.channelId, move);
+        return applied.data;
+      },
+    );
+    if (missing) this.refreshOverviewSoon();
+    for (const move of moves.values()) {
+      for (const listener of this.moveListeners) listener(move);
+    }
+    return moved;
+  }
+
+  private refreshOverviewSoon(): void {
+    if (this.overviewTimer !== undefined) return;
+    this.overviewTimer = setTimeout(() => {
+      this.overviewTimer = undefined;
+      void this.client.invalidateQueries({ queryKey: monitoringKeys.statusOverviews });
+    }, OVERVIEW_REFRESH_MS);
+  }
+
+  private resync(): void {
+    this.proof();
+    this.resyncGeneration += 1;
+    this.resyncFailures = 0;
+    clearTimeout(this.resyncTimer);
+    this.set({ resyncPending: true });
+    void this.reload(this.resyncGeneration);
+  }
+
+  /** Reloads every status read; only a success of the newest generation ends the resync. */
+  private async reload(generation: number): Promise<void> {
+    try {
+      await this.client.invalidateQueries({ queryKey: monitoringKeys.status, refetchType: "none" });
+      await this.client.refetchQueries(
+        { queryKey: monitoringKeys.status, type: "active" },
+        { throwOnError: true },
+      );
+      if (generation !== this.resyncGeneration) return;
+      this.resyncFailures = 0;
+      this.set({ resyncPending: false });
+    } catch {
+      if (generation !== this.resyncGeneration || this.source === undefined) return;
+      const delay = this.backoff(this.resyncFailures);
+      this.resyncFailures += 1;
+      this.resyncTimer = setTimeout(() => void this.reload(generation), delay);
+    }
+  }
+}
+
+const LiveEventsContext = createContext<LiveEvents | null>(null);
+
+export function LiveEventsProvider({ live, children }: { live: LiveEvents; children: ReactNode }) {
+  // createElement keeps this module plain TypeScript, under the name the plan gives it.
+  return createElement(LiveEventsContext.Provider, { value: live }, children);
+}
+
+export function useLiveEventsClient(): LiveEvents {
+  const live = use(LiveEventsContext);
+  if (live === null) throw new Error("useLiveEvents must be used inside <LiveEventsProvider>");
+  return live;
+}
+
+/**
+ * Follows the live stream while the calling component is mounted (and `enabled`), and returns
+ * its state. Every caller shares the one stream.
+ */
+export function useLiveEvents(enabled = true): LiveSnapshot {
+  const live = useLiveEventsClient();
+  useEffect(() => (enabled ? live.acquire() : undefined), [live, enabled]);
+  const snapshot = useSyncExternalStore(live.subscribe, live.getSnapshot);
+  return enabled ? snapshot : IDLE;
+}
