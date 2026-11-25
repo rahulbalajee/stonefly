@@ -1078,6 +1078,54 @@ async fn ingestion_stores_records_scrubbed_of_the_endpoints_credential() {
     assert_eq!(stored.records[4]["detail"], "timed out on token=REDACTED");
 }
 
+/// The window drops before the scrub: a report the window empties never has its endpoint's
+/// credential opened, and a read it drops from a kept report (one that starts inside the
+/// window but completes past it) is never stored, scrubbed or not.
+#[tokio::test]
+async fn observations_the_window_drops_are_neither_scrubbed_nor_stored() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service.register(&who, registration()).await.unwrap();
+    let profile = profile_with(&h, SECRET_VALUE, QUERY_SECRET).await;
+    assign_with(&h, 20, Some(&profile));
+    let opens = h.cipher.opens();
+    let id = EndpointId::from_uuid(Uuid::from_u128(20));
+
+    // Both reads start 2 s ago and complete a day later: nothing of the report is left.
+    let mut late = report_quoting(&h, 20, -2.0, QUERY_SECRET);
+    for read in &mut late.polls[0].renditions {
+        read.read.elapsed = SignedDuration::from_hours(24);
+    }
+    late.samples.clear();
+    let outcome = ingest_one(&h, &who, 1, late).await;
+    assert_eq!(outcome.refused_too_new, 2);
+    assert!(outcome.stored.is_empty() && outcome.records_withheld.is_empty());
+    assert_eq!(
+        h.cipher.opens(),
+        opens,
+        "opened for a report with nothing to store"
+    );
+    assert!(h.agents.stored(id).is_none());
+
+    // Only the failed read completes past the window: it goes, the rest is stored scrubbed.
+    let mut mixed = report_quoting(&h, 20, -1.0, QUERY_SECRET);
+    mixed.polls[0].renditions[1].read.elapsed = SignedDuration::from_hours(24);
+    let outcome = ingest_one(&h, &who, 2, mixed).await;
+    assert_eq!(outcome.refused_too_new, 1);
+    assert_eq!(outcome.stored, [id]);
+    assert_eq!(h.cipher.opens(), opens + 1);
+    let stored = h.agents.stored(id).unwrap();
+    // The kept read, then the sample's request and its failure.
+    let renditions: Vec<_> = stored
+        .records
+        .iter()
+        .filter_map(|record| record.get("rendition"))
+        .collect();
+    assert_eq!(renditions, [&json!("v.m3u8")], "{:?}", stored.records);
+    assert_eq!(stored.records.len(), 3, "{:?}", stored.records);
+    assert!(!quotes(&stored_text(&h, 20), QUERY_SECRET));
+}
+
 /// A credential that cannot be opened never stops ingestion: the observation is judged and
 /// stored, and the records that could carry a value are withheld (the request records go,
 /// details are emptied), never stored as they came. It is not tried again on every batch, and

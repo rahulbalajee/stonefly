@@ -170,7 +170,8 @@ state machine keeps (a failure's detail and a playlist warning, which reach the 
 reason, checks and memory) has every value of the endpoint's auth profile credential replaced
 by `REDACTED`, as sent or percent-encoded once, ignoring ASCII case: the redactor the public
 reads use. The public reads still scrub on read, so a row an earlier build stored is shown
-clean too.
+clean too. The ingestion window (ADR 0013) is applied first: an observation it drops is neither
+scrubbed nor stored, and a report it leaves empty opens no credential.
 
 Opening a credential costs a database read and an AES-GCM open, more than a report should pay,
 so `IngestScrubber` caches each one it opens by tenant, auth profile and the generation of its
