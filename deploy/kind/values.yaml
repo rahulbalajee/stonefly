@@ -33,8 +33,15 @@ gateway:
   parentRefs:
     - name: stonefly
 
+# The engine keeps the chart's two replicas, so kind runs two engines side by side with no
+# leader, as every deployed environment does; kind-smoke checks both are ready.
+
 networkPolicy:
   enabled: true
+  # The agent port keeps the chart's peers (networkPolicy.agentFrom): pods labelled
+  # app.kubernetes.io/component=agent in the stonefly namespace. kind-smoke checks that such a
+  # pod reaches it and that a pod without the label is refused.
+  #
   # Only the Gateway's Envoy proxies may reach the API and console ports; kind-smoke checks
   # that a pod in another namespace is refused.
   ingressFrom:

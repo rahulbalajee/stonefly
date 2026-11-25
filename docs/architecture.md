@@ -155,7 +155,9 @@ Structured JSON logs with request ids, Prometheus metrics on a separate operatio
 
 - **Inner loop:** `just deps-up`, `cargo run`, Vite.
 - **kind:** the full stack from the same chart (`just kind-up`), with Envoy Gateway and the
-  fake live origin (`stonefly-testorigin`) as the stream to probe.
+  fake live origin (`stonefly-testorigin`) as the stream to probe. `just kind-smoke` checks,
+  among the rest, that both engine replicas are ready, that the engine created today's
+  partitions, and that only agent-labelled pods reach the agent port.
 - **AWS:** Terraform builds EKS in Auto Mode, RDS, S3, KMS and the rest (ADR 0007), applied
   and destroyed by the account owner. Argo CD deploys the chart (ADR 0008).
 
