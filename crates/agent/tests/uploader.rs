@@ -1,9 +1,11 @@
-//! The uploader on paused time against a fake control plane that can go down: a batch once
-//! 200 observations wait or after 2 s, up to 500 while more wait, a 5-minute buffer through an
-//! outage (3 minutes loses nothing, 10 drops the oldest and counts them) and how long its
-//! backlog takes to drain against a plane costing what ingestion costs, retries that keep
-//! their batch id, the 409 `stale_generation` that stops a fenced session and is otherwise a
-//! receipt, and a 400 or 422 that loses only the observation the server cannot take.
+//! The uploader on paused time against a fake control plane that can go down: each endpoint's
+//! observations of 2 s in one report, batches of up to the protocol's limit once the oldest
+//! has waited 2 s, a backlog in reports of up to 20 of each endpoint's oldest, a 5-minute
+//! buffer through an outage (3 minutes loses nothing, 10 drops the oldest and counts them) and
+//! how long its backlog takes to drain against a plane costing what ingestion costs, retries
+//! that keep their batch id, the 409 `stale_generation` that stops a fenced session and is
+//! otherwise a receipt, and a 400 or 422 that loses only the observation the server cannot
+//! take.
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
@@ -402,13 +404,12 @@ impl Running {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_trickle_is_sent_every_2_s_and_a_burst_as_soon_as_200_wait() {
+async fn a_trickle_and_a_burst_each_go_once_their_oldest_has_waited_2_s() {
     let running = start(UploaderSettings::default());
     // One observation: it waits 2 s for company, then goes alone.
     running.sink.emit(observed(1, 1, 0, running.clock.now()));
     tokio::time::sleep(Duration::from_secs(3)).await;
-    // A burst of 450: a batch as soon as 200 wait, then the 250 that waited behind it in one
-    // batch (up to 500 go together while more than 200 wait).
+    // A burst of 450 of one endpoint: its window, so one report of all of them, 2 s later.
     for sequence in 1..=450 {
         running
             .sink
@@ -426,7 +427,7 @@ async fn a_trickle_is_sent_every_2_s_and_a_burst_as_soon_as_200_wait() {
             )
         })
         .collect();
-    assert_eq!(shape, [(2_050, 1), (3_050, 200), (3_100, 250)]);
+    assert_eq!(shape, [(2_050, 1), (5_050, 450)]);
     assert_eq!(plane.stored_sequences(), (0..=450).collect::<Vec<_>>());
     assert_eq!(uploader.stats().delivered, 451);
     assert_eq!(uploader.stats().dropped, 0);
@@ -435,6 +436,343 @@ async fn a_trickle_is_sent_every_2_s_and_a_burst_as_soon_as_200_wait() {
     assert_eq!(batch.agent_id, Uuid::from_u128(0xa1));
     assert_eq!(batch.reports.len(), 1);
     assert_eq!(batch.reports[0].generation, 1);
+}
+
+/// What one endpoint of the busy load hands the uploader at one moment.
+#[derive(Debug, Clone, Copy)]
+enum Busy {
+    /// The five video variants and the subtitles, with the ladder every 15th time (30 s).
+    Video { ladder: bool },
+    /// The two audio renditions, half a target duration after the video.
+    Audio,
+    /// One segment sample.
+    Sample,
+}
+
+/// The load of one agent's busiest endpoints, as the ingestion benchmark (ADR 0015) prices it:
+/// eight renditions at a 2 s target duration, audio half a target duration apart from video
+/// (the worst case for reports), the ladder every 30 s and each rendition sampled once a
+/// minute. Every read and every sample is one observation: about 4.17 a second an endpoint,
+/// 1,250 for 300. Phases spread evenly over a target duration. Events in `[from, to)`
+/// seconds, in time order: (seconds, endpoint, what).
+fn busy_load(endpoints: u64, from: f64, to: f64) -> Vec<(f64, u64, Busy)> {
+    let mut events = Vec::new();
+    for endpoint in 0..endpoints {
+        #[expect(clippy::cast_precision_loss, reason = "small counts")]
+        let phase = 2.0 * endpoint as f64 / endpoints as f64;
+        let mut k = 0_u64;
+        loop {
+            #[expect(clippy::cast_precision_loss, reason = "small counts")]
+            let t = phase + 2.0 * k as f64;
+            if t >= to {
+                break;
+            }
+            if t >= from {
+                events.push((
+                    t,
+                    endpoint,
+                    Busy::Video {
+                        ladder: k.is_multiple_of(15),
+                    },
+                ));
+            }
+            if t + 1.0 >= from && t + 1.0 < to {
+                events.push((t + 1.0, endpoint, Busy::Audio));
+            }
+            k += 1;
+        }
+        // Eight samples a minute, one every 7.5 s, between the rounds.
+        let mut j = 0_u64;
+        loop {
+            #[expect(clippy::cast_precision_loss, reason = "small counts")]
+            let t = phase + 0.5 + 7.5 * j as f64;
+            if t >= to {
+                break;
+            }
+            if t >= from {
+                events.push((t, endpoint, Busy::Sample));
+            }
+            j += 1;
+        }
+    }
+    events.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    events
+}
+
+/// One event of the busy load as the session hands it over; `sequence` numbers samples.
+fn busy_observed(endpoint: u64, what: Busy, sequence: u64, at: Timestamp) -> Observed {
+    let failure = Failure {
+        kind: FailureKind::Timeout,
+        status: None,
+        detail: String::new(),
+    };
+    let read = |name: &str| RenditionRead {
+        rendition: name.to_owned(),
+        started_at: at,
+        elapsed: SignedDuration::from_millis(30),
+        outcome: ReadOutcome::Failed(failure.clone()),
+        request: Some(request(60)),
+    };
+    let item = match what {
+        Busy::Video { ladder } => Item::Poll(Poll {
+            ladder: ladder.then(|| LadderRead {
+                started_at: at,
+                outcome: LadderOutcome::Failed(failure.clone()),
+                request: Some(request(60)),
+            }),
+            renditions: ["1080p", "720p", "540p", "360p", "234p", "subs"]
+                .iter()
+                .map(|name| read(&format!("{name}.m3u8")))
+                .collect(),
+        }),
+        Busy::Audio => Item::Poll(Poll {
+            ladder: None,
+            renditions: vec![read("audio-en.m3u8"), read("audio-es.m3u8")],
+        }),
+        Busy::Sample => Item::Sample(sample(sequence, at)),
+    };
+    Observed {
+        endpoint_id: Uuid::from_u128(u128::from(endpoint) + 1),
+        generation: 1,
+        item,
+        clock_offset: None,
+    }
+}
+
+/// Emits the busy load's events in `[from, to)` seconds of the test, each at its moment
+/// (to the 10 ms), numbering samples from `*sequence`. Returns how many observations.
+async fn emit_busy(
+    running: &Running,
+    endpoints: u64,
+    from: f64,
+    to: f64,
+    sequence: &mut u64,
+) -> usize {
+    let mut count = 0;
+    for (at, endpoint, what) in busy_load(endpoints, from, to) {
+        let due = Duration::from_secs_f64(at);
+        let elapsed = running.clock.start.elapsed();
+        if due > elapsed + Duration::from_millis(10) {
+            tokio::time::sleep(due - elapsed).await;
+        }
+        let observed = busy_observed(endpoint, what, *sequence, running.clock.now());
+        count += observed.item.observation_count();
+        *sequence += 1;
+        assert!(running.sink.emit(observed));
+    }
+    let end = Duration::from_secs_f64(to);
+    let elapsed = running.clock.start.elapsed();
+    if end > elapsed {
+        tokio::time::sleep(end - elapsed).await;
+    }
+    count
+}
+
+/// The shapes of the batches received from `after` on: observations per report and reports
+/// per batch, checking the protocol's rules on the way (one report per endpoint, at most the
+/// protocol's limit a batch).
+#[derive(Debug, Default)]
+struct Shapes {
+    batches: usize,
+    reports: usize,
+    observations: usize,
+    per_report: Vec<usize>,
+}
+
+impl Shapes {
+    fn of(received: &[Received], after: Duration) -> Self {
+        let mut shapes = Self::default();
+        for received in received.iter().filter(|received| received.at >= after) {
+            let batch = &received.batch;
+            assert!(batch.observation_count() <= MAX_OBSERVATIONS_PER_BATCH);
+            let endpoints: BTreeSet<Uuid> = batch.reports.iter().map(|r| r.endpoint_id).collect();
+            assert_eq!(
+                endpoints.len(),
+                batch.reports.len(),
+                "one report an endpoint"
+            );
+            shapes.batches += 1;
+            shapes.reports += batch.reports.len();
+            shapes.observations += batch.observation_count();
+            shapes
+                .per_report
+                .extend(batch.reports.iter().map(EndpointReport::observation_count));
+        }
+        shapes.per_report.sort_unstable();
+        shapes
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "small counts")]
+    fn mean_per_report(&self) -> f64 {
+        self.observations as f64 / self.reports as f64
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "small counts")]
+    fn line(&self, seconds: f64) -> String {
+        let pick = |q: f64| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "an index"
+            )]
+            let index = ((self.per_report.len() - 1) as f64 * q).round() as usize;
+            self.per_report[index]
+        };
+        format!(
+            "{} batches ({:.2}/s), {} reports ({:.1}/s), {} observations ({:.0}/s); \
+             {:.1} observations a report (p5 {}, p50 {}, p95 {}, max {}); {:.1} reports a batch",
+            self.batches,
+            self.batches as f64 / seconds,
+            self.reports,
+            self.reports as f64 / seconds,
+            self.observations,
+            self.observations as f64 / seconds,
+            self.mean_per_report(),
+            pick(0.05),
+            pick(0.5),
+            pick(0.95),
+            pick(1.0),
+            self.reports as f64 / self.batches as f64,
+        )
+    }
+}
+
+/// When the oldest observation a batch carries was made.
+fn oldest_in(batch: &ObservationBatch) -> Timestamp {
+    batch
+        .reports
+        .iter()
+        .flat_map(|report| {
+            report
+                .polls
+                .iter()
+                .flat_map(|poll| poll.renditions.iter().map(|read| read.started_at))
+                .chain(report.samples.iter().map(|sample| sample.started_at))
+        })
+        .min()
+        .unwrap()
+}
+
+/// Each endpoint's observations as stored, oldest first by when they were made: polls and
+/// samples, each kind in the order stored.
+fn stored_in_order(plane: &FakePlane) {
+    let mut polls: std::collections::HashMap<Uuid, Timestamp> = std::collections::HashMap::new();
+    let mut samples: std::collections::HashMap<Uuid, u64> = std::collections::HashMap::new();
+    for report in plane.stored_reports() {
+        for poll in &report.polls {
+            let at = poll.renditions[0].started_at;
+            let last = polls.insert(report.endpoint_id, at);
+            assert!(last.is_none_or(|last| last <= at), "polls out of order");
+        }
+        for sample in &report.samples {
+            let last = samples.insert(report.endpoint_id, sample.sequence);
+            assert!(
+                last.is_none_or(|last| last < sample.sequence),
+                "samples out of order"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_agent_reports_each_endpoints_window_whole() {
+    // 300 busy endpoints, 1,250 observations a second: each endpoint's report carries its
+    // 2 s window (about 8 observations), batches fill to the protocol's limit, so ingestion
+    // takes about 150 reports a second instead of one per endpoint for every few reads.
+    let running = start(UploaderSettings::default());
+    let mut sequence = 0;
+    let emitted = emit_busy(&running, 300, 0.0, 40.0, &mut sequence).await;
+    let (plane, uploader) = running.finish().await;
+    let shapes = Shapes::of(&plane.received(), Duration::from_secs(10));
+    eprintln!("busy agent, live: {}", shapes.line(30.0));
+    assert!(
+        (7.0..=9.0).contains(&shapes.mean_per_report()),
+        "{}",
+        shapes.line(30.0)
+    );
+    // About every endpoint once a window: 300 / 2 s, and a few more where a batch filled.
+    assert!(shapes.reports <= 30 * 180, "{}", shapes.line(30.0));
+    assert!(
+        shapes.per_report[shapes.per_report.len() / 20] >= 6,
+        "{}",
+        shapes.line(30.0)
+    );
+    stored_in_order(&plane);
+    let stats = uploader.stats();
+    assert_eq!(stats.dropped, 0);
+    assert_eq!(stats.delivered, u64::try_from(emitted).unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_backlog_drains_in_reports_of_about_20_of_the_oldest_endpoints() {
+    // A minute's outage of 50 busy endpoints: once the plane is back, each batch takes the
+    // endpoints whose oldest observations are oldest, each its window and then up to 20
+    // observations (whole rounds), so the backlog goes in reports twice as full as the live
+    // ones and every endpoint catches up at the same pace.
+    let running = start(UploaderSettings::default());
+    let mut sequence = 0;
+    emit_busy(&running, 50, 0.0, 10.0, &mut sequence).await;
+    running.plane.down.store(true, Ordering::SeqCst);
+    emit_busy(&running, 50, 10.0, 70.0, &mut sequence).await;
+    running.plane.down.store(false, Ordering::SeqCst);
+    let back = running.clock.start.elapsed();
+    emit_busy(&running, 50, 70.0, 90.0, &mut sequence).await;
+    let (plane, uploader) = running.finish().await;
+    // The batches that went back to back after the plane came back: the backlog.
+    let received = plane.received();
+    let backlog: Vec<Received> = received
+        .iter()
+        .filter(|received| received.at > back && received.at < back + Duration::from_secs(12))
+        .filter(|received| received.batch.observation_count() > 400)
+        .cloned()
+        .collect();
+    let shapes = Shapes::of(&backlog, Duration::ZERO);
+    eprintln!("backlog of 50 busy endpoints: {}", shapes.line(1.0));
+    assert!(shapes.batches >= 10, "{}", shapes.line(1.0));
+    assert!(shapes.mean_per_report() >= 14.0, "{}", shapes.line(1.0));
+    // A report stops at 20 unless its window (2 s) holds more: whole rounds, so a round of
+    // six can take it to 25 at most.
+    assert!(
+        shapes.per_report.iter().all(|count| *count <= 25),
+        "{}",
+        shapes.line(1.0)
+    );
+    // The oldest first: each batch starts from the oldest observation still waiting, so the
+    // oldest each carries never goes back in time.
+    let oldest: Vec<Timestamp> = backlog
+        .iter()
+        .map(|received| oldest_in(&received.batch))
+        .collect();
+    assert!(oldest.is_sorted(), "{oldest:?}");
+    stored_in_order(&plane);
+    assert_eq!(uploader.stats().dropped, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_endpoints_window_goes_whole_however_many_it_holds() {
+    // Thirty observations within a second: past the 20 a backlog report stops at, but all of
+    // them are the endpoint's window, which always goes whole.
+    let running = start(UploaderSettings::default());
+    for sequence in 0..30 {
+        running
+            .sink
+            .emit(observed(1, 1, sequence, running.clock.now()));
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (plane, _) = running.finish().await;
+    let reports: Vec<usize> = plane
+        .received()
+        .iter()
+        .flat_map(|received| {
+            received
+                .batch
+                .reports
+                .iter()
+                .map(EndpointReport::observation_count)
+        })
+        .collect();
+    assert_eq!(reports, [30]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -755,7 +1093,8 @@ async fn offsets_apart_by_measurement_jitter_share_a_report() {
 async fn an_endpoint_has_one_report_in_a_batch_whatever_its_generations() {
     // Ingestion remembers a batch id per endpoint, so a second report of an endpoint in one
     // batch would be taken for a duplicate and lost: a session restarted under a new
-    // generation goes in the next batch, after what its predecessor saw.
+    // generation goes in the next batch, after what its predecessor saw, while the other
+    // endpoint's whole window goes in the first.
     let running = start(UploaderSettings::default());
     let now = running.clock.now();
     for (endpoint, generation, sequence) in [(1, 1, 0), (2, 1, 100), (1, 2, 1), (2, 1, 101)] {
@@ -792,12 +1131,7 @@ async fn an_endpoint_has_one_report_in_a_batch_whatever_its_generations() {
         .collect();
     assert_eq!(
         stored,
-        [
-            (1, 1, vec![0]),
-            (2, 1, vec![100]),
-            (1, 2, vec![1]),
-            (2, 1, vec![101])
-        ]
+        [(1, 1, vec![0]), (2, 1, vec![100, 101]), (1, 2, vec![1]),]
     );
     assert_eq!(uploader.stats().delivered, 4);
 }
@@ -862,29 +1196,17 @@ async fn drain_after_an_outage(
 #[tokio::test(start_paused = true)]
 async fn a_backlog_after_a_5_minute_outage_drains_in_about_a_minute() {
     // About 100,000 observations wait when the plane comes back: 50 endpoints making 330 a
-    // second between them, as 50 endpoints of 8 playlists at 2 s with every new segment
-    // sampled do. Each endpoint's report is most of what a batch costs, so taking up to 500
-    // a batch while more wait spends each on more observations: measured, 146 s at 200 a
-    // batch and 67 s at up to 500.
-    let one_size = UploaderSettings {
-        backlog_observations: 200,
-        ..UploaderSettings::default()
-    };
-    let mut drained = Vec::new();
-    for settings in [one_size, UploaderSettings::default()] {
-        let (took, stats) = drain_after_an_outage(settings, 50, 330).await;
-        eprintln!(
-            "batches of 200 to {}: the first observation after the outage stored {:.1} s after \
-             it ({} delivered; {} dropped, the fresh ones still held when the test stopped)",
-            settings.backlog_observations,
-            took.as_secs_f64(),
-            stats.delivered,
-            stats.dropped,
-        );
-        drained.push(took);
-    }
-    assert!(drained[0] > Duration::from_secs(140), "{drained:?}");
-    assert!(drained[1] < Duration::from_secs(75), "{drained:?}");
+    // second between them. Each endpoint's report is most of what a batch costs, so reports
+    // of 20 of each endpoint's oldest drain it in fewer reports than its windows would.
+    let (took, stats) = drain_after_an_outage(UploaderSettings::default(), 50, 330).await;
+    eprintln!(
+        "the first observation after the outage stored {:.1} s after it ({} delivered; {} \
+         dropped, the fresh ones still held when the test stopped)",
+        took.as_secs_f64(),
+        stats.delivered,
+        stats.dropped,
+    );
+    assert!(took < Duration::from_secs(75), "{took:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1030,7 +1352,7 @@ async fn a_batch_is_bounded_in_bytes_as_well_as_in_observations() {
 async fn a_round_over_the_batch_limit_goes_as_rounds_that_fit() {
     // A setting over the protocol's limit is held to it.
     let running = start(UploaderSettings {
-        backlog_observations: 2_000,
+        batch_observations: 2_000,
         ..UploaderSettings::default()
     });
     running.sink.emit(round(1_100, running.clock.now()));
@@ -1131,9 +1453,12 @@ async fn a_batch_refused_as_invalid_loses_only_the_observation_it_cannot_take() 
         assert_eq!(stored, expected, "{status}");
         let stats = uploader.stats();
         assert_eq!((stats.delivered, stats.dropped), (39, 1), "{status}");
-        // Isolated by halving: a refusal per halving, each half under a new id.
+        // Isolated by halving: a refusal per halving, each half under a new id. A half that is
+        // delivered lets the next batch take the rest together again, by endpoint, with the
+        // refused observation among them, so a search costs up to about a refusal and a
+        // delivery per halving: never one send per observation.
         let received = plane.received();
-        assert!(received.len() <= 2 * 6 + 1, "{} sends", received.len());
+        assert!(received.len() <= 3 * 6, "{} sends", received.len());
         let ids: BTreeSet<Uuid> = received.iter().map(|r| r.batch.batch_id).collect();
         assert_eq!(ids.len(), received.len(), "{status}");
     }

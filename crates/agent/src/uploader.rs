@@ -1,19 +1,27 @@
 //! The uploader: what sessions observe, sent to the control plane in batches.
 //!
-//! A batch goes when 200 observations (or 4 MiB of them) are waiting or when the oldest has
-//! waited 2 s, so a busy agent sends full batches and a quiet one is never more than 2 s late.
-//! When more than 200 wait (a backlog after an outage, or what arrived while the previous
-//! batch was in flight), a batch takes up to the protocol's 500: each endpoint's report is
-//! most of what a batch costs ingestion (a transaction of its own), so larger batches drain a
-//! backlog in fewer of them. Measured against a plane costing what ingestion costs, the first
-//! observation made after a 5-minute outage of an agent of 50 busy endpoints was stored 146 s
-//! after the plane came back at 200 a batch, 67 s at up to 500. A round with more reads than
-//! 200 goes as several rounds. One batch is in flight at a time, so batches land in the order
-//! observed, and a batch that failed is sent again as it was, under the same batch id, so an
-//! answer lost on the way does not store it twice (ADR 0013). A 503 is retried the same way:
-//! ingestion answers it when its connections stay taken, when a status change outlives its
-//! time bound, and during a rollout for an endpoint whose stored memory has a newer format.
-//! Waits between attempts back off with jitter.
+//! Each endpoint's report is most of what a batch costs ingestion: a transaction of its own,
+//! about the same whether it carries two observations or twenty (ADR 0015). So each endpoint's
+//! observations gather into one report. A batch goes once the oldest observation waiting has
+//! waited 2 s (`flush_after`), or as soon as 4 MiB wait, and reports the endpoints in the order
+//! of their oldest observation, each with its window: everything it has waiting that arrived
+//! within 2 s of its oldest (about 8 observations for eight renditions at a 2 s target
+//! duration), up to the protocol's limit of observations a batch
+//! ([`MAX_OBSERVATIONS_PER_BATCH`]) and 4 MiB. Endpoints that do not fit go in the next batch,
+//! at once if their oldest has waited as long. A quiet agent is never more than 2 s late, and a
+//! busy one sends about one report an endpoint every 2 s, not one for every few reads.
+//!
+//! In a backlog (after an outage, or while ingestion falls behind) an endpoint has more than its
+//! window waiting, and its report runs on past the window, whole observations in order, until it
+//! carries 20 (`report_observations`): a batch then drains the oldest observations of about 25
+//! endpoints, the endpoints taking turns by the age of what each has waiting, so all of them
+//! catch up together. A round with more reads than a batch holds goes as several rounds. One
+//! batch is in flight at a time, so each endpoint's observations land in the order observed,
+//! and a batch that failed is sent again as it was, under the same batch id, so an answer lost
+//! on the way does not store it twice (ADR 0013). A 503 is retried the same way: ingestion
+//! answers it when its connections stay taken, when a status change outlives its time bound,
+//! and during a rollout for an endpoint whose stored memory has a newer format. Waits between
+//! attempts back off with jitter.
 //!
 //! Through an outage the buffer keeps the last 5 minutes: older observations would be refused
 //! as too old by ingestion anyway (the staleness window has long passed), so the oldest go
@@ -40,16 +48,16 @@
 //! A batch reports each endpoint once, with one generation and one clock offset: ingestion
 //! remembers a batch id per endpoint, so a second report of the endpoint in the same batch
 //! would be answered as a duplicate and never stored. Each observation carries the offset
-//! measured when it was made; an observation whose endpoint is already in the batch under
-//! another generation, or with an offset more than [`OFFSET_AGREEMENT`] away from the
-//! report's, ends the batch and goes first in the next, so nothing is reordered and nothing is
-//! judged by another moment's clock.
+//! measured when it was made; an observation of another generation, or with an offset more
+//! than [`OFFSET_AGREEMENT`] away from the report's, ends its endpoint's report, and it and
+//! everything after it of that endpoint wait for the next batch, so nothing is reordered and
+//! nothing is judged by another moment's clock.
 //!
 //! Nothing fresh goes ahead of a backlog: ingestion judges each endpoint's observations in the
 //! order it receives them, and every endpoint has a backlog after an outage, so fresh
 //! observations first would be judged before the older ones of the same endpoint.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -90,16 +98,28 @@ pub const MAX_ISOLATING_REFUSALS: u32 = 32;
 /// 100 ms of each observation's.
 pub const OFFSET_AGREEMENT: SignedDuration = SignedDuration::from_millis(100);
 
-/// How the uploader batches and buffers. The defaults are plan 4.2's.
+/// The default of [`UploaderSettings::report_observations`]. A report costs ingestion about the
+/// same whatever it carries, so a backlog drains about as many times faster as its reports
+/// are fuller: the ingestion benchmark (ADR 0015) took reports of 20 at 10.7 times the load of
+/// 300 busy endpoints and reports of 8 (a window) at 5.3 times. More per report would make each
+/// batch fewer reports, and ingestion runs a batch's reports side by side, so a batch of a few
+/// long reports takes as long as its longest.
+pub const BACKLOG_REPORT_OBSERVATIONS: usize = 20;
+
+/// How the uploader batches and buffers. The defaults are plan 4.2's, with each endpoint's
+/// observations gathered into one report (ADR 0015).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UploaderSettings {
-    /// The longest an observation waits for company before its batch goes.
+    /// How long observations gather before they go: a batch goes once the oldest waiting has
+    /// waited this long, and each endpoint's report takes what arrived within this long of its
+    /// oldest (its window) whole.
     pub flush_after: Duration,
-    /// A batch goes as soon as this many observations wait.
+    /// The most observations one batch carries; held to the protocol's limit
+    /// ([`MAX_OBSERVATIONS_PER_BATCH`]), which is the default.
     pub batch_observations: usize,
-    /// The most one batch takes when more wait (a backlog after an outage, or what arrived
-    /// while the previous batch was in flight); within the protocol's limit.
-    pub backlog_observations: usize,
+    /// While more of an endpoint's observations wait than its window (a backlog), its report
+    /// takes more of them, whole and in order, until it carries this many.
+    pub report_observations: usize,
     /// Observations older than this are dropped instead of sent: ingestion refuses them.
     pub keep_for: Duration,
     /// The most observations buffered; past it the oldest are dropped.
@@ -122,8 +142,8 @@ impl Default for UploaderSettings {
     fn default() -> Self {
         Self {
             flush_after: Duration::from_secs(2),
-            batch_observations: 200,
-            backlog_observations: MAX_OBSERVATIONS_PER_BATCH,
+            batch_observations: MAX_OBSERVATIONS_PER_BATCH,
+            report_observations: BACKLOG_REPORT_OBSERVATIONS,
             keep_for: Duration::from_secs(5 * 60),
             max_buffered: 100_000,
             max_buffered_bytes: DEFAULT_BUFFER_BYTES,
@@ -277,7 +297,7 @@ impl Uploader {
         }
         let at = Instant::now();
         for observed in fit(observed, batch_limit(&self.settings)) {
-            state.hold_back(Entry::new(observed, at));
+            state.hold_new(observed, at);
         }
         self.enforce_cap(state);
         self.prune(state, Instant::now());
@@ -323,8 +343,8 @@ impl Uploader {
             state.pending = None;
             state.retry_at = None;
         }
-        while state.buffer.front().is_some_and(old) {
-            if let Some(entry) = state.buffer.pop_front() {
+        while state.buffer.oldest().is_some_and(old) {
+            if let Some(entry) = state.buffer.pop_oldest() {
                 gone.push(entry);
             }
         }
@@ -344,8 +364,7 @@ impl Uploader {
         let now = Instant::now();
         self.prune(state, now);
         if state.pending.is_none() {
-            state.pending =
-                state.take_batch(backlog_limit(&self.settings), self.settings.batch_bytes);
+            state.pending = state.take_batch(&Cut::of(&self.settings));
         }
         let pending = state.pending.as_ref()?;
         // The link sends it under the agent's id of the moment, so a batch held through a
@@ -534,10 +553,7 @@ impl Uploader {
             .map(|entry| entry.count)
             .sum();
         *fenced_now += in_batch;
-        let (dropped, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut state.buffer)
-            .into_iter()
-            .partition(stale);
-        state.buffer = kept.into();
+        let dropped = state.buffer.remove(fenced.endpoint_id, refused);
         state.release(&dropped);
         let buffered: usize = dropped.iter().map(|entry| entry.count).sum();
         self.fenced(in_batch + buffered);
@@ -594,35 +610,55 @@ impl Uploader {
     }
 }
 
-/// How many observations waiting send a batch, and the most one round is cut to: the
-/// setting, within the protocol's limit.
+/// The most observations one batch carries, and the most one round is cut to: the setting,
+/// within the protocol's limit.
 fn batch_limit(settings: &UploaderSettings) -> usize {
     settings
         .batch_observations
         .clamp(1, MAX_OBSERVATIONS_PER_BATCH)
 }
 
-/// The most observations one batch takes: the backlog setting, within the protocol's limit.
-fn backlog_limit(settings: &UploaderSettings) -> usize {
-    settings
-        .backlog_observations
-        .clamp(1, MAX_OBSERVATIONS_PER_BATCH)
+/// How the next batch is cut: from the settings, within the protocol's limit.
+#[derive(Debug, Clone, Copy)]
+struct Cut {
+    /// The most observations of the batch.
+    observations: usize,
+    /// The most bytes of the batch.
+    bytes: usize,
+    /// The most observations a report takes past its window.
+    report: usize,
+    /// An endpoint's window: what arrived within this long of its oldest goes whole.
+    window: Duration,
 }
 
-/// One observation as the buffer holds it: when it arrived, and its size in observations and
-/// in bytes of JSON.
+impl Cut {
+    fn of(settings: &UploaderSettings) -> Self {
+        Self {
+            observations: batch_limit(settings),
+            bytes: settings.batch_bytes,
+            report: settings.report_observations.max(1),
+            window: settings.flush_after,
+        }
+    }
+}
+
+/// One observation as the buffer holds it: when it arrived and in which order, and its size
+/// in observations and in bytes of JSON.
 #[derive(Debug)]
 struct Entry {
     at: Instant,
+    /// Arrival order: the parts of one observation (a round cut or halved) share it.
+    seq: u64,
     count: usize,
     bytes: usize,
     observed: Observed,
 }
 
 impl Entry {
-    fn new(observed: Observed, at: Instant) -> Self {
+    fn new(observed: Observed, at: Instant, seq: u64) -> Self {
         Self {
             at,
+            seq,
             count: observed.item.observation_count(),
             bytes: json_size(&observed.item),
             observed,
@@ -725,7 +761,9 @@ fn shrink(entry: Entry) -> Shrunk {
     match halve(entry) {
         Ok(halves) => Shrunk::Halves(halves),
         Err(entry) => {
-            let Entry { at, observed, .. } = entry;
+            let Entry {
+                at, seq, observed, ..
+            } = entry;
             let Observed {
                 endpoint_id,
                 generation,
@@ -741,6 +779,7 @@ fn shrink(entry: Entry) -> Shrunk {
                     clock_offset,
                 },
                 at,
+                seq,
             );
             if trimmed {
                 Shrunk::Trimmed(entry)
@@ -758,7 +797,9 @@ fn shrink(entry: Entry) -> Shrunk {
     reason = "the error is the entry handed back whole, not a failure"
 )]
 fn halve(entry: Entry) -> Result<Box<(Entry, Entry)>, Entry> {
-    let Entry { at, observed, .. } = entry;
+    let Entry {
+        at, seq, observed, ..
+    } = entry;
     let Observed {
         endpoint_id,
         generation,
@@ -774,6 +815,7 @@ fn halve(entry: Entry) -> Result<Box<(Entry, Entry)>, Entry> {
                 clock_offset,
             },
             at,
+            seq,
         )
     };
     match item {
@@ -833,9 +875,127 @@ struct Held {
     bytes: usize,
 }
 
+/// What waits to be sent: each endpoint's observations in the order they arrived, and the
+/// endpoints in the order of the oldest each has waiting. A batch takes each endpoint's from
+/// the front of its queue, the endpoints with the oldest first, without scanning what it
+/// leaves; the age limit and the caps drop the oldest of all, the front of the first endpoint.
+#[derive(Debug, Default)]
+struct Buffer {
+    queues: HashMap<Uuid, VecDeque<Entry>>,
+    /// Every endpoint with observations waiting, keyed by the arrival of its oldest.
+    order: BTreeSet<(u64, Uuid)>,
+}
+
+impl Buffer {
+    fn push_back(&mut self, entry: Entry) {
+        let endpoint = entry.observed.endpoint_id;
+        let queue = self.queues.entry(endpoint).or_default();
+        if queue.is_empty() {
+            self.order.insert((entry.seq, endpoint));
+        }
+        queue.push_back(entry);
+    }
+
+    /// Puts an entry taken from the front back there: older than all its endpoint holds.
+    fn push_front(&mut self, entry: Entry) {
+        let endpoint = entry.observed.endpoint_id;
+        let queue = self.queues.entry(endpoint).or_default();
+        if let Some(front) = queue.front() {
+            self.order.remove(&(front.seq, endpoint));
+        }
+        self.order.insert((entry.seq, endpoint));
+        queue.push_front(entry);
+    }
+
+    fn front(&self, endpoint: Uuid) -> Option<&Entry> {
+        self.queues.get(&endpoint).and_then(VecDeque::front)
+    }
+
+    fn pop_front(&mut self, endpoint: Uuid) -> Option<Entry> {
+        let queue = self.queues.get_mut(&endpoint)?;
+        let entry = queue.pop_front()?;
+        self.order.remove(&(entry.seq, endpoint));
+        match queue.front() {
+            Some(next) => {
+                self.order.insert((next.seq, endpoint));
+            }
+            None => {
+                self.queues.remove(&endpoint);
+            }
+        }
+        Some(entry)
+    }
+
+    /// The observation that arrived first of all those waiting.
+    fn oldest(&self) -> Option<&Entry> {
+        let (_, endpoint) = self.order.first()?;
+        self.front(*endpoint)
+    }
+
+    fn pop_oldest(&mut self) -> Option<Entry> {
+        let (_, endpoint) = *self.order.first()?;
+        self.pop_front(endpoint)
+    }
+
+    /// The endpoints with observations waiting, the one whose oldest arrived first first.
+    fn endpoints(&self) -> Vec<Uuid> {
+        self.order.iter().map(|(_, endpoint)| *endpoint).collect()
+    }
+
+    /// Takes out everything of `endpoint` of a generation up to `refused`.
+    fn remove(&mut self, endpoint: Uuid, refused: i64) -> Vec<Entry> {
+        let Some(queue) = self.queues.remove(&endpoint) else {
+            return Vec::new();
+        };
+        if let Some(front) = queue.front() {
+            self.order.remove(&(front.seq, endpoint));
+        }
+        let (gone, kept): (Vec<Entry>, Vec<Entry>) = queue
+            .into_iter()
+            .partition(|entry| entry.observed.generation <= refused);
+        if let Some(front) = kept.first() {
+            self.order.insert((front.seq, endpoint));
+            self.queues.insert(endpoint, kept.into());
+        }
+        gone
+    }
+}
+
+/// The report of one endpoint a batch is taking: what decides whether its next observation
+/// goes in it too.
+struct Report {
+    generation: i64,
+    clock_offset: Option<SignedDuration>,
+    count: usize,
+    /// The end of the endpoint's window: its oldest's arrival and the flush interval.
+    window_ends: Instant,
+}
+
+impl Report {
+    fn open(entry: &Entry, cut: &Cut) -> Self {
+        Self {
+            generation: entry.observed.generation,
+            clock_offset: entry.observed.clock_offset,
+            count: entry.count,
+            window_ends: entry.at + cut.window,
+        }
+    }
+
+    /// Whether `next` of the same endpoint goes in this report: the same generation, an offset
+    /// that agrees, and inside the window or, past it (a backlog), while the report carries
+    /// fewer than the cut's report limit.
+    fn takes(&self, next: &Entry, cut: &Cut) -> bool {
+        next.observed.generation == self.generation
+            && offsets_agree(self.clock_offset, next.observed.clock_offset)
+            && (next.at <= self.window_ends || self.count + next.count <= cut.report)
+    }
+}
+
 #[derive(Debug)]
 struct State {
-    buffer: VecDeque<Entry>,
+    buffer: Buffer,
+    /// The arrival order the next observation takes.
+    next_seq: u64,
     pending: Option<Pending>,
     held: Held,
     retry_at: Option<Instant>,
@@ -852,7 +1012,8 @@ struct State {
 impl State {
     fn new(settings: &UploaderSettings) -> Self {
         Self {
-            buffer: VecDeque::new(),
+            buffer: Buffer::default(),
+            next_seq: 0,
             pending: None,
             held: Held::default(),
             retry_at: None,
@@ -880,7 +1041,10 @@ impl State {
         }
     }
 
-    fn hold_back(&mut self, entry: Entry) {
+    /// Holds an observation that just arrived, after everything waiting.
+    fn hold_new(&mut self, observed: Observed, at: Instant) {
+        let entry = Entry::new(observed, at, self.next_seq);
+        self.next_seq += 1;
         self.hold(&entry);
         self.buffer.push_back(entry);
     }
@@ -891,7 +1055,7 @@ impl State {
     }
 
     /// A refused batch of several entries as two: the first half goes next under a new id,
-    /// the second waits at the front of the buffer.
+    /// the second waits at the front of its endpoints' queues.
     fn halve(&mut self, mut entries: Vec<Entry>) {
         let rest = entries.split_off(entries.len() / 2);
         for entry in rest.into_iter().rev() {
@@ -913,49 +1077,53 @@ impl State {
         self.pending = Some(pending);
     }
 
-    /// When the next batch goes: the retry of the pending one, at once when a full batch
-    /// waits (in observations or in bytes), when the oldest has waited long enough, or never
-    /// while nothing waits.
+    /// When the next batch goes: the retry of the pending one, at once when a full batch's
+    /// bytes wait, once the oldest observation has waited `flush_after` (so each endpoint's
+    /// window has gathered), or never while nothing waits.
     fn wake(&self, settings: &UploaderSettings) -> Option<Instant> {
         if self.pending.is_some() {
             return Some(self.retry_at.unwrap_or_else(Instant::now));
         }
-        if self.held.count >= settings.batch_observations || self.held.bytes >= settings.batch_bytes
-        {
+        if self.held.bytes >= settings.batch_bytes {
             return Some(Instant::now());
         }
         self.buffer
-            .front()
+            .oldest()
             .map(|oldest| oldest.at + settings.flush_after)
     }
 
-    /// Takes the oldest observations, up to `most` and `most_bytes` (at least one entry,
-    /// however large), stopping before one whose endpoint the batch already reports under
-    /// another generation or another clock offset ([`OFFSET_AGREEMENT`]).
-    fn take_batch(&mut self, most: usize, most_bytes: usize) -> Option<Pending> {
+    /// Takes the next batch: the endpoints whose oldest observation arrived first first, each
+    /// one report of its observations from the oldest on, while [`Report::takes`] them, until
+    /// the next would take the batch past the cut's observations or bytes (at least one
+    /// entry, however large). An endpoint's observations a report leaves stay at the front of
+    /// its queue, so its order never changes.
+    fn take_batch(&mut self, cut: &Cut) -> Option<Pending> {
         let mut entries = Vec::new();
         let (mut count, mut bytes) = (0_usize, 0_usize);
-        // Each endpoint the batch reports: its generation and its report's clock offset.
-        let mut reported: HashMap<Uuid, (i64, Option<SignedDuration>)> = HashMap::new();
-        while let Some(next) = self.buffer.front() {
-            if !entries.is_empty()
-                && (count + next.count > most || bytes.saturating_add(next.bytes) > most_bytes)
-            {
-                break;
-            }
-            let observed = &next.observed;
-            if let Some((generation, offset)) = reported.get(&observed.endpoint_id)
-                && (*generation != observed.generation
-                    || !offsets_agree(*offset, observed.clock_offset))
-            {
-                break;
-            }
-            reported
-                .entry(observed.endpoint_id)
-                .or_insert((observed.generation, observed.clock_offset));
-            count += next.count;
-            bytes = bytes.saturating_add(next.bytes);
-            if let Some(entry) = self.buffer.pop_front() {
+        'endpoints: for endpoint in self.buffer.endpoints() {
+            let mut report: Option<Report> = None;
+            while let Some(next) = self.buffer.front(endpoint) {
+                if report
+                    .as_ref()
+                    .is_some_and(|report| !report.takes(next, cut))
+                {
+                    continue 'endpoints;
+                }
+                if !entries.is_empty()
+                    && (count + next.count > cut.observations
+                        || bytes.saturating_add(next.bytes) > cut.bytes)
+                {
+                    break 'endpoints;
+                }
+                let Some(entry) = self.buffer.pop_front(endpoint) else {
+                    break;
+                };
+                match report.as_mut() {
+                    Some(report) => report.count += entry.count,
+                    None => report = Some(Report::open(&entry, cut)),
+                }
+                count += entry.count;
+                bytes = bytes.saturating_add(entry.bytes);
                 entries.push(entry);
             }
         }
@@ -966,7 +1134,7 @@ impl State {
     fn pop_oldest(&mut self) -> Option<Entry> {
         let entry = match &mut self.pending {
             Some(pending) if !pending.entries.is_empty() => Some(pending.entries.remove(0)),
-            Some(_) | None => self.buffer.pop_front(),
+            Some(_) | None => self.buffer.pop_oldest(),
         };
         if self
             .pending
