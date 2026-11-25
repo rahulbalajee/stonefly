@@ -37,8 +37,8 @@ use stonefly_domain::probe::{
     RenditionRead, RenditionSnapshot, SampleOutcome, SegmentSample, Status,
 };
 use stonefly_infra_postgres::{
-    PgAgentRepository, PgAgentTokenRepository, PgChannelRepository, PgEndpointRepository,
-    PgEngineStore, PgIngestStore, PgStatusFeed, PgStatusStore, PgTenantRepository,
+    DbConfig, PgAgentRepository, PgAgentTokenRepository, PgChannelRepository, PgEndpointRepository,
+    PgEngineStore, PgIngestStore, PgStatusFeed, PgStatusStore, PgTenantRepository, feed_pools,
 };
 use uuid::Uuid;
 
@@ -920,6 +920,63 @@ async fn a_listener_hears_each_change_as_it_commits_and_notices_a_lost_connectio
     .await
     .unwrap();
     assert!(matches!(lost, RepoError::Unavailable(_)), "{lost:?}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_hub_listens_and_reads_on_connections_requests_cannot_take(pool: PgPool) {
+    seed(&pool).await;
+    ingest(
+        &pool,
+        HOME,
+        AGENT,
+        1,
+        &report(ENDPOINT, vec![ok(0.0, 100)], Vec::new()),
+    )
+    .await;
+    let options = pool.connect_options().as_ref().clone();
+    let config = DbConfig {
+        max_connections: 1,
+        acquire_timeout: Duration::from_millis(300),
+        statement_timeout: Duration::from_secs(5),
+        application_name: "stonefly-test".to_owned(),
+    };
+    let shared = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(config.acquire_timeout)
+        .connect_with(options.clone())
+        .await
+        .unwrap();
+    let pools = feed_pools(&options, &config, 1);
+    assert_eq!(pools.listener.options().get_max_connections(), 1);
+    let feed = PgStatusFeed::with_pools(shared.clone(), pools, Duration::from_millis(500));
+    // Every connection of the shared pool is busy, as under a flood of requests.
+    let _held = shared.acquire().await.unwrap();
+
+    let patience = Duration::from_secs(5);
+    let mut listener = tokio::time::timeout(patience, feed.listen())
+        .await
+        .unwrap()
+        .unwrap();
+    let everyone = tokio::time::timeout(patience, feed.events_since(None, Uuid::nil(), 10))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(everyone.len(), 1);
+    let ids = [everyone[0].change.id];
+    assert_eq!(feed.events(&ids).await.unwrap().len(), 1);
+    assert_eq!(
+        tokio::time::timeout(patience, listener.next())
+            .await
+            .unwrap()
+            .unwrap(),
+        [Announcement::Alive]
+    );
+    // A follower's resume is a request like any other: it waits for the shared pool.
+    assert!(
+        feed.events_since(Some(tenant(HOME)), Uuid::nil(), 10)
+            .await
+            .is_err()
+    );
 }
 
 // --- indexes ----------------------------------------------------------------------------------

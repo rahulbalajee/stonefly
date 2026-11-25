@@ -24,9 +24,10 @@ use stonefly_application::status::{EventSettings, StatusEvents, StatusService, S
 use stonefly_application::system::{SystemClock, UuidV7Generator};
 use stonefly_infra_crypto::RandomTokenMinter;
 use stonefly_infra_postgres::{
-    PgAgentRepository, PgAgentTokenRepository, PgAuthProfileRepository, PgChannelRepository,
-    PgEndpointRepository, PgIngestStore, PgPool, PgProbeProfileRepository, PgProbeTestRepository,
-    PgStatusFeed, PgStatusStore, PgTenantRepository, PgUserRepository, PostgresCheck, connect_lazy,
+    FeedPools, PgAgentRepository, PgAgentTokenRepository, PgAuthProfileRepository,
+    PgChannelRepository, PgEndpointRepository, PgIngestStore, PgPool, PgProbeProfileRepository,
+    PgProbeTestRepository, PgStatusFeed, PgStatusStore, PgTenantRepository, PgUserRepository,
+    PostgresCheck, connect_feed_lazy, connect_lazy,
 };
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -38,9 +39,14 @@ pub(crate) async fn run(args: ApiArgs) -> anyhow::Result<()> {
     let cipher = args.secrets.cipher()?;
 
     let metrics = stonefly_telemetry::install_metrics()?;
-    let pool = connect_lazy(
+    let db_config = args.db.to_config("stonefly-server-api");
+    let pool = connect_lazy(args.db.database_url.expose_secret(), &db_config)
+        .context("invalid database configuration")?;
+    // The event hub's listener and reads stay off the shared pool (ADR 0017).
+    let feed_pools = connect_feed_lazy(
         args.db.database_url.expose_secret(),
-        &args.db.to_config("stonefly-server-api"),
+        &db_config,
+        EVENT_HUB_CONNECTIONS,
     )
     .context("invalid database configuration")?;
 
@@ -74,7 +80,14 @@ pub(crate) async fn run(args: ApiArgs) -> anyhow::Result<()> {
     );
     let liveness_timeout = SignedDuration::try_from(args.agent.agent_liveness_timeout)
         .context("liveness timeout out of range")?;
-    let state = state(&pool, identity, auth, cipher, liveness_timeout);
+    let state = state(
+        &pool,
+        feed_pools.clone(),
+        identity,
+        auth,
+        cipher,
+        liveness_timeout,
+    );
     let events = state.events.clone();
     let api = router(state, &limits);
     let ops_state = OpsState::new(
@@ -145,6 +158,7 @@ pub(crate) async fn run(args: ApiArgs) -> anyhow::Result<()> {
     }
 
     pool.close().await;
+    feed_pools.close().await;
     tracing::info!("stopped");
     Ok(())
 }
@@ -219,9 +233,14 @@ fn nonzero(count: u32) -> anyhow::Result<NonZeroUsize> {
 /// is found within about twice this.
 const LISTENER_HEARTBEAT: Duration = Duration::from_secs(10);
 
+/// Connections kept for the event hub's own reads, besides its listener's: one for the
+/// changes it hears of and one for a catch-up, which can overlap.
+const EVENT_HUB_CONNECTIONS: u32 = 2;
+
 /// The public API's services over PostgreSQL.
 fn state(
     pool: &PgPool,
+    feed_pools: FeedPools,
     identity: Arc<IdentityService>,
     auth: Arc<dyn Authenticator>,
     cipher: Arc<dyn Cipher>,
@@ -230,7 +249,11 @@ fn state(
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let ids: Arc<dyn IdGenerator> = Arc::new(UuidV7Generator);
     let events = Arc::new(StatusEvents::new(
-        Arc::new(PgStatusFeed::new(pool.clone(), LISTENER_HEARTBEAT)),
+        Arc::new(PgStatusFeed::with_pools(
+            pool.clone(),
+            feed_pools,
+            LISTENER_HEARTBEAT,
+        )),
         clock.clone(),
         EventSettings::default(),
     ));

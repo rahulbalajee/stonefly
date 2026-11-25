@@ -28,11 +28,11 @@ pub use auth_profiles::PgAuthProfileRepository;
 pub use channels::PgChannelRepository;
 pub use endpoints::PgEndpointRepository;
 pub use engine::{MAX_PASS_ADVANCE, PARTITION_LOCK_TIMEOUT, PgEngineStore};
-pub use feed::PgStatusFeed;
+pub use feed::{FeedPools, PgStatusFeed};
 pub use ingest::PgIngestStore;
 pub use pool::{
-    DbConfig, POOL_IDLE_CHECK_AFTER, PostgresCheck, connect_lazy, needs_check,
-    statement_timeout_millis,
+    DbConfig, POOL_IDLE_CHECK_AFTER, PostgresCheck, connect_feed_lazy, connect_lazy, feed_pools,
+    needs_check, statement_timeout_millis,
 };
 pub use probe_profiles::PgProbeProfileRepository;
 pub use probe_tests::PgProbeTestRepository;

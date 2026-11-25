@@ -24,19 +24,60 @@ use crate::error::map_sqlx;
 use crate::state::{STATUS_CHANNEL, status_from};
 use crate::status::source_from;
 
+/// The connections the event hub keeps to itself (ADR 0017), outside the shared pool that
+/// requests draw from: built by [`crate::feed_pools`].
+#[derive(Debug, Clone)]
+pub struct FeedPools {
+    /// One connection, held by the listener for as long as it listens.
+    pub listener: PgPool,
+    /// A few connections for the hub's own reads: the changes it hears of, and its
+    /// catch-ups. A flood of requests on the shared pool must not make these fail, or every
+    /// follower of every tenant is sent a `resync` at once.
+    pub hub: PgPool,
+}
+
+impl FeedPools {
+    pub async fn close(&self) {
+        self.listener.close().await;
+        self.hub.close().await;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PgStatusFeed {
+    /// Followers' resumes: requests like any other, on the shared pool.
     pool: PgPool,
+    hub: PgPool,
+    listener: PgPool,
     heartbeat: Duration,
 }
 
 impl PgStatusFeed {
+    /// Everything on one pool, the listener's connection included: for tests and tools that
+    /// serve no requests.
+    ///
     /// `heartbeat`: after this long without an announcement the listener checks its
     /// connection with a query, so a connection that died without a word (a database failover,
     /// a dropped NAT entry) is found within about twice this, not when TCP gives up hours
     /// later.
     pub fn new(pool: PgPool, heartbeat: Duration) -> Self {
-        Self { pool, heartbeat }
+        Self {
+            hub: pool.clone(),
+            listener: pool.clone(),
+            pool,
+            heartbeat,
+        }
+    }
+
+    /// The hub listening and reading on its own connections, and followers' resumes on the
+    /// shared `pool`.
+    pub fn with_pools(pool: PgPool, own: FeedPools, heartbeat: Duration) -> Self {
+        Self {
+            pool,
+            hub: own.hub,
+            listener: own.listener,
+            heartbeat,
+        }
     }
 }
 
@@ -91,7 +132,7 @@ impl TryFrom<EventRecord> for StatusEvent {
 #[async_trait]
 impl StatusFeed for PgStatusFeed {
     async fn listen(&self) -> Result<Box<dyn StatusListener>, RepoError> {
-        let mut listener = PgListener::connect_with(&self.pool)
+        let mut listener = PgListener::connect_with(&self.listener)
             .await
             .map_err(map_sqlx)?;
         // A listener must never reconnect by itself: the caller replays what committed while
@@ -124,7 +165,7 @@ impl StatusFeed for PgStatusFeed {
               order by c.id",
             ids,
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.hub)
         .await
         .map_err(map_sqlx)?;
         rows.into_iter().map(StatusEvent::try_from).collect()
@@ -138,6 +179,8 @@ impl StatusFeed for PgStatusFeed {
     ) -> Result<Vec<StatusEvent>, RepoError> {
         // Two statements rather than one with an optional tenant, so each keeps its own
         // index: (tenant_id, id) for a follower's resume, the primary key for the fan-out.
+        // A follower's resume is a request and draws on the shared pool; the fan-out's
+        // catch-up is the hub's and has connections of its own.
         let rows = match tenant {
             Some(tenant) => sqlx::query_as!(
                 EventRecord,
@@ -181,7 +224,7 @@ impl StatusFeed for PgStatusFeed {
                 from,
                 i64::from(limit),
             )
-            .fetch_all(&self.pool)
+            .fetch_all(&self.hub)
             .await
             .map_err(map_sqlx)?,
         };

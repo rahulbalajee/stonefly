@@ -10,6 +10,7 @@ use sqlx::{Connection, PgConnection, PgPool};
 use stonefly_application::ports::{DependencyCheck, RepoError};
 
 use crate::error::map_sqlx;
+use crate::feed::FeedPools;
 
 /// Connection pool settings. Every limit has a timeout so a slow database degrades requests
 /// instead of hanging them.
@@ -86,13 +87,18 @@ fn check_if_idle(
     })
 }
 
+/// How every connection of the process connects: where, under which name, and with the
+/// statement timeout.
+fn connect_options(url: &str, config: &DbConfig) -> Result<PgConnectOptions, sqlx::Error> {
+    let statement_timeout_ms = statement_timeout_millis(config.statement_timeout)?.to_string();
+    Ok(PgConnectOptions::from_str(url)?
+        .application_name(&config.application_name)
+        .options([("statement_timeout", statement_timeout_ms.as_str())]))
+}
+
 /// Builds the pool without connecting. The process starts (and reports itself not ready)
 /// even while the database is down; connections are opened on first use.
 pub fn connect_lazy(url: &str, config: &DbConfig) -> Result<PgPool, sqlx::Error> {
-    let statement_timeout_ms = statement_timeout_millis(config.statement_timeout)?.to_string();
-    let options = PgConnectOptions::from_str(url)?
-        .application_name(&config.application_name)
-        .options([("statement_timeout", statement_timeout_ms.as_str())]);
     Ok(PgPoolOptions::new()
         .max_connections(config.max_connections)
         .min_connections(0)
@@ -101,7 +107,53 @@ pub fn connect_lazy(url: &str, config: &DbConfig) -> Result<PgPool, sqlx::Error>
         .max_lifetime(Some(Duration::from_secs(1800)))
         .test_before_acquire(false)
         .before_acquire(check_if_idle)
-        .connect_lazy_with(options))
+        .connect_lazy_with(connect_options(url, config)?))
+}
+
+/// The event hub's own connections, outside the pool of `config` (ADR 0017): one for the
+/// listener and `hub_connections` for the hub's reads, so the process opens up to
+/// `max_connections + 1 + hub_connections`. Built without connecting, like [`connect_lazy`].
+pub fn connect_feed_lazy(
+    url: &str,
+    config: &DbConfig,
+    hub_connections: u32,
+) -> Result<FeedPools, sqlx::Error> {
+    Ok(feed_pools(
+        &connect_options(url, config)?,
+        config,
+        hub_connections,
+    ))
+}
+
+/// [`connect_feed_lazy`] from connection options.
+pub fn feed_pools(
+    options: &PgConnectOptions,
+    config: &DbConfig,
+    hub_connections: u32,
+) -> FeedPools {
+    let named = |suffix: &str| {
+        options
+            .clone()
+            .application_name(&format!("{}-{suffix}", config.application_name))
+    };
+    FeedPools {
+        // Held for as long as the listener listens, so neither an idle timeout nor a lifetime
+        // applies; a listener that fails gives it back and the next one opens a fresh one.
+        listener: PgPoolOptions::new()
+            .max_connections(1)
+            .min_connections(0)
+            .acquire_timeout(config.acquire_timeout)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect_lazy_with(named("listener")),
+        hub: PgPoolOptions::new()
+            .max_connections(hub_connections.max(1))
+            .min_connections(0)
+            .acquire_timeout(config.acquire_timeout)
+            .idle_timeout(Some(Duration::from_secs(600)))
+            .max_lifetime(Some(Duration::from_secs(1800)))
+            .connect_lazy_with(named("events")),
+    }
 }
 
 /// Readiness check: the pool can hand out a connection and run a trivial query.

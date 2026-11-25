@@ -23,7 +23,8 @@ after another one with a later id.
 ## Decision
 
 **One listening connection per process.** The API's `EventHub` holds the only `LISTEN` of its
-process and fans each announced change out to the event streams of the change's tenant. A
+process, on a connection of its own (never one of the shared pool's), and fans each
+announced change out to the event streams of the change's tenant. A
 stream never holds a database connection. The hub reads the announced changes back by id, with
 their endpoint's and channel's status as it is when read, and skips changes of tenants nobody
 follows.
@@ -94,8 +95,11 @@ period on streams that never end; clients reconnect to another replica.
 
 ## Consequences
 
-- One PostgreSQL connection per API process is held by the listener for its lifetime; the
-  pool's size must allow for it.
+- Each API process opens up to three PostgreSQL connections besides its shared pool: the
+  listener's, held for its lifetime, and two for the hub's own reads (the changes it hears
+  of, its catch-ups). They are outside the pool so a flood of requests cannot starve them
+  and turn one busy moment into a `resync` for every follower; the database's connection
+  limit must allow for them. Followers' resumes are requests and use the shared pool.
 - A process's event streams depend on one connection: losing it costs the followers a replay
   (or a reload), never a lost change.
 - Changes of the minute before a resume point are sent again on every resume. Clients apply
