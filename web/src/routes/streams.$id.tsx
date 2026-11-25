@@ -99,7 +99,7 @@ function StreamDetail() {
     <div className="flex flex-col gap-6">
       <StreamHeader channel={channel.data} />
       <LiveBanner live={live} />
-      <StatusAnnouncer />
+      <StatusAnnouncer channels={status.data === undefined ? undefined : [status.data]} />
       {status.isPending ? (
         <Skeleton className="h-28 w-full" />
       ) : status.isError ? (

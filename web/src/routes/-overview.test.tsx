@@ -3,6 +3,8 @@ import { userEvent } from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import type { Status } from "@/api/client";
 import { ATTENTION_CAP } from "@/api/status";
+import { ANNOUNCE_AFTER_MS } from "@/components/status-announcer";
+import { listen } from "@/test/announcements";
 import { FakeApi, fetchHandler } from "@/test/fake-api";
 import { renderApp } from "@/test/render";
 
@@ -190,15 +192,24 @@ describe("the overview", () => {
     expect(router.state.location.search).toEqual({ status: "down,up" });
   });
 
-  it("follows a status change live: the row, the counts, and one announcement", async () => {
-    const { fake, primary } = seed();
+  it("follows status changes live: the rows, the counts, and one announcement for them", {
+    timeout: 10_000,
+  }, async () => {
+    const { fake, primary, newsPrimary } = seed();
     const { events } = render(fake);
     await screen.findByRole("table", { name: "Streams" });
+    const heard = listen(screen.getByRole("status", { name: "Status changes" }));
     events.latest().emit("ready", { live_from: "2027-01-15T08:00:10Z", replayed: 0 }, "c0");
     await waitFor(() => expect(screen.getByText("Live")).toBeInTheDocument());
 
     const change = fake.setStatus(primary.id, "down", "playlist_stalled: no new segment for 24 s");
     events.latest().emit(change.type, change.data, change.id);
+    const news = fake.setStatus(
+      newsPrimary.id,
+      "down",
+      "playlist_stalled: no new segment for 24 s",
+    );
+    events.latest().emit(news.type, news.data, news.id);
 
     const row = rowOf("Example Sports 1");
     await waitFor(() => expect(within(row).getAllByRole("cell")[0]).toHaveTextContent("Down"));
@@ -206,15 +217,65 @@ describe("the overview", () => {
       "primary: playlist_stalled: no new segment for 24 s",
     );
     const filter = screen.getByRole("group", { name: "Filter by status" });
-    expect(within(filter).getByRole("button", { name: "Down 1" })).toBeInTheDocument();
+    expect(within(filter).getByRole("button", { name: "Down 2" })).toBeInTheDocument();
     expect(within(filter).getByRole("button", { name: "Degraded 0" })).toBeInTheDocument();
+    await waitFor(() => expect(heard.length).toBeGreaterThan(0), { timeout: 3_000 });
+    // The reads that follow (the attention section's, the stream's) find the same statuses:
+    // nothing more is said.
+    await new Promise((resolve) => setTimeout(resolve, ANNOUNCE_AFTER_MS + 2_500));
+    expect(heard).toEqual(["Example Sports 1 is now down. Example News is now down."]);
+  });
+
+  it("announces a change that a read finds, such as one a resync's reload brings back", async () => {
+    const { fake, newsPrimary } = seed();
+    const { events } = render(fake);
+    await screen.findByRole("table", { name: "Streams" });
+    const heard = listen(screen.getByRole("status", { name: "Status changes" }));
+    events.latest().emit("ready", { live_from: "2027-01-15T08:00:10Z", replayed: 0 }, "c0");
+    await waitFor(() => expect(screen.getByText("Live")).toBeInTheDocument());
+
+    // The change happened while the server's view had a gap: no event carries it.
+    fake.setStatus(newsPrimary.id, "down", "playlist_stalled: no new segment for 24 s");
+    events.latest().emit("resync", { reason: "server_gap" }, "r1");
     await waitFor(
-      () =>
-        expect(screen.getByRole("status", { name: "Status changes" })).toHaveTextContent(
-          "Example Sports 1 is now down.",
-        ),
+      () => expect(within(rowOf("Example News")).getAllByRole("cell")[0]).toHaveTextContent("Down"),
       { timeout: 3_000 },
     );
+    await waitFor(() => expect(heard).toEqual(["Example News is now down."]), { timeout: 3_000 });
+  });
+
+  it("announces a stream past the list's first page that comes to need attention", {
+    timeout: 10_000,
+  }, async () => {
+    const fake = new FakeApi();
+    fake.pageSize = 2;
+    const up = (name: string) => {
+      const [endpoint] = fake.addChannel(name, {}, [
+        { name: "primary", url: `https://origin.example.com/${name}/master.m3u8` },
+      ]).endpoints;
+      if (endpoint === undefined) throw new Error();
+      fake.setStatus(endpoint.id, "up", "all checks pass");
+      return endpoint;
+    };
+    up("Example Alpha");
+    up("Example Bravo");
+    const charlie = up("Example Charlie");
+    const echo = up("Example Echo");
+    fake.setStatus(echo.id, "degraded", "segment_slow: 1.4x");
+    const { events } = render(fake);
+    await waitFor(() => expect(needingAttention()).toEqual(["Example Echo"]));
+    const heard = listen(screen.getByRole("status", { name: "Status changes" }));
+    events.latest().emit("ready", { live_from: "2027-01-15T08:00:10Z", replayed: 0 }, "c0");
+
+    // No list holds Example Charlie: it shows up only as the attention section reads again.
+    const down = fake.setStatus(charlie.id, "down", "playlist_stalled: 24 s");
+    events.latest().emit(down.type, down.data, down.id);
+    await waitFor(() => expect(needingAttention()).toEqual(["Example Charlie", "Example Echo"]), {
+      timeout: 4_000,
+    });
+    await waitFor(() => expect(heard).toEqual(["Example Charlie is now down."]), {
+      timeout: 3_000,
+    });
   });
 
   it("keeps the live state in the sticky header, and dims what may be out of date", async () => {

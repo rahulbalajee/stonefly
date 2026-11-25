@@ -54,7 +54,6 @@ import {
   applyChannelEvent,
   applyStatusEvent,
   applyToChannelStatus,
-  type ChannelMove,
   changeOf,
   prependChange,
   STATUS_RANK,
@@ -283,7 +282,6 @@ export class LiveEvents {
 
   private snapshot: LiveSnapshot = IDLE;
   private readonly listeners = new Set<() => void>();
-  private readonly moveListeners = new Set<(move: ChannelMove) => void>();
 
   constructor({
     queryClient,
@@ -305,12 +303,6 @@ export class LiveEvents {
   };
 
   readonly getSnapshot = (): LiveSnapshot => this.snapshot;
-
-  /** Calls `listener` whenever a shown stream's status moves. */
-  onChannelMove(listener: (move: ChannelMove) => void): () => void {
-    this.moveListeners.add(listener);
-    return () => this.moveListeners.delete(listener);
-  }
 
   /** A page that shows status follows the stream until the returned function is called. */
   acquire(): () => void {
@@ -556,7 +548,6 @@ export class LiveEvents {
     event: StatusChangeEvent | ChannelChangeEvent,
     toOverview: (overview: Overview) => Applied<Overview>,
   ): boolean {
-    const moves = new Map<string, ChannelMove>();
     let reread = false;
     let moved = false;
     for (const [key, data] of this.client.getQueriesData<Overview>({
@@ -571,7 +562,6 @@ export class LiveEvents {
       }
       const filter = statusFilterOf(key);
       for (const move of applied.moves) {
-        moves.set(move.channelId, move);
         if (filter !== undefined && !filter.includes(move.to)) reread = true;
       }
     }
@@ -581,7 +571,6 @@ export class LiveEvents {
       const applied = applyToChannelStatus(shown, event);
       if (applied.data !== shown) moved = true;
       if (!applied.found) channelMissing = true;
-      for (const move of applied.moves) moves.set(move.channelId, move);
       return applied.data;
     });
     if (reread) this.refreshOverviewSoon();
@@ -589,9 +578,6 @@ export class LiveEvents {
       void this.client.invalidateQueries({
         queryKey: monitoringKeys.channelStatus(event.channel_id),
       });
-    }
-    for (const move of moves.values()) {
-      for (const listener of this.moveListeners) listener(move);
     }
     return moved;
   }

@@ -19,7 +19,7 @@ import { LabelChips } from "@/components/label-chips";
 import { LiveBanner } from "@/components/live-status";
 import { NotLive, shownAsOf } from "@/components/not-live";
 import { PageHeader } from "@/components/page-header";
-import { StatusAnnouncer } from "@/components/status-announcer";
+import { StatusAnnouncer, shownStatuses } from "@/components/status-announcer";
 import { STATUS_WORD, StatusBadge, StatusIcon } from "@/components/status-badge";
 import { StatusStrip, StripLegend } from "@/components/status-strip";
 import { type StreamColumn, StreamTable } from "@/components/stream-table";
@@ -67,6 +67,12 @@ function Overview() {
   const canWrite = useCan("channels:write");
   // The live state itself is in the app header, where a scrolled wall still shows it.
   const live = useLiveEvents(useCan("channels:read"));
+  const { labels = "", status = "" } = Route.useSearch();
+  const api = useApiClient();
+  // The same reads the sections below hold (one fetch each): what the page shows, to announce.
+  const list = useInfiniteQuery(statusOverviewQuery(api, labels, parseStatuses(status)));
+  const attention = useQuery(attentionQuery(api, labels));
+  const attentionRows = attention.data?.pages.flatMap((page) => page.items);
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
@@ -82,7 +88,15 @@ function Overview() {
         }
       />
       <LiveBanner live={live} />
-      <StatusAnnouncer />
+      <StatusAnnouncer
+        // Another label filter is another set of streams: start again from what it shows.
+        key={labels}
+        channels={shownStatuses(
+          list.data?.pages.flatMap((page) => page.items),
+          attentionRows,
+        )}
+        attention={attentionRows}
+      />
       <NeedsAttention live={live} />
       <StreamList live={live} />
     </div>

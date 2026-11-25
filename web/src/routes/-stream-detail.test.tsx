@@ -1,6 +1,7 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
+import { listen } from "@/test/announcements";
 import { EXAMPLE_EDGE, examplePoll, exampleSample, FakeApi, fetchHandler } from "@/test/fake-api";
 import { renderApp } from "@/test/render";
 
@@ -208,6 +209,20 @@ describe("a stream's page", () => {
     expect(
       await within(primaryRegion).findByText("downloads take 1.3x their duration"),
     ).toBeInTheDocument();
+  });
+
+  it("announces the stream's own status changes, once", { timeout: 10_000 }, async () => {
+    const { fake, channel, cdnB } = seed();
+    const { events } = render(fake, `/streams/${channel.id}`);
+    const status = await screen.findByRole("region", { name: "Status" });
+    const heard = listen(screen.getByRole("status", { name: "Status changes" }));
+    events.latest().emit("ready", { live_from: "2027-01-15T08:00:10Z", replayed: 0 }, "c0");
+    const recovered = fake.setStatus(cdnB.id, "up", "all checks pass");
+    events.latest().emit(recovered.type, recovered.data, recovered.id);
+    await waitFor(() => expect(status).toHaveTextContent("Up"));
+    await waitFor(() => expect(heard).toEqual(["Example Sports 1 is now up."]), {
+      timeout: 3_000,
+    });
   });
 
   it("dims the stream's status while a resync reloads it, and labels it in words", async () => {

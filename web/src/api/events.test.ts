@@ -345,19 +345,6 @@ describe("the live event stream", () => {
     unsubscribe();
   });
 
-  it("tells listeners when a shown stream's status moves", () => {
-    client.setQueryData(OVERVIEW_KEY, overview([row("up", 5, 7)]));
-    const moves: unknown[] = [];
-    live.onChannelMove((move) => moves.push(move));
-    live.acquire();
-    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
-    fake.latest().emit("status", change("c2", "down", 9, 6), "c2");
-    fake.latest().emit("status", change("c2", "down", 9, 6), "c2");
-    expect(moves).toEqual([
-      { channelId: CHANNEL, name: "Example Sports 1", from: "up", to: "down" },
-    ]);
-  });
-
   it("resumes from the last event id after a drop, backing off longer each failed try", () => {
     live.acquire();
     const first = fake.latest();
