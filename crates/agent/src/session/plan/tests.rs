@@ -1,0 +1,562 @@
+#![allow(clippy::unwrap_used, reason = "tests")]
+
+use jiff::SignedDuration;
+use stonefly_domain::probe::{LadderSnapshot, RenditionSnapshot};
+
+use super::*;
+
+const SETTINGS: PlanSettings = PlanSettings {
+    ladder_every: Duration::from_secs(30),
+    default_target: Duration::from_secs(6),
+    max_new_segments: 3,
+};
+
+fn key(raw: &str) -> RenditionKey {
+    RenditionKey::parse(raw).unwrap()
+}
+
+fn entry(name: &str, bandwidth: Option<u64>, variant: bool) -> LadderEntry {
+    LadderEntry {
+        key: key(&format!("{name}/index.m3u8")),
+        uri: format!("{name}/index.m3u8?t=1"),
+        variant,
+        bandwidth,
+        resolution: None,
+        codecs: None,
+    }
+}
+
+fn ladder(entries: Vec<LadderEntry>) -> LadderView {
+    LadderView {
+        snapshot: LadderSnapshot {
+            renditions: entries.iter().map(|entry| entry.key.clone()).collect(),
+            spec_warnings: Vec::new(),
+        },
+        renditions: entries,
+        encryption: None,
+    }
+}
+
+fn base() -> Url {
+    Url::parse("https://cdn.example.com/live/demo/master.m3u8").unwrap()
+}
+
+fn segments(newest: u64, count: u64) -> Vec<SegmentLink> {
+    (newest.saturating_add(1).saturating_sub(count)..=newest)
+        .map(|sequence| SegmentLink {
+            sequence,
+            uri: format!("{sequence}.ts"),
+            duration: SignedDuration::from_secs(4),
+            gap: false,
+            byte_range: false,
+        })
+        .collect()
+}
+
+fn view(target: i64, newest: u64) -> RenditionView {
+    RenditionView {
+        snapshot: RenditionSnapshot {
+            target_duration: SignedDuration::from_secs(target),
+            newest_sequence: newest,
+            segment_count: 6,
+            newest_segment_duration: SignedDuration::from_secs(4),
+            newest_segment_start: None,
+            mean_segment_duration: SignedDuration::from_secs(4),
+            cadence_spread: None,
+            ended: false,
+            gaps: None,
+            timeline_breaks: Vec::new(),
+            timeline_breaks_known_from: newest,
+            spec_warnings: Vec::new(),
+        },
+        segments: segments(newest, 6),
+        encryption: None,
+        program_date_time: true,
+    }
+}
+
+fn ok_with(target: &Target, td: i64, newest: u64, digest: u64) -> RoundRead {
+    RoundRead {
+        key: target.key.clone(),
+        url: target.url.clone(),
+        read: Some((view(td, newest), digest)),
+    }
+}
+
+fn ok(target: &Target, newest: u64, digest: u64) -> RoundRead {
+    ok_with(target, 4, newest, digest)
+}
+
+fn failed(target: &Target) -> RoundRead {
+    RoundRead {
+        key: target.key.clone(),
+        url: target.url.clone(),
+        read: None,
+    }
+}
+
+fn three() -> LadderView {
+    ladder(vec![
+        entry("720p", Some(2_800_000), true),
+        entry("360p", Some(800_000), true),
+        entry("540p", Some(1_500_000), true),
+        entry("audio", None, false),
+    ])
+}
+
+fn renditions(due: &[Playlist]) -> Vec<Target> {
+    due.iter()
+        .filter_map(|playlist| match playlist {
+            Playlist::Rendition(target) => Some(target.clone()),
+            Playlist::Ladder => None,
+        })
+        .collect()
+}
+
+fn keys(due: &[Playlist]) -> Vec<String> {
+    due.iter()
+        .map(|playlist| match playlist {
+            Playlist::Ladder => "ladder".to_owned(),
+            Playlist::Rendition(target) => target.key.as_str().to_owned(),
+        })
+        .collect()
+}
+
+/// A plan whose ladder, `view`, was read at `now`.
+fn after_ladder(
+    selection: RenditionSelection,
+    sampling: Sampling,
+    now: Instant,
+    view: &LadderView,
+) -> Plan {
+    let mut plan = Plan::new(selection, sampling, SETTINGS);
+    assert_eq!(keys(&plan.due(now, &base())), ["ladder"]);
+    plan.ladder_read(now, &base(), view);
+    plan
+}
+
+fn all() -> (RenditionSelection, Sampling) {
+    (RenditionSelection::All, Sampling::EveryNewSegment {})
+}
+
+#[test]
+fn all_reads_every_key_the_ladder_lists_at_its_own_uri() {
+    let now = Instant::now();
+    let (selection, sampling) = all();
+    let mut plan = Plan::new(selection, sampling, SETTINGS);
+    assert_eq!(plan.next_wake(now), Some(now));
+    assert_eq!(keys(&plan.due(now, &base())), ["ladder"]);
+    // Nothing else to read until the ladder has been.
+    assert_eq!(plan.next_wake(now), None);
+    assert!(plan.due(now, &base()).is_empty());
+    plan.ladder_read(now, &base(), &three());
+    let due = plan.due(now, &base());
+    assert_eq!(
+        keys(&due),
+        [
+            "720p/index.m3u8",
+            "360p/index.m3u8",
+            "540p/index.m3u8",
+            "audio/index.m3u8"
+        ]
+    );
+    assert_eq!(
+        renditions(&due)[0].url.as_str(),
+        "https://cdn.example.com/live/demo/720p/index.m3u8?t=1"
+    );
+    // Each is being read: none is due again, and the ladder waits its 30 s.
+    assert_eq!(plan.next_wake(now), Some(now + Duration::from_secs(30)));
+}
+
+#[test]
+fn each_playlist_reloads_on_its_own_target_after_its_own_read() {
+    let start = Instant::now();
+    let (selection, sampling) = all();
+    let mut plan = after_ladder(
+        selection,
+        sampling,
+        start,
+        &ladder(vec![
+            entry("video", Some(2), true),
+            entry("subs", None, false),
+        ]),
+    );
+    let due = renditions(&plan.due(start, &base()));
+    let (video, subs) = (&due[0], &due[1]);
+    // The video changes every read and states 4 s; the subtitles state ten minutes.
+    plan.rendition_read(start, &ok_with(video, 4, 10, 1));
+    plan.rendition_read(start, &ok_with(subs, 600, 3, 9));
+    assert_eq!(plan.next_wake(start), Some(start + Duration::from_secs(4)));
+    let at = start + Duration::from_secs(4);
+    assert_eq!(keys(&plan.due(at, &base())), ["video/index.m3u8"]);
+    // Unchanged: half its target.
+    plan.rendition_read(at, &ok_with(video, 4, 10, 1));
+    assert_eq!(plan.next_wake(at), Some(at + Duration::from_secs(2)));
+    // A failed read: half its target too.
+    let at = at + Duration::from_secs(2);
+    assert_eq!(keys(&plan.due(at, &base())), ["video/index.m3u8"]);
+    plan.rendition_read(at, &failed(video));
+    assert_eq!(plan.next_wake(at), Some(at + Duration::from_secs(2)));
+    // Ten minutes are held to 30 s: the subtitles are due 30 s after their read, with the
+    // ladder.
+    let at = start + Duration::from_secs(30);
+    let due = keys(&plan.due(at, &base()));
+    assert!(due.contains(&"subs/index.m3u8".to_owned()), "{due:?}");
+    assert!(due.contains(&"ladder".to_owned()), "{due:?}");
+    assert_eq!(plan.pace(&Playlist::Rendition(subs.clone())), MAX_TARGET);
+    assert_eq!(
+        plan.pace(&Playlist::Rendition(video.clone())),
+        Duration::from_secs(4)
+    );
+    // The ladder is paced by the quickest rendition.
+    assert_eq!(plan.pace(&Playlist::Ladder), Duration::from_secs(4));
+}
+
+#[test]
+fn a_stated_target_is_held_within_the_bounds() {
+    let start = Instant::now();
+    let (selection, sampling) = all();
+    let mut plan = after_ladder(
+        selection,
+        sampling,
+        start,
+        &ladder(vec![entry("a", Some(1), true)]),
+    );
+    let target = renditions(&plan.due(start, &base())).remove(0);
+    // Zero, as a broken playlist states it: read once a second at most.
+    plan.rendition_read(start, &ok_with(&target, 0, 1, 1));
+    assert_eq!(plan.next_wake(start), Some(start + MIN_TARGET));
+    assert_eq!(plan.pace(&Playlist::Rendition(target)), MIN_TARGET);
+}
+
+#[test]
+fn a_read_still_in_flight_is_not_started_again() {
+    let start = Instant::now();
+    let (selection, sampling) = all();
+    let mut plan = after_ladder(selection, sampling, start, &three());
+    let due = renditions(&plan.due(start, &base()));
+    for target in &due[1..] {
+        plan.rendition_read(start, &ok(target, 5, 1));
+    }
+    // 720p hangs: the others come due, it does not.
+    let later = start + Duration::from_secs(4);
+    assert_eq!(
+        keys(&plan.due(later, &base())),
+        ["360p/index.m3u8", "540p/index.m3u8", "audio/index.m3u8"]
+    );
+    // Once it answers, its next read is paced from when it started.
+    plan.rendition_read(start, &ok(&due[0], 5, 1));
+    assert_eq!(keys(&plan.due(later, &base())), ["720p/index.m3u8"]);
+}
+
+#[test]
+fn the_ladder_is_read_again_every_30_s_and_while_it_fails_as_often_as_the_quickest_playlist() {
+    let start = Instant::now();
+    let (selection, sampling) = all();
+    let mut plan = Plan::new(selection, sampling, SETTINGS);
+    assert_eq!(keys(&plan.due(start, &base())), ["ladder"]);
+    // No rendition read yet: half the default target.
+    plan.ladder_failed(start);
+    assert_eq!(plan.next_wake(start), Some(start + Duration::from_secs(3)));
+    let at = start + Duration::from_secs(3);
+    assert_eq!(keys(&plan.due(at, &base())), ["ladder"]);
+    plan.ladder_read(at, &base(), &three());
+    let due = renditions(&plan.due(at, &base()));
+    for target in &due {
+        plan.rendition_read(at, &ok(target, 5, 1));
+    }
+    let at = at + Duration::from_secs(30);
+    // The ladder is due with every rendition, which are all being read from here.
+    assert_eq!(plan.due(at, &base()).len(), 5);
+    plan.ladder_failed(at);
+    // The previous ladder's renditions are still read while it fails, and the ladder is read
+    // again at half the quickest one's target.
+    assert_eq!(plan.next_wake(at), Some(at + Duration::from_secs(2)));
+    assert_eq!(plan.target_keys().len(), 4);
+    assert!(!plan.ladder_due(at + Duration::from_secs(1)));
+    assert!(plan.ladder_due(at + Duration::from_secs(2)));
+
+    plan.became_direct(key("index.m3u8"));
+    assert!(!plan.ladder_due(start + Duration::from_secs(300)));
+}
+
+#[test]
+fn top_and_bottom_widens_on_a_failure_and_narrows_once_all_recover() {
+    let now = Instant::now();
+    let mut plan = after_ladder(
+        RenditionSelection::TopAndBottom,
+        Sampling::LowestEvery {
+            every: SignedDuration::from_mins(1),
+        },
+        now,
+        &three(),
+    );
+    let narrow = renditions(&plan.due(now, &base()));
+    assert_eq!(
+        narrow.iter().map(|t| t.key.as_str()).collect::<Vec<_>>(),
+        ["720p/index.m3u8", "360p/index.m3u8"]
+    );
+    plan.rendition_read(now, &ok(&narrow[1], 10, 1));
+    // The top one fails: the others the ladder lists are due at once.
+    plan.rendition_read(now, &failed(&narrow[0]));
+    assert!(plan.widened());
+    assert_eq!(
+        keys(&plan.due(now, &base())),
+        ["540p/index.m3u8", "audio/index.m3u8"]
+    );
+    let wide = plan.targets(&base());
+    assert_eq!(wide.len(), 4);
+    for target in &wide[2..] {
+        plan.rendition_read(now, &ok(target, 11, 2));
+    }
+    // Still one failing: stays wide.
+    assert!(plan.widened());
+    // Its latest read succeeds and every other's did: back to two.
+    plan.rendition_read(now, &ok(&wide[0], 12, 3));
+    assert!(!plan.widened());
+    assert_eq!(plan.target_keys().len(), 2);
+    // Widened again, the others must each be read again before it narrows.
+    plan.rendition_read(now, &failed(&wide[0]));
+    assert!(plan.widened());
+    plan.rendition_read(now, &ok(&wide[0], 13, 4));
+    assert!(plan.widened(), "540p and audio not read since");
+}
+
+#[test]
+fn top_and_bottom_without_bandwidths_takes_the_first_and_last_variants() {
+    let now = Instant::now();
+    let mut plan = after_ladder(
+        RenditionSelection::TopAndBottom,
+        Sampling::EveryNewSegment {},
+        now,
+        &ladder(vec![
+            entry("a", None, true),
+            entry("b", None, true),
+            entry("c", None, true),
+        ]),
+    );
+    assert_eq!(
+        plan.target_keys(),
+        [key("a/index.m3u8"), key("c/index.m3u8")]
+    );
+    // Only alternatives: nothing to rank, so all of them.
+    plan.ladder_read(
+        now,
+        &base(),
+        &ladder(vec![entry("en", None, false), entry("fr", None, false)]),
+    );
+    assert_eq!(plan.target_keys().len(), 2);
+    // One variant: one read.
+    plan.ladder_read(now, &base(), &ladder(vec![entry("only", Some(1), true)]));
+    assert_eq!(plan.target_keys(), [key("only/index.m3u8")]);
+}
+
+#[test]
+fn a_round_waits_half_its_quickest_target_for_its_slowest_read() {
+    let now = Instant::now();
+    let (selection, sampling) = all();
+    let mut plan = after_ladder(
+        selection,
+        sampling,
+        now,
+        &ladder(vec![
+            entry("video", Some(2), true),
+            entry("subs", None, false),
+        ]),
+    );
+    let due = plan.due(now, &base());
+    // Nothing read yet: half the default.
+    assert_eq!(plan.round_wait(&due), Duration::from_secs(3));
+    let targets = renditions(&due);
+    plan.rendition_read(now, &ok_with(&targets[0], 2, 1, 1));
+    plan.rendition_read(now, &ok_with(&targets[1], 600, 1, 1));
+    assert_eq!(plan.round_wait(&due), Duration::from_secs(1));
+    assert_eq!(plan.round_wait(&due[1..]), Duration::from_secs(15));
+    assert_eq!(plan.round_wait(&[]), Duration::from_secs(3));
+}
+
+#[test]
+fn lowest_every_samples_the_lowest_rendition_once_per_interval() {
+    let start = Instant::now();
+    let mut plan = after_ladder(
+        RenditionSelection::TopAndBottom,
+        Sampling::LowestEvery {
+            every: SignedDuration::from_mins(1),
+        },
+        start,
+        &three(),
+    );
+    let targets = plan.targets(&base());
+    // The top one's read samples nothing; the lowest one's does.
+    assert!(plan.samples(start, &ok(&targets[0], 20, 1)).is_empty());
+    let orders = plan.samples(start, &ok(&targets[1], 20, 1));
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].key.as_str(), "360p/index.m3u8");
+    assert_eq!(orders[0].segment.sequence, 20);
+    assert!(
+        plan.samples(start + Duration::from_secs(59), &ok(&targets[1], 20, 1))
+            .is_empty()
+    );
+    assert!(
+        plan.samples(start + Duration::from_secs(60), &failed(&targets[1]))
+            .is_empty()
+    );
+    assert_eq!(
+        plan.samples(start + Duration::from_secs(60), &ok(&targets[1], 21, 1))
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn each_rendition_every_staggers_the_ladder_across_the_interval() {
+    let start = Instant::now();
+    let mut plan = after_ladder(
+        RenditionSelection::All,
+        Sampling::EachRenditionEvery {
+            every: SignedDuration::from_mins(1),
+        },
+        start,
+        &three(),
+    );
+    let targets = plan.targets(&base());
+    let mut sampled: Vec<(u64, &str)> = Vec::new();
+    for second in 0..=120 {
+        let now = start + Duration::from_secs(second);
+        for target in &targets {
+            for order in plan.samples(now, &ok(target, 30, 1)) {
+                let name = order.key.as_str();
+                sampled.push((
+                    second,
+                    ["720", "360", "540", "audio"]
+                        .into_iter()
+                        .find(|prefix| name.starts_with(prefix))
+                        .unwrap(),
+                ));
+            }
+        }
+    }
+    // Four renditions over a minute: one every 15 s, then each again a minute later.
+    assert_eq!(
+        sampled,
+        [
+            (0, "720"),
+            (15, "360"),
+            (30, "540"),
+            (45, "audio"),
+            (60, "720"),
+            (75, "360"),
+            (90, "540"),
+            (105, "audio"),
+            (120, "720"),
+        ]
+    );
+}
+
+#[test]
+fn every_new_segment_samples_each_segment_once_and_skips_what_has_no_media() {
+    let now = Instant::now();
+    let (selection, sampling) = all();
+    let mut plan = after_ladder(
+        selection,
+        sampling,
+        now,
+        &ladder(vec![entry("a", Some(1), true)]),
+    );
+    let target = plan.targets(&base()).remove(0);
+    let sequences = |orders: Vec<SampleOrder>| -> Vec<u64> {
+        orders
+            .into_iter()
+            .map(|order| order.segment.sequence)
+            .collect()
+    };
+    // The first read samples the newest only, not the whole window.
+    assert_eq!(sequences(plan.samples(now, &ok(&target, 10, 1))), [10]);
+    assert_eq!(
+        sequences(plan.samples(now, &ok(&target, 10, 1))),
+        [] as [u64; 0]
+    );
+    assert_eq!(sequences(plan.samples(now, &ok(&target, 12, 2))), [11, 12]);
+    // Missed reads: at most three of the new ones, the newest.
+    assert_eq!(
+        sequences(plan.samples(now, &ok(&target, 17, 3))),
+        [15, 16, 17]
+    );
+    // A stale copy one behind brings nothing.
+    assert_eq!(
+        sequences(plan.samples(now, &ok(&target, 16, 4))),
+        [] as [u64; 0]
+    );
+    // A restart numbers afresh: sample its newest.
+    assert_eq!(sequences(plan.samples(now, &ok(&target, 3, 5))), [3]);
+    assert_eq!(sequences(plan.samples(now, &ok(&target, 4, 6))), [4]);
+    // Gaps and byte ranges are not downloaded.
+    let mut read = ok(&target, 6, 7);
+    if let Some((view, _)) = &mut read.read {
+        view.segments[4].gap = true;
+        view.segments[5].byte_range = true;
+    }
+    assert_eq!(sequences(plan.samples(now, &read)), [] as [u64; 0]);
+    assert_eq!(
+        sequences(plan.samples(now, &failed(&target))),
+        [] as [u64; 0]
+    );
+    let mut empty = ok(&target, 7, 8);
+    if let Some((view, _)) = &mut empty.read {
+        view.segments.clear();
+    }
+    assert!(plan.samples(now, &empty).is_empty());
+}
+
+#[test]
+fn a_rendition_the_ladder_drops_is_no_longer_read() {
+    let now = Instant::now();
+    let (selection, sampling) = all();
+    let mut plan = after_ladder(selection, sampling, now, &three());
+    let due = renditions(&plan.due(now, &base()));
+    plan.rendition_read(now, &ok(&due[0], 5, 1));
+    plan.ladder_read(
+        now,
+        &base(),
+        &ladder(vec![entry("720p", Some(2_800_000), true)]),
+    );
+    // A read of a dropped one, in flight while the ladder changed, leaves nothing behind.
+    plan.rendition_read(now, &ok(&due[1], 5, 1));
+    assert_eq!(plan.target_keys(), [key("720p/index.m3u8")]);
+    assert_eq!(plan.renditions.len(), 1);
+    assert!(!plan.is_unknown());
+}
+
+#[test]
+fn a_direct_playlist_is_read_at_the_endpoints_url_without_a_ladder() {
+    let now = Instant::now();
+    let (selection, sampling) = all();
+    let mut plan = Plan::new(selection, sampling, SETTINGS);
+    assert_eq!(keys(&plan.due(now, &base())), ["ladder"]);
+    plan.became_direct(key("index.m3u8"));
+    // The read that showed it is a media playlist is its first rendition read.
+    assert_eq!(plan.next_wake(now), None);
+    let target = Target {
+        key: key("index.m3u8"),
+        url: base(),
+    };
+    plan.rendition_read(now, &ok(&target, 5, 1));
+    let at = now + Duration::from_secs(4);
+    assert_eq!(plan.next_wake(now), Some(at));
+    let due = plan.due(at, &base());
+    assert_eq!(due, [Playlist::Rendition(target)]);
+    assert_eq!(plan.ladder_order(), [key("index.m3u8")]);
+}
+
+#[test]
+fn a_zero_sampling_interval_falls_back_to_a_minute() {
+    assert_eq!(interval(SignedDuration::ZERO), Duration::from_secs(60));
+    assert_eq!(
+        interval(SignedDuration::from_secs(-5)),
+        Duration::from_secs(60)
+    );
+    assert_eq!(
+        interval(SignedDuration::from_secs(5)),
+        Duration::from_secs(5)
+    );
+}

@@ -12,11 +12,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use stonefly_agent_core::http::PlaylistSlots;
+use bytes::Bytes;
+use stonefly_agent_core::http::{Http, PlaylistSlots};
 use stonefly_agent_core::registry::{Registries, Resolved, SourceResolver, Unusable};
 use stonefly_agent_core::session::{ProbeSessions, SessionSettings};
-use stonefly_agent_core::sink::{ObservationSink, Observed};
+use stonefly_agent_core::sink::{Item, ObservationSink, Observed};
 use stonefly_agent_core::supervisor::SessionFactory;
+use stonefly_infra_http::{Fetch, FetchRequest, Limits};
 use stonefly_protocol::{Assignment, LadderOutcome, ReadOutcome, SampleOutcome, Source};
 use stonefly_testkit::origin::{Fault, Name, Origin, Target};
 use tokio::sync::mpsc;
@@ -198,13 +200,13 @@ async fn light_reads_the_top_and_bottom_and_samples_the_lowest_once_a_minute() {
         read,
         BTreeSet::from(["360p/index.m3u8".to_owned(), "720p/index.m3u8".to_owned()])
     );
-    // The ladder at the start and once every 30 s (at the first round after).
+    // The ladder at the start and 30 s after each read of it started, on its own schedule.
     let ladders: Vec<f64> = polls
         .iter()
         .filter_map(|poll| poll.ladder.as_ref())
         .map(|ladder| seconds_since_start(ladder.started_at))
         .collect();
-    assert_eq!(ladders, [0.0, 32.0, 64.0, 96.0, 128.0]);
+    assert_eq!(ladders, [0.0, 30.0, 60.0, 90.0, 120.0]);
     let LadderOutcome::Ok { renditions, .. } = &polls[0].ladder.as_ref().unwrap().outcome else {
         panic!("the ladder failed");
     };
@@ -252,7 +254,13 @@ async fn standard_samples_each_rendition_once_a_minute_staggered_across_the_ladd
     sleep(125.0).await;
     let (observed, _) = probe.finish().await;
     let (polls, samples) = split(&observed);
-    assert!(polls.iter().all(|poll| poll.renditions.len() == 3));
+    let mut reads: BTreeMap<&str, usize> = BTreeMap::new();
+    for read in polls.iter().flat_map(|poll| &poll.renditions) {
+        *reads.entry(read.rendition.as_str()).or_default() += 1;
+    }
+    // Each rendition read every 4 s for 125 s, each on its own schedule.
+    assert_eq!(reads.len(), 3, "{reads:?}");
+    assert!(reads.values().all(|count| *count >= 31), "{reads:?}");
 
     let mut by_rendition: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
     for sample in &samples {
@@ -326,59 +334,49 @@ async fn light_widens_to_the_whole_ladder_while_a_selected_rendition_fails() {
     let (observed, _) = probe.finish().await;
     let (polls, _) = split(&observed);
 
-    let rounds: Vec<(f64, BTreeMap<String, bool>)> = polls
+    // Every rendition read, in the order they started: when, which, and whether it read.
+    let mut reads: Vec<(f64, String, bool)> = polls
         .iter()
-        .filter(|poll| !poll.renditions.is_empty())
-        .map(|poll| {
+        .flat_map(|poll| &poll.renditions)
+        .map(|read| {
             (
-                seconds_since_start(poll.renditions[0].started_at),
-                poll.renditions
-                    .iter()
-                    .map(|read| {
-                        (
-                            read.rendition.trim_end_matches("/index.m3u8").to_owned(),
-                            matches!(read.outcome, ReadOutcome::Ok(_)),
-                        )
-                    })
-                    .collect(),
+                seconds_since_start(read.started_at),
+                read.rendition.trim_end_matches("/index.m3u8").to_owned(),
+                matches!(read.outcome, ReadOutcome::Ok(_)),
             )
         })
         .collect();
-    let narrow = |round: &BTreeMap<String, bool>| {
-        round.keys().map(String::as_str).collect::<Vec<_>>() == ["360p", "720p"]
+    reads.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let middle = |from: f64, to: f64| {
+        reads
+            .iter()
+            .filter(move |(at, name, _)| *at >= from && *at < to && name == "540p")
+            .count()
     };
-    let first_failure = rounds
-        .iter()
-        .position(|(_, round)| round.values().any(|ok| !ok))
-        .unwrap();
+    let failed = reads.iter().find(|(_, _, ok)| !ok).unwrap().0;
+    assert!((10.0..=14.0).contains(&failed), "first failure at {failed}");
+    assert_eq!(middle(0.0, failed), 0, "narrow before the failure");
+    // Widened at once: the middle rendition is read from the moment the top one failed, on
+    // its own cadence, for as long as the fault lasts.
+    let first = reads.iter().find(|(_, name, _)| name == "540p").unwrap().0;
     assert!(
-        rounds[..first_failure]
+        (failed..failed + 1.0).contains(&first),
+        "widened at {first}"
+    );
+    assert!(middle(failed, 30.0) >= 4, "{reads:?}");
+    // The fault clears at 30 s; once every rendition read again, back to two.
+    assert!(
+        reads
             .iter()
-            .all(|(_, round)| narrow(round))
+            .any(|(at, name, ok)| *at >= 30.0 && name == "720p" && *ok)
     );
-    assert!(rounds[first_failure].0 >= 10.0);
-    // Widened from the next round on: every rendition the ladder lists, until all read.
-    let recovered = rounds
-        .iter()
-        .skip(first_failure + 1)
-        .position(|(_, round)| round.len() == 3 && round.values().all(|ok| *ok))
-        .unwrap()
-        + first_failure
-        + 1;
-    for (at, round) in &rounds[first_failure + 1..=recovered] {
-        assert_eq!(round.len(), 3, "not widened at {at}: {round:?}");
-    }
+    assert_eq!(middle(40.0, 60.0), 0, "narrowed again: {reads:?}");
     assert!(
-        rounds[recovered].0 >= 30.0,
-        "recovered before the fault cleared"
-    );
-    // Narrowed again after the round in which every rendition read.
-    assert!(
-        rounds[recovered + 1..]
+        reads
             .iter()
-            .all(|(_, round)| narrow(round))
+            .filter(|(at, _, _)| *at >= 40.0)
+            .all(|(_, _, ok)| *ok)
     );
-    assert!(rounds.len() > recovered + 3);
 }
 
 #[tokio::test(start_paused = true)]
@@ -444,7 +442,8 @@ async fn a_failing_ladder_is_read_every_round_until_it_answers() {
             )
         })
         .collect();
-    // Half the default target duration (6 s) between failed reads; then every 30 s or so.
+    // Half the default target duration (6 s) between failed reads; then 30 s after the read
+    // that answered.
     assert_eq!(
         ladders,
         [
@@ -453,7 +452,7 @@ async fn a_failing_ladder_is_read_every_round_until_it_answers() {
             (6.0, false),
             (9.0, false),
             (12.0, true),
-            (44.0, true)
+            (42.0, true)
         ]
     );
     let first_rendition_read = polls
@@ -483,12 +482,9 @@ async fn reports_carry_the_request_behind_each_read_redacted() {
         "http://origin.example/live/demo/master.m3u8?token=REDACTED"
     );
     assert_eq!(request.status, Some(200));
-    assert!(
-        polls[0]
-            .renditions
-            .iter()
-            .all(|read| read.request.is_some())
-    );
+    let renditions: Vec<_> = polls.iter().flat_map(|poll| &poll.renditions).collect();
+    assert!(!renditions.is_empty());
+    assert!(renditions.iter().all(|read| read.request.is_some()));
     assert!(samples.iter().all(|sample| sample.request.is_some()));
     let everything = format!("{observed:?}");
     assert!(!everything.contains("s3cr3t"), "the token leaked");
@@ -517,7 +513,7 @@ async fn a_source_that_expires_is_resolved_again_and_kept_when_that_fails() {
         ladders,
         [
             (0, "/live/demo/master.m3u8?token=1"),
-            (32, "/live/demo/master.m3u8?token=2"),
+            (30, "/live/demo/master.m3u8?token=2"),
         ]
     );
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
@@ -638,4 +634,193 @@ async fn playlist_reads_at_once_are_bounded_per_session_and_across_the_agent() {
     let http = Arc::new(LadderHttp::new(&clock, 40, Duration::from_secs(1)));
     run(http.clone(), Some(PlaylistSlots::new(4)), 3).await;
     assert_eq!(http.peak(), 4);
+}
+
+/// The origin behind the session's port, shaped: one playlist answers after `slow`, and the
+/// ladder may also list a subtitles track whose playlist states a ten-minute target duration,
+/// as some packagers write them. Every request is logged with its time.
+struct Shaped {
+    inner: OriginHttp,
+    clock: PausedClock,
+    slow: Option<(&'static str, Duration)>,
+    subtitles: bool,
+    log: std::sync::Mutex<Vec<(Duration, String)>>,
+}
+
+impl Shaped {
+    fn new(origin: &Origin, clock: &PausedClock) -> Self {
+        Self {
+            inner: OriginHttp::new(origin, clock.clone()),
+            clock: clock.clone(),
+            slow: None,
+            subtitles: false,
+            log: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// When each read of `path` started, in seconds since the test began.
+    fn reads_of(&self, path: &str) -> Vec<f64> {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, served)| served == path)
+            .map(|(at, _)| at.as_secs_f64())
+            .collect()
+    }
+}
+
+#[async_trait]
+impl Http for Shaped {
+    async fn fetch(&self, request: &FetchRequest) -> Fetch {
+        let path = request.url().path().to_owned();
+        self.log
+            .lock()
+            .unwrap()
+            .push((self.clock.elapsed(), path.clone()));
+        if let Some((slow, delay)) = self.slow
+            && path == slow
+        {
+            tokio::time::sleep(delay).await;
+        }
+        if self.subtitles && path == "/live/demo/subs/index.m3u8" {
+            let body = "#EXTM3U\n#EXT-X-TARGETDURATION:600\n#EXT-X-MEDIA-SEQUENCE:1\n\
+                        #EXTINF:600.0,\nsubs1.vtt\n";
+            let fetch = self.inner.fetch(request).await;
+            return Fetch::new(fetch.record, Ok(Bytes::from(body)), request.url().clone());
+        }
+        let fetch = self.inner.fetch(request).await;
+        if self.subtitles
+            && path == "/live/demo/master.m3u8"
+            && let Ok(body) = &fetch.outcome
+        {
+            let mut body = String::from_utf8(body.to_vec()).unwrap();
+            body.push_str(
+                "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"en\",LANGUAGE=\"en\",\
+                 URI=\"subs/index.m3u8\"\n",
+            );
+            return Fetch::new(
+                fetch.record.clone(),
+                Ok(Bytes::from(body)),
+                request.url().clone(),
+            );
+        }
+        fetch
+    }
+
+    fn limits(&self) -> Limits {
+        Limits::default()
+    }
+}
+
+/// Runs a session over `http` for `seconds`; returns what it reported, each with when (since
+/// the test began) it was handed to the uploader.
+async fn reported(
+    http: Arc<dyn Http>,
+    clock: &PausedClock,
+    probe: stonefly_protocol::ProbeSettings,
+    seconds: f64,
+) -> Vec<(f64, Observed)> {
+    let (sink, mut receiver) = ObservationSink::channel(100_000);
+    let sessions = ProbeSessions::new(
+        Arc::new(Registries::builtin()),
+        http,
+        Arc::new(clock.clone()),
+        sink,
+        SessionSettings::default(),
+    );
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let collector = tokio::spawn({
+        let log = log.clone();
+        let clock = clock.clone();
+        async move {
+            while let Some(observed) = receiver.recv().await {
+                log.lock()
+                    .unwrap()
+                    .push((clock.elapsed().as_secs_f64(), observed));
+            }
+        }
+    });
+    let stop = CancellationToken::new();
+    let task = sessions.start(assignment(MASTER, probe, None, &[]), stop.clone());
+    sleep(seconds).await;
+    stop.cancel();
+    task.await.unwrap();
+    collector.abort();
+    std::mem::take(&mut *log.lock().unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_playlist_holds_back_no_other_read_or_report() {
+    // One rendition's playlist answers 11 s late, just inside its 3 TD budget: the others keep
+    // their 4 s cadence, and their reads are reported within the round's wait (2 s).
+    let clock = PausedClock::new();
+    let origin = origin(4, &clock);
+    let mut http = Shaped::new(&origin, &clock);
+    http.slow = Some(("/live/demo/540p/index.m3u8", Duration::from_secs(11)));
+    let http = Arc::new(http);
+    let observed = reported(http.clone(), &clock, profile("standard"), 60.0).await;
+
+    let fast = http.reads_of("/live/demo/720p/index.m3u8");
+    assert!(fast.len() >= 14, "{fast:?}");
+    for pair in fast.windows(2) {
+        assert!(pair[1] - pair[0] <= 4.0, "720p read at {fast:?}");
+    }
+    let mut late = 0.0_f64;
+    let mut slow_reported = 0;
+    for (at, observed) in &observed {
+        let Item::Poll(poll) = &observed.item else {
+            continue;
+        };
+        for read in &poll.renditions {
+            let started = seconds_since_start(read.started_at);
+            if read.rendition.starts_with("540p") {
+                slow_reported += 1;
+            } else if started >= 4.0 {
+                // Before the first reads state a target duration, rounds wait half the
+                // default of 6 s; after, half of 4 s.
+                late = late.max(at - started);
+            }
+        }
+    }
+    assert!(
+        late <= 2.0,
+        "a healthy read reported {late} s after it started"
+    );
+    assert!(
+        slow_reported >= 4,
+        "the slow one is still read and reported"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_target_duration_paces_only_its_own_playlist() {
+    let clock = PausedClock::new();
+    let origin = origin(4, &clock);
+    let mut http = Shaped::new(&origin, &clock);
+    http.subtitles = true;
+    let http = Arc::new(http);
+    let observed = reported(http.clone(), &clock, profile("standard"), 90.0).await;
+
+    let video = http.reads_of("/live/demo/720p/index.m3u8");
+    assert!(video.len() >= 20, "{video:?}");
+    for pair in video.windows(2) {
+        assert!(pair[1] - pair[0] <= 4.0, "720p read at {video:?}");
+    }
+    // Ten minutes are held to 30 s for scheduling: read every 15 s unchanged.
+    let subtitles = http.reads_of("/live/demo/subs/index.m3u8");
+    assert!(subtitles.len() >= 4, "{subtitles:?}");
+    for pair in subtitles.windows(2) {
+        let gap = pair[1] - pair[0];
+        assert!(
+            (15.0..=30.0).contains(&gap),
+            "subtitles read at {subtitles:?}"
+        );
+    }
+    let (polls, _) = split(&observed.into_iter().map(|(_, o)| o).collect::<Vec<_>>());
+    let keys: BTreeSet<String> = polls
+        .iter()
+        .flat_map(|poll| poll.renditions.iter().map(|read| read.rendition.clone()))
+        .collect();
+    assert!(keys.contains("subs/index.m3u8"), "{keys:?}");
 }

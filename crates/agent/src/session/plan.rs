@@ -1,21 +1,32 @@
-//! The pure part of a probe session: which renditions a round reads, when the next round
-//! starts, and which segments it samples. No I/O and no clock of its own: `now` comes in, so
+//! The pure part of a probe session: when each playlist is read next, which renditions are
+//! read, and which segments are sampled. No I/O and no clock of its own: `now` comes in, so
 //! every rule here is tested without a network or a timer.
 //!
-//! **Rounds.** A session reads in rounds: the ladder when it is due (at the start, every 30 s,
-//! and every round while its last read failed, so a failing ladder is judged as quickly as a
-//! failing rendition), then the selected renditions together. The next round starts one target
-//! duration after this one started when any playlist changed, half of one when none did (RFC
-//! 8216 section 6.3.4, measured from the start of the previous load).
+//! **Reloads.** Each playlist runs on its own schedule, as RFC 8216 section 6.3.4 asks of a
+//! client: read again one of its own target durations after its previous read started when
+//! that read changed it, half of one when it did not or the read failed. Nothing waits for
+//! another playlist, so one that answers slowly, or states a long target duration (some
+//! packagers give subtitles `EXT-X-TARGETDURATION:600`), delays no other rendition's reads.
+//! The ladder is read at the start and every 30 s while it reads well, and while it fails as
+//! often as the quickest rendition is reread unchanged.
+//!
+//! For scheduling, a target duration is held within [`MIN_TARGET`] and [`MAX_TARGET`]: a
+//! broken playlist stating zero or a fraction of a second must not make the agent read it
+//! many times a second, and one stating ten minutes is still read at least twice a minute, so
+//! a playlist that fails or stalls is seen within the checks' failure span (15 s) instead of
+//! minutes later. Playlists that keep to the specification state whole seconds, and live ones
+//! 1 to 10, so the bounds change nothing for them.
 //!
 //! **Renditions.** `all` reads every key the ladder lists, keyed as the checks key them. `top
 //! and bottom` reads the highest and lowest bandwidth; when one of them fails it widens to the
 //! whole ladder, because the checks never call an endpoint down while the ladder lists
-//! renditions nobody read (ADR 0012), and narrows again once every rendition reads.
+//! renditions nobody read (ADR 0012), and narrows again once the latest read of every
+//! rendition succeeded.
 //!
-//! **Samples.** `lowest every` downloads the newest segment of the lowest rendition at that
-//! interval; `each rendition every` the newest of each rendition at that interval, staggered
-//! across the ladder; `every new segment` each segment the first time a read lists it.
+//! **Samples.** Chosen as each read completes. `lowest every` downloads the newest segment of
+//! the lowest rendition at that interval; `each rendition every` the newest of each rendition
+//! at that interval, staggered across the ladder; `every new segment` each segment the first
+//! time a read lists it.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -25,6 +36,14 @@ use stonefly_infra_media::{LadderEntry, LadderView, RenditionView, SegmentLink};
 use stonefly_protocol::{RenditionSelection, Sampling};
 use tokio::time::Instant;
 use url::Url;
+
+/// The shortest target duration a playlist is scheduled by: RFC 8216 states it in whole
+/// seconds, so only a broken playlist states less.
+pub(crate) const MIN_TARGET: Duration = Duration::from_secs(1);
+
+/// The longest target duration a playlist is scheduled by: the ladder's own reread interval,
+/// so no playlist is read less often than the ladder, and a failing one is retried every 15 s.
+pub(crate) const MAX_TARGET: Duration = Duration::from_secs(30);
 
 /// The numbers a plan runs by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,19 +75,34 @@ enum Mode {
 struct RenditionState {
     /// A digest of the body of the last successful read, to tell a changed playlist.
     last_body: Option<u64>,
+    /// The target duration its last successful read stated, held within the bounds.
+    target: Option<Duration>,
+    /// When it is read next; `None` reads it at once.
+    next_read: Option<Instant>,
+    in_flight: bool,
+    /// Whether its latest read succeeded, `None` until read (or since the plan narrowed).
+    ok: Option<bool>,
     next_sample: Option<Instant>,
     /// The newest sequence number listed when samples were last chosen.
     last_listed: Option<u64>,
 }
 
-/// One rendition a round reads.
+/// One rendition the session reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Target {
     pub(crate) key: RenditionKey,
     pub(crate) url: Url,
 }
 
-/// One rendition read of a round, as the plan needs it.
+/// A playlist to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Playlist {
+    /// The endpoint's URL, read as a ladder (or, before the first read, as whatever it is).
+    Ladder,
+    Rendition(Target),
+}
+
+/// One rendition read, as the plan needs it.
 #[derive(Debug, Clone)]
 pub(crate) struct RoundRead {
     pub(crate) key: RenditionKey,
@@ -95,9 +129,9 @@ pub(crate) struct Plan {
     settings: PlanSettings,
     mode: Mode,
     widened: bool,
-    ladder_read_at: Option<Instant>,
-    ladder_ok: bool,
-    target: Option<Duration>,
+    /// When the ladder is read next; `None` reads it at once.
+    ladder_next: Option<Instant>,
+    ladder_in_flight: bool,
     renditions: HashMap<RenditionKey, RenditionState>,
     lowest_next_sample: Option<Instant>,
 }
@@ -114,17 +148,11 @@ impl Plan {
             settings,
             mode: Mode::Unknown,
             widened: false,
-            ladder_read_at: None,
-            ladder_ok: false,
-            target: None,
+            ladder_next: None,
+            ladder_in_flight: false,
             renditions: HashMap::new(),
             lowest_next_sample: None,
         }
-    }
-
-    /// The target duration to pace and budget by.
-    pub(crate) fn target(&self) -> Duration {
-        self.target.unwrap_or(self.settings.default_target)
     }
 
     /// Whether the session reads every rendition of the ladder because a selected one failed.
@@ -138,24 +166,89 @@ impl Plan {
         matches!(self.mode, Mode::Unknown)
     }
 
-    /// Whether this round reads the URL as a ladder.
-    pub(crate) fn ladder_due(&self, now: Instant) -> bool {
-        match self.mode {
-            Mode::Direct { .. } => false,
-            Mode::Unknown => true,
-            Mode::Ladder { .. } => {
-                !self.ladder_ok
-                    || self.ladder_read_at.is_none_or(|at| {
-                        now.saturating_duration_since(at) >= self.settings.ladder_every
-                    })
+    /// The playlists due at `now` and not being read, which the caller now reads: the ladder
+    /// first, then the renditions in ladder order. `url` is the endpoint's URL, which a direct
+    /// playlist is read at.
+    pub(crate) fn due(&mut self, now: Instant, url: &Url) -> Vec<Playlist> {
+        let mut due = Vec::new();
+        if self.ladder_due(now) {
+            self.ladder_in_flight = true;
+            due.push(Playlist::Ladder);
+        }
+        for target in self.targets(url) {
+            let state = self.renditions.entry(target.key.clone()).or_default();
+            if !state.in_flight && state.next_read.is_none_or(|at| at <= now) {
+                state.in_flight = true;
+                due.push(Playlist::Rendition(target));
             }
+        }
+        due
+    }
+
+    /// When the next playlist falls due, `now` when one is due already, `None` while every
+    /// one is being read (or there is none).
+    pub(crate) fn next_wake(&self, now: Instant) -> Option<Instant> {
+        let ladder = self
+            .ladder_schedulable()
+            .then(|| self.ladder_next.unwrap_or(now));
+        let renditions =
+            self.target_keys()
+                .into_iter()
+                .filter_map(|key| match self.renditions.get(&key) {
+                    None => Some(now),
+                    Some(state) if state.in_flight => None,
+                    Some(state) => Some(state.next_read.unwrap_or(now)),
+                });
+        ladder.into_iter().chain(renditions).min()
+    }
+
+    fn ladder_schedulable(&self) -> bool {
+        !self.ladder_in_flight && !matches!(self.mode, Mode::Direct { .. })
+    }
+
+    fn ladder_due(&self, now: Instant) -> bool {
+        self.ladder_schedulable() && self.ladder_next.is_none_or(|at| at <= now)
+    }
+
+    /// The target duration a playlist's requests are paced and budgeted by: its own, else
+    /// the quickest rendition's for the ladder, else the default.
+    pub(crate) fn pace(&self, playlist: &Playlist) -> Duration {
+        match playlist {
+            Playlist::Ladder => self.quickest(),
+            Playlist::Rendition(target) => self
+                .renditions
+                .get(&target.key)
+                .and_then(|state| state.target)
+                .unwrap_or(self.settings.default_target),
         }
     }
 
+    /// How long the reads started together may wait for each other before what they read is
+    /// reported: half the shortest target duration among them, so a playlist that answers
+    /// slowly holds the others' reports back by at most that, and a round is reported before
+    /// its quickest playlist is read again.
+    pub(crate) fn round_wait(&self, playlists: &[Playlist]) -> Duration {
+        playlists
+            .iter()
+            .map(|playlist| self.pace(playlist))
+            .min()
+            .unwrap_or(self.settings.default_target)
+            / 2
+    }
+
+    /// The shortest target duration of the renditions read so far, else the default.
+    fn quickest(&self) -> Duration {
+        self.renditions
+            .values()
+            .filter_map(|state| state.target)
+            .min()
+            .unwrap_or(self.settings.default_target)
+    }
+
     /// The URL read as a ladder.
-    pub(crate) fn ladder_read(&mut self, now: Instant, base: &Url, view: &LadderView) {
-        self.ladder_read_at = Some(now);
-        self.ladder_ok = true;
+    pub(crate) fn ladder_read(&mut self, started: Instant, base: &Url, view: &LadderView) {
+        self.ladder_in_flight = false;
+        self.ladder_next = Some(started + self.settings.ladder_every);
         // A rendition the ladder no longer lists is no longer read; the checks see it gone.
         self.renditions
             .retain(|key, _| view.renditions.iter().any(|entry| entry.key == *key));
@@ -165,20 +258,87 @@ impl Plan {
         };
     }
 
-    /// The ladder read failed: read it again next round.
-    pub(crate) fn ladder_failed(&mut self, now: Instant) {
-        self.ladder_read_at = Some(now);
-        self.ladder_ok = false;
+    /// The ladder read failed: read it again as soon as the quickest rendition is reread
+    /// unchanged, so a failing ladder is judged as quickly as a failing rendition.
+    pub(crate) fn ladder_failed(&mut self, started: Instant) {
+        self.ladder_in_flight = false;
+        self.ladder_next = Some(started + self.quickest() / 2);
     }
 
-    /// The URL turned out to be a rendition's own playlist.
+    /// The URL turned out to be a rendition's own playlist; the read that showed it is that
+    /// rendition's first, which the caller records.
     pub(crate) fn became_direct(&mut self, key: RenditionKey) {
+        self.ladder_in_flight = false;
+        self.renditions.entry(key.clone()).or_default().in_flight = true;
         self.mode = Mode::Direct { key };
     }
 
-    /// The renditions this round reads, in ladder order. `url` is the endpoint's URL, which a
-    /// direct playlist is read at.
-    pub(crate) fn targets(&self, url: &Url) -> Vec<Target> {
+    /// Records one rendition read that started at `started`: whether it changed, its target
+    /// duration, when it is read next, and whether a `top and bottom` session widens or
+    /// narrows. A read of a rendition no longer read (the ladder dropped it, or the session
+    /// narrowed while it was in flight) only frees it.
+    pub(crate) fn rendition_read(&mut self, started: Instant, read: &RoundRead) {
+        let listed = self.ladder_order().contains(&read.key);
+        if !listed {
+            self.renditions.remove(&read.key);
+            return;
+        }
+        let default = self.settings.default_target;
+        let state = self.renditions.entry(read.key.clone()).or_default();
+        state.in_flight = false;
+        let changed = match &read.read {
+            Some((view, digest)) => {
+                let changed = state.last_body != Some(*digest);
+                state.last_body = Some(*digest);
+                if let Ok(stated) = Duration::try_from(view.snapshot.target_duration) {
+                    state.target = Some(stated.clamp(MIN_TARGET, MAX_TARGET));
+                }
+                changed
+            }
+            None => false,
+        };
+        state.ok = Some(read.read.is_some());
+        let target = state.target.unwrap_or(default);
+        state.next_read = Some(started + if changed { target } else { target / 2 });
+        self.widen_or_narrow(read.read.is_some());
+    }
+
+    fn widen_or_narrow(&mut self, ok: bool) {
+        if self.selection != RenditionSelection::TopAndBottom {
+            return;
+        }
+        let Mode::Ladder { entries, .. } = &self.mode else {
+            return;
+        };
+        if !self.widened && !ok {
+            tracing::info!(
+                "a selected rendition failed: reading the whole ladder until all recover"
+            );
+            self.widened = true;
+        } else if self.widened
+            && ok
+            && entries.iter().all(|entry| {
+                self.renditions
+                    .get(&entry.key)
+                    .is_some_and(|state| state.ok == Some(true))
+            })
+        {
+            tracing::info!("every rendition reads again: back to the top and bottom ones");
+            self.widened = false;
+            // How the others did is forgotten, so a later widening reads each of them again
+            // before narrowing.
+            let selected = self.target_keys();
+            for (key, state) in &mut self.renditions {
+                if !selected.contains(key) {
+                    state.ok = None;
+                }
+            }
+        }
+    }
+
+    /// The renditions the session reads, in ladder order. `url` is the endpoint's URL, which
+    /// a direct playlist is read at.
+    fn targets(&self, url: &Url) -> Vec<Target> {
         match &self.mode {
             Mode::Unknown => Vec::new(),
             Mode::Direct { key } => vec![Target {
@@ -195,6 +355,18 @@ impl Plan {
                         url: resolved,
                     })
                 })
+                .collect(),
+        }
+    }
+
+    fn target_keys(&self) -> Vec<RenditionKey> {
+        match &self.mode {
+            Mode::Unknown => Vec::new(),
+            Mode::Direct { key } => vec![key.clone()],
+            Mode::Ladder { entries, .. } => self
+                .selected(entries)
+                .into_iter()
+                .map(|entry| entry.key.clone())
                 .collect(),
         }
     }
@@ -233,157 +405,75 @@ impl Plan {
         }
     }
 
-    /// Records a round's rendition reads: the target duration, which playlists changed, and
-    /// whether a `top and bottom` session widens or narrows. Returns whether any playlist
-    /// changed since its previous read.
-    pub(crate) fn after_round(&mut self, reads: &[RoundRead]) -> bool {
-        let mut changed = false;
-        let mut target: Option<Duration> = None;
-        for read in reads {
-            let Some((view, digest)) = &read.read else {
-                continue;
-            };
-            let state = self.renditions.entry(read.key.clone()).or_default();
-            if state.last_body != Some(*digest) {
-                changed = true;
-            }
-            state.last_body = Some(*digest);
-            if let Ok(stated) = Duration::try_from(view.snapshot.target_duration)
-                && !stated.is_zero()
-            {
-                target = Some(target.map_or(stated, |longest| longest.max(stated)));
-            }
-        }
-        if target.is_some() {
-            self.target = target;
-        }
-        self.widen_or_narrow(reads);
-        changed
-    }
-
-    fn widen_or_narrow(&mut self, reads: &[RoundRead]) {
-        if self.selection != RenditionSelection::TopAndBottom {
-            return;
-        }
-        let Mode::Ladder { entries, .. } = &self.mode else {
-            return;
+    /// The segments one completed read downloads.
+    pub(crate) fn samples(&mut self, now: Instant, read: &RoundRead) -> Vec<SampleOrder> {
+        let Some((view, _)) = &read.read else {
+            return Vec::new();
         };
-        let failed = reads.iter().any(|read| read.read.is_none());
-        if !self.widened && failed {
-            tracing::info!(
-                "a selected rendition failed: reading the whole ladder until all recover"
-            );
-            self.widened = true;
-        } else if self.widened
-            && !failed
-            && entries
-                .iter()
-                .all(|entry| reads.iter().any(|read| read.key == entry.key))
-        {
-            tracing::info!("every rendition reads again: back to the top and bottom ones");
-            self.widened = false;
-        }
-    }
-
-    /// How long after this round's start the next one starts.
-    pub(crate) fn next_interval(&self, changed: bool) -> Duration {
-        let target = self.target();
-        if changed { target } else { target / 2 }
-    }
-
-    /// The segments this round downloads.
-    pub(crate) fn samples(&mut self, now: Instant, reads: &[RoundRead]) -> Vec<SampleOrder> {
-        let mut orders = Vec::new();
+        let order = |segment: &SegmentLink| SampleOrder {
+            key: read.key.clone(),
+            playlist: read.url.clone(),
+            segment: segment.clone(),
+        };
         match self.sampling {
             Sampling::LowestEvery { every } => {
                 let every = interval(every);
-                let Some(lowest) = self.lowest_key().cloned() else {
-                    return orders;
-                };
                 let due = self.lowest_next_sample.is_none_or(|at| now >= at);
-                let read = reads.iter().find(|read| read.key == lowest);
-                if let (
-                    true,
-                    Some(RoundRead {
-                        url,
-                        read: Some((view, _)),
-                        ..
-                    }),
-                ) = (due, read)
-                    && let Some(segment) = newest_downloadable(&view.segments)
-                {
-                    orders.push(SampleOrder {
-                        key: lowest,
-                        playlist: url.clone(),
-                        segment: segment.clone(),
-                    });
-                    self.lowest_next_sample = Some(now + every);
+                if !due || self.lowest_key() != Some(&read.key) {
+                    return Vec::new();
                 }
+                let Some(segment) = newest_downloadable(&view.segments) else {
+                    return Vec::new();
+                };
+                self.lowest_next_sample = Some(now + every);
+                vec![order(segment)]
             }
             Sampling::EachRenditionEvery { every } => {
                 let every = interval(every);
-                let order = self.ladder_order();
-                let count = u32::try_from(order.len().max(1)).unwrap_or(u32::MAX);
-                for read in reads {
-                    let Some((view, _)) = &read.read else {
-                        continue;
-                    };
-                    let state = self.renditions.entry(read.key.clone()).or_default();
-                    let next = *state.next_sample.get_or_insert_with(|| {
-                        let index = order.iter().position(|key| *key == read.key).unwrap_or(0);
-                        let index = u32::try_from(index).unwrap_or(0);
-                        now + every.saturating_mul(index) / count
-                    });
-                    if now < next {
-                        continue;
-                    }
-                    if let Some(segment) = newest_downloadable(&view.segments) {
-                        orders.push(SampleOrder {
-                            key: read.key.clone(),
-                            playlist: read.url.clone(),
-                            segment: segment.clone(),
-                        });
-                        state.next_sample = Some(now + every);
-                    }
+                let ladder = self.ladder_order();
+                let count = u32::try_from(ladder.len().max(1)).unwrap_or(u32::MAX);
+                let state = self.renditions.entry(read.key.clone()).or_default();
+                let next = *state.next_sample.get_or_insert_with(|| {
+                    let index = ladder.iter().position(|key| *key == read.key).unwrap_or(0);
+                    let index = u32::try_from(index).unwrap_or(0);
+                    now + every.saturating_mul(index) / count
+                });
+                if now < next {
+                    return Vec::new();
                 }
+                let Some(segment) = newest_downloadable(&view.segments) else {
+                    return Vec::new();
+                };
+                state.next_sample = Some(now + every);
+                vec![order(segment)]
             }
             Sampling::EveryNewSegment {} => {
                 let most = self.settings.max_new_segments.max(1);
-                for read in reads {
-                    let Some((view, _)) = &read.read else {
-                        continue;
-                    };
-                    let Some(newest) = view.segments.last().map(|segment| segment.sequence) else {
-                        continue;
-                    };
-                    let state = self.renditions.entry(read.key.clone()).or_default();
-                    let window = u64::try_from(view.segments.len()).unwrap_or(u64::MAX);
-                    // A restart numbers segments afresh, far below what was listed; a stale
-                    // copy steps back by a segment or two and brings nothing new.
-                    let restarted = state
-                        .last_listed
-                        .is_some_and(|last| newest.saturating_add(window) < last);
-                    let fresh: Vec<&SegmentLink> = match state.last_listed {
-                        Some(last) if !restarted => view
-                            .segments
-                            .iter()
-                            .filter(|segment| segment.sequence > last && downloadable(segment))
-                            .collect(),
-                        Some(_) | None => newest_downloadable(&view.segments).into_iter().collect(),
-                    };
-                    if restarted || state.last_listed.is_none_or(|last| newest > last) {
-                        state.last_listed = Some(newest);
-                    }
-                    let skip = fresh.len().saturating_sub(most);
-                    orders.extend(fresh.into_iter().skip(skip).map(|segment| SampleOrder {
-                        key: read.key.clone(),
-                        playlist: read.url.clone(),
-                        segment: segment.clone(),
-                    }));
+                let Some(newest) = view.segments.last().map(|segment| segment.sequence) else {
+                    return Vec::new();
+                };
+                let state = self.renditions.entry(read.key.clone()).or_default();
+                let window = u64::try_from(view.segments.len()).unwrap_or(u64::MAX);
+                // A restart numbers segments afresh, far below what was listed; a stale
+                // copy steps back by a segment or two and brings nothing new.
+                let restarted = state
+                    .last_listed
+                    .is_some_and(|last| newest.saturating_add(window) < last);
+                let fresh: Vec<&SegmentLink> = match state.last_listed {
+                    Some(last) if !restarted => view
+                        .segments
+                        .iter()
+                        .filter(|segment| segment.sequence > last && downloadable(segment))
+                        .collect(),
+                    Some(_) | None => newest_downloadable(&view.segments).into_iter().collect(),
+                };
+                if restarted || state.last_listed.is_none_or(|last| newest > last) {
+                    state.last_listed = Some(newest);
                 }
+                let skip = fresh.len().saturating_sub(most);
+                fresh.into_iter().skip(skip).map(order).collect()
             }
         }
-        orders
     }
 
     /// Every key the ladder lists, in its order; the one key of a direct playlist.
@@ -444,417 +534,4 @@ fn lowest<'e>(variants: &[&'e LadderEntry]) -> Option<&'e LadderEntry> {
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, reason = "tests")]
-
-    use jiff::SignedDuration;
-    use stonefly_domain::probe::{LadderSnapshot, RenditionSnapshot};
-
-    use super::*;
-
-    const SETTINGS: PlanSettings = PlanSettings {
-        ladder_every: Duration::from_secs(30),
-        default_target: Duration::from_secs(6),
-        max_new_segments: 3,
-    };
-
-    fn key(raw: &str) -> RenditionKey {
-        RenditionKey::parse(raw).unwrap()
-    }
-
-    fn entry(name: &str, bandwidth: Option<u64>, variant: bool) -> LadderEntry {
-        LadderEntry {
-            key: key(&format!("{name}/index.m3u8")),
-            uri: format!("{name}/index.m3u8?t=1"),
-            variant,
-            bandwidth,
-            resolution: None,
-            codecs: None,
-        }
-    }
-
-    fn ladder(entries: Vec<LadderEntry>) -> LadderView {
-        LadderView {
-            snapshot: LadderSnapshot {
-                renditions: entries.iter().map(|entry| entry.key.clone()).collect(),
-                spec_warnings: Vec::new(),
-            },
-            renditions: entries,
-            encryption: None,
-        }
-    }
-
-    fn base() -> Url {
-        Url::parse("https://cdn.example.com/live/demo/master.m3u8").unwrap()
-    }
-
-    fn segments(newest: u64, count: u64) -> Vec<SegmentLink> {
-        (newest.saturating_add(1).saturating_sub(count)..=newest)
-            .map(|sequence| SegmentLink {
-                sequence,
-                uri: format!("{sequence}.ts"),
-                duration: SignedDuration::from_secs(4),
-                gap: false,
-                byte_range: false,
-            })
-            .collect()
-    }
-
-    fn view(target: i64, newest: u64) -> RenditionView {
-        RenditionView {
-            snapshot: RenditionSnapshot {
-                target_duration: SignedDuration::from_secs(target),
-                newest_sequence: newest,
-                segment_count: 6,
-                newest_segment_duration: SignedDuration::from_secs(4),
-                newest_segment_start: None,
-                mean_segment_duration: SignedDuration::from_secs(4),
-                cadence_spread: None,
-                ended: false,
-                gaps: None,
-                timeline_breaks: Vec::new(),
-                timeline_breaks_known_from: newest,
-                spec_warnings: Vec::new(),
-            },
-            segments: segments(newest, 6),
-            encryption: None,
-            program_date_time: true,
-        }
-    }
-
-    fn ok(target: &Target, newest: u64, digest: u64) -> RoundRead {
-        RoundRead {
-            key: target.key.clone(),
-            url: target.url.clone(),
-            read: Some((view(4, newest), digest)),
-        }
-    }
-
-    fn failed(target: &Target) -> RoundRead {
-        RoundRead {
-            key: target.key.clone(),
-            url: target.url.clone(),
-            read: None,
-        }
-    }
-
-    fn three() -> LadderView {
-        ladder(vec![
-            entry("720p", Some(2_800_000), true),
-            entry("360p", Some(800_000), true),
-            entry("540p", Some(1_500_000), true),
-            entry("audio", None, false),
-        ])
-    }
-
-    fn keys(targets: &[Target]) -> Vec<&str> {
-        targets.iter().map(|target| target.key.as_str()).collect()
-    }
-
-    #[test]
-    fn all_reads_every_key_the_ladder_lists_at_its_own_uri() {
-        let now = Instant::now();
-        let mut plan = Plan::new(
-            RenditionSelection::All,
-            Sampling::EveryNewSegment {},
-            SETTINGS,
-        );
-        assert!(plan.ladder_due(now));
-        assert_eq!(plan.targets(&base()), []);
-        plan.ladder_read(now, &base(), &three());
-        let targets = plan.targets(&base());
-        assert_eq!(
-            keys(&targets),
-            [
-                "720p/index.m3u8",
-                "360p/index.m3u8",
-                "540p/index.m3u8",
-                "audio/index.m3u8"
-            ]
-        );
-        assert_eq!(
-            targets[0].url.as_str(),
-            "https://cdn.example.com/live/demo/720p/index.m3u8?t=1"
-        );
-    }
-
-    #[test]
-    fn the_ladder_is_read_again_every_30_s_and_every_round_while_it_fails() {
-        let start = Instant::now();
-        let mut plan = Plan::new(
-            RenditionSelection::All,
-            Sampling::EveryNewSegment {},
-            SETTINGS,
-        );
-        plan.ladder_read(start, &base(), &three());
-        assert!(!plan.ladder_due(start + Duration::from_secs(29)));
-        assert!(plan.ladder_due(start + Duration::from_secs(30)));
-        plan.ladder_failed(start + Duration::from_secs(30));
-        assert!(plan.ladder_due(start + Duration::from_secs(31)));
-        // The previous ladder's renditions are still read while it fails.
-        assert_eq!(plan.targets(&base()).len(), 4);
-
-        plan.became_direct(key("index.m3u8"));
-        assert!(!plan.ladder_due(start + Duration::from_secs(300)));
-        assert_eq!(plan.targets(&base())[0].url, base());
-    }
-
-    #[test]
-    fn top_and_bottom_widens_on_a_failure_and_narrows_once_all_recover() {
-        let now = Instant::now();
-        let mut plan = Plan::new(
-            RenditionSelection::TopAndBottom,
-            Sampling::LowestEvery {
-                every: SignedDuration::from_mins(1),
-            },
-            SETTINGS,
-        );
-        plan.ladder_read(now, &base(), &three());
-        let narrow = plan.targets(&base());
-        assert_eq!(keys(&narrow), ["720p/index.m3u8", "360p/index.m3u8"]);
-
-        // The top one fails: the next round reads the whole ladder.
-        plan.after_round(&[failed(&narrow[0]), ok(&narrow[1], 10, 1)]);
-        assert!(plan.widened());
-        let wide = plan.targets(&base());
-        assert_eq!(wide.len(), 4);
-
-        // Still one failing: stays wide.
-        let mut reads: Vec<RoundRead> = wide.iter().map(|target| ok(target, 11, 2)).collect();
-        reads[0] = failed(&wide[0]);
-        plan.after_round(&reads);
-        assert!(plan.widened());
-
-        // Every rendition reads: back to two.
-        let reads: Vec<RoundRead> = wide.iter().map(|target| ok(target, 12, 3)).collect();
-        plan.after_round(&reads);
-        assert!(!plan.widened());
-        assert_eq!(
-            keys(&plan.targets(&base())),
-            ["720p/index.m3u8", "360p/index.m3u8"]
-        );
-    }
-
-    #[test]
-    fn top_and_bottom_without_bandwidths_takes_the_first_and_last_variants() {
-        let now = Instant::now();
-        let mut plan = Plan::new(
-            RenditionSelection::TopAndBottom,
-            Sampling::EveryNewSegment {},
-            SETTINGS,
-        );
-        plan.ladder_read(
-            now,
-            &base(),
-            &ladder(vec![
-                entry("a", None, true),
-                entry("b", None, true),
-                entry("c", None, true),
-            ]),
-        );
-        assert_eq!(
-            keys(&plan.targets(&base())),
-            ["a/index.m3u8", "c/index.m3u8"]
-        );
-        // Only alternatives: nothing to rank, so all of them.
-        plan.ladder_read(
-            now,
-            &base(),
-            &ladder(vec![entry("en", None, false), entry("fr", None, false)]),
-        );
-        assert_eq!(plan.targets(&base()).len(), 2);
-        // One variant: one read.
-        plan.ladder_read(now, &base(), &ladder(vec![entry("only", Some(1), true)]));
-        assert_eq!(keys(&plan.targets(&base())), ["only/index.m3u8"]);
-    }
-
-    #[test]
-    fn the_next_round_is_one_target_after_a_change_and_half_of_one_otherwise() {
-        let now = Instant::now();
-        let mut plan = Plan::new(
-            RenditionSelection::All,
-            Sampling::EveryNewSegment {},
-            SETTINGS,
-        );
-        // No playlist read yet: the default target.
-        assert_eq!(plan.next_interval(false), Duration::from_secs(3));
-        plan.ladder_read(now, &base(), &ladder(vec![entry("a", Some(1), true)]));
-        let target = &plan.targets(&base())[0];
-        assert!(
-            plan.after_round(&[ok(target, 10, 7)]),
-            "a first read is a change"
-        );
-        assert_eq!(plan.next_interval(true), Duration::from_secs(4));
-        assert!(!plan.after_round(&[ok(target, 10, 7)]), "the same body");
-        assert_eq!(plan.next_interval(false), Duration::from_secs(2));
-        assert!(plan.after_round(&[ok(target, 11, 8)]));
-        // A failed round changes nothing and keeps the last target.
-        assert!(!plan.after_round(&[failed(target)]));
-        assert_eq!(plan.target(), Duration::from_secs(4));
-    }
-
-    #[test]
-    fn lowest_every_samples_the_lowest_rendition_once_per_interval() {
-        let start = Instant::now();
-        let mut plan = Plan::new(
-            RenditionSelection::TopAndBottom,
-            Sampling::LowestEvery {
-                every: SignedDuration::from_mins(1),
-            },
-            SETTINGS,
-        );
-        plan.ladder_read(start, &base(), &three());
-        let targets = plan.targets(&base());
-        let reads: Vec<RoundRead> = targets.iter().map(|target| ok(target, 20, 1)).collect();
-        let orders = plan.samples(start, &reads);
-        assert_eq!(orders.len(), 1);
-        assert_eq!(orders[0].key.as_str(), "360p/index.m3u8");
-        assert_eq!(orders[0].segment.sequence, 20);
-        assert!(
-            plan.samples(start + Duration::from_secs(59), &reads)
-                .is_empty()
-        );
-        assert_eq!(
-            plan.samples(start + Duration::from_secs(60), &reads).len(),
-            1
-        );
-    }
-
-    #[test]
-    fn each_rendition_every_staggers_the_ladder_across_the_interval() {
-        let start = Instant::now();
-        let mut plan = Plan::new(
-            RenditionSelection::All,
-            Sampling::EachRenditionEvery {
-                every: SignedDuration::from_mins(1),
-            },
-            SETTINGS,
-        );
-        plan.ladder_read(start, &base(), &three());
-        let targets = plan.targets(&base());
-        let reads: Vec<RoundRead> = targets.iter().map(|target| ok(target, 30, 1)).collect();
-        let mut sampled: Vec<(u64, &str)> = Vec::new();
-        for second in 0..=120 {
-            let now = start + Duration::from_secs(second);
-            for order in plan.samples(now, &reads) {
-                sampled.push((
-                    second,
-                    if order.key.as_str().starts_with("720") {
-                        "720"
-                    } else if order.key.as_str().starts_with("360") {
-                        "360"
-                    } else if order.key.as_str().starts_with("540") {
-                        "540"
-                    } else {
-                        "audio"
-                    },
-                ));
-            }
-        }
-        // Four renditions over a minute: one every 15 s, then each again a minute later.
-        assert_eq!(
-            sampled,
-            [
-                (0, "720"),
-                (15, "360"),
-                (30, "540"),
-                (45, "audio"),
-                (60, "720"),
-                (75, "360"),
-                (90, "540"),
-                (105, "audio"),
-                (120, "720"),
-            ]
-        );
-    }
-
-    #[test]
-    fn every_new_segment_samples_each_segment_once_and_skips_what_has_no_media() {
-        let now = Instant::now();
-        let mut plan = Plan::new(
-            RenditionSelection::All,
-            Sampling::EveryNewSegment {},
-            SETTINGS,
-        );
-        plan.ladder_read(now, &base(), &ladder(vec![entry("a", Some(1), true)]));
-        let target = plan.targets(&base()).remove(0);
-        let sequences = |orders: Vec<SampleOrder>| -> Vec<u64> {
-            orders
-                .into_iter()
-                .map(|order| order.segment.sequence)
-                .collect()
-        };
-        // The first read samples the newest only, not the whole window.
-        assert_eq!(sequences(plan.samples(now, &[ok(&target, 10, 1)])), [10]);
-        assert_eq!(
-            sequences(plan.samples(now, &[ok(&target, 10, 1)])),
-            [] as [u64; 0]
-        );
-        assert_eq!(
-            sequences(plan.samples(now, &[ok(&target, 12, 2)])),
-            [11, 12]
-        );
-        // Missed reads: at most three of the new ones, the newest.
-        assert_eq!(
-            sequences(plan.samples(now, &[ok(&target, 17, 3)])),
-            [15, 16, 17]
-        );
-        // A stale copy one behind brings nothing.
-        assert_eq!(
-            sequences(plan.samples(now, &[ok(&target, 16, 4)])),
-            [] as [u64; 0]
-        );
-        // A restart numbers afresh: sample its newest.
-        assert_eq!(sequences(plan.samples(now, &[ok(&target, 3, 5)])), [3]);
-        assert_eq!(sequences(plan.samples(now, &[ok(&target, 4, 6)])), [4]);
-        // Gaps and byte ranges are not downloaded.
-        let mut read = ok(&target, 6, 7);
-        if let Some((view, _)) = &mut read.read {
-            view.segments[4].gap = true;
-            view.segments[5].byte_range = true;
-        }
-        assert_eq!(sequences(plan.samples(now, &[read])), [] as [u64; 0]);
-        assert_eq!(
-            sequences(plan.samples(now, &[failed(&target)])),
-            [] as [u64; 0]
-        );
-    }
-
-    #[test]
-    fn a_rendition_the_ladder_drops_is_no_longer_read() {
-        let now = Instant::now();
-        let mut plan = Plan::new(
-            RenditionSelection::All,
-            Sampling::EveryNewSegment {},
-            SETTINGS,
-        );
-        plan.ladder_read(now, &base(), &three());
-        let reads: Vec<RoundRead> = plan
-            .targets(&base())
-            .iter()
-            .map(|target| ok(target, 5, 1))
-            .collect();
-        plan.after_round(&reads);
-        plan.ladder_read(
-            now,
-            &base(),
-            &ladder(vec![entry("720p", Some(2_800_000), true)]),
-        );
-        assert_eq!(keys(&plan.targets(&base())), ["720p/index.m3u8"]);
-        assert_eq!(plan.renditions.len(), 1);
-        assert!(!plan.is_unknown());
-    }
-
-    #[test]
-    fn a_zero_sampling_interval_falls_back_to_a_minute() {
-        assert_eq!(interval(SignedDuration::ZERO), Duration::from_secs(60));
-        assert_eq!(
-            interval(SignedDuration::from_secs(-5)),
-            Duration::from_secs(60)
-        );
-        assert_eq!(
-            interval(SignedDuration::from_secs(5)),
-            Duration::from_secs(5)
-        );
-    }
-}
+mod tests;

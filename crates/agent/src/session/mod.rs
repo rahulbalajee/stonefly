@@ -1,10 +1,20 @@
 //! A probe session: one endpoint read like a careful player for as long as the agent holds its
 //! assignment (ADR 0004, plan 4.2).
 //!
-//! [`plan`] decides what each round reads and samples; this module does the reading through
-//! the [`Http`] port, turns each answer into the protocol's facts with the manifest reader of
-//! the endpoint's format, and hands them to the uploader tagged with the session's generation.
-//! Nothing here judges: the server's state machine does (ADR 0015).
+//! [`plan`] decides when each playlist is read and what is sampled; this module does the
+//! reading through the [`Http`] port, turns each answer into the protocol's facts with the
+//! manifest reader of the endpoint's format, and hands them to the uploader tagged with the
+//! session's generation. Nothing here judges: the server's state machine does (ADR 0015).
+//!
+//! **Rounds.** The playlists due at one moment, the ladder among them when it is due, are read
+//! together, each in a task of its own, and reported as one round (one row on the server) when
+//! the last of them answers or when the round's wait runs out ([`Plan::round_wait`]: half its
+//! quickest target duration), whichever comes first. A read that answers after that is
+//! reported alone when it answers. So a playlist that trickles its body until its budget runs
+//! out delays no other playlist's reads, and no other's report by more than the wait; the
+//! checks judge every read on its own, in time order (ADR 0012), and a round of any subset of
+//! reads is judged the same. One round is open at a time: a new one first reports what the
+//! previous one has read.
 
 mod plan;
 
@@ -23,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
-use self::plan::{Plan, PlanSettings, RoundRead, SampleOrder, Target};
+use self::plan::{Plan, PlanSettings, Playlist, RoundRead, SampleOrder, Target};
 use crate::backoff::Backoff;
 use crate::http::{Http, PLAYLIST_FETCHES_PER_SESSION, PlaylistSlots, Requester, record_fetch};
 use crate::ladder;
@@ -83,14 +93,6 @@ impl std::fmt::Debug for ProbeSessions {
 }
 
 impl ProbeSessions {
-    /// Sessions take their playlist fetches from these slots, shared with the rest of the
-    /// agent. Without it the sessions have [`PlaylistSlots::default`] of their own.
-    #[must_use]
-    pub fn sharing(mut self, slots: PlaylistSlots) -> Self {
-        self.slots = slots;
-        self
-    }
-
     pub fn new(
         registries: Arc<Registries>,
         http: Arc<dyn Http>,
@@ -107,12 +109,20 @@ impl ProbeSessions {
             slots: PlaylistSlots::default(),
         }
     }
+
+    /// Sessions take their playlist fetches from these slots, shared with the rest of the
+    /// agent. Without it the sessions have [`PlaylistSlots::default`] of their own.
+    #[must_use]
+    pub fn sharing(mut self, slots: PlaylistSlots) -> Self {
+        self.slots = slots;
+        self
+    }
 }
 
 impl SessionFactory for ProbeSessions {
-    /// Runs the session in a task of its own, inside one that restarts it after a panic (a bug
-    /// in one session must not blind the agent to that stream for good) and ends when `stop`
-    /// is cancelled.
+    /// Runs the session in a task of its own, inside one that restarts it after a panic or a
+    /// failure of its own (a bug in one session must not blind the agent to that stream for
+    /// good) and ends when `stop` is cancelled.
     fn start(&self, assignment: Assignment, stop: CancellationToken) -> JoinHandle<()> {
         let parts = Parts {
             registries: self.registries.clone(),
@@ -126,21 +136,21 @@ impl SessionFactory for ProbeSessions {
             let mut backoff = Backoff::new(Duration::from_secs(5), Duration::from_secs(60));
             loop {
                 let run = tokio::spawn(run(parts.clone(), assignment.clone(), stop.clone()));
-                match run.await {
-                    Ok(()) => return,
-                    Err(error) => {
-                        tracing::error!(
-                            endpoint_id = %assignment.endpoint_id,
-                            error = %error,
-                            "the probe session failed; restarting it"
-                        );
-                        metrics::counter!("stonefly_agent_session_panics_total").increment(1);
-                        tokio::select! {
-                            biased;
-                            () = stop.cancelled() => return,
-                            () = tokio::time::sleep(backoff.next_wait()) => {}
-                        }
-                    }
+                let failure = match run.await {
+                    Ok(None) => return,
+                    Ok(Some(failure)) => failure,
+                    Err(error) => error.to_string(),
+                };
+                tracing::error!(
+                    endpoint_id = %assignment.endpoint_id,
+                    error = %failure,
+                    "the probe session failed; restarting it"
+                );
+                metrics::counter!("stonefly_agent_session_panics_total").increment(1);
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return,
+                    () = tokio::time::sleep(backoff.next_wait()) => {}
                 }
             }
         })
@@ -157,11 +167,12 @@ struct Parts {
     slots: PlaylistSlots,
 }
 
-async fn run(parts: Parts, assignment: Assignment, stop: CancellationToken) {
+/// Runs one session until `stop`; `Some` with why when it failed and must start again.
+async fn run(parts: Parts, assignment: Assignment, stop: CancellationToken) -> Option<String> {
     let endpoint_id = assignment.endpoint_id;
     let session = tokio::select! {
         biased;
-        () = stop.cancelled() => return,
+        () = stop.cancelled() => return None,
         session = Session::prepare(parts, assignment) => session,
     };
     match session {
@@ -174,8 +185,25 @@ async fn run(parts: Parts, assignment: Assignment, stop: CancellationToken) {
                 "this agent cannot probe the assignment"
             );
             metrics::counter!("stonefly_agent_sessions_unusable_total").increment(1);
+            None
         }
     }
+}
+
+/// A playlist read that answered.
+struct Done {
+    round: u64,
+    playlist: Playlist,
+    started: Instant,
+    fetch: Fetch,
+}
+
+/// The round being read: what it has read so far and how many reads it still waits for.
+struct Round {
+    id: u64,
+    report_by: Instant,
+    waiting: usize,
+    poll: Poll,
 }
 
 struct Session {
@@ -187,7 +215,10 @@ struct Session {
     requester: Arc<Requester>,
     reader: &'static dyn ManifestReader,
     plan: Plan,
+    reads: JoinSet<Done>,
     samples: JoinSet<()>,
+    round: Option<Round>,
+    rounds: u64,
     parts: Parts,
 }
 
@@ -228,68 +259,141 @@ impl Session {
             )),
             reader,
             plan,
+            reads: JoinSet::new(),
             samples: JoinSet::new(),
+            round: None,
+            rounds: 0,
             parts,
         })
     }
 
-    async fn run(mut self, stop: CancellationToken) {
-        loop {
-            let started = Instant::now();
-            let interval = tokio::select! {
-                biased;
-                () = stop.cancelled() => break,
-                interval = self.round(started) => interval,
-            };
+    /// Reads until `stop`. `Some` with why when a read's task failed (a bug): the session
+    /// starts again rather than wait forever for a read that will never answer.
+    async fn run(mut self, stop: CancellationToken) -> Option<String> {
+        let failure = loop {
+            let wake = self.plan.next_wake(Instant::now());
+            let report_by = self.round.as_ref().map(|round| round.report_by);
             tokio::select! {
                 biased;
-                () = stop.cancelled() => break,
-                () = tokio::time::sleep_until(started + interval) => {}
+                () = stop.cancelled() => break None,
+                Some(joined) = self.reads.join_next(), if !self.reads.is_empty() => {
+                    match joined {
+                        Ok(done) => self.finished(done),
+                        Err(error) => break Some(format!("a playlist read failed: {error}")),
+                    }
+                }
+                () = sleep_until(report_by), if report_by.is_some() => self.report_round(),
+                () = sleep_until(wake), if wake.is_some() => self.start_due().await,
             }
-        }
-        // Downloads under way belong to the stopped assignment; their reports would be fenced.
+        };
+        // Reads and downloads under way belong to the stopped assignment; their reports
+        // would be fenced.
+        self.reads.abort_all();
         self.samples.abort_all();
+        failure
     }
 
-    /// One round: the ladder when it is due, the selected renditions together, then the
-    /// samples. Returns how long after `started` the next round starts.
-    async fn round(&mut self, started: Instant) -> Duration {
+    /// Starts reading every playlist that is due, as one round.
+    async fn start_due(&mut self) {
+        self.refresh_source(Instant::now()).await;
         while self.samples.try_join_next().is_some() {}
-        self.refresh_source(started).await;
-        let mut poll = Poll {
-            ladder: None,
-            renditions: Vec::new(),
+        let now = Instant::now();
+        let due = self.plan.due(now, &self.url);
+        if due.is_empty() {
+            return;
+        }
+        self.report_round();
+        self.rounds += 1;
+        let id = self.rounds;
+        self.round = Some(Round {
+            id,
+            report_by: now + self.plan.round_wait(&due),
+            waiting: due.len(),
+            poll: Poll {
+                ladder: None,
+                renditions: Vec::new(),
+            },
+        });
+        for playlist in due {
+            let url = match &playlist {
+                Playlist::Ladder => self.url.clone(),
+                Playlist::Rendition(target) => target.url.clone(),
+            };
+            let pace = self.plan.pace(&playlist);
+            let requester = self.requester.clone();
+            self.reads.spawn(async move {
+                let fetch = requester.fetch(&url, RequestKind::Playlist, pace).await;
+                Done {
+                    round: id,
+                    playlist,
+                    started: now,
+                    fetch,
+                }
+            });
+        }
+    }
+
+    /// One read answered: what it says goes to the plan and into its round.
+    fn finished(&mut self, done: Done) {
+        let Done {
+            round,
+            playlist,
+            started,
+            fetch,
+        } = done;
+        let (ladder, rendition) = match playlist {
+            Playlist::Ladder => self.ladder_read(started, &fetch),
+            Playlist::Rendition(target) => {
+                (None, Some(self.rendition_read(started, target, &fetch)))
+            }
         };
-        let mut reads: Vec<RoundRead> = Vec::new();
-        if self.plan.ladder_due(started) {
-            self.read_ladder(started, &mut poll, &mut reads).await;
+        self.report(round, ladder, rendition);
+    }
+
+    /// Adds a read to its round, which is reported once it waits for no other; a read whose
+    /// round was reported without it is reported alone.
+    fn report(&mut self, round: u64, ladder: Option<LadderRead>, rendition: Option<RenditionRead>) {
+        match &mut self.round {
+            Some(open) if open.id == round => {
+                if ladder.is_some() {
+                    open.poll.ladder = ladder;
+                }
+                open.poll.renditions.extend(rendition);
+                open.waiting = open.waiting.saturating_sub(1);
+                if open.waiting == 0 {
+                    self.report_round();
+                }
+            }
+            Some(_) | None => {
+                metrics::counter!("stonefly_agent_late_reads_total").increment(1);
+                self.emit_poll(Poll {
+                    ladder,
+                    renditions: rendition.into_iter().collect(),
+                });
+            }
         }
-        let targets: Vec<Target> = self
-            .plan
-            .targets(&self.url)
-            .into_iter()
-            .filter(|target| !reads.iter().any(|read| read.key == target.key))
-            .collect();
-        for (target, fetch) in self.fetch_all(&targets).await {
-            let (read, round_read) = self.rendition_read(target, &fetch);
-            poll.renditions.push(read);
-            reads.push(round_read);
+    }
+
+    /// Reports the open round with what it has read, if anything.
+    fn report_round(&mut self) {
+        if let Some(round) = self.round.take() {
+            self.emit_poll(round.poll);
         }
-        let changed = self.plan.after_round(&reads);
+    }
+
+    fn emit_poll(&self, poll: Poll) {
         if poll.ladder.is_some() || !poll.renditions.is_empty() {
             self.emit(Item::Poll(poll));
         }
-        for order in self.plan.samples(Instant::now(), &reads) {
-            self.sample(order);
-        }
-        self.plan.next_interval(changed)
     }
 
-    async fn read_ladder(&mut self, started: Instant, poll: &mut Poll, reads: &mut Vec<RoundRead>) {
-        let fetch = self
-            .requester
-            .fetch(&self.url, RequestKind::Playlist, self.plan.target())
-            .await;
+    /// The endpoint's URL read: as a ladder, or as the stream's only rendition when that is
+    /// what it turned out to be.
+    fn ladder_read(
+        &mut self,
+        started: Instant,
+        fetch: &Fetch,
+    ) -> (Option<LadderRead>, Option<RenditionRead>) {
         let request = Some(request_record(&fetch.record));
         let failure = match &fetch.outcome {
             Err(failure) => failure.clone(),
@@ -300,10 +404,9 @@ impl Session {
                         started_at: fetch.record.started_at,
                         outcome: domain::LadderOutcome::Ok(view.snapshot.clone()),
                     };
-                    poll.ladder = Some(LadderRead::from_domain(&read, request));
                     // Renditions are relative to where the ladder came from, after redirects.
                     self.plan.ladder_read(started, fetch.final_url(), &view);
-                    return;
+                    return (Some(LadderRead::from_domain(&read, request)), None);
                 }
                 Ok(ManifestView::Rendition(_)) if self.plan.is_unknown() => {
                     // The endpoint is a rendition's own playlist: one rendition, no ladder.
@@ -313,10 +416,7 @@ impl Session {
                             key,
                             url: self.url.clone(),
                         };
-                        let (read, round_read) = self.rendition_read(target, &fetch);
-                        poll.renditions.push(read);
-                        reads.push(round_read);
-                        return;
+                        return (None, Some(self.rendition_read(started, target, fetch)));
                     }
                     domain::FetchFailure::new(
                         domain::FailureKind::Invalid,
@@ -334,39 +434,12 @@ impl Session {
             started_at: fetch.record.started_at,
             outcome: domain::LadderOutcome::Failed(failure),
         };
-        poll.ladder = Some(LadderRead::from_domain(&read, request));
         self.plan.ladder_failed(started);
+        (Some(LadderRead::from_domain(&read, request)), None)
     }
 
-    /// Reads the targets together, as a player switching renditions has them all open, as
-    /// many at once as the session's and the agent's slots allow.
-    async fn fetch_all(&self, targets: &[Target]) -> Vec<(Target, Fetch)> {
-        let mut set = JoinSet::new();
-        let mut done: Vec<(usize, Fetch)> = Vec::with_capacity(targets.len());
-        let pace = self.plan.target();
-        for (index, target) in targets.iter().enumerate() {
-            let requester = self.requester.clone();
-            let url = target.url.clone();
-            set.spawn(async move {
-                (
-                    index,
-                    requester.fetch(&url, RequestKind::Playlist, pace).await,
-                )
-            });
-        }
-        while let Some(joined) = set.join_next().await {
-            if let Ok(fetched) = joined {
-                done.push(fetched);
-            }
-        }
-        done.sort_by_key(|(index, _)| *index);
-        done.into_iter()
-            .filter_map(|(index, fetch)| Some((targets.get(index)?.clone(), fetch)))
-            .collect()
-    }
-
-    /// The protocol's read of one rendition, and what the plan needs of it.
-    fn rendition_read(&self, target: Target, fetch: &Fetch) -> (RenditionRead, RoundRead) {
+    /// The protocol's read of one rendition; the plan learns of it and its samples start.
+    fn rendition_read(&mut self, started: Instant, target: Target, fetch: &Fetch) -> RenditionRead {
         let mut kept = None;
         let outcome = match &fetch.outcome {
             Err(failure) => domain::ReadOutcome::Failed(failure.clone()),
@@ -391,15 +464,17 @@ impl Session {
             elapsed: fetch.record.elapsed,
             outcome,
         };
-        (
-            RenditionRead::from_domain(&read, Some(request_record(&fetch.record))),
-            RoundRead {
-                key: target.key,
-                // Its segments are relative to where the playlist came from, after redirects.
-                url: fetch.final_url().clone(),
-                read: kept,
-            },
-        )
+        let round_read = RoundRead {
+            key: target.key,
+            // Its segments are relative to where the playlist came from, after redirects.
+            url: fetch.final_url().clone(),
+            read: kept,
+        };
+        self.plan.rendition_read(started, &round_read);
+        for order in self.plan.samples(Instant::now(), &round_read) {
+            self.sample(order);
+        }
+        RenditionRead::from_domain(&read, Some(request_record(&fetch.record)))
     }
 
     /// Downloads one segment in the background and reports it when done.
@@ -460,7 +535,7 @@ impl Session {
     }
 
     /// Resolves the source again when its kind asked to (a token about to expire). On failure
-    /// the session keeps the URL it has and tries again next round.
+    /// the session keeps the URL it has and tries again at its next read.
     async fn refresh_source(&mut self, now: Instant) {
         let Some(at) = self.refresh_at else {
             return;
@@ -488,6 +563,13 @@ impl Session {
                 );
             }
         }
+    }
+}
+
+async fn sleep_until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 
