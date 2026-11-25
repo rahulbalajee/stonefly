@@ -124,42 +124,53 @@ struct Events {
     feed: Arc<FakeStatusFeed>,
     hub: EventHub,
     stop: Option<oneshot::Sender<()>>,
-    running: tokio::task::JoinHandle<()>,
+    running: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Quick retries, so a test that refuses or cuts the listener does not wait long.
+fn quick() -> EventStreamSettings {
+    EventStreamSettings {
+        retry_min: Duration::from_millis(10),
+        retry_max: Duration::from_millis(50),
+        ..EventStreamSettings::default()
+    }
 }
 
 impl Events {
-    async fn start(settings: EventStreamSettings, events: EventSettings) -> Self {
+    /// A hub that does not listen yet: streams can open before it does, as they can on a
+    /// replica whose first listening connection is slow or refused.
+    fn idle(settings: EventStreamSettings, events: EventSettings) -> Self {
         let feed = Arc::new(FakeStatusFeed::default());
         let hub = EventHub::new(
             Arc::new(StatusEvents::new(feed.clone(), Arc::new(Wall), events)),
             settings,
         );
-        let (stop, stopped) = oneshot::channel::<()>();
-        let running = tokio::spawn(hub.clone().run(async move {
-            let _ = stopped.await;
-        }));
-        let started = Self {
+        Self {
             feed,
             hub,
-            stop: Some(stop),
-            running,
-        };
-        started
-            .wait_until(|events| events.feed.listening() == 1)
-            .await;
+            stop: None,
+            running: None,
+        }
+    }
+
+    /// Runs the hub and waits until it listens.
+    async fn run(&mut self) {
+        let (stop, stopped) = oneshot::channel::<()>();
+        self.running = Some(tokio::spawn(self.hub.clone().run(async move {
+            let _ = stopped.await;
+        })));
+        self.stop = Some(stop);
+        self.wait_until(|events| events.feed.listening() == 1).await;
+    }
+
+    async fn start(settings: EventStreamSettings, events: EventSettings) -> Self {
+        let mut started = Self::idle(settings, events);
+        started.run().await;
         started
     }
 
     async fn default() -> Self {
-        Self::start(
-            EventStreamSettings {
-                retry_min: Duration::from_millis(10),
-                retry_max: Duration::from_millis(50),
-                ..EventStreamSettings::default()
-            },
-            EventSettings::default(),
-        )
-        .await
+        Self::start(quick(), EventSettings::default()).await
     }
 
     async fn wait_until(&self, done: impl Fn(&Self) -> bool) {
@@ -254,10 +265,12 @@ impl Events {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-        tokio::time::timeout(PATIENCE, self.running)
-            .await
-            .unwrap()
-            .unwrap();
+        if let Some(running) = self.running.take() {
+            tokio::time::timeout(PATIENCE, running)
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 }
 
@@ -488,6 +501,42 @@ async fn a_slow_follower_is_dropped_with_a_reason_without_holding_up_another() {
 }
 
 // --- the listener ------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_change_committed_before_the_first_listener_reaches_a_stream_opened_before_it() {
+    // A rolling deploy during a database blip: consoles reconnect to the new replica before
+    // its first listening connection is in place, and a change commits in between.
+    let mut events = Events::idle(quick(), EventSettings::default());
+    let mut early_follower = events.follow(HOME, None).await;
+    assert_eq!(named(&early_follower.next_event().await), "ready");
+    events.feed.refuse_listening(true);
+    let early = event(HOME, Status::Down);
+    events.feed.commit(early.clone());
+
+    // The first attempt is refused, so the hub backs off before it listens at all.
+    let (stop, stopped) = oneshot::channel::<()>();
+    events.running = Some(tokio::spawn(events.hub.clone().run(async move {
+        let _ = stopped.await;
+    })));
+    events.stop = Some(stop);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let refused = event(HOME, Status::Up);
+    events.feed.commit(refused.clone());
+    events.feed.refuse_listening(false);
+    events
+        .wait_until(|events| events.feed.listening() == 1)
+        .await;
+
+    let heard = [
+        early_follower.next_event().await.id.unwrap(),
+        early_follower.next_event().await.id.unwrap(),
+    ];
+    assert_eq!(
+        heard,
+        [early.change.id.to_string(), refused.change.id.to_string()]
+    );
+    events.stop().await;
+}
 
 #[tokio::test]
 async fn a_lost_listening_connection_loses_no_change() {

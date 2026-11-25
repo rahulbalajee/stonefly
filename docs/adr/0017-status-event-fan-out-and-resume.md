@@ -55,7 +55,9 @@ the listener, for instance one finished by the heartbeat's query after a timeout
 the first attempt, would hide the gap. When the connection fails, or an announced change
 cannot be read, the hub listens again on a new connection first and then replays every
 tenant's changes from a lookback before that moment, so the changes of the outage reach their
-followers. More than 5,000 such changes, or none readable,
+followers. The first listening connection is no exception: streams open as soon as the server
+serves, while that connection may still be refused and backing off, so the hub replays from
+a lookback before the moment it was made. More than 5,000 such changes, or none readable,
 and every follower gets `resync` (`server_gap`) instead.
 
 **Cursors that stay fresh.** Every stream starts with a `ready` event whose id is a cursor

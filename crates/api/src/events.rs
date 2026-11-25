@@ -295,7 +295,6 @@ impl EventHub {
     async fn follow(&self) {
         let settings = self.hub.settings;
         let mut wait = settings.retry_min;
-        let mut first = true;
         loop {
             let listener = match self.hub.events.listen().await {
                 Ok(listener) => listener,
@@ -307,16 +306,13 @@ impl EventHub {
                 }
             };
             wait = settings.retry_min;
-            if first {
-                // Nobody followed before the first listener; streams opened since resume from
-                // their own last event.
-                self.mark_up_to_date(self.hub.events.now());
-                first = false;
-            } else {
-                // Listening again: changes committed from now on are announced. Those of the
-                // time without a listener are read back.
-                self.catch_up().await;
-            }
+            // Listening: changes committed from now on are announced. Those committed since
+            // the hub was last up to date are read back, the first time too: streams open as
+            // soon as the server serves, before the first listener is in place (it may be
+            // refused and back off for a while), and a change committed in between reaches
+            // them only this way. Before the first listener, "last up to date" is when the
+            // hub was made, which is before any stream could open.
+            self.catch_up().await;
             self.hear(listener).await;
             metrics::counter!("stonefly_event_listener_reconnects_total").increment(1);
         }
