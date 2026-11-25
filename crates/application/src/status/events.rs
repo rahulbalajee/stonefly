@@ -17,7 +17,7 @@ use stonefly_domain::identity::{Actor, Permission, TenantId};
 use uuid::Uuid;
 
 use crate::AppError;
-use crate::ports::{Clock, FeedEvent, StatusFeed, StatusListener};
+use crate::ports::{Clock, FeedEvent, FeedScope, StatusFeed, StatusListener};
 
 /// How far a resume reaches back, and when it gives up and asks the client to reload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,7 +180,10 @@ impl StatusEvents {
         // read that fills both cannot tell what it left out, and asks for a reload.
         let max = usize::try_from(self.settings.max_replay).unwrap_or(usize::MAX);
         let limit = self.settings.max_replay.saturating_mul(2).saturating_add(2);
-        let mut events = self.feed.events_since(Some(tenant), from, limit).await?;
+        let mut events = self
+            .feed
+            .events_since(FeedScope::Tenant(tenant), from, limit)
+            .await?;
         let filled = events.len() >= usize::try_from(limit).unwrap_or(usize::MAX);
         events.retain(|event| event.id() != id);
         let after = events.iter().filter(|event| event.id() > id).count();
@@ -200,13 +203,22 @@ impl StatusEvents {
         Ok(self.feed.events(ids).await?)
     }
 
-    /// What the listener may have missed, every tenant's, when it last knew itself to be up
-    /// to date at `up_to_date_at`: the newest change of each endpoint and channel from
-    /// shortly before then on.
-    pub async fn missed_since(&self, up_to_date_at: Timestamp) -> Result<GapReplay, AppError> {
+    /// What the listener may have missed of the `followed` tenants' changes, when it last
+    /// knew itself to be up to date at `up_to_date_at`: the newest change of each endpoint and
+    /// channel from shortly before then on. Only the followed tenants' are read and counted
+    /// toward the limit, so a busy tenant nobody follows on this process neither weighs on the
+    /// read nor sends the others into a reload.
+    pub async fn missed_since(
+        &self,
+        up_to_date_at: Timestamp,
+        followed: &[TenantId],
+    ) -> Result<GapReplay, AppError> {
         let now = self.clock.now();
         if now.duration_since(up_to_date_at) > self.settings.max_resume_age {
             return Ok(GapReplay::Resync);
+        }
+        if followed.is_empty() {
+            return Ok(GapReplay::Replay(Vec::new()));
         }
         let from = cursor_floor(
             up_to_date_at
@@ -216,7 +228,7 @@ impl StatusEvents {
         let limit = self.settings.max_gap_replay;
         let events = self
             .feed
-            .events_since(None, from, limit.saturating_add(1))
+            .events_since(FeedScope::Tenants(followed), from, limit.saturating_add(1))
             .await?;
         if events.len() > usize::try_from(limit).unwrap_or(usize::MAX) {
             return Ok(GapReplay::Resync);

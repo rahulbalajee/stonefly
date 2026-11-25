@@ -479,6 +479,17 @@ pub trait StatusListener: Send {
     async fn next(&mut self) -> Result<Vec<Announcement>, RepoError>;
 }
 
+/// Whose changes a read of the feed returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedScope<'a> {
+    /// One tenant's: a follower resuming. A request, so it reads on the shared pool.
+    Tenant(TenantId),
+    /// These tenants': a process's hub catching up for the tenants it has followers of, on
+    /// connections of its own. Changes of a tenant nobody there follows are neither read nor
+    /// counted toward a limit.
+    Tenants(&'a [TenantId]),
+}
+
 /// The status changes as they happen, and as they were recorded: endpoint status changes and
 /// channel changes alike, which share one sequence of ids.
 #[async_trait]
@@ -491,11 +502,10 @@ pub trait StatusFeed: Send + Sync {
     async fn events(&self, ids: &[Uuid]) -> Result<Vec<FeedEvent>, RepoError>;
 
     /// The newest change of each endpoint and of each channel among those with an id of at
-    /// least `from`, in id order, at most `limit`: of one tenant, or of every tenant when
-    /// `tenant` is `None`.
+    /// least `from`, of the tenants `scope` names, in id order, at most `limit`.
     async fn events_since(
         &self,
-        tenant: Option<TenantId>,
+        scope: FeedScope<'_>,
         from: Uuid,
         limit: u32,
     ) -> Result<Vec<FeedEvent>, RepoError>;

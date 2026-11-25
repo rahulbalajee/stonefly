@@ -93,13 +93,15 @@ the first attempt, would hide the gap. A read of the hub's (the announced change
 catch-up) that fails is tried twice more after a short wait first: a single failed read
 would otherwise send every follower of every tenant a `resync`, and their reloads all at
 once weigh far more than the read. When the connection fails, or an announced change
-cannot be read, the hub listens again on a new connection first and then replays every
-tenant's changes from a lookback before that moment, so the changes of the outage reach their
-followers. The first listening connection is no exception: streams open as soon as the server
+cannot be read, the hub listens again on a new connection first and then replays, from a
+lookback before that moment, the changes of every tenant it has followers of, so the changes
+of the outage reach their followers. Only those tenants' changes are read and counted: a busy
+tenant nobody follows on this process neither weighs on the read nor sends the others into a
+reload. The first listening connection is no exception: streams open as soon as the server
 serves, while that connection may still be refused and backing off, so the hub replays from
 a lookback before the moment it was made, again the newest change of each endpoint and
-channel. More than 5,000 of them, or none readable, and every follower gets `resync`
-(`server_gap`) instead.
+channel. More than 5,000 of them for the followed tenants together, or none readable, and
+every follower gets `resync` (`server_gap`) instead.
 
 **Cursors that stay fresh.** Every stream starts with a `ready` event. On a fresh stream (no
 `Last-Event-ID`) its id is a cursor for the hub's up-to-date moment (the smallest UUIDv7 of

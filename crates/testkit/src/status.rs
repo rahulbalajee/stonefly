@@ -11,8 +11,9 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use stonefly_application::ports::{
     Announcement, Bucket, ChangeCursor, ChangeRow, ChannelStatusRow, EndpointDetailRow, FeedEvent,
-    LatestMeasures, OverviewFilter, Page, PageRequest, PollCursor, PollRow, RepoError, Resolution,
-    SampleCursor, SampleRow, StatusCounts, StatusFeed, StatusListener, StatusStore, TimeRange,
+    FeedScope, LatestMeasures, OverviewFilter, Page, PageRequest, PollCursor, PollRow, RepoError,
+    Resolution, SampleCursor, SampleRow, StatusCounts, StatusFeed, StatusListener, StatusStore,
+    TimeRange,
 };
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{ChannelId, EndpointId, LabelSelector};
@@ -521,16 +522,21 @@ impl StatusFeed for FakeStatusFeed {
 
     async fn events_since(
         &self,
-        tenant: Option<TenantId>,
+        scope: FeedScope<'_>,
         from: Uuid,
         limit: u32,
     ) -> Result<Vec<FeedEvent>, RepoError> {
         self.read()?;
+        let in_scope = |tenant: TenantId| match scope {
+            FeedScope::Tenant(only) => tenant == only,
+            FeedScope::Tenants(these) => these.contains(&tenant),
+        };
         // The newest of each endpoint's and each channel's, as the adapter reads them.
         let mut newest: BTreeMap<(bool, Uuid), FeedEvent> = BTreeMap::new();
-        for event in lock(&self.events).iter().filter(|event| {
-            event.id() >= from && tenant.is_none_or(|tenant| event.tenant() == tenant)
-        }) {
+        for event in lock(&self.events)
+            .iter()
+            .filter(|event| event.id() >= from && in_scope(event.tenant()))
+        {
             let key = match event {
                 FeedEvent::Status(event) => (false, event.change.endpoint_id.as_uuid()),
                 FeedEvent::Channel(event) => (true, event.change.channel_id.as_uuid()),

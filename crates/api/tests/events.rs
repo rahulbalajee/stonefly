@@ -807,6 +807,35 @@ async fn a_gap_too_large_to_replay_tells_every_follower_to_reload() {
     events.stop().await;
 }
 
+/// The catch-up after a gap reads only the tenants this process has followers of: changes of
+/// a tenant nobody here follows are neither read nor counted toward the limit, so a busy
+/// tenant elsewhere does not send this process's followers into a reload.
+#[tokio::test]
+async fn a_gap_counts_only_the_changes_of_tenants_followed_here() {
+    let events = Events::start(
+        EventStreamSettings::default(),
+        EventSettings {
+            max_gap_replay: 2,
+            ..EventSettings::default()
+        },
+    )
+    .await;
+    let mut home = events.follow(HOME, None).await;
+    assert_eq!(named(&home.next_event().await), "ready");
+    // While the listener hears nothing: three endpoints of a tenant nobody here follows, one
+    // of the followed tenant's.
+    for _ in 0..3 {
+        events.feed.commit_unannounced(event(OTHER, Status::Down));
+    }
+    let missed = event(HOME, Status::Down);
+    events.feed.commit_unannounced(missed.clone());
+    events.feed.announce(Announcement::Missed);
+    let replayed = home.next_event().await;
+    assert_eq!(named(&replayed), "status", "{replayed:?}");
+    assert_eq!(replayed.id.unwrap(), missed.change.id.to_string());
+    events.stop().await;
+}
+
 // --- heartbeats, a stale hub and shutdown -------------------------------------------------------
 
 #[tokio::test]

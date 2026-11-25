@@ -15,7 +15,7 @@ use sqlx::PgPool;
 use sqlx::postgres::PgListener;
 use stonefly_application::ports::{
     Announcement, ChangeRow, ChannelChangeCause, ChannelChangeRow, ChannelEvent, FeedEvent,
-    RepoError, StatusEvent, StatusFeed, StatusListener, StatusNow,
+    FeedScope, RepoError, StatusEvent, StatusFeed, StatusListener, StatusNow,
 };
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{ChannelId, EndpointId};
@@ -243,7 +243,7 @@ impl StatusFeed for PgStatusFeed {
 
     async fn events_since(
         &self,
-        tenant: Option<TenantId>,
+        scope: FeedScope<'_>,
         from: Uuid,
         limit: u32,
     ) -> Result<Vec<FeedEvent>, RepoError> {
@@ -254,13 +254,13 @@ impl StatusFeed for PgStatusFeed {
         // the order of its changes but for clock skew between replicas; the status it
         // carries is read now either way.
         //
-        // Statements of their own with and without a tenant, so each keeps its own index:
-        // (tenant_id, id) for a follower's resume, the primary key for the fan-out. A
+        // Statements of their own for one tenant and for several, both on (tenant_id, id): a
         // follower's resume is a request and draws on the shared pool; the fan-out's catch-up
-        // is the hub's and has connections of its own. Each table gives at most `limit`, so
-        // the first `limit` of the two together are among them.
-        let (changes, channels) = match tenant {
-            Some(tenant) => (
+        // is the hub's, has connections of its own, and reads only the tenants it has
+        // followers of. Each table gives at most `limit`, so the first `limit` of the two
+        // together are among them.
+        let (changes, channels) = match scope {
+            FeedScope::Tenant(tenant) => (
                 sqlx::query_as!(
                     EventRecord,
                     "select c.id, c.tenant_id, c.endpoint_id, c.channel_id, c.from_status,
@@ -313,10 +313,12 @@ impl StatusFeed for PgStatusFeed {
                 .await
                 .map_err(map_sqlx)?,
             ),
-            None => (
-                sqlx::query_as!(
-                    EventRecord,
-                    "select c.id, c.tenant_id, c.endpoint_id, c.channel_id, c.from_status,
+            FeedScope::Tenants(tenants) => {
+                let ids: Vec<Uuid> = tenants.iter().map(TenantId::as_uuid).collect();
+                (
+                    sqlx::query_as!(
+                        EventRecord,
+                        "select c.id, c.tenant_id, c.endpoint_id, c.channel_id, c.from_status,
                             c.to_status, c.at as \"at: Timestamp\", c.reason, c.source,
                             c.recorded_at as \"recorded_at: Timestamp\",
                             coalesce(s.status, 'unknown') as \"endpoint_status!\",
@@ -329,21 +331,22 @@ impl StatusFeed for PgStatusFeed {
                        from status_changes c
                        left join endpoint_state s on s.endpoint_id = c.endpoint_id
                        left join channel_state cs on cs.channel_id = c.channel_id
-                      where c.id >= $1
+                      where c.tenant_id = any($1) and c.id >= $2
                         and not exists (select 1 from status_changes n
                                          where n.tenant_id = c.tenant_id
                                            and n.endpoint_id = c.endpoint_id and n.id > c.id)
                       order by c.id
-                      limit $2",
-                    from,
-                    i64::from(limit),
-                )
-                .fetch_all(&self.hub)
-                .await
-                .map_err(map_sqlx)?,
-                sqlx::query_as!(
-                    ChannelEventRecord,
-                    "select c.id, c.tenant_id, c.channel_id, c.from_status, c.to_status,
+                      limit $3",
+                        &ids,
+                        from,
+                        i64::from(limit),
+                    )
+                    .fetch_all(&self.hub)
+                    .await
+                    .map_err(map_sqlx)?,
+                    sqlx::query_as!(
+                        ChannelEventRecord,
+                        "select c.id, c.tenant_id, c.channel_id, c.from_status, c.to_status,
                             c.at as \"at: Timestamp\", c.cause, c.endpoint_id,
                             c.recorded_at as \"recorded_at: Timestamp\",
                             coalesce(cs.status, 'unknown') as \"channel_status!\",
@@ -351,19 +354,21 @@ impl StatusFeed for PgStatusFeed {
                             coalesce(cs.version, 0) as \"channel_version!\"
                        from channel_changes c
                        left join channel_state cs on cs.channel_id = c.channel_id
-                      where c.id >= $1
+                      where c.tenant_id = any($1) and c.id >= $2
                         and not exists (select 1 from channel_changes n
                                          where n.tenant_id = c.tenant_id
                                            and n.channel_id = c.channel_id and n.id > c.id)
                       order by c.id
-                      limit $2",
-                    from,
-                    i64::from(limit),
+                      limit $3",
+                        &ids,
+                        from,
+                        i64::from(limit),
+                    )
+                    .fetch_all(&self.hub)
+                    .await
+                    .map_err(map_sqlx)?,
                 )
-                .fetch_all(&self.hub)
-                .await
-                .map_err(map_sqlx)?,
-            ),
+            }
         };
         merged(changes, channels, limit)
     }

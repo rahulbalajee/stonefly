@@ -723,18 +723,19 @@ async fn a_resume_replays_each_endpoints_newest_change_and_counts_only_those_aft
 }
 
 #[tokio::test]
-async fn after_losing_its_connection_the_listener_replays_every_tenants_gap_or_asks_all_to_reload()
-{
+async fn after_losing_its_connection_the_listener_replays_the_followed_tenants_gap_or_asks_all_to_reload()
+ {
     let feed = Arc::new(FakeStatusFeed::default());
     let clock = Arc::new(FixedClock::at(at(600)));
     let settings = EventSettings {
         max_gap_replay: 3,
         ..EventSettings::default()
     };
+    let both = [tenant(HOME), tenant(OTHER)];
     feed.commit_unannounced(event_of(id_at(500, 1), HOME, 21));
     feed.commit_unannounced(event_of(id_at(510, 2), OTHER, 30));
     let events = events(&feed, &clock, settings);
-    let GapReplay::Replay(missed) = events.missed_since(at(505)).await.unwrap() else {
+    let GapReplay::Replay(missed) = events.missed_since(at(505), &both).await.unwrap() else {
         panic!("not replayed");
     };
     assert_eq!(
@@ -750,11 +751,25 @@ async fn after_losing_its_connection_the_listener_replays_every_tenants_gap_or_a
         ));
     }
     assert_eq!(
-        events.missed_since(at(505)).await.unwrap(),
+        events.missed_since(at(505), &both).await.unwrap(),
         GapReplay::Resync
     );
+    // The busy tenant is followed nowhere here: its changes are not read, so they neither
+    // reach the others nor count toward the limit.
     assert_eq!(
-        events.missed_since(at(-3_600)).await.unwrap(),
+        events
+            .missed_since(at(505), &[tenant(OTHER)])
+            .await
+            .unwrap(),
+        GapReplay::Replay(vec![FeedEvent::Status(event_of(id_at(510, 2), OTHER, 30))])
+    );
+    // Nobody followed: nothing to read.
+    assert_eq!(
+        events.missed_since(at(505), &[]).await.unwrap(),
+        GapReplay::Replay(Vec::new())
+    );
+    assert_eq!(
+        events.missed_since(at(-3_600), &both).await.unwrap(),
         GapReplay::Resync
     );
 }

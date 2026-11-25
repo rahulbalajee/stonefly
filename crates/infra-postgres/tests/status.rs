@@ -21,10 +21,10 @@ use stonefly_application::ingest::judge_report;
 use stonefly_application::ports::{
     AgentRegistration, AgentRepository, AgentSeen, AgentToken, AgentTokenRepository, Announcement,
     AssignmentStore, ChangeCursor, ChannelChangeCause, ChannelRepository, EndpointRepository,
-    FeedEvent, IngestOutcome, IngestStore, IngestUnit, Judgement, OverviewFilter, PageRequest,
-    PartitionStore, PollCursor, PollInput, ReadInput, RepoError, ReportInput, ReportJudge,
-    Resolution, RollupStore, SampleCursor, SampleInput, StatusEvent, StatusFeed, StatusStore,
-    TenantRepository, TimeRange, TokenHash, WriteOutcome,
+    FeedEvent, FeedScope, IngestOutcome, IngestStore, IngestUnit, Judgement, OverviewFilter,
+    PageRequest, PartitionStore, PollCursor, PollInput, ReadInput, RepoError, ReportInput,
+    ReportJudge, Resolution, RollupStore, SampleCursor, SampleInput, StatusEvent, StatusFeed,
+    StatusStore, TenantRepository, TimeRange, TokenHash, WriteOutcome,
 };
 use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
 use stonefly_domain::identity::{Tenant, TenantId, TenantName, TenantSlug};
@@ -61,6 +61,11 @@ const FOREIGN: u128 = 12;
 const ENDPOINT: u128 = 20;
 const TOKEN: u128 = 30;
 const AGENT: u128 = 40;
+
+/// Both tenants of these tests, as a catch-up following both reads them.
+fn both() -> [TenantId; 2] {
+    [tenant(HOME), tenant(OTHER)]
+}
 
 fn tenant(n: u128) -> TenantId {
     TenantId::from_uuid(Uuid::from_u128(n))
@@ -572,14 +577,17 @@ async fn deleting_an_endpoint_brings_its_channel_status_in_step(pool: PgPool) {
         (Status::Up, after.version)
     );
     let replayed = feed
-        .events_since(Some(tenant(HOME)), Uuid::nil(), 10)
+        .events_since(FeedScope::Tenant(tenant(HOME)), Uuid::nil(), 10)
         .await
         .unwrap();
     assert_eq!(replayed.last().map(FeedEvent::id), Some(change));
-    let everyone = feed.events_since(None, change, 10).await.unwrap();
+    let everyone = feed
+        .events_since(FeedScope::Tenants(&both()), change, 10)
+        .await
+        .unwrap();
     assert_eq!(everyone, read);
     assert!(
-        feed.events_since(Some(tenant(OTHER)), Uuid::nil(), 10)
+        feed.events_since(FeedScope::Tenant(tenant(OTHER)), Uuid::nil(), 10)
             .await
             .unwrap()
             .is_empty()
@@ -604,7 +612,12 @@ async fn deleting_an_endpoint_brings_its_channel_status_in_step(pool: PgPool) {
         .unwrap()
         .unwrap();
     assert_eq!((premium.status, premium.since), (Status::Unknown, None));
-    assert_eq!(feed.events_since(None, change, 10).await.unwrap(), read);
+    assert_eq!(
+        feed.events_since(FeedScope::Tenants(&both()), change, 10)
+            .await
+            .unwrap(),
+        read
+    );
 }
 
 // --- measurements and buckets ------------------------------------------------------------------
@@ -945,7 +958,7 @@ async fn versions_move_whenever_what_a_console_shows_moves_and_only_then(pool: P
     // Events, the overview's reads and the detail reads give the same numbers, so a console
     // can compare a view from any of them with one from any other.
     let events = feed
-        .events_since(Some(tenant(HOME)), Uuid::nil(), 10)
+        .events_since(FeedScope::Tenant(tenant(HOME)), Uuid::nil(), 10)
         .await
         .unwrap();
     let newest = status_of(events.last().unwrap());
@@ -1023,11 +1036,14 @@ async fn a_listener_hears_each_change_as_it_commits_and_notices_a_lost_connectio
     // now. The other tenant's endpoint went up, degraded and down: only the last is read.
     ingest(&pool, OTHER, AGENT + 1, 2, &up_then_down(ENDPOINT + 3)).await;
     let home = feed
-        .events_since(Some(tenant(HOME)), Uuid::nil(), 10)
+        .events_since(FeedScope::Tenant(tenant(HOME)), Uuid::nil(), 10)
         .await
         .unwrap();
     assert_eq!(home.len(), 1);
-    let everyone = feed.events_since(None, Uuid::nil(), 10).await.unwrap();
+    let everyone = feed
+        .events_since(FeedScope::Tenants(&both()), Uuid::nil(), 10)
+        .await
+        .unwrap();
     assert_eq!(everyone.len(), 2);
     assert!(everyone.windows(2).all(|pair| pair[0].id() < pair[1].id()));
     let flapped = status_of(&everyone[1]);
@@ -1039,10 +1055,27 @@ async fn a_listener_hears_each_change_as_it_commits_and_notices_a_lost_connectio
         ),
         (endpoint_id(ENDPOINT + 3), Status::Degraded, Status::Down)
     );
-    let from_second = feed.events_since(None, everyone[1].id(), 2).await.unwrap();
+    // Only the tenants named: the hub's catch-up reads those it has followers of.
+    let followed = feed
+        .events_since(FeedScope::Tenants(&[tenant(OTHER)]), Uuid::nil(), 10)
+        .await
+        .unwrap();
+    assert_eq!(followed, everyone[1..]);
+    assert!(
+        feed.events_since(FeedScope::Tenants(&[]), Uuid::nil(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let from_second = feed
+        .events_since(FeedScope::Tenants(&both()), everyone[1].id(), 2)
+        .await
+        .unwrap();
     assert_eq!(from_second, everyone[1..]);
     assert_eq!(
-        feed.events_since(None, Uuid::nil(), 1).await.unwrap(),
+        feed.events_since(FeedScope::Tenants(&both()), Uuid::nil(), 1)
+            .await
+            .unwrap(),
         everyone[..1]
     );
 
@@ -1110,10 +1143,13 @@ async fn the_hub_listens_and_reads_on_connections_requests_cannot_take(pool: PgP
         .await
         .unwrap()
         .unwrap();
-    let everyone = tokio::time::timeout(patience, feed.events_since(None, Uuid::nil(), 10))
-        .await
-        .unwrap()
-        .unwrap();
+    let everyone = tokio::time::timeout(
+        patience,
+        feed.events_since(FeedScope::Tenants(&both()), Uuid::nil(), 10),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(everyone.len(), 1);
     let ids = [everyone[0].id()];
     assert_eq!(feed.events(&ids).await.unwrap().len(), 1);
@@ -1126,7 +1162,7 @@ async fn the_hub_listens_and_reads_on_connections_requests_cannot_take(pool: PgP
     );
     // A follower's resume is a request like any other: it waits for the shared pool.
     assert!(
-        feed.events_since(Some(tenant(HOME)), Uuid::nil(), 10)
+        feed.events_since(FeedScope::Tenant(tenant(HOME)), Uuid::nil(), 10)
             .await
             .is_err()
     );
@@ -1432,10 +1468,12 @@ async fn every_status_query_is_served_by_an_index(pool: PgPool) {
         .await
         .unwrap();
     feed.events(&[Uuid::nil()]).await.unwrap();
-    feed.events_since(Some(tenant(HOME)), Uuid::nil(), 10)
+    feed.events_since(FeedScope::Tenant(tenant(HOME)), Uuid::nil(), 10)
         .await
         .unwrap();
-    feed.events_since(None, Uuid::nil(), 10).await.unwrap();
+    feed.events_since(FeedScope::Tenants(&both()), Uuid::nil(), 10)
+        .await
+        .unwrap();
     PgAgentRepository::new(single.clone())
         .list(tenant(HOME), AgentSeen::Since(now()), page(50))
         .await

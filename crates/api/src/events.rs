@@ -247,6 +247,11 @@ impl Followers {
         self.by_tenant.get(&tenant).map_or(0, HashSet::len)
     }
 
+    /// The tenants with at least one follower.
+    fn followed(&self) -> Vec<TenantId> {
+        self.by_tenant.keys().copied().collect()
+    }
+
     fn of_user(&self, tenant: TenantId, user: UserId) -> usize {
         self.per_user.get(&(tenant, user)).copied().unwrap_or(0)
     }
@@ -628,24 +633,21 @@ impl EventHub {
         }
     }
 
-    /// Replays every tenant's changes since the hub was last up to date, or, when that is too
-    /// many or cannot be read, tells every follower to reload.
+    /// Replays the followed tenants' changes since the hub was last up to date, or, when that
+    /// is too many or cannot be read, tells every follower to reload. A follower that arrives
+    /// after the tenants are taken loses nothing: a fresh one loads what it shows after its
+    /// `ready`, a resuming one reads its own replay.
     async fn catch_up(&self) {
         let now = self.hub.events.now();
         let since = self.up_to_date();
+        let followed = lock(&self.hub.followers).followed();
         let missed = self
             .read_hard("missed status changes", || {
-                self.hub.events.missed_since(since)
+                self.hub.events.missed_since(since, &followed)
             })
             .await;
         match missed {
-            Ok(GapReplay::Replay(events)) => {
-                let events = events
-                    .into_iter()
-                    .filter(|event| self.has_followers(event.tenant()))
-                    .collect();
-                self.deliver_events(events);
-            }
+            Ok(GapReplay::Replay(events)) => self.deliver_events(events),
             Ok(GapReplay::Resync) => {
                 tracing::warn!(%since, "too many status changes missed; every follower reloads");
                 self.resync_all();
@@ -1231,9 +1233,6 @@ mod tests {
         let followers = lock(&hub.hub.followers);
         assert_eq!(followers.of_tenant(tenant()), 0);
         // A tenant nobody follows any more is forgotten, not kept with an empty list.
-        assert_eq!(
-            followers.by_tenant.keys().copied().collect::<Vec<_>>(),
-            [other]
-        );
+        assert_eq!(followers.followed(), [other]);
     }
 }
