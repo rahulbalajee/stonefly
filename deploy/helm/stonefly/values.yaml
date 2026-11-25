@@ -209,6 +209,14 @@ testorigin:
   # cluster. Pick a free address in the static band (the lowest /24 here) of the cluster's
   # Service range; deploy/kind/values.yaml does.
   clusterIP: ""
+  # The streams to serve, as the origin's own JSON configuration
+  # (crates/testkit/src/origin/config.rs): `{streams: [{name, renditions, segment_duration,
+  # window, epoch}]}`. Empty serves the built-in `demo` stream. Rendered into a ConfigMap (at
+  # most 1 MiB, a few thousand streams), which the origin reads at start; a change restarts
+  # it. With `segments: media` every stream must match the rendered media (4 s segments,
+  # renditions 720p, 540p and 360p) or the origin refuses to start. deploy/kind/load.sh sets
+  # 300 streams for the E5 measurement and restores the release after.
+  config: {}
   log:
     format: json
     filter: info

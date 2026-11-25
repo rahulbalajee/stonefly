@@ -343,7 +343,7 @@
     "testorigin": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled", "image", "segments", "clusterIP", "log", "resources"],
+      "required": ["enabled", "image", "segments", "clusterIP", "config", "log", "resources"],
       "description": "The fake live origin, kind and CI only. No replicas setting: faults live in process memory, so it always runs one.",
       "properties": {
         "enabled": {
@@ -355,6 +355,25 @@
         "clusterIP": {
           "description": "The media Service's cluster IP, required when enabled: the agents' fetch policy admits exactly this address as a /32.",
           "anyOf": [{ "const": "" }, { "$ref": "#/$defs/ipv4Address" }]
+        },
+        "config": {
+          "description": "The origin's stream configuration (crates/testkit/src/origin/config.rs), rendered into a ConfigMap; empty serves the built-in demo stream. The origin checks every field at start.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "streams": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "required": ["name", "renditions"],
+                "properties": {
+                  "name": { "type": "string", "minLength": 1 },
+                  "renditions": { "type": "array", "minItems": 1, "items": { "type": "object" } }
+                }
+              }
+            }
+          }
         },
         "log": { "$ref": "#/$defs/log" },
         "resources": { "$ref": "#/$defs/resources" },

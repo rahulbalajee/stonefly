@@ -187,6 +187,52 @@ expect_rejected "the fake origin without NetworkPolicies" -f "$kind_values" --se
 expect_rejected "the fake origin without NetworkPolicies (template guard)" \
   -f "$kind_values" --skip-schema-validation --set networkPolicy.enabled=false
 
+# Its streams: the built-in demo stream, unless testorigin.config lists others (E5 serves 300,
+# deploy/kind/load.sh). The list reaches the origin as a file from a ConfigMap, which it reads
+# only at start, so a new list must restart it.
+origin=(-f "$kind_values" --show-only templates/testorigin.yaml)
+origin_stream() {
+  printf '{"name":"%s","epoch":"2026-01-01T00:00:00.013Z","renditions":[{"name":"720p","bandwidth":2800000,"resolution":"1280x720","codecs":"avc1.64001f,mp4a.40.2"}]}' "$1"
+}
+origin_config="{\"streams\":[$(origin_stream load-001)]}"
+expect_rendered "the fake origin serves its built-in stream without a configuration" no \
+  'STONEFLY_TESTORIGIN_CONFIG|kind: ConfigMap|checksum/config' "${origin[@]}"
+expect_env "a configuration reaches the fake origin as a file" STONEFLY_TESTORIGIN_CONFIG \
+  /etc/stonefly-testorigin/config.json 1 "${origin[@]}" --set-json "testorigin.config=${origin_config}"
+expect_count "the configuration is one ConfigMap" 1 '^kind: ConfigMap$' \
+  "${origin[@]}" --set-json "testorigin.config=${origin_config}"
+# The origin reads JSON, and reads a bandwidth as an integer: 2.8e+06 would be refused.
+expect_rendered "the ConfigMap holds the configuration as JSON, bandwidths as integers" yes \
+  '^    \{"streams":\[\{.*"name":"load-001",.*"bandwidth":2800000,' \
+  "${origin[@]}" --set-json "testorigin.config=${origin_config}"
+expect_rendered "the configuration is mounted read-only" yes '^ +readOnly: true$' \
+  "${origin[@]}" --set-json "testorigin.config=${origin_config}"
+checksum_of() {
+  { helm template stonefly "$chart" "${origin[@]}" --set-json "testorigin.config=$1" 2>/dev/null || true; } \
+    | sed -nE 's/^ +checksum\/config: ([0-9a-f]{64})$/\1/p'
+}
+first_checksum="$(checksum_of "$origin_config")"
+other_checksum="$(checksum_of "{\"streams\":[$(origin_stream load-002)]}")"
+if [ -n "$first_checksum" ] && [ -n "$other_checksum" ] && [ "$first_checksum" != "$other_checksum" ]; then
+  echo "rendered as expected: another configuration restarts the fake origin (its checksum moves)"
+else
+  echo "WRONG RENDER: the pod's checksum/config does not follow the configuration ('${first_checksum}', '${other_checksum}')" >&2
+  failures=$((failures + 1))
+fi
+expect_rendered "the configuration's checksum sits beside the pod's own annotations" yes \
+  '^ +team: noc$' "${origin[@]}" --set-json "testorigin.config=${origin_config}" \
+  --set testorigin.podAnnotations.team=noc
+expect_schema_rejected "a fake origin configuration with no stream" -f "$kind_values" \
+  --set-json 'testorigin.config={"streams":[]}'
+expect_schema_rejected "a misspelt fake origin configuration key" -f "$kind_values" \
+  --set-json "testorigin.config={\"stream\":[$(origin_stream load-001)]}"
+expect_schema_rejected "an unknown key beside the fake origin's streams" -f "$kind_values" \
+  --set-json "testorigin.config={\"streams\":[$(origin_stream load-001)],\"colour\":\"blue\"}"
+expect_schema_rejected "a fake origin stream without renditions" -f "$kind_values" \
+  --set-json 'testorigin.config={"streams":[{"name":"load-001"}]}'
+expect_schema_rejected "a fake origin configuration that is not an object" -f "$kind_values" \
+  --set testorigin.config=streams
+
 # --- NetworkPolicy peers -----------------------------------------------------------------------
 # An empty peer list in a NetworkPolicy rule matches every address, inside or outside the
 # cluster: every source for ingress, every destination for egress.
