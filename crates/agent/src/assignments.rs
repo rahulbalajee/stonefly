@@ -18,9 +18,16 @@ use crate::health::Health;
 use crate::link::Link;
 use crate::supervisor::Event;
 
+/// How registration is retried, at start and after `unknown_agent`: refused with
+/// `too_many_agents` it can take a liveness timeout or more for a stopped agent to age out, so
+/// the waits grow to half a minute.
+fn registration_backoff() -> Backoff {
+    Backoff::new(Duration::from_secs(1), Duration::from_secs(30))
+}
+
 /// Registers, retrying until it works or `stop` is cancelled; `false` when stopped first.
 pub async fn register(link: &Link, health: &Health, stop: &CancellationToken) -> bool {
-    let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
+    let mut backoff = registration_backoff();
     loop {
         let answer = tokio::select! {
             biased;
@@ -55,6 +62,9 @@ pub async fn poll_assignments(
 ) {
     let mut version: Option<String> = None;
     let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(5));
+    // A poll answered `unknown_agent` registers again; refused for the token's cap, that waits
+    // as registration does rather than every few seconds.
+    let mut registering = registration_backoff();
     loop {
         health.poll_sent();
         let answer = tokio::select! {
@@ -65,6 +75,7 @@ pub async fn poll_assignments(
         match answer {
             Ok(answer) => {
                 backoff.reset();
+                registering.reset();
                 health.polled();
                 metrics::counter!("stonefly_agent_polls_total", "outcome" => "answered")
                     .increment(1);
@@ -84,7 +95,11 @@ pub async fn poll_assignments(
                 metrics::counter!("stonefly_agent_polls_total", "outcome" => "failed").increment(1);
                 log_failure("assignments poll", &error);
                 health.failed(error.to_string());
-                let wait = backoff.next_wait();
+                let wait = if matches!(error, ControlError::TooManyAgents(_)) {
+                    registering.next_wait()
+                } else {
+                    backoff.next_wait()
+                };
                 tokio::select! {
                     biased;
                     () = stop.cancelled() => return,
@@ -99,6 +114,14 @@ fn log_failure(call: &'static str, error: &ControlError) {
     match error {
         ControlError::Unauthenticated | ControlError::Refused { .. } => {
             tracing::error!(call, error = %error, "the control plane refused the agent");
+        }
+        ControlError::TooManyAgents(_) => {
+            tracing::warn!(
+                call,
+                error = %error,
+                "the agent token is at its cap of live agents; retrying with backoff while \
+                 agents that stopped age out"
+            );
         }
         ControlError::UnknownAgent
         | ControlError::StaleGeneration(_)

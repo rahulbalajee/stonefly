@@ -1,16 +1,25 @@
 //! The registered connection to the control plane.
 //!
-//! Every call goes through here, so two rules hold everywhere: an answer `unknown_agent` (the
-//! server forgot this agent, or never knew it) is followed by a registration and the call once
-//! more, and every answer that carries the server's clock updates the agent's clock offset.
+//! Every call goes through here, so these rules hold everywhere:
+//!
+//! * The server mints the agent's id at each registration (ADR 0013), and every request carries
+//!   the id of the latest one, read when the request is built: a poll query or a batch built
+//!   under an older registration is built again with the newer id before it goes again.
+//! * An answer `unknown_agent` (the server forgot this agent, or it deregistered) is followed by
+//!   a registration and the call once more, under the new id.
+//! * Registration is single-flight. Each registration is a new agent that counts against the
+//!   token's cap (`too_many_agents`), so a poll and an upload refused together must not mint
+//!   two. Each registration has an epoch; a call answered `unknown_agent` registers only if no
+//!   registration has replaced the one it was sent under, and otherwise takes the newer id.
+//! * Every answer that carries the server's clock updates the agent's clock offset.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use stonefly_application::ports::Clock;
 use stonefly_protocol::{
-    AssignmentsResponse, BatchReceipt, ObservationBatch, ProbeTestResult, RegisterRequest,
-    RegisterResponse,
+    AssignmentsResponse, BatchReceipt, EndpointReport, ObservationBatch, ProbeTestResult,
+    RegisterRequest,
 };
 use uuid::Uuid;
 
@@ -20,6 +29,14 @@ use crate::control::{ControlError, ControlPlane, PollQuery};
 /// The liveness timeout until the server has said its own (ADR 0013's default).
 const DEFAULT_LIVENESS: Duration = Duration::from_secs(15);
 
+/// One registration: the id the server minted for it, and its place among this process's
+/// registrations (1 for the first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Registered {
+    pub agent_id: Uuid,
+    pub epoch: u64,
+}
+
 pub struct Link {
     plane: Arc<dyn ControlPlane>,
     clock: Arc<dyn Clock>,
@@ -27,17 +44,17 @@ pub struct Link {
     offset: ClockOffset,
     estimator: Mutex<OffsetEstimator>,
     liveness: Mutex<Duration>,
-    /// The id the server minted at the latest registration; `None` before the first.
-    agent_id: Mutex<Option<Uuid>>,
-    /// One registration at a time: two calls answered `unknown_agent` together register once
-    /// each, which is harmless, but in turn.
+    /// The latest registration; `None` before the first.
+    current: Mutex<Option<Registered>>,
+    /// One registration at a time, so a second caller sees the first's result before it
+    /// decides whether to register.
     registering: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for Link {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Link")
-            .field("agent_id", &*lock(&self.agent_id))
+            .field("registered", &self.registered())
             .field("offset", &self.offset.get())
             .finish_non_exhaustive()
     }
@@ -57,14 +74,19 @@ impl Link {
             offset,
             estimator: Mutex::new(OffsetEstimator::default()),
             liveness: Mutex::new(DEFAULT_LIVENESS),
-            agent_id: Mutex::new(None),
+            current: Mutex::new(None),
             registering: tokio::sync::Mutex::new(()),
         }
     }
 
-    /// The id of the latest registration; nil before the first, when nothing is sent yet.
-    pub fn agent_id(&self) -> Uuid {
-        lock(&self.agent_id).unwrap_or_default()
+    /// The latest registration, `None` before the first.
+    pub fn registered(&self) -> Option<Registered> {
+        *lock(&self.current)
+    }
+
+    /// The id of the latest registration, `None` before the first.
+    pub fn agent_id(&self) -> Option<Uuid> {
+        self.registered().map(|registered| registered.agent_id)
     }
 
     pub fn offset(&self) -> &ClockOffset {
@@ -76,40 +98,70 @@ impl Link {
         *lock(&self.liveness)
     }
 
-    /// Registers (again): each registration is a new agent, under the id the server mints.
-    pub async fn register(&self) -> Result<RegisterResponse, ControlError> {
+    /// Registers unless this process has registered already; the start of the agent.
+    pub async fn register(&self) -> Result<Registered, ControlError> {
+        self.register_replacing(0).await
+    }
+
+    /// Registers again because a call sent under the registration of epoch `replacing` (0 for
+    /// none) was answered `unknown_agent`; unless another call has registered since, whose
+    /// registration is then the answer. Single-flight: callers take turns, and the second
+    /// finds the first's registration.
+    pub async fn register_replacing(&self, replacing: u64) -> Result<Registered, ControlError> {
         let _turn = self.registering.lock().await;
+        let epoch = self.registered().map_or(0, |current| current.epoch);
+        if epoch != replacing
+            && let Some(current) = self.registered()
+        {
+            return Ok(current);
+        }
         let sent = self.clock.now();
         let answer = self.plane.register(&self.registration).await?;
-        *lock(&self.agent_id) = Some(answer.agent_id);
         self.measure(sent, answer.server_time);
         if let Ok(liveness) = Duration::try_from(answer.liveness_timeout)
             && !liveness.is_zero()
         {
             *lock(&self.liveness) = liveness;
         }
+        let registered = Registered {
+            agent_id: answer.agent_id,
+            epoch: epoch.saturating_add(1),
+        };
+        *lock(&self.current) = Some(registered);
+        // The first moment this process has an id to log.
         tracing::info!(
-            agent_id = %answer.agent_id,
+            agent_id = %registered.agent_id,
+            epoch = registered.epoch,
             region = answer.region,
             clock_offset_ms = self.offset.millis(),
             "registered with the control plane"
         );
-        Ok(answer)
+        Ok(registered)
     }
 
-    /// One assignments poll, measuring the clock offset from its answer. After a registration
-    /// the version is dropped, so the answer carries the whole set.
+    /// The registration calls go under, registering first if there is none yet.
+    async fn current(&self) -> Result<Registered, ControlError> {
+        match self.registered() {
+            Some(current) => Ok(current),
+            None => self.register().await,
+        }
+    }
+
+    /// One assignments poll under the current id, measuring the clock offset from its answer.
+    /// After a registration the query is built again with the new id and without the version,
+    /// which named the old agent's set, so the answer carries the new agent's whole set.
     pub async fn poll(&self, version: Option<&str>) -> Result<AssignmentsResponse, ControlError> {
+        let current = self.current().await?;
         let query = PollQuery {
-            agent_id: self.agent_id(),
+            agent_id: current.agent_id,
             version: version.map(str::to_owned),
             clock_offset_ms: self.offset.millis(),
         };
         match self.timed_poll(&query).await {
             Err(ControlError::UnknownAgent) => {
-                self.register().await?;
+                let renewed = self.register_replacing(current.epoch).await?;
                 let query = PollQuery {
-                    agent_id: self.agent_id(),
+                    agent_id: renewed.agent_id,
                     version: None,
                     clock_offset_ms: self.offset.millis(),
                 };
@@ -126,50 +178,46 @@ impl Link {
         Ok(answer)
     }
 
-    /// Registers unless a registration has given this agent an id already.
-    async fn registered(&self) -> Result<(), ControlError> {
-        if lock(&self.agent_id).is_none() {
-            self.register().await?;
-        }
-        Ok(())
-    }
-
-    /// Posts a batch under this agent's current id; a retry after a lost answer must keep its
-    /// batch id.
-    pub async fn send_batch(&self, batch: &ObservationBatch) -> Result<BatchReceipt, ControlError> {
-        self.registered().await?;
-        let batch = ObservationBatch {
-            agent_id: self.agent_id(),
-            ..batch.clone()
+    /// Posts a batch under the current id. Its batch id is kept whatever happens, so a batch
+    /// sent again after a lost answer is recognised and stored once (ADR 0013); after
+    /// `unknown_agent` it goes again under the new registration's id.
+    pub async fn send_batch(
+        &self,
+        batch_id: Uuid,
+        reports: Vec<EndpointReport>,
+    ) -> Result<BatchReceipt, ControlError> {
+        let current = self.current().await?;
+        let mut batch = ObservationBatch {
+            agent_id: current.agent_id,
+            batch_id,
+            reports,
         };
         match self.plane.observations(&batch).await {
             Err(ControlError::UnknownAgent) => {
-                self.register().await?;
-                let batch = ObservationBatch {
-                    agent_id: self.agent_id(),
-                    ..batch.clone()
-                };
+                batch.agent_id = self.register_replacing(current.epoch).await?.agent_id;
                 self.plane.observations(&batch).await
             }
             other => other,
         }
     }
 
+    /// Posts a probe test's result under the current id, again under a new one after
+    /// `unknown_agent`.
     pub async fn send_probe_test_result(
         &self,
         test: Uuid,
         result: &ProbeTestResult,
     ) -> Result<(), ControlError> {
-        self.registered().await?;
+        let current = self.current().await?;
         match self
             .plane
-            .probe_test_result(self.agent_id(), test, result)
+            .probe_test_result(current.agent_id, test, result)
             .await
         {
             Err(ControlError::UnknownAgent) => {
-                self.register().await?;
+                let renewed = self.register_replacing(current.epoch).await?;
                 self.plane
-                    .probe_test_result(self.agent_id(), test, result)
+                    .probe_test_result(renewed.agent_id, test, result)
                     .await
             }
             other => other,

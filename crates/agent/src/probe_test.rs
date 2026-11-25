@@ -141,6 +141,7 @@ impl ProbeTests {
             match error {
                 ControlError::Unavailable(_)
                 | ControlError::UnknownAgent
+                | ControlError::TooManyAgents(_)
                 | ControlError::Unauthenticated => {
                     let wait = backoff.next_wait();
                     if self.time_left(job.deadline).is_none_or(|left| left <= wait) {

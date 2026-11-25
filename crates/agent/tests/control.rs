@@ -332,3 +332,33 @@ async fn an_unreachable_control_plane_is_unavailable_and_never_shows_the_token()
     assert!(!detail.contains(&TOKEN[4..]), "{detail}");
     assert!(!format!("{plane:?}").contains(&TOKEN[4..]));
 }
+
+#[tokio::test]
+async fn a_poll_held_then_refused_401_reads_as_any_other_401() {
+    // The server checks the agent's standing at each recheck of a held poll and answers 401
+    // once the token is revoked: after the hold, not at once.
+    let app = Router::new().route(
+        "/agent/v1/assignments",
+        get(|| async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            (
+                StatusCode::UNAUTHORIZED,
+                [(header::CONTENT_TYPE, "application/json")],
+                problem(401, "unauthenticated").to_string(),
+            )
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let plane = client(Url::parse(&format!("http://{address}")).unwrap());
+    let error = plane
+        .assignments(&PollQuery {
+            agent_id: Uuid::from_u128(0xa1),
+            version: Some("v1".to_owned()),
+            clock_offset_ms: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error, ControlError::Unauthenticated);
+}

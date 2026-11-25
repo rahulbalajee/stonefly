@@ -54,8 +54,7 @@ use std::time::Duration;
 
 use jiff::SignedDuration;
 use stonefly_protocol::{
-    BatchReceipt, EndpointReport, FencedEndpoint, MAX_OBSERVATIONS_PER_BATCH, ObservationBatch,
-    Poll,
+    BatchReceipt, EndpointReport, FencedEndpoint, MAX_OBSERVATIONS_PER_BATCH, Poll,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -67,7 +66,7 @@ use crate::backoff::Backoff;
 use crate::control::ControlError;
 use crate::link::Link;
 use crate::sink::{Item, ObservationSink, Observed, QueueDrops};
-use crate::supervisor::Event;
+use crate::supervisor::{Event, Fence};
 
 /// The default of `STONEFLY_AGENT_UPLOAD_BUFFER_BYTES`. A rendition read with its request
 /// record is about 0.9 KB of JSON, so the 100,000 observations the count allows take about
@@ -347,15 +346,15 @@ impl Uploader {
                 state.take_batch(backlog_limit(&self.settings), self.settings.batch_bytes);
         }
         let pending = state.pending.as_ref()?;
-        let batch = ObservationBatch {
-            agent_id: self.link.agent_id(),
-            batch_id: pending.batch_id,
-            reports: reports(&pending.entries),
-        };
+        // The link sends it under the agent's id of the moment, so a batch held through a
+        // registration goes under the new id, with the batch id it has kept.
+        let (batch_id, reports) = (pending.batch_id, reports(&pending.entries));
         state.retry_at = None;
         state.in_flight = true;
         let link = self.link.clone();
-        Some(tokio::spawn(async move { link.send_batch(&batch).await }))
+        Some(tokio::spawn(async move {
+            link.send_batch(batch_id, reports).await
+        }))
     }
 
     fn answered(
@@ -408,7 +407,8 @@ impl Uploader {
             Err(
                 error @ (ControlError::Unavailable(_)
                 | ControlError::Unauthenticated
-                | ControlError::UnknownAgent),
+                | ControlError::UnknownAgent
+                | ControlError::TooManyAgents(_)),
             ) => {
                 if !state.failing {
                     tracing::warn!(%error, "observations cannot be delivered: buffering them and retrying");
@@ -501,7 +501,10 @@ impl Uploader {
     }
 
     /// Stops a fenced session and drops what it still has buffered: everything of a
-    /// generation up to the refused one, since generations only grow.
+    /// generation up to the refused one, since generations only grow. The refused report was
+    /// not stored whatever the generation now current: even when it equals the report's, the
+    /// server refused it because another agent id holds that generation, a registration of
+    /// this process the server has forgotten, so nothing of that generation can be stored.
     fn fence(
         &self,
         state: &mut State,
@@ -509,11 +512,11 @@ impl Uploader {
         fenced: &FencedEndpoint,
         fenced_now: &mut usize,
     ) {
+        // A batch reports an endpoint under one generation (`take_batch`).
         let refused = pending
             .entries
             .iter()
             .filter(|entry| entry.observed.endpoint_id == fenced.endpoint_id)
-            .filter(|entry| fenced.current_generation != Some(entry.observed.generation))
             .map(|entry| entry.observed.generation)
             .max();
         let Some(refused) = refused else {
@@ -539,7 +542,11 @@ impl Uploader {
         let entry = state.fenced.entry(fenced.endpoint_id).or_insert(refused);
         *entry = (*entry).max(refused);
         // The supervisor may be gone when the agent is stopping; nothing to stop then.
-        let _ = self.events.send(Event::Fenced(fenced.clone()));
+        let _ = self.events.send(Event::Fenced(Fence {
+            endpoint_id: fenced.endpoint_id,
+            refused,
+            current_generation: fenced.current_generation,
+        }));
     }
 
     fn delivered(&self, state: &mut State, count: usize) {

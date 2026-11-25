@@ -17,13 +17,13 @@ use stonefly_agent_core::control::{ControlError, ControlPlane, PollQuery};
 use stonefly_agent_core::health::{Health, Readiness};
 use stonefly_agent_core::link::Link;
 use stonefly_agent_core::supervisor::{
-    Event, ProbeTestLauncher, SessionFactory, Supervisor, supervise,
+    Event, Fence, ProbeTestLauncher, SessionFactory, Supervisor, supervise,
 };
 use stonefly_application::ports::Clock;
 use stonefly_protocol::{
-    Assignment, AssignmentsResponse, BatchReceipt, Capabilities, FencedEndpoint, ObservationBatch,
-    ProbeSettings, ProbeTestJob, ProbeTestResult, RegisterRequest, RegisterResponse,
-    RenditionSelection, Sampling, Source,
+    Assignment, AssignmentsResponse, BatchReceipt, Capabilities, ObservationBatch, ProbeSettings,
+    ProbeTestJob, ProbeTestResult, RegisterRequest, RegisterResponse, RenditionSelection, Sampling,
+    Source,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -352,7 +352,11 @@ async fn an_empty_set_stops_every_session() {
 async fn a_fenced_session_stops_unless_it_holds_the_current_generation() {
     let rig = Rig::start(vec![answer(
         "v1",
-        Some(vec![assignment(1, 4, "a"), assignment(2, 1, "a")]),
+        Some(vec![
+            assignment(1, 4, "a"),
+            assignment(2, 1, "a"),
+            assignment(3, 2, "a"),
+        ]),
     )])
     .await;
     settle(1).await;
@@ -361,16 +365,18 @@ async fn a_fenced_session_stops_unless_it_holds_the_current_generation() {
     // Endpoint 2's report came from an older session: the one running holds generation 1, the
     // current one, and keeps going.
     rig.events
-        .send(Event::Fenced(FencedEndpoint {
+        .send(Event::Fenced(Fence {
             endpoint_id: Uuid::from_u128(2),
+            refused: 0,
             current_generation: Some(1),
         }))
         .unwrap();
     // Endpoint 1 moved on to generation 5: its session stops, and is not restarted until the
     // set says so.
     rig.events
-        .send(Event::Fenced(FencedEndpoint {
+        .send(Event::Fenced(Fence {
             endpoint_id: Uuid::from_u128(1),
+            refused: 4,
             current_generation: Some(5),
         }))
         .unwrap();
@@ -379,13 +385,26 @@ async fn a_fenced_session_stops_unless_it_holds_the_current_generation() {
 
     // Assigned to nobody: stops too.
     rig.events
-        .send(Event::Fenced(FencedEndpoint {
+        .send(Event::Fenced(Fence {
             endpoint_id: Uuid::from_u128(2),
+            refused: 1,
             current_generation: None,
         }))
         .unwrap();
     settle(0).await;
     assert_eq!(rig.take_seen(), [Seen::Stopped(2, 1)]);
+
+    // Refused at the generation still current: another agent id holds it, a registration of
+    // this process the server forgot. The session belongs to that registration and stops.
+    rig.events
+        .send(Event::Fenced(Fence {
+            endpoint_id: Uuid::from_u128(3),
+            refused: 2,
+            current_generation: Some(2),
+        }))
+        .unwrap();
+    settle(0).await;
+    assert_eq!(rig.take_seen(), [Seen::Stopped(3, 2)]);
     assert_eq!(rig.finish().await, []);
 }
 

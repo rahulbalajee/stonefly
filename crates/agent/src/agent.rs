@@ -174,8 +174,7 @@ impl Agent {
 
     /// The id the server minted at the latest registration; `None` before the first.
     pub fn agent_id(&self) -> Option<Uuid> {
-        let id = self.link.agent_id();
-        (!id.is_nil()).then_some(id)
+        self.link.agent_id()
     }
 
     /// Resolves when a part the agent cannot work without (the assignments poll, the

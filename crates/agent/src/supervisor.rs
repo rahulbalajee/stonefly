@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use stonefly_protocol::{Assignment, FencedEndpoint, ProbeTestJob};
+use stonefly_protocol::{Assignment, ProbeTestJob};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -28,7 +28,17 @@ pub enum Event {
     /// Probe tests to run now.
     ProbeTests(Vec<ProbeTestJob>),
     /// Ingestion refused a session's report: the endpoint has moved on.
-    Fenced(FencedEndpoint),
+    Fenced(Fence),
+}
+
+/// A report ingestion refused (409 `stale_generation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fence {
+    pub endpoint_id: Uuid,
+    /// The generation of the refused report.
+    pub refused: i64,
+    /// The endpoint's generation now, `None` when nobody holds it.
+    pub current_generation: Option<i64>,
 }
 
 impl std::fmt::Debug for Event {
@@ -146,12 +156,19 @@ impl Supervisor {
         metrics::gauge!("stonefly_agent_sessions").set(self.running.len() as f64);
     }
 
-    /// Stops the endpoint's session unless it holds the generation now current.
-    pub fn fence(&mut self, fenced: &FencedEndpoint) {
+    /// Stops the endpoint's session unless it is newer than the refused report and holds the
+    /// generation now current: then the report came from the session it replaced. Any other
+    /// session has lost the assignment, including one of the refused generation that is still
+    /// current: the server refuses such a report only when another agent id holds that
+    /// generation, which is a registration of this process the server has since forgotten
+    /// (the new registration is given the endpoint under a new generation, if at all).
+    pub fn fence(&mut self, fenced: &Fence) {
         let Some(running) = self.running.get(&fenced.endpoint_id) else {
             return;
         };
-        if Some(running.generation) == fenced.current_generation {
+        if running.generation > fenced.refused
+            && fenced.current_generation == Some(running.generation)
+        {
             return;
         }
         tracing::warn!(
@@ -287,8 +304,9 @@ mod tests {
         assert!(tests.contains("00007e57"), "{tests}");
         let fenced = format!(
             "{:?}",
-            Event::Fenced(FencedEndpoint {
+            Event::Fenced(Fence {
                 endpoint_id: Uuid::from_u128(0xe1),
+                refused: 3,
                 current_generation: Some(4),
             })
         );

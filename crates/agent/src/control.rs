@@ -61,6 +61,14 @@ pub enum ControlError {
     /// 404 `unknown_agent`: register again, then repeat the call.
     #[error("the control plane does not know this agent (404 unknown_agent)")]
     UnknownAgent,
+    /// 429 `too_many_agents`: a registration refused because the agent token already has as
+    /// many live agents as the server allows. Try again with backoff: agents that stopped
+    /// without deregistering age out one liveness timeout after their last request.
+    #[error(
+        "the agent token already has as many live agents as the control plane allows \
+         (429 too_many_agents): {0}"
+    )]
+    TooManyAgents(String),
     /// 409 `stale_generation`: stop the fenced sessions; the rest of the batch was stored.
     #[error("stale generation: {} endpoint(s) fenced", .0.fenced.len())]
     StaleGeneration(Box<StaleGeneration>),
@@ -291,6 +299,7 @@ fn refusal(status: StatusCode, body: &[u8]) -> ControlError {
             )),
         },
         (413, _) => ControlError::TooLarge(detail),
+        (429, "too_many_agents") => ControlError::TooManyAgents(detail),
         (408 | 429 | 500..=599, _) => {
             ControlError::Unavailable(format!("{} {code}: {detail}", status.as_u16()))
         }
@@ -408,6 +417,7 @@ mod tests {
             (413, problem(413, "payload_too_large"), "TooLarge"),
             (422, problem(422, "invalid_report"), "Refused"),
             (429, Vec::new(), "Unavailable"),
+            (429, problem(429, "too_many_agents"), "TooManyAgents"),
             (503, problem(503, "unavailable"), "Unavailable"),
             (502, b"<html>".to_vec(), "Unavailable"),
         ];
