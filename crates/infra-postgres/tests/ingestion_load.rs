@@ -1042,8 +1042,8 @@ fn statements_line(statements: &Statements, reports: usize, transactions: usize)
     }
     format!(
         "statements sqlx timed: {:.2} per report, {:.3} ms of client time per report, over \
-         {reports} reports in {transactions} batches (BEGIN and the pool's ping on acquire are \
-         not among them)\n{out}",
+         {reports} reports in {transactions} batches; each transaction's BEGIN is one more round \
+         trip, and so is the pool's check of a connection it hands out, when sqlx makes one\n{out}",
         total as f64 / reports as f64,
         1000.0 * total_time / reports as f64,
     )

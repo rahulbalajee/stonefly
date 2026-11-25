@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use jiff_sqlx::{Timestamp, ToSqlx};
 use serde_json::Value;
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool, Postgres, Transaction};
 use stonefly_application::ports::{IdGenerator, MemoryReset, MemoryResetCause, RepoError};
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{ChannelId, EndpointId};
@@ -43,17 +43,19 @@ pub(crate) async fn begin_bounded(
     pool: &PgPool,
     timeout: Duration,
 ) -> Result<Transaction<'static, Postgres>, RepoError> {
-    let mut tx = pool.begin().await.map_err(map_sqlx)?;
-    // Whole milliseconds, never 0: PostgreSQL reads 0 as no limit.
+    // The BEGIN and the bound travel as one simple query, one round trip instead of two: this
+    // starts every report's transaction. The bound is a whole number of milliseconds this
+    // function computed, never input, so it is safe to put into the text; never 0, which
+    // PostgreSQL reads as no limit.
+    pool.begin_with(AssertSqlSafe(bounded_begin(timeout)))
+        .await
+        .map_err(map_sqlx)
+}
+
+/// The statement [`begin_bounded`] begins with.
+fn bounded_begin(timeout: Duration) -> String {
     let millis = timeout.as_nanos().div_ceil(1_000_000).max(1);
-    sqlx::query!(
-        "select set_config('transaction_timeout', $1, true)",
-        format!("{millis}ms"),
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(map_sqlx)?;
-    Ok(tx)
+    format!("begin; set local transaction_timeout = {millis}")
 }
 
 /// When each status change of a transaction got its id. Once the transaction commits, each
@@ -125,15 +127,21 @@ pub(crate) fn profile_from(raw: &str) -> Result<ProfileKind, RepoError> {
     ProfileKind::parse(raw).map_err(corrupt)
 }
 
-/// Creates the endpoint's state row if it has none, then locks it. `None` when the endpoint
-/// does not exist in the tenant. Rows are created lazily, by the first report or staleness
-/// pass that needs them, so creating an endpoint touches nothing here.
+/// Locks the endpoint's state row, creating it first if it has none. `None` when the endpoint
+/// does not exist in the tenant. Rows are created lazily, by the first report that needs them,
+/// so creating an endpoint touches nothing here.
 pub(crate) async fn lock_or_create(
     conn: &mut PgConnection,
     tenant: TenantId,
     endpoint: EndpointId,
     now: jiff::Timestamp,
 ) -> Result<Lock, RepoError> {
+    // Every endpoint but a new one has its row: lock it at once, and pay for the insert (a
+    // round trip, and a second lock) only on an endpoint's first report.
+    match lock(conn, tenant, endpoint, now).await? {
+        Lock::Missing => {}
+        found @ (Lock::Held(_) | Lock::Newer { .. }) => return Ok(found),
+    }
     sqlx::query!(
         "insert into endpoint_state
             (endpoint_id, tenant_id, channel_id, status, reason, memory, memory_format, updated_at)
@@ -263,6 +271,42 @@ pub(crate) fn newer_and_recent(
             .is_ok_and(|since| updated_at >= since)
 }
 
+/// A locked state as the columns of its row: what [`write`] and ingestion's own write store.
+pub(crate) struct StateColumns {
+    pub(crate) status: &'static str,
+    pub(crate) status_since: Option<Timestamp>,
+    pub(crate) checks: Value,
+    pub(crate) last_observation_at: Option<Timestamp>,
+    pub(crate) stale_after: Option<Timestamp>,
+    pub(crate) memory: Value,
+    pub(crate) memory_format: i32,
+    pub(crate) last_heard_at: Option<Timestamp>,
+}
+
+impl StateColumns {
+    /// `stale_after` is when the engine should turn the endpoint unknown unless another report
+    /// arrives; `None` once it has.
+    pub(crate) fn of(
+        locked: &LockedState,
+        stale_after: Option<jiff::Timestamp>,
+    ) -> Result<Self, RepoError> {
+        let memory =
+            serde_json::to_value(&locked.state).map_err(|err| RepoError::Other(Box::new(err)))?;
+        let checks = serde_json::to_value(locked.state.results().collect::<Vec<_>>())
+            .map_err(|err| RepoError::Other(Box::new(err)))?;
+        Ok(Self {
+            status: locked.state.status().as_str(),
+            status_since: locked.state.status_since().map(|t| t.to_sqlx()),
+            checks,
+            last_observation_at: locked.state.last_observation_at().map(|t| t.to_sqlx()),
+            stale_after: stale_after.map(|t| t.to_sqlx()),
+            memory,
+            memory_format: i32::try_from(EndpointState::MEMORY_FORMAT).unwrap_or(i32::MAX),
+            last_heard_at: locked.heard_at.map(|t| t.to_sqlx()),
+        })
+    }
+}
+
 /// Writes a locked state back. `stale_after` is when the engine should turn the endpoint
 /// unknown unless another report arrives; `None` once it has.
 pub(crate) async fn write(
@@ -271,10 +315,7 @@ pub(crate) async fn write(
     stale_after: Option<jiff::Timestamp>,
     now: jiff::Timestamp,
 ) -> Result<(), RepoError> {
-    let memory =
-        serde_json::to_value(&locked.state).map_err(|err| RepoError::Other(Box::new(err)))?;
-    let checks = serde_json::to_value(locked.state.results().collect::<Vec<_>>())
-        .map_err(|err| RepoError::Other(Box::new(err)))?;
+    let row = StateColumns::of(locked, stale_after)?;
     sqlx::query!(
         "update endpoint_state
             set status = $3, status_since = $4, reason = $5, checks = $6,
@@ -283,17 +324,17 @@ pub(crate) async fn write(
           where tenant_id = $1 and endpoint_id = $2",
         locked.tenant.as_uuid(),
         locked.endpoint.as_uuid(),
-        locked.state.status().as_str(),
-        locked.state.status_since().map(|t| t.to_sqlx()) as _,
+        row.status,
+        row.status_since as _,
         locked.reason,
-        checks,
-        locked.state.last_observation_at().map(|t| t.to_sqlx()) as _,
-        stale_after.map(|t| t.to_sqlx()) as _,
-        memory,
-        i32::try_from(EndpointState::MEMORY_FORMAT).unwrap_or(i32::MAX),
+        row.checks,
+        row.last_observation_at as _,
+        row.stale_after as _,
+        row.memory,
+        row.memory_format,
         &locked.recent_batches,
         now.to_sqlx() as _,
-        locked.heard_at.map(|t| t.to_sqlx()) as _,
+        row.last_heard_at as _,
     )
     .execute(&mut *conn)
     .await
@@ -525,4 +566,31 @@ async fn update_channel(
         .map_err(map_sqlx)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bound goes into the BEGIN's text in whole milliseconds, rounded up and never 0,
+    /// which PostgreSQL would read as no limit at all.
+    #[test]
+    fn the_bounded_begin_states_whole_milliseconds_and_never_zero() {
+        assert_eq!(
+            bounded_begin(Duration::from_secs(15)),
+            "begin; set local transaction_timeout = 15000"
+        );
+        assert_eq!(
+            bounded_begin(Duration::from_micros(1_500)),
+            "begin; set local transaction_timeout = 2"
+        );
+        assert_eq!(
+            bounded_begin(Duration::from_nanos(1)),
+            "begin; set local transaction_timeout = 1"
+        );
+        assert_eq!(
+            bounded_begin(Duration::ZERO),
+            "begin; set local transaction_timeout = 1"
+        );
+    }
 }

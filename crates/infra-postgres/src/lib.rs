@@ -27,7 +27,10 @@ pub use channels::PgChannelRepository;
 pub use endpoints::PgEndpointRepository;
 pub use engine::{PARTITION_LOCK_TIMEOUT, PgEngineStore};
 pub use ingest::PgIngestStore;
-pub use pool::{DbConfig, PostgresCheck, connect_lazy, statement_timeout_millis};
+pub use pool::{
+    DbConfig, POOL_IDLE_CHECK_AFTER, PostgresCheck, connect_lazy, needs_check,
+    statement_timeout_millis,
+};
 pub use probe_profiles::PgProbeProfileRepository;
 pub use probe_tests::PgProbeTestRepository;
 pub use sqlx::PgPool;

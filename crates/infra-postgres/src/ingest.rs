@@ -126,10 +126,15 @@ impl IngestStore for PgIngestStore {
                 .heard_at
                 .map_or(unit.heard_at, |heard| heard.max(unit.heard_at)),
         );
-        insert_polls(&mut tx, &unit, &judgement.polls).await?;
-        insert_samples(&mut tx, &unit, &judgement.samples).await?;
         let stale_after = stale_after(&locked);
-        state::write(&mut tx, &locked, stale_after, unit.received_at).await?;
+        write_report(
+            &mut tx,
+            &unit,
+            (&judgement.polls, &judgement.samples),
+            &locked,
+            stale_after,
+        )
+        .await?;
         let minted = state::record_changes(
             &mut tx,
             &locked,
@@ -166,140 +171,180 @@ fn lag_millis(duration: jiff::SignedDuration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// Every poll of the report in one statement.
-async fn insert_polls(
-    conn: &mut PgConnection,
-    unit: &IngestUnit<'_>,
-    polls: &[JudgedPoll],
-) -> Result<(), RepoError> {
-    if polls.is_empty() {
-        return Ok(());
-    }
-    let observed_at: Vec<jiff_sqlx::Timestamp> = polls
-        .iter()
-        .map(|poll| poll.observed_at.to_sqlx())
-        .collect();
-    let status: Vec<&str> = polls.iter().map(|poll| poll.status.as_str()).collect();
-    let max_lag: Vec<Option<i64>> = polls
-        .iter()
-        .map(|poll| poll.max_lag.map(lag_millis))
-        .collect();
-    let failed: Vec<i32> = polls
-        .iter()
-        .map(|poll| i32::try_from(poll.failed_reads).unwrap_or(i32::MAX))
-        .collect();
-    let bytes: Vec<i64> = polls
-        .iter()
-        .map(|poll| i64::try_from(poll.bytes).unwrap_or(i64::MAX))
-        .collect();
-    let ladder: Vec<Option<serde_json::Value>> =
-        polls.iter().map(|poll| poll.ladder.clone()).collect();
-    let renditions: Vec<serde_json::Value> = polls
-        .iter()
-        .map(|poll| serde_json::Value::Array(poll.renditions.clone()))
-        .collect();
-    sqlx::query!(
-        "insert into probe_polls
-            (tenant_id, endpoint_id, observed_at, agent_id, generation, status, max_lag_ms,
-             failed_reads, bytes, ladder, renditions, received_at)
-         select $1, $2, observed_at, $3, $4, status, max_lag_ms, failed_reads, bytes, ladder,
-                renditions, $5
-           from unnest($6::timestamptz[], $7::text[], $8::bigint[], $9::int[], $10::bigint[],
-                       $11::jsonb[], $12::jsonb[])
-                as p (observed_at, status, max_lag_ms, failed_reads, bytes, ladder, renditions)",
-        unit.tenant.as_uuid(),
-        unit.report.endpoint_id.as_uuid(),
-        unit.agent.as_uuid(),
-        unit.report.generation,
-        unit.received_at.to_sqlx() as _,
-        &observed_at as _,
-        &status as _,
-        &max_lag as _,
-        &failed,
-        &bytes,
-        &ladder as _,
-        &renditions,
-    )
-    .execute(&mut *conn)
-    .await
-    .map_err(map_sqlx)?;
-    Ok(())
+/// The report's polls as columns, one array per column, for `unnest`.
+struct PollColumns {
+    observed_at: Vec<jiff_sqlx::Timestamp>,
+    status: Vec<&'static str>,
+    max_lag: Vec<Option<i64>>,
+    failed: Vec<i32>,
+    bytes: Vec<i64>,
+    ladder: Vec<Option<serde_json::Value>>,
+    renditions: Vec<serde_json::Value>,
 }
 
-/// Every sample of the report in one statement.
-async fn insert_samples(
+impl PollColumns {
+    fn of(polls: &[JudgedPoll]) -> Self {
+        Self {
+            observed_at: polls
+                .iter()
+                .map(|poll| poll.observed_at.to_sqlx())
+                .collect(),
+            status: polls.iter().map(|poll| poll.status.as_str()).collect(),
+            max_lag: polls
+                .iter()
+                .map(|poll| poll.max_lag.map(lag_millis))
+                .collect(),
+            failed: polls
+                .iter()
+                .map(|poll| i32::try_from(poll.failed_reads).unwrap_or(i32::MAX))
+                .collect(),
+            bytes: polls
+                .iter()
+                .map(|poll| i64::try_from(poll.bytes).unwrap_or(i64::MAX))
+                .collect(),
+            ladder: polls.iter().map(|poll| poll.ladder.clone()).collect(),
+            renditions: polls
+                .iter()
+                .map(|poll| serde_json::Value::Array(poll.renditions.clone()))
+                .collect(),
+        }
+    }
+}
+
+/// The report's samples as columns, one array per column, for `unnest`.
+struct SampleColumns<'a> {
+    observed_at: Vec<jiff_sqlx::Timestamp>,
+    rendition: Vec<&'a str>,
+    sequence: Vec<i64>,
+    duration: Vec<f64>,
+    outcome: Vec<&'static str>,
+    failure: Vec<Option<serde_json::Value>>,
+    ttfb: Vec<Option<f64>>,
+    total: Vec<Option<f64>>,
+    bytes: Vec<i64>,
+    ratio: Vec<Option<f64>>,
+    request: Vec<Option<serde_json::Value>>,
+}
+
+impl<'a> SampleColumns<'a> {
+    fn of(samples: &'a [JudgedSample]) -> Self {
+        Self {
+            observed_at: samples
+                .iter()
+                .map(|sample| sample.observed_at.to_sqlx())
+                .collect(),
+            rendition: samples.iter().map(|s| s.rendition.as_str()).collect(),
+            sequence: samples
+                .iter()
+                .map(|s| i64::try_from(s.sequence).unwrap_or(i64::MAX))
+                .collect(),
+            duration: samples.iter().map(|s| millis(s.segment_duration)).collect(),
+            outcome: samples
+                .iter()
+                .map(|s| {
+                    if s.failure.is_some() {
+                        "failed"
+                    } else {
+                        "downloaded"
+                    }
+                })
+                .collect(),
+            failure: samples.iter().map(|s| s.failure.clone()).collect(),
+            ttfb: samples
+                .iter()
+                .map(|s| s.time_to_first_byte.map(millis))
+                .collect(),
+            total: samples.iter().map(|s| s.total.map(millis)).collect(),
+            bytes: samples
+                .iter()
+                .map(|s| i64::try_from(s.bytes).unwrap_or(i64::MAX))
+                .collect(),
+            ratio: samples
+                .iter()
+                .map(|s| s.speed_ratio.filter(|ratio| ratio.is_finite()))
+                .collect(),
+            request: samples.iter().map(|s| s.request.clone()).collect(),
+        }
+    }
+}
+
+/// The report's polls and samples and the endpoint's new state, in one statement and so one
+/// round trip, where they took three. Every data-modifying CTE runs to completion whatever the
+/// statement returns, and all of them or none are stored, as before; an empty array inserts
+/// nothing.
+async fn write_report(
     conn: &mut PgConnection,
     unit: &IngestUnit<'_>,
-    samples: &[JudgedSample],
+    (polls, samples): (&[JudgedPoll], &[JudgedSample]),
+    locked: &state::LockedState,
+    stale_after: Option<jiff::Timestamp>,
 ) -> Result<(), RepoError> {
-    if samples.is_empty() {
-        return Ok(());
-    }
-    let observed_at: Vec<jiff_sqlx::Timestamp> = samples
-        .iter()
-        .map(|sample| sample.observed_at.to_sqlx())
-        .collect();
-    let rendition: Vec<&str> = samples.iter().map(|s| s.rendition.as_str()).collect();
-    let sequence: Vec<i64> = samples
-        .iter()
-        .map(|s| i64::try_from(s.sequence).unwrap_or(i64::MAX))
-        .collect();
-    let duration: Vec<f64> = samples.iter().map(|s| millis(s.segment_duration)).collect();
-    let outcome: Vec<&str> = samples
-        .iter()
-        .map(|s| {
-            if s.failure.is_some() {
-                "failed"
-            } else {
-                "downloaded"
-            }
-        })
-        .collect();
-    let failure: Vec<Option<serde_json::Value>> =
-        samples.iter().map(|s| s.failure.clone()).collect();
-    let ttfb: Vec<Option<f64>> = samples
-        .iter()
-        .map(|s| s.time_to_first_byte.map(millis))
-        .collect();
-    let total: Vec<Option<f64>> = samples.iter().map(|s| s.total.map(millis)).collect();
-    let bytes: Vec<i64> = samples
-        .iter()
-        .map(|s| i64::try_from(s.bytes).unwrap_or(i64::MAX))
-        .collect();
-    let ratio: Vec<Option<f64>> = samples
-        .iter()
-        .map(|s| s.speed_ratio.filter(|ratio| ratio.is_finite()))
-        .collect();
-    let request: Vec<Option<serde_json::Value>> =
-        samples.iter().map(|s| s.request.clone()).collect();
+    let polls = PollColumns::of(polls);
+    let samples = SampleColumns::of(samples);
+    let row = state::StateColumns::of(locked, stale_after)?;
     sqlx::query!(
-        "insert into segment_samples
-            (tenant_id, endpoint_id, observed_at, agent_id, generation, rendition, sequence,
-             segment_duration_ms, outcome, failure, time_to_first_byte_ms, total_ms, bytes,
-             speed_ratio, request, received_at)
-         select $1, $2, observed_at, $3, $4, rendition, sequence, segment_duration_ms, outcome,
-                failure, time_to_first_byte_ms, total_ms, bytes, speed_ratio, request, $5
-           from unnest($6::timestamptz[], $7::text[], $8::bigint[], $9::float8[], $10::text[],
-                       $11::jsonb[], $12::float8[], $13::float8[], $14::bigint[], $15::float8[],
-                       $16::jsonb[])
-                as s (observed_at, rendition, sequence, segment_duration_ms, outcome, failure,
-                      time_to_first_byte_ms, total_ms, bytes, speed_ratio, request)",
+        "with polls as (
+            insert into probe_polls
+                (tenant_id, endpoint_id, observed_at, agent_id, generation, status, max_lag_ms,
+                 failed_reads, bytes, ladder, renditions, received_at)
+            select $1, $2, observed_at, $3, $4, status, max_lag_ms, failed_reads, bytes, ladder,
+                   renditions, $5
+              from unnest($6::timestamptz[], $7::text[], $8::bigint[], $9::int[], $10::bigint[],
+                          $11::jsonb[], $12::jsonb[])
+                   as p (observed_at, status, max_lag_ms, failed_reads, bytes, ladder,
+                         renditions)
+         ), samples as (
+            insert into segment_samples
+                (tenant_id, endpoint_id, observed_at, agent_id, generation, rendition, sequence,
+                 segment_duration_ms, outcome, failure, time_to_first_byte_ms, total_ms, bytes,
+                 speed_ratio, request, received_at)
+            select $1, $2, observed_at, $3, $4, rendition, sequence, segment_duration_ms,
+                   outcome, failure, time_to_first_byte_ms, total_ms, bytes, speed_ratio, request,
+                   $5
+              from unnest($13::timestamptz[], $14::text[], $15::bigint[], $16::float8[],
+                          $17::text[], $18::jsonb[], $19::float8[], $20::float8[], $21::bigint[],
+                          $22::float8[], $23::jsonb[])
+                   as s (observed_at, rendition, sequence, segment_duration_ms, outcome, failure,
+                         time_to_first_byte_ms, total_ms, bytes, speed_ratio, request)
+         )
+         update endpoint_state
+            set status = $24, status_since = $25, reason = $26, checks = $27,
+                last_observation_at = $28, stale_after = $29, memory = $30, memory_format = $31,
+                recent_batches = $32, updated_at = $5, last_heard_at = $33
+          where tenant_id = $1 and endpoint_id = $2",
         unit.tenant.as_uuid(),
         unit.report.endpoint_id.as_uuid(),
         unit.agent.as_uuid(),
         unit.report.generation,
         unit.received_at.to_sqlx() as _,
-        &observed_at as _,
-        &rendition as _,
-        &sequence,
-        &duration,
-        &outcome as _,
-        &failure as _,
-        &ttfb as _,
-        &total as _,
-        &bytes,
-        &ratio as _,
-        &request as _,
+        &polls.observed_at as _,
+        &polls.status as _,
+        &polls.max_lag as _,
+        &polls.failed,
+        &polls.bytes,
+        &polls.ladder as _,
+        &polls.renditions,
+        &samples.observed_at as _,
+        &samples.rendition as _,
+        &samples.sequence,
+        &samples.duration,
+        &samples.outcome as _,
+        &samples.failure as _,
+        &samples.ttfb as _,
+        &samples.total as _,
+        &samples.bytes,
+        &samples.ratio as _,
+        &samples.request as _,
+        row.status,
+        row.status_since as _,
+        locked.reason,
+        row.checks,
+        row.last_observation_at as _,
+        row.stale_after as _,
+        row.memory,
+        row.memory_format,
+        &locked.recent_batches,
+        row.last_heard_at as _,
     )
     .execute(&mut *conn)
     .await
