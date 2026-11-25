@@ -1,7 +1,8 @@
 //! Router tests for `GET /api/v1/events` against a fake status feed: a follower hears its own
 //! tenant's changes as they commit, resumes with `Last-Event-ID` or is told to reload, a slow
 //! follower is dropped without holding up another, the listener's lost connection loses no
-//! change, quiet streams carry keepalives with a fresh cursor, and shutdown ends every stream.
+//! change, quiet streams carry heartbeats with a fresh cursor, a hub that cannot listen lets its
+//! streams go, and shutdown ends every stream.
 
 #![allow(
     clippy::unwrap_used,
@@ -325,11 +326,11 @@ impl Sse {
         .expect("no event in time")
     }
 
-    /// The next event that is not a keepalive.
+    /// The next event that is not a heartbeat.
     async fn next_event(&mut self) -> Block {
         loop {
             let block = self.next().await.expect("the stream ended");
-            if block.event.is_some() {
+            if block.event.is_some() && named(&block) != "heartbeat" {
                 return block;
             }
         }
@@ -655,13 +656,13 @@ async fn a_gap_too_large_to_replay_tells_every_follower_to_reload() {
     events.stop().await;
 }
 
-// --- keepalive and shutdown --------------------------------------------------------------------
+// --- heartbeats, a stale hub and shutdown -------------------------------------------------------
 
 #[tokio::test]
-async fn a_quiet_stream_carries_keepalive_comments_with_a_fresh_cursor() {
+async fn a_quiet_stream_carries_heartbeats_with_a_fresh_cursor_and_the_live_moment() {
     let events = Events::start(
         EventStreamSettings {
-            keepalive: Duration::from_millis(50),
+            heartbeat: Duration::from_millis(50),
             ..EventStreamSettings::default()
         },
         EventSettings::default(),
@@ -669,17 +670,86 @@ async fn a_quiet_stream_carries_keepalive_comments_with_a_fresh_cursor() {
     .await;
     let mut follower = events.follow(HOME, None).await;
     let ready = follower.next().await.unwrap();
+    let live_from: Timestamp = ready.data.as_ref().unwrap()["live_from"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
     // Heard that the connection is alive: the hub is up to date later than at `ready`.
     tokio::time::sleep(Duration::from_millis(20)).await;
     events.feed.announce(Announcement::Alive);
-    let keepalive = follower.next().await.unwrap();
-    assert_eq!(keepalive.comment.as_deref(), Some("keepalive"));
-    assert_eq!(keepalive.event, None);
-    assert_eq!(keepalive.data, None);
-    let (Some(ready_id), Some(fresh)) = (ready.id, keepalive.id) else {
+    // A dispatched event, so the console sees it: it can tell a quiet feed from a dead one,
+    // and keep the cursor to reconnect with when it has to open a new stream itself.
+    let heartbeat = follower.next().await.unwrap();
+    assert_eq!(named(&heartbeat), "heartbeat");
+    let (Some(ready_id), Some(fresh)) = (ready.id, heartbeat.id) else {
         panic!("no cursor");
     };
     assert!(Uuid::parse_str(&fresh).unwrap() > Uuid::parse_str(&ready_id).unwrap());
+    let live_as_of: Timestamp = heartbeat.data.unwrap()["live_as_of"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(live_as_of > live_from, "{live_as_of} after {live_from}");
+    events.stop().await;
+}
+
+#[tokio::test]
+async fn streams_of_a_hub_that_cannot_listen_end_and_new_ones_are_refused_until_it_can() {
+    let events = Events::start(
+        EventStreamSettings {
+            heartbeat: Duration::from_millis(20),
+            stale_after: Duration::from_millis(500),
+            ..quick()
+        },
+        EventSettings::default(),
+    )
+    .await;
+    let mut follower = events.follow(HOME, None).await;
+    assert_eq!(named(&follower.next().await.unwrap()), "ready");
+
+    // The database refuses the listener: the hub's view freezes, and the heartbeats say so.
+    events.feed.refuse_listening(true);
+    events.feed.cut();
+    let mut frozen = Vec::new();
+    let closed = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let block = follower
+                .next()
+                .await
+                .expect("the stream ended without a word");
+            match named(&block) {
+                "heartbeat" => frozen.push(block.data.unwrap()["live_as_of"].clone()),
+                _ => return block,
+            }
+        }
+    })
+    .await
+    .expect("the stream of a stale hub was not ended");
+    assert_eq!(named(&closed), "closed");
+    assert_eq!(closed.data.unwrap()["reason"], "server_stale");
+    assert_eq!(follower.next().await, None);
+    assert!(!frozen.is_empty(), "heartbeats before the end");
+    assert!(
+        frozen.windows(2).all(|pair| pair[0] == pair[1]),
+        "{frozen:?}"
+    );
+    assert_eq!(events.hub.followers(), 0);
+
+    // A stale replica does not take new streams: the client goes elsewhere.
+    let refused = events
+        .app_for(actor(HOME))
+        .oneshot(Request::get("/api/v1/events").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Listening again catches the hub up, and streams are taken again.
+    events.feed.refuse_listening(false);
+    events.wait_until(|events| !events.hub.is_stale()).await;
+    let mut back = events.follow(HOME, None).await;
+    assert_eq!(named(&back.next_event().await), "ready");
     events.stop().await;
 }
 

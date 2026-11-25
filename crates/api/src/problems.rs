@@ -166,8 +166,9 @@ impl IntoResponses for EventProblems {
             FORBIDDEN,
             (
                 503,
-                "The server is shutting down or already serves as many streams as it can \
-                 (`unavailable`): retry, another replica may answer",
+                "The server is shutting down, already serves as many streams as it can, or \
+                 has not heard the status changes for a while (`unavailable`): retry, another \
+                 replica may answer",
             ),
         ])
     }

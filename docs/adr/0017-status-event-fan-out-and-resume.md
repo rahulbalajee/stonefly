@@ -65,11 +65,20 @@ and every follower gets `resync` (`server_gap`) instead.
 that millisecond). On a resumed stream `ready` carries no id, so the client keeps its own
 until the replay, or the `resync`, reaches it: a cursor for now on `ready` would let a client
 that drops before the next event resume from now and skip everything since its last event,
-with no `resync` to tell it. A keepalive comment
-comes after every 15 seconds without an event, with an `id` field holding a fresh cursor and
-no data: browsers dispatch nothing for it but remember the id, so a client that reconnects
-after a quiet hour resumes instead of reloading. A client should load what it shows after
-`ready`, not before it.
+with no `resync` to tell it. A `heartbeat` event comes after every 15 seconds without another
+event. It is dispatched (a comment would not be), its id is a fresh cursor and its data says
+up to when the hub's view is complete (`live_as_of`): a client that reconnects after a quiet
+hour resumes instead of reloading, a console can tell a quiet feed from a dead one and show
+that what it shows may be stale, and a console that must open a new stream itself (after an
+error status, which ends an `EventSource` for good) passes the cursor as `last_event_id`. A
+client should load what it shows after `ready`, not before it.
+
+**A stale hub lets its streams go.** A hub that has not known itself up to date for 30
+seconds (its listening connection is down; a quiet but healthy one hears its own heartbeat
+every 10 seconds) ends each stream at its next heartbeat with `closed` (`server_stale`) and
+answers new streams 503, so clients move to a replica that hears the changes and resume
+there from their last id. It takes streams again once it listens and has caught up. Its
+readiness does not depend on it: a broken listener must not take the rest of the API down.
 
 **Shutdown ends the streams.** At shutdown the hub ends every stream with `closed`
 (`shutting_down`) and refuses new ones, so the graceful shutdown does not wait out its grace

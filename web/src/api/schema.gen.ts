@@ -252,11 +252,13 @@ export interface paths {
          * @description The first event is `ready`; load what you show after it. Then `status` events, one per
          *     recorded status change, each with the change's id as its event id. To resume after a
          *     disconnection send the last id received as `Last-Event-ID` (browsers do this by
-         *     themselves): the changes since are replayed, possibly with a few you already have (they
-         *     carry the current status, so applying one twice is harmless). When they cannot all be
-         *     replayed you get `resync` instead: reload. A comment comes every 15 seconds when nothing
-         *     else does. The server ends a stream with `closed`: when the client reads too slowly, and
-         *     at shutdown; reconnect with `Last-Event-ID`.
+         *     themselves; a client opening a new stream itself passes `last_event_id`): the changes
+         *     since are replayed, possibly with a few you already have (they carry the current status,
+         *     so applying one twice is harmless). When they cannot all be replayed you get `resync`
+         *     instead: reload. A `heartbeat` comes every 15 seconds when nothing else does, with a fresh
+         *     resume cursor as its id and how fresh the server's view is. The server ends a stream with
+         *     `closed`: when the client reads too slowly, at shutdown, and when this replica has not
+         *     heard the changes for about 30 seconds; reconnect with `Last-Event-ID`.
          */
         get: operations["streamEvents"];
         put?: never;
@@ -1163,12 +1165,25 @@ export interface components {
          * @description Why a stream was ended by the server.
          * @enum {string}
          */
-        StreamClosedReason: "slow_consumer" | "shutting_down";
+        StreamClosedReason: "slow_consumer" | "shutting_down" | "server_stale";
         /**
          * @description The streaming format an endpoint serves.
          * @enum {string}
          */
         StreamFormat: "hls";
+        /**
+         * @description The data of a `heartbeat` event, sent after every 15 seconds without another event. Its
+         *     id is a resume cursor: keep it as the last event id.
+         */
+        StreamHeartbeatEvent: {
+            /**
+             * Format: date-time
+             * @description The server has sent every change committed before this moment, or will replay it on a
+             *     resume (RFC 3339, UTC). When it falls far behind the clock, what is shown may be stale;
+             *     the server ends the stream (`closed`, `server_stale`) after 30 seconds of it.
+             */
+            live_as_of: string;
+        };
         /** @description The data of the `ready` event, the first of every stream. */
         StreamReadyEvent: {
             /**
@@ -3078,7 +3093,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description An endless `text/event-stream`. Events: `ready` (`StreamReadyEvent`), `status` (`StatusChangeEvent`), `resync` (`StreamResyncEvent`), `closed` (`StreamClosedEvent`) */
+            /** @description An endless `text/event-stream`. Events: `ready` (`StreamReadyEvent`), `status` (`StatusChangeEvent`), `resync` (`StreamResyncEvent`), `heartbeat` (`StreamHeartbeatEvent`), `closed` (`StreamClosedEvent`) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -3105,7 +3120,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The server is shutting down or already serves as many streams as it can (`unavailable`): retry, another replica may answer */
+            /** @description The server is shutting down, already serves as many streams as it can, or has not heard the status changes for a while (`unavailable`): retry, another replica may answer */
             503: {
                 headers: {
                     [name: string]: unknown;

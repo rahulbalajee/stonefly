@@ -37,9 +37,13 @@ use crate::status::{ChangeSourceDto, StatusDto};
 /// Sizes and intervals of the event stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventStreamSettings {
-    /// A comment after this long without an event, so proxies and clients see the stream is
-    /// alive. It carries a fresh resume cursor too.
-    pub keepalive: Duration,
+    /// A `heartbeat` event after this long without another, so proxies and clients see the
+    /// stream is alive, and how fresh the hub's view is. It carries a fresh resume cursor too.
+    pub heartbeat: Duration,
+    /// A hub that has not known itself up to date for this long (its listening connection is
+    /// down) ends its streams and refuses new ones, so clients move to a replica that hears
+    /// the changes. Well over the listener's own heartbeat, which a quiet hub waits for.
+    pub stale_after: Duration,
     /// Events held for a follower that has not read them yet; one more and it is dropped.
     pub buffer: usize,
     /// Followers one process serves at once; more are refused with 503.
@@ -52,7 +56,8 @@ pub struct EventStreamSettings {
 impl Default for EventStreamSettings {
     fn default() -> Self {
         Self {
-            keepalive: Duration::from_secs(15),
+            heartbeat: Duration::from_secs(15),
+            stale_after: Duration::from_secs(30),
             buffer: 256,
             max_followers: 2_000,
             retry_min: Duration::from_millis(500),
@@ -71,6 +76,10 @@ pub(crate) enum Closed {
     SlowConsumer,
     /// The server is shutting down. Reconnect with `Last-Event-ID`; another replica answers.
     ShuttingDown,
+    /// This replica has not heard the status changes for a while (it lost its database
+    /// listener). Reconnect with `Last-Event-ID`; another replica may answer, and this one
+    /// refuses new streams until it hears them again.
+    ServerStale,
 }
 
 impl Closed {
@@ -78,6 +87,7 @@ impl Closed {
         match self {
             Self::SlowConsumer => "slow_consumer",
             Self::ShuttingDown => "shutting_down",
+            Self::ServerStale => "server_stale",
         }
     }
 }
@@ -133,6 +143,7 @@ impl std::fmt::Debug for EventHub {
 enum Refused {
     Full,
     ShuttingDown,
+    Stale,
 }
 
 /// A follower's end: its deliveries, and the reason if the hub drops it. Dropping it (the
@@ -175,6 +186,15 @@ impl EventHub {
         lock(&self.hub.followers).by_id.len()
     }
 
+    /// Whether the hub has not known itself up to date for longer than it serves streams
+    /// for: its listening connection is down, or was never up.
+    pub fn is_stale(&self) -> bool {
+        let quiet = self.hub.events.now().duration_since(self.up_to_date());
+        quiet
+            > jiff::SignedDuration::try_from(self.hub.settings.stale_after)
+                .unwrap_or(jiff::SignedDuration::MAX)
+    }
+
     /// Listens for status changes and fans them out until `shutdown` completes, then ends
     /// every stream. Run it once per process.
     pub async fn run(self, shutdown: impl Future<Output = ()>) {
@@ -207,6 +227,11 @@ impl EventHub {
     fn subscribe(&self, tenant: TenantId) -> Result<Subscription, Refused> {
         if self.hub.shut.load(Ordering::SeqCst) {
             return Err(Refused::ShuttingDown);
+        }
+        // A stream from a hub that cannot hear the changes would show a frozen view as live;
+        // the client is better served by another replica.
+        if self.is_stale() {
+            return Err(Refused::Stale);
         }
         let mut followers = lock(&self.hub.followers);
         if followers.by_id.len() >= self.hub.settings.max_followers {
@@ -470,6 +495,17 @@ pub(crate) struct StreamReadyEvent {
     replayed: usize,
 }
 
+/// The data of a `heartbeat` event, sent after every 15 seconds without another event. Its
+/// id is a resume cursor: keep it as the last event id.
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct StreamHeartbeatEvent {
+    /// The server has sent every change committed before this moment, or will replay it on a
+    /// resume (RFC 3339, UTC). When it falls far behind the clock, what is shown may be stale;
+    /// the server ends the stream (`closed`, `server_stale`) after 30 seconds of it.
+    #[schema(value_type = String, format = DateTime)]
+    live_as_of: Timestamp,
+}
+
 /// Why the client must reload what it shows.
 #[derive(Debug, Clone, Copy, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -538,8 +574,8 @@ fn status_event(event: &StatusEvent) -> Event {
 }
 
 /// One follower's stream: what is queued first (`ready`, then a replay or `resync`), then
-/// what the hub delivers, a keepalive after every quiet interval, and `closed` when the hub
-/// drops it.
+/// what the hub delivers, a `heartbeat` after every quiet interval, and `closed` when the
+/// hub drops it or stops hearing the changes.
 struct Following {
     hub: EventHub,
     subscription: Subscription,
@@ -558,7 +594,7 @@ impl Following {
         if self.done {
             return None;
         }
-        let keepalive = self.hub.hub.settings.keepalive;
+        let heartbeat = self.hub.hub.settings.heartbeat;
         loop {
             tokio::select! {
                 biased;
@@ -591,10 +627,32 @@ impl Following {
                         return Some(sse("closed", None, &StreamClosedEvent { reason }));
                     }
                 },
-                () = tokio::time::sleep(keepalive) => {
-                    // No data: the client dispatches nothing, but remembers the id, so a
-                    // reconnect after a quiet hour still resumes instead of reloading.
-                    return Some(Event::default().comment("keepalive").id(self.hub.cursor().to_string()));
+                () = tokio::time::sleep(heartbeat) => {
+                    if self.hub.is_stale() {
+                        // The hub has heard nothing for a while: what this stream shows may be
+                        // frozen. Ending it moves the client to a replica that hears changes
+                        // (this one refuses new streams meanwhile); it resumes from its last id.
+                        self.done = true;
+                        metrics::counter!(
+                            "stonefly_event_followers_dropped_total",
+                            "reason" => Closed::ServerStale.as_str()
+                        )
+                        .increment(1);
+                        return Some(sse(
+                            "closed",
+                            None,
+                            &StreamClosedEvent { reason: Closed::ServerStale },
+                        ));
+                    }
+                    // Dispatched, unlike a comment: the client sees how fresh the hub's view is
+                    // (and can tell a quiet feed from a dead one), and keeps the cursor to
+                    // resume from, after a quiet hour too, or when it must open a new stream
+                    // itself after an error status.
+                    return Some(sse(
+                        "heartbeat",
+                        Some(self.hub.cursor()),
+                        &StreamHeartbeatEvent { live_as_of: self.hub.up_to_date() },
+                    ));
                 }
             }
         }
@@ -613,11 +671,13 @@ fn last_event_id<'a>(headers: &'a HeaderMap, params: &'a EventParams) -> Option<
 /// The first event is `ready`; load what you show after it. Then `status` events, one per
 /// recorded status change, each with the change's id as its event id. To resume after a
 /// disconnection send the last id received as `Last-Event-ID` (browsers do this by
-/// themselves): the changes since are replayed, possibly with a few you already have (they
-/// carry the current status, so applying one twice is harmless). When they cannot all be
-/// replayed you get `resync` instead: reload. A comment comes every 15 seconds when nothing
-/// else does. The server ends a stream with `closed`: when the client reads too slowly, and
-/// at shutdown; reconnect with `Last-Event-ID`.
+/// themselves; a client opening a new stream itself passes `last_event_id`): the changes
+/// since are replayed, possibly with a few you already have (they carry the current status,
+/// so applying one twice is harmless). When they cannot all be replayed you get `resync`
+/// instead: reload. A `heartbeat` comes every 15 seconds when nothing else does, with a fresh
+/// resume cursor as its id and how fresh the server's view is. The server ends a stream with
+/// `closed`: when the client reads too slowly, at shutdown, and when this replica has not
+/// heard the changes for about 30 seconds; reconnect with `Last-Event-ID`.
 #[utoipa::path(
     get,
     path = "/events",
@@ -630,7 +690,8 @@ fn last_event_id<'a>(headers: &'a HeaderMap, params: &'a EventParams) -> Option<
     responses(
         (status = 200, description = "An endless `text/event-stream`. Events: `ready` \
             (`StreamReadyEvent`), `status` (`StatusChangeEvent`), `resync` (`StreamResyncEvent`), \
-            `closed` (`StreamClosedEvent`)", content_type = "text/event-stream", body = String),
+            `heartbeat` (`StreamHeartbeatEvent`), `closed` (`StreamClosedEvent`)",
+            content_type = "text/event-stream", body = String),
         EventProblems
     )
 )]
@@ -648,7 +709,7 @@ pub(crate) async fn stream_events(
             tracing::warn!("event followers at the limit; refusing another");
             ApiError::Unavailable
         }
-        Refused::ShuttingDown => ApiError::Unavailable,
+        Refused::ShuttingDown | Refused::Stale => ApiError::Unavailable,
     })?;
     let live_from = hub.up_to_date();
     let cursor = hub.cursor();

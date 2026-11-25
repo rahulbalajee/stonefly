@@ -3,7 +3,9 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::error::{FieldError, Problem};
-use crate::events::{StatusChangeEvent, StreamClosedEvent, StreamReadyEvent, StreamResyncEvent};
+use crate::events::{
+    StatusChangeEvent, StreamClosedEvent, StreamHeartbeatEvent, StreamReadyEvent, StreamResyncEvent,
+};
 use crate::state::AppState;
 use crate::{
     agents, auth_profiles, channels, endpoints, events, me, probe_profiles, probe_tests, status,
@@ -28,6 +30,7 @@ use crate::{
         StatusChangeEvent,
         StreamReadyEvent,
         StreamResyncEvent,
+        StreamHeartbeatEvent,
         StreamClosedEvent
     )),
     tags(
