@@ -59,12 +59,13 @@ every console until a reload.
 **Resume from a change id, from a minute before it.** Every `status` event's id is its change's
 id. A client that reconnects with `Last-Event-ID` is replayed the newest change of each of the
 tenant's endpoints and channels recorded from one minute (the lookback) before that id's
-time, minus the change it names. Only the newest, so an incident that flips 2,000 endpoints
-many times replays as 2,000 events, bounded by the endpoint count and not the change count. The lookback
-covers the time between taking an id and committing, and the clock difference between
-replicas. So a resume may repeat a few changes the client has, and never skips one. Every
-event carries the current status of its endpoint and channel, so applying one twice is
-harmless. The stream subscribes before it reads the replay, so nothing falls between them.
+time, minus the change it names. Only the newest, so an incident that flips 2,000
+endpoints many times replays as 2,000 events, bounded by the endpoint count and not the
+change count. The lookback covers the time between taking an id and committing, and the
+clock difference between replicas. So a resume may repeat a few changes the client has, and
+never skips one. Every event carries the current status of its endpoint and channel, so
+applying one twice is harmless. The stream subscribes before it reads the replay, so nothing
+falls between them.
 
 **Views carry versions.** An event's view of its endpoint and channel (status, since, and
 the endpoint's reason) is read when the event is read, and events read at different moments
@@ -139,8 +140,9 @@ period on streams that never end; clients reconnect to another replica.
   full history is the history endpoints'.
 - The lookback is only safe while every transaction that writes `status_changes` or
   `channel_changes` commits within N seconds of taking its change's id, N well under the
-  lookback: the time budget of the ingestion and staleness transactions (PR 1.4), and the
-  endpoint delete's, which is a handful of short statements.
+  minute: ingestion's transaction time bound, watched by its commit-lag metric, and the
+  endpoint delete, a handful of short statements. A transaction that could run longer would
+  need a longer lookback, or a commit watermark.
 - The Gateway must not time out the event stream: Envoy's default 15 second route timeout would
   cut every stream, so the HTTPRoute rule for `/api/v1/events` sets its request timeout to none
   (master plan 4.10, in the chart PR).
