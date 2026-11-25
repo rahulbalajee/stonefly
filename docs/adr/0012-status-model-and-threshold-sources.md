@@ -367,7 +367,7 @@ lag a copy's age can hide: 2.5 TD where the read two back allowed one or two rel
 (two edges at 4 s 0.85x: 122 s against 104 s; 0.97x: 546 s against 398 s; 6 s 0.97x: 819 s
 against 591 s). Every run was still caught, 6 s 0.97x within the 900 s growth window.
 
-What remains, for the owner to weigh: until a read has served a stale copy, nothing in the
+What remains: until a read has served a stale copy, nothing in the
 reads tells several copies from one, so the arrival bound is one cache's. Copies that happen
 never to step back can then alias into growth, every case below before any stale copy, the
 two-edge ones recovering at the next read:
@@ -383,7 +383,7 @@ two-edge ones recovering at the next read:
 Stonefly behaved the same before stale copies were told apart, since no read there steps back
 (pinned as `two_copies_that_never_step_back_can_alias` in `properties.rs`). The choices:
 
-- **A (kept): the copy-age bound only once a stale copy has been seen.** One edge is as fast as
+- **A (chosen): the copy-age bound only once a stale copy has been seen.** One edge is as fast as
   before, and the residual above stays until the `Age` header tells each copy's age.
 - **B: the copy-age bound from the first read.** Provably safe for any number of edges: none of
   the runs above went down or warned, nor any of 90,160 healthy runs behind one cache
@@ -396,6 +396,12 @@ Stonefly behaved the same before stale copies were told apart, since no read the
   seen.** None of the runs above went down or warned, but it is only proven for two edges in
   turn before a stale copy; one edge pays a reload interval: 4 s 0.85x 102 s, 0.97x 458 s, 6 s
   0.97x 687 s, 2 s 0.97x 229 s, and "growing" reads amber.
+
+The owner chose A on 2026-11-25, with the measurements above in front of him: detection behind
+a single edge stays as fast as before, and the rare brief false down behind out-of-step edges
+before any stale copy is accepted until the agent reports the HTTP `Age` header, which replaces
+the copy-age bound per read in `copy_refreshed_after` (history.rs). Paging (Phase 2) is
+planned to wait a hold time before firing, which would absorb a down this short.
 
 Not ported: the MediaPackage active-input switch, which needs platform signals (Phase 8).
 
