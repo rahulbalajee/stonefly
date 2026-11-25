@@ -145,11 +145,14 @@ impl Registries {
 
     /// The scheme of a credential, sent only to the hosts the auth profile allows: the agent
     /// checks every request, redirects included, before adding it (ADR 0014). A credential
-    /// without a usable list of hosts is refused, never sent everywhere.
+    /// without a usable list of hosts is refused, never sent everywhere. When `endpoint` is
+    /// https the credential is never sent over plain http, even to an allowed host a playlist
+    /// lists: such a request fails as blocked, unsent, saying why.
     pub fn credential(
         &self,
         credential: &Credential,
         allowed_hosts: &[String],
+        endpoint: &Url,
     ) -> Result<Arc<dyn CredentialScheme>, Unusable> {
         let hosts = AllowedHosts::parse(allowed_hosts).map_err(|errors| {
             Unusable(format!(
@@ -172,6 +175,7 @@ impl Registries {
         Ok(Arc::new(HostBound {
             inner: spec.into_scheme(),
             hosts,
+            https_only: endpoint.scheme() == "https",
         }))
     }
 }
@@ -208,6 +212,8 @@ fn static_credentials(
 struct HostBound {
     inner: Arc<dyn CredentialScheme>,
     hosts: AllowedHosts,
+    /// The endpoint is https: the credential goes over https only.
+    https_only: bool,
 }
 
 impl CredentialScheme for HostBound {
@@ -218,6 +224,20 @@ impl CredentialScheme for HostBound {
     fn apply(&self, request: &mut OutgoingRequest) -> Result<(), CredentialError> {
         let host = request.url().host_str().unwrap_or_default();
         if self.hosts.permits(host) {
+            // A playlist of an https endpoint may list a plain http URI on an allowed host;
+            // the fetcher refuses such a downgrade on a redirect but follows what a playlist
+            // lists. No auth profile can opt in to sending a credential in clear, so the
+            // request fails as blocked, unsent, rather than going without it and reading as a
+            // stream fault (a 403).
+            if self.https_only && request.url().scheme() != "https" {
+                tracing::warn!(
+                    host,
+                    "credential withheld: an https endpoint lists a plain http URI"
+                );
+                metrics::counter!("stonefly_agent_credentials_downgrades_refused_total")
+                    .increment(1);
+                return Err(CredentialError::Downgrade);
+            }
             return self.inner.apply(request);
         }
         // The host is not secret; the request goes without the credential.
@@ -258,6 +278,39 @@ mod tests {
         }
     }
 
+    fn endpoint(scheme: &str) -> Url {
+        Url::parse(&format!("{scheme}://cdn.example.com/live/master.m3u8")).unwrap()
+    }
+
+    #[test]
+    fn a_credential_of_an_https_endpoint_never_goes_over_plain_http() {
+        let registries = Registries::builtin();
+        let hosts = ["cdn.example.com".to_owned(), "other.example.com".to_owned()];
+        let scheme = registries
+            .credential(&credential(), &hosts, &endpoint("https"))
+            .unwrap();
+        // A plain http URI on an allowed host, as a playlist may list: refused, nothing set.
+        let mut request = OutgoingRequest::new(
+            Url::parse("http://cdn.example.com/live/low/index.m3u8").unwrap(),
+            Timestamp::UNIX_EPOCH,
+        );
+        assert_eq!(scheme.apply(&mut request), Err(CredentialError::Downgrade));
+        assert!(request.headers().get("x-token").is_none());
+        assert_eq!(request.url().query(), None);
+        // Over https it goes as before.
+        let request = apply(scheme.as_ref(), "https://other.example.com/live/1.ts");
+        assert_eq!(request.headers()["x-token"], "h3ader-secret");
+        // A host off the list gets nothing either way, and is not refused for it.
+        let request = apply(scheme.as_ref(), "http://elsewhere.example.org/live/1.ts");
+        assert!(request.headers().get("x-token").is_none());
+        // An http endpoint's credential already goes over http: nothing changes for it.
+        let plain = registries
+            .credential(&credential(), &hosts, &endpoint("http"))
+            .unwrap();
+        let request = apply(plain.as_ref(), "http://cdn.example.com/live/low/index.m3u8");
+        assert_eq!(request.headers()["x-token"], "h3ader-secret");
+    }
+
     fn apply(scheme: &dyn CredentialScheme, url: &str) -> OutgoingRequest {
         let mut request = OutgoingRequest::new(Url::parse(url).unwrap(), Timestamp::UNIX_EPOCH);
         scheme.apply(&mut request).unwrap();
@@ -274,6 +327,7 @@ mod tests {
                     "cdn.example.com".to_owned(),
                     "*.edge.example.net".to_owned(),
                 ],
+                &endpoint("https"),
             )
             .unwrap();
         assert_eq!(scheme.kind(), CredentialKind::Static);
@@ -308,7 +362,7 @@ mod tests {
     #[test]
     fn a_credential_without_usable_hosts_is_refused_and_errors_quote_no_value() {
         let registries = Registries::builtin();
-        let Err(error) = registries.credential(&credential(), &[]) else {
+        let Err(error) = registries.credential(&credential(), &[], &endpoint("https")) else {
             panic!("a credential without hosts was accepted");
         };
         assert!(error.0.contains("allowed hosts"), "{error}");
@@ -322,7 +376,9 @@ mod tests {
             cookies: Vec::new(),
             bearer_token: Some(SecretValue::from("not a b64 token!".to_owned())),
         };
-        let Err(error) = registries.credential(&bad, &["cdn.example.com".to_owned()]) else {
+        let Err(error) =
+            registries.credential(&bad, &["cdn.example.com".to_owned()], &endpoint("https"))
+        else {
             panic!("a reserved header was accepted");
         };
         assert!(!error.0.contains("v4lue-secret"), "{error}");

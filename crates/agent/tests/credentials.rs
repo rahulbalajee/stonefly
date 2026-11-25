@@ -1,6 +1,7 @@
 //! Credentials through the real fetcher: an assignment's credential reaches only the hosts its
-//! auth profile allows, on every request a session makes, and no credential value reaches a
-//! report or a log line. Real sockets on loopback, so real time.
+//! auth profile allows, on every request a session makes, never over plain http when the
+//! endpoint is https, and no credential value reaches a report or a log line. Real sockets on
+//! loopback, so real time.
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
@@ -14,16 +15,22 @@ use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use ipnet::IpNet;
+use jiff::SignedDuration;
+use stonefly_agent_core::http::Http;
 use stonefly_agent_core::registry::Registries;
 use stonefly_agent_core::session::{ProbeSessions, SessionSettings};
 use stonefly_agent_core::sink::{Item, ObservationSink};
 use stonefly_agent_core::supervisor::SessionFactory;
 use stonefly_application::system::SystemClock;
-use stonefly_infra_http::{AddressPolicy, Fetcher, HostResolver};
+use stonefly_infra_http::{
+    AddressPolicy, Fetch, FetchRecord, FetchRequest, Fetcher, HostResolver, Limits, Redaction,
+    ResponseRecord,
+};
 use stonefly_protocol::{
-    Assignment, Credential, ProbeSettings, ReadOutcome, RenditionSelection, Sampling, SecretValue,
-    Source,
+    Assignment, Credential, FailureKind, ProbeSettings, ReadOutcome, RenditionSelection, Sampling,
+    SecretValue, Source,
 };
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -225,6 +232,129 @@ async fn a_credential_reaches_only_the_allowed_hosts_and_no_report() {
             .all(|read| matches!(read.outcome, ReadOutcome::Ok(_)))
     );
     let everything = format!("{observed:?}");
+    for secret in ["h3ader-s3cret", "qu3ry-s3cret", "c00kie-s3cret"] {
+        assert!(!everything.contains(secret), "{secret} reached a report");
+    }
+}
+
+/// The real fetcher behind an https ladder the test cannot serve without TLS: requests for an
+/// https URL get `ladder`, as the endpoint's origin would answer; every other request goes
+/// through the fetcher, credentials and all.
+struct HttpsLadder {
+    fetcher: Fetcher,
+    ladder: String,
+}
+
+#[async_trait]
+impl Http for HttpsLadder {
+    async fn fetch(&self, request: &FetchRequest) -> Fetch {
+        if request.url().scheme() != "https" {
+            return self.fetcher.fetch(request).await;
+        }
+        let record = FetchRecord {
+            started_at: jiff::Timestamp::now(),
+            kind: request.kind(),
+            url: Redaction::new().url(request.url()),
+            redirects: Vec::new(),
+            elapsed: SignedDuration::from_millis(5),
+            response: Some(ResponseRecord {
+                status: 200,
+                server_ip: None,
+                headers: Vec::new(),
+                time_to_first_byte: SignedDuration::from_millis(5),
+                bytes: u64::try_from(self.ladder.len()).unwrap(),
+            }),
+        };
+        Fetch::new(
+            record,
+            Ok(Bytes::from(self.ladder.clone())),
+            request.url().clone(),
+        )
+    }
+
+    fn limits(&self) -> Limits {
+        *self.fetcher.limits()
+    }
+}
+
+#[tokio::test]
+async fn an_https_endpoints_credential_never_goes_over_plain_http() {
+    // The https ladder lists one rendition over plain http on an allowed host (the credential
+    // would go there in clear) and one on a host off the list (nothing to withhold).
+    let server = serve().await;
+    let port = server.port;
+    let http = HttpsLadder {
+        fetcher: Fetcher::builder(
+            AddressPolicy::new().allow(["127.0.0.1/32".parse::<IpNet>().unwrap()]),
+        )
+        .resolver(Arc::new(Loopback))
+        .build()
+        .unwrap(),
+        ladder: format!(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\n\
+             http://cdn.example.test:{port}/live/low/index.m3u8\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=2800000\n\
+             http://other.example.test:{port}/live/high/index.m3u8\n"
+        ),
+    };
+    let mut assignment = assignment(port);
+    assignment.source = Source::Static {
+        url: "https://cdn.example.test/live/master.m3u8".to_owned(),
+    };
+    let (sink, mut receiver) = ObservationSink::channel(1_000);
+    let sessions = ProbeSessions::new(
+        Arc::new(Registries::builtin()),
+        Arc::new(http),
+        Arc::new(SystemClock),
+        sink,
+        SessionSettings::default(),
+    );
+    let stop = CancellationToken::new();
+    let task = sessions.start(assignment, stop.clone());
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    stop.cancel();
+    task.await.unwrap();
+
+    let seen = server.seen.lock().unwrap().clone();
+    assert!(
+        seen.iter().all(|seen| seen.host != "cdn.example.test"),
+        "a request went to the allowed host over http: {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|seen| seen.host == "other.example.test" && seen.token_header.is_none()),
+        "{seen:?}"
+    );
+
+    let mut reads = Vec::new();
+    while let Ok(observed) = receiver.try_recv() {
+        if let Item::Poll(poll) = observed.item {
+            reads.extend(poll.renditions);
+        }
+    }
+    let low: Vec<_> = reads
+        .iter()
+        .filter(|read| read.rendition.contains("low/"))
+        .collect();
+    assert!(!low.is_empty(), "{reads:?}");
+    for read in low {
+        let ReadOutcome::Failed(failure) = &read.outcome else {
+            panic!("read over plain http: {read:?}");
+        };
+        assert_eq!(failure.kind, FailureKind::Blocked);
+        assert!(
+            failure.detail.contains("endpoint is https") && failure.detail.contains("withheld"),
+            "{}",
+            failure.detail
+        );
+    }
+    assert!(
+        reads
+            .iter()
+            .filter(|read| read.rendition.contains("high/"))
+            .all(|read| matches!(read.outcome, ReadOutcome::Ok(_)))
+    );
+    let everything = format!("{reads:?}");
     for secret in ["h3ader-s3cret", "qu3ry-s3cret", "c00kie-s3cret"] {
         assert!(!everything.contains(secret), "{secret} reached a report");
     }

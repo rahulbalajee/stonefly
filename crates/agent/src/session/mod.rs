@@ -229,16 +229,17 @@ struct Session {
 impl Session {
     async fn prepare(parts: Parts, assignment: Assignment) -> Result<Self, Unusable> {
         let reader = parts.registries.reader(&assignment.format)?;
+        let resolved = parts.registries.resolve(&assignment.source).await?;
+        // Bound to the endpoint's scheme: an https endpoint's credential never goes over http.
         let scheme = assignment
             .credential
             .as_ref()
             .map(|credential| {
                 parts
                     .registries
-                    .credential(credential, &assignment.allowed_hosts)
+                    .credential(credential, &assignment.allowed_hosts, &resolved.url)
             })
             .transpose()?;
-        let resolved = parts.registries.resolve(&assignment.source).await?;
         let plan = Plan::new(
             assignment.probe.renditions,
             assignment.probe.sampling,

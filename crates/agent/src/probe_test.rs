@@ -233,12 +233,16 @@ impl ProbeTests {
         job: &ProbeTestJob,
     ) -> Result<(&'static dyn ManifestReader, Arc<Requester>, Url), Unusable> {
         let reader = self.registries.reader(&job.format)?;
+        let resolved = self.registries.resolve(&job.source).await?;
+        // Bound to the endpoint's scheme: an https endpoint's credential never goes over http.
         let scheme = job
             .credential
             .as_ref()
-            .map(|credential| self.registries.credential(credential, &job.allowed_hosts))
+            .map(|credential| {
+                self.registries
+                    .credential(credential, &job.allowed_hosts, &resolved.url)
+            })
             .transpose()?;
-        let resolved = self.registries.resolve(&job.source).await?;
         Ok((
             reader,
             Arc::new(Requester::new(
