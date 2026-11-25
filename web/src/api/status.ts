@@ -29,6 +29,15 @@ export const DETAIL_REFRESH_MS = 15_000;
 
 export const STATUSES: readonly Status[] = ["down", "degraded", "up", "unknown"];
 
+/** What needs an operator's eye: every status but up. */
+export const ATTENTION_STATUSES: readonly Status[] = ["down", "degraded", "unknown"];
+/**
+ * The most streams the "Needs attention" section holds. It is normally a handful; past this
+ * the counts tell the scale (a fleet-wide outage, or every agent gone), and the section says
+ * it shows only the first ones.
+ */
+export const ATTENTION_CAP = 100;
+
 export const statusOverviewQuery = (
   api: ApiClient,
   labels: string,
@@ -58,6 +67,47 @@ export const statusOverviewQuery = (
     refetchInterval: OVERVIEW_REFRESH_MS,
   });
 };
+
+/**
+ * Every stream that is down, degraded or unknown, through the API's own status filter: every
+ * page of it in one read, up to `ATTENTION_CAP`, so the 30 s read and a resync's reload bring
+ * the whole set back at once. Kept in the shape of a paged overview, under the overview keys,
+ * so events apply to it like to the list.
+ */
+export const attentionQuery = (api: ApiClient, labels: string) =>
+  queryOptions({
+    queryKey: monitoringKeys.attentionOverview(labels),
+    queryFn: async ({ signal }): Promise<Overview> => {
+      const status = ATTENTION_STATUSES.join(",");
+      const pages: StatusOverview[] = [];
+      const pageParams: (string | undefined)[] = [];
+      let cursor: string | undefined;
+      let loaded = 0;
+      do {
+        const page = unwrap(
+          await api.GET("/api/v1/status", {
+            params: {
+              query: {
+                limit: LIST_PAGE_SIZE,
+                status,
+                ...(labels === "" ? {} : { labels }),
+                ...(cursor === undefined ? {} : { cursor }),
+              },
+            },
+            signal,
+          }),
+        );
+        pages.push(page);
+        pageParams.push(cursor);
+        loaded += page.items.length;
+        cursor = page.next_cursor ?? undefined;
+      } while (cursor !== undefined && loaded < ATTENTION_CAP);
+      return { pages, pageParams };
+    },
+    structuralSharing: (shown: unknown, fresh: unknown) =>
+      mergeOverview(shown as Overview | undefined, fresh as Overview),
+    refetchInterval: OVERVIEW_REFRESH_MS,
+  });
 
 export const channelStatusQuery = (api: ApiClient, id: string) =>
   queryOptions({

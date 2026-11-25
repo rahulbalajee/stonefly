@@ -42,6 +42,9 @@ export const monitoringKeys = {
   /** `statuses` is the status filter as the API takes it, comma-separated. */
   statusOverview: (labels: string, statuses: string) =>
     ["status", "overview", { labels, statuses }] as const,
+  /** Every stream that needs attention, all its pages: its own entry, kept like any overview. */
+  attentionOverview: (labels: string) =>
+    ["status", "overview", { labels, statuses: "down,degraded,unknown", attention: true }] as const,
   channelStatus: (channelId: string) => ["status", "channel", channelId] as const,
   endpointStatus: (endpointId: string) => ["status", "endpoint", endpointId] as const,
   statusChanges: (endpointId: string) => ["status", "changes", endpointId] as const,

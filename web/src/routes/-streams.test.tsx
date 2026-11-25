@@ -101,6 +101,9 @@ describe("the overview's stream list", () => {
     await waitFor(() => expect(field).toHaveAttribute("aria-invalid", "true"));
     expect(field).toHaveAccessibleDescription(/every selector term must be key=value/);
     expect(screen.queryByText("Could not load the streams")).not.toBeInTheDocument();
+    // Nor in the section pinned above the list, which reads with the same selector.
+    expect(screen.queryByText(/Could not load the streams that need attention/)).toBeNull();
+    expect(screen.queryByRole("region", { name: /Needs attention/ })).toBeNull();
   });
 
   it("invites adding the first stream", async () => {

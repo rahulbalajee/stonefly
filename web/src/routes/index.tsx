@@ -1,4 +1,4 @@
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { Info, Plus, Radio } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -11,8 +11,9 @@ import {
 } from "@/api/client";
 import { useApiClient } from "@/api/context";
 import { type LiveSnapshot, useLiveEvents } from "@/api/events";
+import { STATUS_RANK } from "@/api/live-cache";
 import { useCan } from "@/api/monitoring";
-import { STATUSES, statusOverviewQuery } from "@/api/status";
+import { ATTENTION_STATUSES, attentionQuery, STATUSES, statusOverviewQuery } from "@/api/status";
 import { ErrorPanel } from "@/components/error-panel";
 import { LabelChips } from "@/components/label-chips";
 import { LiveBanner } from "@/components/live-status";
@@ -82,8 +83,85 @@ function Overview() {
       />
       <LiveBanner live={live} />
       <StatusAnnouncer />
+      <NeedsAttention live={live} />
       <StreamList live={live} />
     </div>
+  );
+}
+
+/** Down first, then degraded, then unknown; the API's order within each. */
+function worstFirst(channels: readonly ChannelOverview[]): ChannelOverview[] {
+  return channels.toSorted((a, b) => STATUS_RANK[b.status] - STATUS_RANK[a.status]);
+}
+
+/**
+ * Every stream that is down, degraded or unknown, pinned above the list, worst first. The list
+ * pages in creation order and a wall sees its first page only, so without this a stream
+ * added later that goes down would show only as a count. Follows the label filter (a wall
+ * for one customer), never the status filter. Holds every page of that set, up to
+ * `ATTENTION_CAP`, and says when there are more.
+ */
+function NeedsAttention({ live }: { live: LiveSnapshot }) {
+  const { labels = "" } = Route.useSearch();
+  const api = useApiClient();
+  const attention = useQuery(attentionQuery(api, labels));
+
+  // A selector the API refuses is said at the list's own field.
+  if (attention.error instanceof ApiError && attention.error.status === 422) return null;
+  const pages = attention.data?.pages ?? [];
+  const first = pages[0];
+  // An event can move a row to up before the next read takes it out.
+  const rows = worstFirst(pages.flatMap((page) => page.items).filter((c) => c.status !== "up"));
+  // The read stops at the cap; a cursor left on its last page means more need attention.
+  const capped = (pages.at(-1)?.next_cursor ?? null) !== null;
+  // The counts cover the whole label filter, so they say how many the cap leaves out.
+  const total =
+    capped && first !== undefined
+      ? ATTENTION_STATUSES.reduce((sum, status) => sum + first.counts[status], 0)
+      : rows.length;
+
+  return (
+    <Card aria-labelledby="attention-heading">
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-line px-5 py-4">
+        <h2 id="attention-heading" className="text-base font-semibold">
+          Needs attention
+        </h2>
+        <p className="text-sm text-muted">Down, degraded and unknown streams, worst first.</p>
+      </div>
+      {attention.isPending ? (
+        <div className="p-5">
+          <Skeleton className="h-8 w-full" />
+        </div>
+      ) : attention.isError && attention.data === undefined ? (
+        <div className="p-5">
+          <ErrorPanel
+            title="Could not load the streams that need attention"
+            error={attention.error}
+            onRetry={() => void attention.refetch()}
+          />
+        </div>
+      ) : rows.length === 0 || first === undefined ? (
+        <p className="px-5 py-4 text-sm text-muted">
+          {labels === "" ? "Every stream is up." : "Every stream matching the filter is up."}
+        </p>
+      ) : (
+        <>
+          <NotLive asOf={shownAsOf(live, attention.dataUpdatedAt)}>
+            <StreamTable
+              rows={rows}
+              columns={overviewColumns(first)}
+              caption="Streams that need attention"
+            />
+          </NotLive>
+          {capped && (
+            <p className="border-t border-line px-5 py-3 text-sm text-muted">
+              Showing the first {rows.length} of {Math.max(total, rows.length)} streams that need
+              attention. Filter the list below by status to see them all.
+            </p>
+          )}
+        </>
+      )}
+    </Card>
   );
 }
 

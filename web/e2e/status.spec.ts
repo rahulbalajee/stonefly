@@ -20,9 +20,13 @@ test("a status change arrives live on the overview and on the stream's page", as
   api.addChannel("Example News", {}, []);
 
   await page.goto("/");
-  const row = page.getByRole("row", { name: /Example Sports 1/ });
+  const streams = page.getByRole("table", { name: "Streams", exact: true });
+  const row = streams.getByRole("row", { name: /Example Sports 1/ });
   await expect(row.getByRole("cell").first()).toHaveText("Up");
   await expect(page.getByText("Live", { exact: true })).toBeVisible();
+  const attention = page.getByRole("region", { name: "Needs attention" });
+  await expect(attention).toContainText("Example News");
+  await expect(attention).not.toContainText("Example Sports 1");
 
   await live.send(api.setStatus(primary.id, "down", STALLED));
   await expect(row.getByRole("cell").first()).toHaveText("Down");
@@ -33,6 +37,10 @@ test("a status change arrives live on the overview and on the stream's page", as
   await expect(page.getByRole("status", { name: "Status changes" })).toHaveText(
     "Example Sports 1 is now down.",
   );
+  // Pinned above the list, worst first, once the section reads the stream it did not hold.
+  await expect(
+    attention.getByRole("table", { name: "Streams that need attention" }).getByRole("link"),
+  ).toHaveText(["Example Sports 1", "Example News"]);
 
   await row.getByRole("link", { name: "Example Sports 1" }).click();
   const status = page.getByRole("region", { name: "Status", exact: true });

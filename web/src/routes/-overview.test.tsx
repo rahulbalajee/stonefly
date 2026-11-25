@@ -2,6 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import type { Status } from "@/api/client";
+import { ATTENTION_CAP } from "@/api/status";
 import { FakeApi, fetchHandler } from "@/test/fake-api";
 import { renderApp } from "@/test/render";
 
@@ -41,10 +42,19 @@ function seed() {
 }
 
 function rowOf(name: string): HTMLElement {
-  const link = screen.getByRole("link", { name });
+  const streams = screen.getByRole("table", { name: "Streams" });
+  const link = within(streams).getByRole("link", { name });
   const row = link.closest("tr");
   if (row === null) throw new Error(`no row for ${name}`);
   return row;
+}
+
+/** The streams the section pinned above the list holds, in its order. */
+function needingAttention(): string[] {
+  const table = screen.getByRole("table", { name: "Streams that need attention" });
+  return within(table)
+    .getAllByRole("link")
+    .map((link) => link.textContent ?? "");
 }
 
 /** The sticky app header, the one around the main navigation. */
@@ -92,9 +102,15 @@ describe("the overview", () => {
     await userEvent.click(within(filter).getByRole("button", { name: "Degraded 1" }));
 
     await waitFor(() => expect(router.state.location.search).toEqual({ status: "degraded" }));
-    await waitFor(() => expect(screen.queryByRole("link", { name: "Example News" })).toBeNull());
-    expect(screen.getByRole("link", { name: "Example Sports 1" })).toBeInTheDocument();
-    const sent = fake.requests.filter((r) => new URL(r.url).pathname === "/api/v1/status").at(-1);
+    const streams = screen.getByRole("table", { name: "Streams" });
+    await waitFor(() =>
+      expect(within(streams).queryByRole("link", { name: "Example News" })).toBeNull(),
+    );
+    expect(within(streams).getByRole("link", { name: "Example Sports 1" })).toBeInTheDocument();
+    const sent = fake.requests
+      .filter((r) => new URL(r.url).pathname === "/api/v1/status")
+      .filter((r) => new URL(r.url).searchParams.get("status") !== "down,degraded,unknown")
+      .at(-1);
     expect(new URL(sent?.url ?? "").searchParams.get("status")).toBe("degraded");
     // The counts ignore the status filter, so they stay the filter's own buttons.
     expect(within(filter).getByRole("button", { name: "Up 1" })).toBeInTheDocument();
@@ -200,6 +216,88 @@ describe("the overview", () => {
     await screen.findByRole("heading", { name: "Settings", level: 1 });
     expect(events.latest().closed).toBe(false);
     expect(within(appHeader()).queryByText(/Live|Connecting/)).toBeNull();
+  });
+
+  it("pins every stream that needs attention above the list, worst first, past the list's first page", async () => {
+    const fake = new FakeApi();
+    // Pages of two: the list shows the first two streams, both up.
+    fake.pageSize = 2;
+    const up = (name: string) => {
+      const [endpoint] = fake.addChannel(name, {}, [
+        { name: "primary", url: `https://origin.example.com/${name}/master.m3u8` },
+      ]).endpoints;
+      if (endpoint === undefined) throw new Error();
+      fake.setStatus(endpoint.id, "up", "all checks pass");
+      return endpoint;
+    };
+    up("Example Alpha");
+    up("Example Bravo");
+    up("Example Charlie");
+    // A stream with no endpoint is unknown: nothing watches it.
+    fake.addChannel("Example Delta", {}, []);
+    fake.setStatus(up("Example Echo").id, "degraded", "segment_slow: 1.4x");
+    fake.setStatus(up("Example Foxtrot").id, "down", "playlist_stalled: 24 s");
+    render(fake);
+
+    await waitFor(() =>
+      expect(needingAttention()).toEqual(["Example Foxtrot", "Example Echo", "Example Delta"]),
+    );
+    const streams = screen.getByRole("table", { name: "Streams" });
+    expect(within(streams).queryByRole("link", { name: "Example Foxtrot" })).toBeNull();
+    // Every page of the filtered set, and nothing that is up.
+    const asked = fake.requests
+      .map((r) => new URL(r.url).searchParams)
+      .filter((q) => q.get("status") === "down,degraded,unknown");
+    expect(asked.length).toBeGreaterThanOrEqual(2);
+    const section = screen.getByRole("region", { name: /Needs attention/ });
+    expect(within(section).queryByText(/Showing/)).toBeNull();
+  });
+
+  it("follows the streams that need attention live", async () => {
+    const { fake, cdnB, newsPrimary } = seed();
+    const { events } = render(fake);
+    await waitFor(() => expect(needingAttention()).toEqual(["Example Sports 1"]));
+    events.latest().emit("ready", { live_from: "2027-01-15T08:00:10Z", replayed: 0 }, "c0");
+
+    // Example News goes down: it was not in the section, so the section is read again.
+    const down = fake.setStatus(newsPrimary.id, "down", "playlist_stalled: 24 s");
+    events.latest().emit(down.type, down.data, down.id);
+    await waitFor(() => expect(needingAttention()).toEqual(["Example News", "Example Sports 1"]), {
+      timeout: 4_000,
+    });
+
+    // Example Sports 1 recovers: it leaves the section at once, before any read.
+    const recovered = fake.setStatus(cdnB.id, "up", "all checks pass");
+    events.latest().emit(recovered.type, recovered.data, recovered.id);
+    await waitFor(() => expect(needingAttention()).toEqual(["Example News"]));
+  });
+
+  it("says so when every stream is up", async () => {
+    const fake = new FakeApi();
+    const [endpoint] = fake.addChannel("Example News", {}, [
+      { name: "primary", url: "https://origin.example.com/news/master.m3u8" },
+    ]).endpoints;
+    if (endpoint === undefined) throw new Error();
+    fake.setStatus(endpoint.id, "up", "all checks pass");
+    render(fake);
+    const section = await screen.findByRole("region", { name: /Needs attention/ });
+    expect(await within(section).findByText("Every stream is up.")).toBeInTheDocument();
+  });
+
+  it("says when more streams need attention than the section holds", async () => {
+    const fake = new FakeApi();
+    for (let i = 0; i <= ATTENTION_CAP; i += 1) {
+      fake.addChannel(`Example ${String(i).padStart(3, "0")}`, {}, []);
+    }
+    render(fake);
+    const section = await screen.findByRole("region", { name: /Needs attention/ });
+    expect(
+      await within(section).findByText(
+        `Showing the first ${ATTENTION_CAP} of ${ATTENTION_CAP + 1} streams that need attention.`,
+        { exact: false },
+      ),
+    ).toBeInTheDocument();
+    expect(needingAttention()).toHaveLength(ATTENTION_CAP);
   });
 
   it("notes a minute history far behind, and one not rolled up yet", async () => {

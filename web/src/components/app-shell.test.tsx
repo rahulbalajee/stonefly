@@ -16,9 +16,19 @@ const DEV_USER = {
 
 /** The signed-in user, and an empty list for every page that asks for one. */
 function shellApi(request: Request): Response {
-  return new URL(request.url).pathname === "/api/v1/me"
-    ? json(DEV_USER)
-    : json({ items: [], next_cursor: null });
+  const path = new URL(request.url).pathname;
+  if (path === "/api/v1/me") return json(DEV_USER);
+  if (path === "/api/v1/status") {
+    return json({
+      as_of: "2027-01-15T08:00:00Z",
+      counts: { up: 0, degraded: 0, down: 0, unknown: 0 },
+      strip_start: "2027-01-15T07:01:00Z",
+      strip_provisional_from: "2027-01-15T07:56:00Z",
+      items: [],
+      next_cursor: null,
+    });
+  }
+  return json({ items: [], next_cursor: null });
 }
 
 describe("app shell", () => {
@@ -74,7 +84,8 @@ describe("app shell", () => {
     await screen.findByText("Could not load the streams");
     const paths = requests.map((r) => new URL(r.url).pathname);
     expect(paths.filter((p) => p === "/api/v1/me")).toHaveLength(1);
-    expect(paths.filter((p) => p === "/api/v1/status")).toHaveLength(1);
+    // Once for the list and once for the streams that need attention.
+    expect(paths.filter((p) => p === "/api/v1/status")).toHaveLength(2);
   });
 
   it("mounts and applies display settings when browser storage is blocked", async () => {
