@@ -34,7 +34,8 @@
 //! time per throughput phase (60), `STONEFLY_BENCH_DRAIN_SECONDS` of backlog to drain for real at
 //! the end (0: computed from the measured rate instead), `STONEFLY_BENCH_CONNECTIONS` ingestion may
 //! hold at once (8), `STONEFLY_BENCH_CONCURRENCY` reports of one batch at once (as many),
-//! `STONEFLY_BENCH_POOL` connections (two more), `STONEFLY_BENCH_WORKERS` runtime threads (4).
+//! `STONEFLY_BENCH_POOL` connections (two more), `STONEFLY_BENCH_WORKERS` runtime threads (4),
+//! `STONEFLY_BENCH_EXTRA_CUTS` other batch cuts to run with audio apart (`2500,10000`; none).
 
 #![allow(
     clippy::unwrap_used,
@@ -1132,23 +1133,49 @@ async fn measure(url: String, workers: usize) {
 
     let mut t = warm_to;
     let mut phases = Vec::new();
-    for (name, phasing, most) in [
-        ("audio apart, live (200 a batch)", Phasing::AudioApart, 200),
+    let mut runs = vec![
         (
-            "audio apart, backlog (500 a batch)",
+            "audio apart, live (200 a batch)".to_owned(),
+            Phasing::AudioApart,
+            200,
+        ),
+        (
+            "audio apart, backlog (500 a batch)".to_owned(),
             Phasing::AudioApart,
             500,
         ),
-        ("in step, live (200 a batch)", Phasing::InStep, 200),
-        ("in step, backlog (500 a batch)", Phasing::InStep, 500),
-    ] {
+        (
+            "in step, live (200 a batch)".to_owned(),
+            Phasing::InStep,
+            200,
+        ),
+        (
+            "in step, backlog (500 a batch)".to_owned(),
+            Phasing::InStep,
+            500,
+        ),
+    ];
+    // Other cuts the agent could make, to price a change of its cadence: larger batches carry
+    // more of each endpoint's observations in its one report.
+    for most in std::env::var("STONEFLY_BENCH_EXTRA_CUTS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|raw| raw.trim().parse::<usize>().ok())
+    {
+        runs.push((
+            format!("audio apart, cut at {most} a batch"),
+            Phasing::AudioApart,
+            most,
+        ));
+    }
+    for (name, phasing, most) in runs {
         let stop = Arc::new(AtomicBool::new(false));
         let sampler = tokio::spawn(sample_activity(url.clone(), stop.clone()));
         let phase = run(&bench, phasing, most, t, t + seconds).await;
         stop.store(true, Ordering::Relaxed);
         let activity = sampler.await.unwrap();
         t += seconds;
-        println!("{}", phase.line(name, load));
+        println!("{}", phase.line(&name, load));
         // Shares of the samples in which a pooled session was busy: in a statement on the
         // server, waiting there, or holding a transaction open while the client works.
         let busy: u64 = activity
