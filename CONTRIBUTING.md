@@ -61,6 +61,15 @@ A change is ready to merge when:
   its own either: ship it with a migration that fixes or flags the rows the new rule rejects,
   or keep a lenient path for them, and say which in the PR.
 - Database tests use `#[sqlx::test]`, which creates a throwaway database per test.
+- sqlx names that database after the test's module and function only, on the server
+  `DATABASE_URL` points at, whichever database the URL names. Two checkouts holding the same
+  tests (a branch, one stacked on it, a merge of both) that run them at the same time against
+  one server drop each other's databases and fail at random: run them one at a time, or give
+  each checkout its own server.
+- A failure inside sqlx's setup (`failed to connect to setup test database`, a `Protocol`
+  error such as `unknown message type`) is the connection, not the code under test. Through
+  Docker Desktop's port forwarding on macOS it was seen about once in 3,000 test setups; run
+  the test again before chasing it.
 
 ### Stored probe state
 

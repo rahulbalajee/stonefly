@@ -1138,6 +1138,54 @@ async fn the_engine_cannot_move_an_endpoint_while_a_report_for_it_is_written(poo
     );
 }
 
+/// The other order: the engine's move is in flight when a report arrives. The fence waits for
+/// the move to commit and then reads the new generation, so the report is fenced and never
+/// written under the generation that just ended.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_report_arriving_during_a_move_waits_for_it_and_is_fenced(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    register(&pool, AGENT_B, now()).await;
+    let ids = Arc::new(SequentialIds::default());
+    // The engine's move, not yet committed: the update rebalance makes for a moved endpoint.
+    let mut moving = pool.begin().await.unwrap();
+    sqlx::query(
+        "update assignments set agent_id = $2, generation = generation + 1 where endpoint_id = $1",
+    )
+    .bind(Uuid::from_u128(ENDPOINT))
+    .bind(Uuid::from_u128(AGENT_B))
+    .execute(&mut *moving)
+    .await
+    .unwrap();
+    let writer = {
+        let pool = pool.clone();
+        let ids = ids.clone();
+        tokio::spawn(async move {
+            ingest(
+                &pool,
+                AGENT_A,
+                1,
+                &report(ENDPOINT, 1, vec![ok(0.0, 1)]),
+                &ids,
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !writer.is_finished(),
+        "a report was judged against an assignment being moved"
+    );
+    moving.commit().await.unwrap();
+    assert_eq!(
+        writer.await.unwrap(),
+        IngestOutcome::Fenced {
+            current_generation: Some(2)
+        }
+    );
+    assert_eq!(count(&pool, "probe_polls").await, 0);
+    assert_eq!(count(&pool, "endpoint_state").await, 0);
+}
+
 /// Places every probed endpoint on one agent, whoever is live: lets a test move endpoints
 /// without waiting out a liveness timeout.
 struct OnlyAgent(u128);
@@ -2127,7 +2175,9 @@ async fn probe_tests_are_claimed_once_completed_by_their_agent_and_expire(pool: 
     // The rest expire at their deadline.
     assert_eq!(tests.expire(plus(29.0)).await.unwrap(), 0);
     assert_eq!(tests.expire(plus(30.0)).await.unwrap(), 2);
-    let late = b.first().map_or(a[1].test.id, |c| c.test.id);
+    // Lazily: when B claimed two tests, A holds only `mine`, and indexing A's second one
+    // eagerly panicked on that claim order (seen once in about 25 runs).
+    let late = b.first().map_or_else(|| a[1].test.id, |c| c.test.id);
     assert_eq!(
         tests
             .complete(
