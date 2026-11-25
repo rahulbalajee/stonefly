@@ -81,7 +81,10 @@ one it shows; a change's own fields (from, to, at, reason) are history and alway
 event, which tells the client to reload what it shows: an id this API did not issue, an id
 older than 15 minutes, or more than 2,500 endpoints and channels changed after the last
 event (those of the lookback before it do not count: they are mostly repeats). The stream
-goes on after it.
+goes on after it. A `resync` carries a resume cursor as its id, so a stream resumed after it
+is not told again: the client keeps the resync pending until its reload has succeeded,
+reloading again when the reload fails or the stream drops first, and never takes a later
+event id as proof that the reload happened.
 
 **The hub knows when it was last up to date.** It records the moment it last knew it had
 heard every change committed before it: on each announcement and on each heartbeat. A quiet

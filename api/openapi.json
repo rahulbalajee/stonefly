@@ -2286,7 +2286,7 @@
           "events"
         ],
         "summary": "Follow the tenant's status changes as Server-Sent Events.",
-        "description": "The first event is `ready`; load what you show after it. Then `status` events, one per\nrecorded status change, each with the change's id as its event id, and `channel` events\nwhen a channel's status changes with no endpoint's (an endpoint was deleted). To resume\nafter a disconnection send the last id received as `Last-Event-ID` (browsers do this by\nthemselves; a client opening a new stream itself passes `last_event_id`): the changes\nsince are replayed, possibly with a few you already have (they carry the current status,\nso applying one twice is harmless). When they cannot all be replayed you get `resync`\ninstead: reload. A `heartbeat` comes every 15 seconds when nothing else does, with a fresh\nresume cursor as its id and how fresh the server's view is. The server ends a stream with\n`closed`: when the client reads too slowly, at shutdown, and when this replica has not\nheard the changes for about 30 seconds; reconnect with `Last-Event-ID`.\n\nA resume, and a client that falls behind, get the newest change of each endpoint and\nchannel rather than every one: each event carries the status now, so the older ones add\nnothing to what is shown (the history endpoints have them all). Apply an event's\n`endpoint` and `channel` views only when their `version` is higher than the one shown.",
+        "description": "The first event is `ready`; load what you show after it. Then `status` events, one per\nrecorded status change, each with the change's id as its event id, and `channel` events\nwhen a channel's status changes with no endpoint's (an endpoint was deleted). To resume\nafter a disconnection send the last id received as `Last-Event-ID` (browsers do this by\nthemselves; a client opening a new stream itself passes `last_event_id`): the changes\nsince are replayed, possibly with a few you already have (they carry the current status,\nso applying one twice is harmless). When they cannot all be replayed you get `resync`\ninstead: reload, and keep the resync pending until the reload succeeds, since its id moves\nthe resume cursor past what was lost. A `heartbeat` comes every 15 seconds when nothing\nelse does, with a fresh\nresume cursor as its id and how fresh the server's view is. The server ends a stream with\n`closed`: when the client reads too slowly, at shutdown, and when this replica has not\nheard the changes for about 30 seconds; reconnect with `Last-Event-ID`.\n\nA resume, and a client that falls behind, get the newest change of each endpoint and\nchannel rather than every one: each event carries the status now, so the older ones add\nnothing to what is shown (the history endpoints have them all). Apply an event's\n`endpoint` and `channel` views only when their `version` is higher than the one shown.",
         "operationId": "streamEvents",
         "parameters": [
           {
@@ -2318,6 +2318,16 @@
               "text/event-stream": {
                 "schema": {
                   "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter does not parse (`last_event_id` sent twice, for example)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -5366,7 +5376,7 @@
           "live_from": {
             "type": "string",
             "format": "date-time",
-            "description": "Every change after this moment arrives on the stream (RFC 3339, UTC). Load what you\nshow after this event, not before it."
+            "description": "Up to when the server had heard every committed change as the stream opened (RFC 3339,\nUTC). Changes it hears of after it are sent on the stream: the newest of each endpoint\nand channel when the client falls behind, and none once a `closed` ends the stream; a\n`resync` says when some were lost. It is not a promise that every change after this\nmoment follows. Load what you show after this event, not before it: that load sees\nwhat came before, and a change both loaded and sent is applied by its `version`."
           },
           "replayed": {
             "type": "integer",
@@ -5377,7 +5387,7 @@
       },
       "StreamResyncEvent": {
         "type": "object",
-        "description": "The data of a `resync` event: changes were missed that cannot be replayed. Reload the\noverview and anything else shown; the stream goes on.",
+        "description": "The data of a `resync` event: changes were missed that cannot be replayed. Reload the\noverview and anything else shown; the stream goes on.\n\nIts id is a resume cursor, so a stream resumed from it is not told again: keep the resync\npending until the reload has succeeded. When the reload fails, or the stream drops before\nit completes, reload again; a later event id is no sign that the reload happened.",
         "required": [
           "reason"
         ],

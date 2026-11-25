@@ -812,8 +812,12 @@ impl From<&ChannelEvent> for ChannelChangeEvent {
 /// The data of the `ready` event, the first of every stream.
 #[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct StreamReadyEvent {
-    /// Every change after this moment arrives on the stream (RFC 3339, UTC). Load what you
-    /// show after this event, not before it.
+    /// Up to when the server had heard every committed change as the stream opened (RFC 3339,
+    /// UTC). Changes it hears of after it are sent on the stream: the newest of each endpoint
+    /// and channel when the client falls behind, and none once a `closed` ends the stream; a
+    /// `resync` says when some were lost. It is not a promise that every change after this
+    /// moment follows. Load what you show after this event, not before it: that load sees
+    /// what came before, and a change both loaded and sent is applied by its `version`.
     #[schema(value_type = String, format = DateTime)]
     live_from: Timestamp,
     /// Changes replayed after this event because the request named a last event.
@@ -859,6 +863,10 @@ impl From<ResyncReason> for ResyncReasonDto {
 
 /// The data of a `resync` event: changes were missed that cannot be replayed. Reload the
 /// overview and anything else shown; the stream goes on.
+///
+/// Its id is a resume cursor, so a stream resumed from it is not told again: keep the resync
+/// pending until the reload has succeeded. When the reload fails, or the stream drops before
+/// it completes, reload again; a later event id is no sign that the reload happened.
 #[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct StreamResyncEvent {
     reason: ResyncReasonDto,
@@ -1019,7 +1027,9 @@ fn last_event_id<'a>(headers: &'a HeaderMap, params: &'a EventParams) -> Option<
 /// themselves; a client opening a new stream itself passes `last_event_id`): the changes
 /// since are replayed, possibly with a few you already have (they carry the current status,
 /// so applying one twice is harmless). When they cannot all be replayed you get `resync`
-/// instead: reload. A `heartbeat` comes every 15 seconds when nothing else does, with a fresh
+/// instead: reload, and keep the resync pending until the reload succeeds, since its id moves
+/// the resume cursor past what was lost. A `heartbeat` comes every 15 seconds when nothing
+/// else does, with a fresh
 /// resume cursor as its id and how fresh the server's view is. The server ends a stream with
 /// `closed`: when the client reads too slowly, at shutdown, and when this replica has not
 /// heard the changes for about 30 seconds; reconnect with `Last-Event-ID`.

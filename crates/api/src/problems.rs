@@ -167,6 +167,10 @@ pub(crate) struct EventProblems;
 impl IntoResponses for EventProblems {
     fn responses() -> BTreeMap<String, RefOr<Response>> {
         problems(&[
+            (
+                400,
+                "A query parameter does not parse (`last_event_id` sent twice, for example)",
+            ),
             UNAUTHENTICATED,
             FORBIDDEN,
             (

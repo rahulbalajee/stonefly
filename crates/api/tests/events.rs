@@ -1062,6 +1062,31 @@ async fn resumes_faster_than_the_rate_are_refused_with_429() {
 }
 
 #[tokio::test]
+async fn a_query_that_does_not_parse_is_a_400_the_document_lists() {
+    let events = Events::start(quick(), EventSettings::default()).await;
+    assert_eq!(
+        problem_code(
+            events
+                .open(
+                    user(HOME, 1),
+                    "/api/v1/events?last_event_id=a&last_event_id=b",
+                    None
+                )
+                .await
+        )
+        .await,
+        (StatusCode::BAD_REQUEST, "bad_request".to_owned())
+    );
+    let spec = serde_json::to_value(stonefly_api::openapi()).unwrap();
+    assert!(
+        spec["paths"]["/api/v1/events"]["get"]["responses"]["400"].is_object(),
+        "{}",
+        spec["paths"]["/api/v1/events"]
+    );
+    events.stop().await;
+}
+
+#[tokio::test]
 async fn a_failed_read_of_an_announced_change_is_retried_before_anyone_reloads() {
     let events = Events::default().await;
     let mut follower = events.follow(HOME, None).await;
