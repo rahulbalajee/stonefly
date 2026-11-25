@@ -409,6 +409,7 @@ pub struct FakeStatusFeed {
     listeners: Mutex<Vec<mpsc::UnboundedSender<Heard>>>,
     listens: AtomicUsize,
     refuse_listen: Mutex<bool>,
+    failing_reads: AtomicUsize,
 }
 
 impl FakeStatusFeed {
@@ -448,6 +449,21 @@ impl FakeStatusFeed {
     /// While set, opening a listener fails, as when the database is unreachable.
     pub fn refuse_listening(&self, refuse: bool) {
         *lock(&self.refuse_listen) = refuse;
+    }
+
+    /// The next `n` reads of changes fail, as reads do under a burst of load or a failover.
+    pub fn fail_reads(&self, n: usize) {
+        self.failing_reads.store(n, Ordering::SeqCst);
+    }
+
+    fn read(&self) -> Result<(), RepoError> {
+        let failing = self
+            .failing_reads
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        match failing {
+            Ok(_) => Err(unavailable()),
+            Err(_) => Ok(()),
+        }
     }
 
     /// How many listeners were opened so far.
@@ -495,6 +511,7 @@ impl StatusFeed for FakeStatusFeed {
     }
 
     async fn events(&self, ids: &[Uuid]) -> Result<Vec<StatusEvent>, RepoError> {
+        self.read()?;
         Ok(lock(&self.events)
             .iter()
             .filter(|event| ids.contains(&event.change.id))
@@ -508,6 +525,7 @@ impl StatusFeed for FakeStatusFeed {
         from: Uuid,
         limit: u32,
     ) -> Result<Vec<StatusEvent>, RepoError> {
+        self.read()?;
         Ok(lock(&self.events)
             .iter()
             .filter(|event| {

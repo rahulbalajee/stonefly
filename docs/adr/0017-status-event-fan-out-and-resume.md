@@ -32,7 +32,12 @@ follows.
 buffer is full is dropped at once: its stream ends with a `closed` event (`slow_consumer`),
 sent ahead of what was still buffered, and the client reconnects with `Last-Event-ID`. One slow
 client never delays another or grows the server's memory. A process serves at most 2,000
-streams; more are refused with 503.
+streams; more are refused with 503. One user may hold at most 64 of them and one tenant at
+most 1,000, so neither can take every stream of a replica; beyond, 429
+(`too_many_streams`). A resume reads the database, so each user may start 64 at once and
+one more every 2 seconds after that (enough for a deploy that reconnects all of a user's
+streams); beyond, 429 (`too_many_resumes`). The caps are per process, the user is the
+session's subject.
 
 **Resume from a change id, from a minute before it.** Every `status` event's id is its change's
 id. A client that reconnects with `Last-Event-ID` is replayed the tenant's changes recorded
@@ -52,7 +57,10 @@ listening connection is checked every 10 seconds with a query, which answers onl
 connection and arrives after every announcement committed before it. A listening connection
 is never allowed to reconnect by itself (sqlx's eager reconnect is off): a reconnection inside
 the listener, for instance one finished by the heartbeat's query after a timeout cancelled
-the first attempt, would hide the gap. When the connection fails, or an announced change
+the first attempt, would hide the gap. A read of the hub's (the announced changes, or a
+catch-up) that fails is tried twice more after a short wait first: a single failed read
+would otherwise send every follower of every tenant a `resync`, and their reloads all at
+once weigh far more than the read. When the connection fails, or an announced change
 cannot be read, the hub listens again on a new connection first and then replays every
 tenant's changes from a lookback before that moment, so the changes of the outage reach their
 followers. The first listening connection is no exception: streams open as soon as the server

@@ -87,11 +87,24 @@ fn tenant(n: u128) -> TenantId {
 }
 
 fn actor(tenant_n: u128) -> Actor {
+    user(tenant_n, 1)
+}
+
+fn user(tenant_n: u128, user_n: u128) -> Actor {
     Actor::new(
         tenant(tenant_n),
-        UserId::from_uuid(Uuid::from_u128(1)),
+        UserId::from_uuid(Uuid::from_u128(user_n)),
         Role::Viewer,
     )
+}
+
+/// The problem code of a refused request.
+async fn problem_code(response: axum::response::Response) -> (StatusCode, String) {
+    let status = response.status();
+    assert_ne!(status, StatusCode::OK, "a stream was opened");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let problem: Value = serde_json::from_slice(&body).unwrap();
+    (status, problem["code"].as_str().unwrap().to_owned())
 }
 
 /// A status change taken now, as production ids are.
@@ -254,26 +267,26 @@ impl Events {
     }
 
     async fn follow_at(&self, tenant_n: u128, path: &str, last_event_id: Option<&str>) -> Sse {
+        let response = self.open(actor(tenant_n), path, last_event_id).await;
+        Sse::of(response)
+    }
+
+    /// Opens a stream as `actor` and hands back the response, whatever its status.
+    async fn open(
+        &self,
+        actor: Actor,
+        path: &str,
+        last_event_id: Option<&str>,
+    ) -> axum::response::Response {
         let mut request = Request::get(path);
         if let Some(id) = last_event_id {
             request = request.header("Last-Event-ID", id);
         }
-        let response = self
-            .app_for(actor(tenant_n))
+        self.app_for(actor)
             .oneshot(request.body(Body::empty()).unwrap())
             .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers()[header::CONTENT_TYPE],
-            "text/event-stream"
-        );
-        Sse {
-            body: response.into_body(),
-            buffer: String::new(),
-        }
+            .unwrap()
     }
-
     async fn stop(mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -303,6 +316,18 @@ struct Sse {
 }
 
 impl Sse {
+    fn of(response: axum::response::Response) -> Self {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        Self {
+            body: response.into_body(),
+            buffer: String::new(),
+        }
+    }
+
     /// The next block, or `None` when the stream ended.
     async fn next(&mut self) -> Option<Block> {
         tokio::time::timeout(PATIENCE, async {
@@ -794,5 +819,98 @@ async fn followers_beyond_the_limit_are_refused_and_a_gone_client_frees_its_plac
     drop(first);
     assert_eq!(events.hub.followers(), 0);
     let _second = events.follow(HOME, None).await;
+    events.stop().await;
+}
+
+// --- one user, one tenant, and the database ---------------------------------------------------
+
+#[tokio::test]
+async fn a_users_or_a_tenants_streams_beyond_their_share_are_refused_with_429() {
+    let events = Events::start(
+        EventStreamSettings {
+            max_followers_per_user: 2,
+            max_followers_per_tenant: 3,
+            ..quick()
+        },
+        EventSettings::default(),
+    )
+    .await;
+    let open = |actor: Actor| events.open(actor, "/api/v1/events", None);
+    let first = Sse::of(open(user(HOME, 1)).await);
+    let _second = Sse::of(open(user(HOME, 1)).await);
+    // One user cannot take every stream of a replica.
+    assert_eq!(
+        problem_code(open(user(HOME, 1)).await).await,
+        (StatusCode::TOO_MANY_REQUESTS, "too_many_streams".to_owned())
+    );
+    // Nor can one tenant: its other users share what is left of its part.
+    let _third = Sse::of(open(user(HOME, 2)).await);
+    assert_eq!(
+        problem_code(open(user(HOME, 3)).await).await,
+        (StatusCode::TOO_MANY_REQUESTS, "too_many_streams".to_owned())
+    );
+    // Another tenant is not held up by it.
+    let _other = Sse::of(open(user(OTHER, 1)).await);
+    // A stream that ends gives its place back, to its user and to its tenant.
+    drop(first);
+    let _again = Sse::of(open(user(HOME, 1)).await);
+    events.stop().await;
+}
+
+#[tokio::test]
+async fn resumes_faster_than_the_rate_are_refused_with_429() {
+    let events = Events::start(
+        EventStreamSettings {
+            resume_burst: 2,
+            resume_every: Duration::from_secs(3_600),
+            ..quick()
+        },
+        EventSettings::default(),
+    )
+    .await;
+    let seen = event(HOME, Status::Down);
+    events.feed.commit(seen.clone());
+    settle().await;
+    let last = seen.change.id.to_string();
+    // Each resume reads the database: a client looping on them is held to the rate.
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        held.push(Sse::of(
+            events
+                .open(user(HOME, 1), "/api/v1/events", Some(&last))
+                .await,
+        ));
+    }
+    assert_eq!(
+        problem_code(
+            events
+                .open(user(HOME, 1), "/api/v1/events", Some(&last))
+                .await
+        )
+        .await,
+        (StatusCode::TOO_MANY_REQUESTS, "too_many_resumes".to_owned())
+    );
+    // A fresh stream reads nothing, and another user has a rate of its own.
+    let _fresh = Sse::of(events.open(user(HOME, 1), "/api/v1/events", None).await);
+    let _other = Sse::of(
+        events
+            .open(user(HOME, 2), "/api/v1/events", Some(&last))
+            .await,
+    );
+    events.stop().await;
+}
+
+#[tokio::test]
+async fn a_failed_read_of_an_announced_change_is_retried_before_anyone_reloads() {
+    let events = Events::default().await;
+    let mut follower = events.follow(HOME, None).await;
+    assert_eq!(named(&follower.next_event().await), "ready");
+    // The database fails the next two reads, as under a burst of load or a failover.
+    events.feed.fail_reads(2);
+    let change = event(HOME, Status::Down);
+    events.feed.commit(change.clone());
+    let heard = follower.next_event().await;
+    assert_eq!(named(&heard), "status", "{heard:?}");
+    assert_eq!(heard.id.unwrap(), change.change.id.to_string());
     events.stop().await;
 }

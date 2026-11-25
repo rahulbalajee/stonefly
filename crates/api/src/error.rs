@@ -75,6 +75,13 @@ pub enum ApiError {
     Timeout,
     #[error("a dependency is unavailable")]
     Unavailable,
+    /// The caller's user or tenant already has as many event streams open on this server as
+    /// it may.
+    #[error("this {per} already has {limit} event streams open on this server; close one first")]
+    TooManyStreams { per: &'static str, limit: usize },
+    /// The caller resumes event streams faster than the server allows.
+    #[error("event streams are resumed faster than this server allows; try again in a few seconds")]
+    TooManyResumes,
     /// The server has no key to seal or open secrets with (a local server without a key file).
     #[error("secret encryption is not configured on this server")]
     SecretsUnavailable,
@@ -101,6 +108,8 @@ impl ApiError {
             }
             Self::Timeout => (StatusCode::SERVICE_UNAVAILABLE, "request_timeout"),
             Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            Self::TooManyStreams { .. } => (StatusCode::TOO_MANY_REQUESTS, "too_many_streams"),
+            Self::TooManyResumes => (StatusCode::TOO_MANY_REQUESTS, "too_many_resumes"),
             Self::SecretsUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "secrets_unavailable"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
@@ -135,6 +144,8 @@ impl ApiError {
                 | Self::BodyTooLarge
                 | Self::Timeout
                 | Self::Unavailable
+                | Self::TooManyStreams { .. }
+                | Self::TooManyResumes
                 | Self::SecretsUnavailable
                 | Self::Internal => Vec::new(),
             },

@@ -3120,6 +3120,15 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
+            /** @description The user or the tenant already has as many streams open on this server as it may (`too_many_streams`), or resumes them faster than the server allows (`too_many_resumes`): close a stream, or retry later */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The server is shutting down, already serves as many streams as it can, or has not heard the status changes for a while (`unavailable`): retry, another replica may answer */
             503: {
                 headers: {

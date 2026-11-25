@@ -165,6 +165,12 @@ impl IntoResponses for EventProblems {
             UNAUTHENTICATED,
             FORBIDDEN,
             (
+                429,
+                "The user or the tenant already has as many streams open on this server as it \
+                 may (`too_many_streams`), or resumes them faster than the server allows \
+                 (`too_many_resumes`): close a stream, or retry later",
+            ),
+            (
                 503,
                 "The server is shutting down, already serves as many streams as it can, or \
                  has not heard the status changes for a while (`unavailable`): retry, another \

@@ -20,9 +20,10 @@ use axum::response::{IntoResponse, Response};
 use futures_util::stream::{self, Stream};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use stonefly_application::AppError;
 use stonefly_application::ports::{Announcement, StatusEvent, StatusListener};
 use stonefly_application::status::{GapReplay, Resume, ResyncReason, StatusEvents, cursor_floor};
-use stonefly_domain::identity::TenantId;
+use stonefly_domain::identity::{TenantId, UserId};
 use tokio::sync::{mpsc, oneshot};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -48,6 +49,15 @@ pub struct EventStreamSettings {
     pub buffer: usize,
     /// Followers one process serves at once; more are refused with 503.
     pub max_followers: usize,
+    /// Followers one user, or one tenant, may have on one process; more are refused with
+    /// 429, so one user (or one tenant's users) cannot take every stream of a replica.
+    pub max_followers_per_user: usize,
+    pub max_followers_per_tenant: usize,
+    /// Resumes (streams opened with a last event id, each a read of the database) one user
+    /// may start at once, and how often one more is allowed after that; beyond, 429. A burst
+    /// as large as a user's streams, so a deploy that reconnects them all is never refused.
+    pub resume_burst: u32,
+    pub resume_every: Duration,
     /// The first and the longest wait before listening again after the connection failed.
     pub retry_min: Duration,
     pub retry_max: Duration,
@@ -60,6 +70,10 @@ impl Default for EventStreamSettings {
             stale_after: Duration::from_secs(30),
             buffer: 256,
             max_followers: 2_000,
+            max_followers_per_user: 64,
+            max_followers_per_tenant: 1_000,
+            resume_burst: 64,
+            resume_every: Duration::from_secs(2),
             retry_min: Duration::from_millis(500),
             retry_max: Duration::from_secs(30),
         }
@@ -101,24 +115,84 @@ enum Delivery {
 
 struct Follower {
     tenant: TenantId,
+    user: UserId,
     deliveries: mpsc::Sender<Delivery>,
     closed: Option<oneshot::Sender<Closed>>,
 }
 
+/// The followers of one process, with how many each tenant and each user has: the caps are
+/// checked on every subscription and the fan-out asks for a tenant on every change, so
+/// neither counts the whole list.
 #[derive(Default)]
 struct Followers {
     next: u64,
     by_id: HashMap<u64, Follower>,
+    per_tenant: HashMap<TenantId, usize>,
+    per_user: HashMap<(TenantId, UserId), usize>,
+}
+
+impl Followers {
+    fn insert(&mut self, follower: Follower) -> u64 {
+        self.next += 1;
+        *self.per_tenant.entry(follower.tenant).or_default() += 1;
+        *self
+            .per_user
+            .entry((follower.tenant, follower.user))
+            .or_default() += 1;
+        self.by_id.insert(self.next, follower);
+        metrics::gauge!("stonefly_event_followers").increment(1.0);
+        self.next
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Follower> {
+        let follower = self.by_id.remove(&id)?;
+        fn release<K: std::hash::Hash + Eq>(counts: &mut HashMap<K, usize>, key: K) {
+            if let std::collections::hash_map::Entry::Occupied(mut count) = counts.entry(key) {
+                *count.get_mut() -= 1;
+                if *count.get() == 0 {
+                    count.remove();
+                }
+            }
+        }
+        release(&mut self.per_tenant, follower.tenant);
+        release(&mut self.per_user, (follower.tenant, follower.user));
+        metrics::gauge!("stonefly_event_followers").decrement(1.0);
+        Some(follower)
+    }
+
+    fn of_tenant(&self, tenant: TenantId) -> usize {
+        self.per_tenant.get(&tenant).copied().unwrap_or(0)
+    }
+
+    fn of_user(&self, tenant: TenantId, user: UserId) -> usize {
+        self.per_user.get(&(tenant, user)).copied().unwrap_or(0)
+    }
+}
+
+/// A user's allowance of resumes: up to the burst at once, then one per interval.
+#[derive(Debug, Clone, Copy)]
+struct Allowance {
+    resumes: f64,
+    at: Timestamp,
 }
 
 struct Hub {
     events: Arc<StatusEvents>,
     settings: EventStreamSettings,
     followers: Mutex<Followers>,
+    resumes: Mutex<HashMap<(TenantId, UserId), Allowance>>,
     /// The last moment the hub knew it had heard of every change committed before it.
     up_to_date: Mutex<Timestamp>,
     shut: AtomicBool,
 }
+
+/// Tries of one read by the hub before it gives up on it: a read lost to a short blip of
+/// the database would otherwise send every follower of every tenant a `resync`, and their
+/// reloads all at once are a far heavier load than the read.
+const HUB_READ_TRIES: u32 = 3;
+
+/// Users whose allowance is remembered before those back at a full one are forgotten.
+const REMEMBERED_ALLOWANCES: usize = 4_096;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -142,6 +216,8 @@ impl std::fmt::Debug for EventHub {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Refused {
     Full,
+    TenantFull,
+    UserFull,
     ShuttingDown,
     Stale,
 }
@@ -157,9 +233,7 @@ struct Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        if lock(&self.hub.followers).by_id.remove(&self.id).is_some() {
-            metrics::gauge!("stonefly_event_followers").decrement(1.0);
-        }
+        lock(&self.hub.followers).remove(self.id);
     }
 }
 
@@ -171,6 +245,7 @@ impl EventHub {
                 events,
                 settings,
                 followers: Mutex::new(Followers::default()),
+                resumes: Mutex::new(HashMap::new()),
                 up_to_date: Mutex::new(now),
                 shut: AtomicBool::new(false),
             }),
@@ -208,9 +283,14 @@ impl EventHub {
     /// Ends every stream with `shutting_down` and refuses new ones.
     pub fn close(&self) {
         self.hub.shut.store(true, Ordering::SeqCst);
-        let followers = std::mem::take(&mut lock(&self.hub.followers).by_id);
-        metrics::gauge!("stonefly_event_followers").decrement(followers.len() as f64);
-        for (_, follower) in followers {
+        let followers = {
+            let mut followers = lock(&self.hub.followers);
+            let ids: Vec<u64> = followers.by_id.keys().copied().collect();
+            ids.into_iter()
+                .filter_map(|id| followers.remove(id))
+                .collect::<Vec<_>>()
+        };
+        for follower in followers {
             Self::drop_follower(follower, Closed::ShuttingDown);
         }
     }
@@ -224,7 +304,7 @@ impl EventHub {
             .increment(1);
     }
 
-    fn subscribe(&self, tenant: TenantId) -> Result<Subscription, Refused> {
+    fn subscribe(&self, tenant: TenantId, user: UserId) -> Result<Subscription, Refused> {
         if self.hub.shut.load(Ordering::SeqCst) {
             return Err(Refused::ShuttingDown);
         }
@@ -233,23 +313,25 @@ impl EventHub {
         if self.is_stale() {
             return Err(Refused::Stale);
         }
+        let settings = self.hub.settings;
         let mut followers = lock(&self.hub.followers);
-        if followers.by_id.len() >= self.hub.settings.max_followers {
+        if followers.by_id.len() >= settings.max_followers {
             return Err(Refused::Full);
         }
-        let (deliver, deliveries) = mpsc::channel(self.hub.settings.buffer.max(1));
+        if followers.of_tenant(tenant) >= settings.max_followers_per_tenant {
+            return Err(Refused::TenantFull);
+        }
+        if followers.of_user(tenant, user) >= settings.max_followers_per_user {
+            return Err(Refused::UserFull);
+        }
+        let (deliver, deliveries) = mpsc::channel(settings.buffer.max(1));
         let (close, closed) = oneshot::channel();
-        followers.next += 1;
-        let id = followers.next;
-        followers.by_id.insert(
-            id,
-            Follower {
-                tenant,
-                deliveries: deliver,
-                closed: Some(close),
-            },
-        );
-        metrics::gauge!("stonefly_event_followers").increment(1.0);
+        let id = followers.insert(Follower {
+            tenant,
+            user,
+            deliveries: deliver,
+            closed: Some(close),
+        });
         Ok(Subscription {
             hub: self.hub.clone(),
             id,
@@ -274,10 +356,61 @@ impl EventHub {
     }
 
     fn has_followers(&self, tenant: TenantId) -> bool {
-        lock(&self.hub.followers)
-            .by_id
-            .values()
-            .any(|follower| follower.tenant == tenant)
+        lock(&self.hub.followers).of_tenant(tenant) > 0
+    }
+
+    /// Takes one of the user's resumes, if it has one left: a resume reads up to a few
+    /// thousand changes from the database, so one client looping on them is held to the rate
+    /// instead of taking the shared pool.
+    fn take_resume(&self, tenant: TenantId, user: UserId) -> bool {
+        let settings = self.hub.settings;
+        let burst = f64::from(settings.resume_burst.max(1));
+        let every = settings.resume_every.as_secs_f64();
+        let now = self.hub.events.now();
+        let refilled = |allowance: Allowance| {
+            if every <= 0.0 {
+                return burst;
+            }
+            let waited = now.duration_since(allowance.at).as_secs_f64().max(0.0);
+            (allowance.resumes + waited / every).min(burst)
+        };
+        let mut allowances = lock(&self.hub.resumes);
+        if allowances.len() >= REMEMBERED_ALLOWANCES {
+            // A user back at a full allowance is the same as one never seen.
+            allowances.retain(|_, allowance| refilled(*allowance) < burst);
+        }
+        let allowance = allowances.entry((tenant, user)).or_insert(Allowance {
+            resumes: burst,
+            at: now,
+        });
+        let left = refilled(*allowance);
+        let granted = left >= 1.0;
+        *allowance = Allowance {
+            resumes: if granted { left - 1.0 } else { left },
+            at: now,
+        };
+        granted
+    }
+
+    /// Runs one read of the hub's, trying again after a short wait when it fails.
+    async fn read_hard<T, F>(&self, what: &str, read: impl Fn() -> F) -> Result<T, AppError>
+    where
+        F: Future<Output = Result<T, AppError>>,
+    {
+        let mut wait = self.hub.settings.retry_min;
+        let mut tries = 1;
+        loop {
+            match read().await {
+                Ok(value) => return Ok(value),
+                Err(err) if tries < HUB_READ_TRIES => {
+                    tracing::warn!(error = %err, retry_in = ?wait, "cannot read {what}; trying again");
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(self.hub.settings.retry_max);
+                    tries += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     /// Hands `delivery` to every follower `to` selects. A follower whose buffer is full is
@@ -297,12 +430,10 @@ impl EventHub {
             }
         }
         for id in gone {
-            followers.by_id.remove(&id);
-            metrics::gauge!("stonefly_event_followers").decrement(1.0);
+            followers.remove(id);
         }
         for id in slow {
-            if let Some(follower) = followers.by_id.remove(&id) {
-                metrics::gauge!("stonefly_event_followers").decrement(1.0);
+            if let Some(follower) = followers.remove(id) {
                 tracing::info!(follower = id, "event follower dropped: too slow");
                 Self::drop_follower(follower, Closed::SlowConsumer);
             }
@@ -368,7 +499,10 @@ impl EventHub {
                 }
             }
             if !ids.is_empty() {
-                match self.hub.events.fetch(&ids).await {
+                let fetched = self
+                    .read_hard("announced status changes", || self.hub.events.fetch(&ids))
+                    .await;
+                match fetched {
                     Ok(events) => self.deliver_events(events),
                     Err(err) => {
                         tracing::warn!(error = %err, "cannot read announced status changes");
@@ -389,7 +523,12 @@ impl EventHub {
     async fn catch_up(&self) {
         let now = self.hub.events.now();
         let since = self.up_to_date();
-        match self.hub.events.missed_since(since).await {
+        let missed = self
+            .read_hard("missed status changes", || {
+                self.hub.events.missed_since(since)
+            })
+            .await;
+        match missed {
             Ok(GapReplay::Replay(events)) => {
                 let events = events
                     .into_iter()
@@ -703,17 +842,31 @@ pub(crate) async fn stream_events(
 ) -> Result<Response, ApiError> {
     let hub = state.events.clone();
     let tenant = hub.hub.events.follower(&actor)?;
+    let user = actor.user();
+    let last = last_event_id(&headers, &params).filter(|raw| !raw.trim().is_empty());
+    if last.is_some() && !hub.take_resume(tenant, user) {
+        return Err(ApiError::TooManyResumes);
+    }
     // Subscribed before the replay is read, so no change falls between the two.
-    let subscription = hub.subscribe(tenant).map_err(|refused| match refused {
-        Refused::Full => {
-            tracing::warn!("event followers at the limit; refusing another");
-            ApiError::Unavailable
-        }
-        Refused::ShuttingDown | Refused::Stale => ApiError::Unavailable,
-    })?;
+    let subscription = hub
+        .subscribe(tenant, user)
+        .map_err(|refused| match refused {
+            Refused::Full => {
+                tracing::warn!("event followers at the limit; refusing another");
+                ApiError::Unavailable
+            }
+            Refused::TenantFull => ApiError::TooManyStreams {
+                per: "tenant",
+                limit: hub.hub.settings.max_followers_per_tenant,
+            },
+            Refused::UserFull => ApiError::TooManyStreams {
+                per: "user",
+                limit: hub.hub.settings.max_followers_per_user,
+            },
+            Refused::ShuttingDown | Refused::Stale => ApiError::Unavailable,
+        })?;
     let live_from = hub.up_to_date();
     let cursor = hub.cursor();
-    let last = last_event_id(&headers, &params);
     let resume = hub.hub.events.resume(tenant, last).await?;
     let mut queued = VecDeque::new();
     let mut replayed = HashSet::new();
