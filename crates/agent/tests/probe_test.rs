@@ -386,3 +386,36 @@ async fn a_ladder_over_the_limit_is_tested_as_far_as_the_limit_and_says_so() {
         findings.diagnostics
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_test_reads_at_most_16_playlists_at_once() {
+    let clock = PausedClock::new();
+    let http = Arc::new(LadderHttp::new(&clock, 40, Duration::from_secs(1)));
+    let results = Arc::new(Results::default());
+    let tests = ProbeTests::new(
+        Arc::new(Registries::builtin()),
+        http.clone(),
+        Arc::new(clock.clone()),
+        link(&clock, &results),
+        4,
+    );
+    tests.launch(job(&clock, "http://origin.example/master.m3u8"));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(http.peak(), 16);
+    assert_eq!(results.posted.lock().unwrap()[0].2.requests.len(), 41);
+
+    // Tests share the agent's slots with its sessions.
+    let http = Arc::new(LadderHttp::new(&clock, 40, Duration::from_secs(1)));
+    let tests = ProbeTests::new(
+        Arc::new(Registries::builtin()),
+        http.clone(),
+        Arc::new(clock.clone()),
+        link(&clock, &results),
+        4,
+    )
+    .sharing(stonefly_agent_core::http::PlaylistSlots::new(3));
+    tests.launch(job(&clock, "http://origin.example/master.m3u8"));
+    tests.launch(job(&clock, "http://origin.example/master.m3u8"));
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    assert_eq!(http.peak(), 3);
+}

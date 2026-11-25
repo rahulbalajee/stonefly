@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use stonefly_agent_core::http::PlaylistSlots;
 use stonefly_agent_core::registry::{Registries, Resolved, SourceResolver, Unusable};
 use stonefly_agent_core::session::{ProbeSessions, SessionSettings};
 use stonefly_agent_core::sink::{ObservationSink, Observed};
@@ -582,4 +583,59 @@ async fn a_ladder_over_the_limit_is_read_as_far_as_the_limit_and_says_so() {
         spec_warnings[0].message.contains("lists 100 renditions"),
         "{spec_warnings:?}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn playlist_reads_at_once_are_bounded_per_session_and_across_the_agent() {
+    let clock = PausedClock::new();
+    let run = |http: Arc<LadderHttp>, slots: Option<PlaylistSlots>, sessions_count: u128| {
+        let clock = clock.clone();
+        async move {
+            let (sink, _receiver) = ObservationSink::channel(100_000);
+            let mut sessions = ProbeSessions::new(
+                Arc::new(Registries::builtin()),
+                http.clone(),
+                Arc::new(clock.clone()),
+                sink,
+                SessionSettings::default(),
+            );
+            if let Some(slots) = slots {
+                sessions = sessions.sharing(slots);
+            }
+            let stop = CancellationToken::new();
+            let tasks: Vec<_> = (0..sessions_count)
+                .map(|n| {
+                    let mut assignment = assignment(
+                        "http://origin.example/master.m3u8",
+                        profile("standard"),
+                        None,
+                        &[],
+                    );
+                    assignment.endpoint_id = uuid::Uuid::from_u128(0xe1 + n);
+                    sessions.start(assignment, stop.clone())
+                })
+                .collect();
+            sleep(12.0).await;
+            stop.cancel();
+            for task in tasks {
+                task.await.unwrap();
+            }
+        }
+    };
+    // Forty renditions whose playlists each take a second: one session has 16 in flight at
+    // most, and still reads them all.
+    let http = Arc::new(LadderHttp::new(&clock, 40, Duration::from_secs(1)));
+    run(http.clone(), None, 1).await;
+    assert_eq!(http.peak(), 16);
+    let read: BTreeSet<String> = http
+        .served()
+        .into_iter()
+        .filter(|path| path.ends_with(".m3u8"))
+        .collect();
+    assert_eq!(read.len(), 41, "the ladder and every rendition");
+
+    // Three sessions sharing four slots of the agent never have more than four in flight.
+    let http = Arc::new(LadderHttp::new(&clock, 40, Duration::from_secs(1)));
+    run(http.clone(), Some(PlaylistSlots::new(4)), 3).await;
+    assert_eq!(http.peak(), 4);
 }

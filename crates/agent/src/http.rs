@@ -15,6 +15,7 @@ use stonefly_infra_http::{
     CredentialScheme, Fetch, FetchRecord, FetchRequest, Fetcher, InvalidLimits, Limits, Redaction,
     RequestKind,
 };
+use tokio::sync::Semaphore;
 use url::Url;
 
 #[async_trait]
@@ -37,12 +38,46 @@ impl Http for Fetcher {
     }
 }
 
-/// Makes the requests of one assignment or probe test: its credential on each, and a budget
-/// paced by the stream.
+/// The default of `STONEFLY_AGENT_PLAYLIST_FETCHES_AT_ONCE`: playlist fetches the whole agent
+/// runs at once. A playlist body is held whole until it is read, up to the fetcher's 5 MiB cap,
+/// so this bounds that memory (about 1.25 GiB only if every body were at the cap; real ones
+/// are a few kilobytes) and how many requests the agent has open on stream hosts. Healthy
+/// reads take tens to a few hundred milliseconds, so it leaves room for well over a thousand
+/// playlists reloaded every few seconds; a larger agent raises it.
+pub const PLAYLIST_FETCHES_PER_AGENT: usize = 256;
+
+/// Playlist fetches one session or probe test runs at once. A ladder at the limit of 64
+/// renditions reads in four waves, and a session whose playlists all hang (each until its
+/// budget of three target durations) holds at most this many of the agent's slots, so it
+/// cannot starve the other streams.
+pub const PLAYLIST_FETCHES_PER_SESSION: usize = 16;
+
+/// Playlist fetches the whole agent runs at once, shared by every session and probe test.
+#[derive(Debug, Clone)]
+pub struct PlaylistSlots(Arc<Semaphore>);
+
+impl PlaylistSlots {
+    pub fn new(at_once: usize) -> Self {
+        Self(Arc::new(Semaphore::new(
+            at_once.clamp(1, Semaphore::MAX_PERMITS),
+        )))
+    }
+}
+
+impl Default for PlaylistSlots {
+    fn default() -> Self {
+        Self::new(PLAYLIST_FETCHES_PER_AGENT)
+    }
+}
+
+/// Makes the requests of one assignment or probe test: its credential on each, a budget paced
+/// by the stream, and for playlists a slot of its own and one of the agent's.
 pub(crate) struct Requester {
     http: Arc<dyn Http>,
     clock: Arc<dyn Clock>,
     scheme: Option<Arc<dyn CredentialScheme>>,
+    own: Semaphore,
+    agent: PlaylistSlots,
 }
 
 impl Requester {
@@ -50,15 +85,30 @@ impl Requester {
         http: Arc<dyn Http>,
         clock: Arc<dyn Clock>,
         scheme: Option<Arc<dyn CredentialScheme>>,
+        agent: PlaylistSlots,
+        own_at_once: usize,
     ) -> Self {
         Self {
             http,
             clock,
             scheme,
+            own: Semaphore::new(own_at_once.clamp(1, Semaphore::MAX_PERMITS)),
+            agent,
         }
     }
 
+    /// Fetches one URL. A playlist waits for a slot of this requester, then one of the
+    /// agent's, in that order, so a requester at its own limit holds none of the agent's.
+    /// Segments are bounded by the session's samples in flight instead.
     pub(crate) async fn fetch(&self, url: &Url, kind: RequestKind, pace: Duration) -> Fetch {
+        let _slots = match kind {
+            // Neither semaphore is ever closed, so a permit always comes.
+            RequestKind::Playlist => Some((
+                self.own.acquire().await.ok(),
+                self.agent.0.acquire().await.ok(),
+            )),
+            RequestKind::Segment => None,
+        };
         let fetch = match self.request(url, kind, pace) {
             Ok(request) => self.http.fetch(&request).await,
             Err(invalid) => self.refused(url, kind, &invalid),
@@ -149,7 +199,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_the_fetcher_refuses_is_a_blocked_fetch_not_a_panic() {
-        let requester = Requester::new(Arc::new(Broken), Arc::new(SystemClock), None);
+        let requester = Requester::new(
+            Arc::new(Broken),
+            Arc::new(SystemClock),
+            None,
+            PlaylistSlots::default(),
+            1,
+        );
         let url = Url::parse("https://cdn.example.com/live/a.m3u8?token=s3cr3t").unwrap();
         let fetch = requester
             .fetch(&url, RequestKind::Playlist, Duration::from_secs(6))

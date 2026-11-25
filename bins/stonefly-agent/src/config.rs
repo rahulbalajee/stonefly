@@ -101,6 +101,14 @@ pub(crate) struct Cli {
           value_parser = clap::value_parser!(u32).range(8..=256))]
     pub(crate) max_renditions: u32,
 
+    /// Playlist fetches the agent runs at once, its sessions and probe tests together; more
+    /// wait their turn. Bounds the memory playlist bodies take (each up to 5 MiB) and the
+    /// requests open on stream hosts. Raise it for an agent probing over about a thousand
+    /// playlists.
+    #[arg(long, env = "STONEFLY_AGENT_PLAYLIST_FETCHES_AT_ONCE", default_value_t = 256,
+          value_parser = clap::value_parser!(u32).range(16..=4096))]
+    pub(crate) playlist_fetches_at_once: u32,
+
     /// Probe tests (the console's Test button) run at once; more wait their turn.
     #[arg(long, env = "STONEFLY_AGENT_PROBE_TESTS_AT_ONCE", default_value_t = 4,
           value_parser = clap::value_parser!(u32).range(1..=64))]
@@ -287,6 +295,7 @@ mod tests {
         assert_eq!(cli.upload_buffer, 100_000);
         assert_eq!(cli.probe_tests_at_once, 4);
         assert_eq!(cli.max_renditions, 64);
+        assert_eq!(cli.playlist_fetches_at_once, 256);
         assert_eq!(cli.shutdown_grace, Duration::from_secs(10));
         assert_eq!(cli.validate(), Ok(()));
         let policy = cli.address_policy().unwrap();
@@ -362,6 +371,7 @@ mod tests {
         assert!(parse(&["--upload-buffer", "10"]).is_err());
         assert!(parse(&["--max-renditions", "4"]).is_err());
         assert!(parse(&["--max-renditions", "1000"]).is_err());
+        assert!(parse(&["--playlist-fetches-at-once", "8"]).is_err());
         for url in [
             "ftp://api:8081",
             "http://user:pass@api:8081",

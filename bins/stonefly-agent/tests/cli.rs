@@ -47,6 +47,10 @@ fn help_lists_every_setting_with_its_variable() {
         ("--upload-buffer", "STONEFLY_AGENT_UPLOAD_BUFFER"),
         ("--max-renditions", "STONEFLY_AGENT_MAX_RENDITIONS"),
         (
+            "--playlist-fetches-at-once",
+            "STONEFLY_AGENT_PLAYLIST_FETCHES_AT_ONCE",
+        ),
+        (
             "--probe-tests-at-once",
             "STONEFLY_AGENT_PROBE_TESTS_AT_ONCE",
         ),

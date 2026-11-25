@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use self::plan::{Plan, PlanSettings, RoundRead, SampleOrder, Target};
 use crate::backoff::Backoff;
-use crate::http::{Http, Requester, record_fetch};
+use crate::http::{Http, PLAYLIST_FETCHES_PER_SESSION, PlaylistSlots, Requester, record_fetch};
 use crate::ladder;
 use crate::records::request_record;
 use crate::registry::{Registries, Unusable};
@@ -46,6 +46,8 @@ pub struct SessionSettings {
     pub max_new_segments: usize,
     /// The most renditions of one ladder a session reads ([`crate::ladder`]).
     pub max_renditions: usize,
+    /// Playlist fetches one session runs at once ([`PLAYLIST_FETCHES_PER_SESSION`]).
+    pub playlist_fetches_at_once: usize,
 }
 
 impl Default for SessionSettings {
@@ -56,6 +58,7 @@ impl Default for SessionSettings {
             max_samples_in_flight: 8,
             max_new_segments: 4,
             max_renditions: ladder::DEFAULT_MAX_RENDITIONS,
+            playlist_fetches_at_once: PLAYLIST_FETCHES_PER_SESSION,
         }
     }
 }
@@ -67,6 +70,7 @@ pub struct ProbeSessions {
     clock: Arc<dyn Clock>,
     sink: ObservationSink,
     settings: SessionSettings,
+    slots: PlaylistSlots,
 }
 
 impl std::fmt::Debug for ProbeSessions {
@@ -79,6 +83,14 @@ impl std::fmt::Debug for ProbeSessions {
 }
 
 impl ProbeSessions {
+    /// Sessions take their playlist fetches from these slots, shared with the rest of the
+    /// agent. Without it the sessions have [`PlaylistSlots::default`] of their own.
+    #[must_use]
+    pub fn sharing(mut self, slots: PlaylistSlots) -> Self {
+        self.slots = slots;
+        self
+    }
+
     pub fn new(
         registries: Arc<Registries>,
         http: Arc<dyn Http>,
@@ -92,6 +104,7 @@ impl ProbeSessions {
             clock,
             sink,
             settings,
+            slots: PlaylistSlots::default(),
         }
     }
 }
@@ -107,6 +120,7 @@ impl SessionFactory for ProbeSessions {
             clock: self.clock.clone(),
             sink: self.sink.clone(),
             settings: self.settings,
+            slots: self.slots.clone(),
         };
         tokio::spawn(async move {
             let mut backoff = Backoff::new(Duration::from_secs(5), Duration::from_secs(60));
@@ -140,6 +154,7 @@ struct Parts {
     clock: Arc<dyn Clock>,
     sink: ObservationSink,
     settings: SessionSettings,
+    slots: PlaylistSlots,
 }
 
 async fn run(parts: Parts, assignment: Assignment, stop: CancellationToken) {
@@ -169,7 +184,7 @@ struct Session {
     source: Source,
     url: Url,
     refresh_at: Option<Instant>,
-    requester: Requester,
+    requester: Arc<Requester>,
     reader: &'static dyn ManifestReader,
     plan: Plan,
     samples: JoinSet<()>,
@@ -204,7 +219,13 @@ impl Session {
             source: assignment.source,
             url: resolved.url,
             refresh_at: resolved.refresh_after.map(|after| Instant::now() + after),
-            requester: Requester::new(parts.http.clone(), parts.clock.clone(), scheme),
+            requester: Arc::new(Requester::new(
+                parts.http.clone(),
+                parts.clock.clone(),
+                scheme,
+                parts.slots.clone(),
+                parts.settings.playlist_fetches_at_once,
+            )),
             reader,
             plan,
             samples: JoinSet::new(),
@@ -317,25 +338,21 @@ impl Session {
         self.plan.ladder_failed(started);
     }
 
-    /// Reads every target at once, as a player switching renditions has them all open.
+    /// Reads the targets together, as a player switching renditions has them all open, as
+    /// many at once as the session's and the agent's slots allow.
     async fn fetch_all(&self, targets: &[Target]) -> Vec<(Target, Fetch)> {
         let mut set = JoinSet::new();
         let mut done: Vec<(usize, Fetch)> = Vec::with_capacity(targets.len());
+        let pace = self.plan.target();
         for (index, target) in targets.iter().enumerate() {
-            match self
-                .requester
-                .request(&target.url, RequestKind::Playlist, self.plan.target())
-            {
-                Ok(request) => {
-                    let http = self.parts.http.clone();
-                    set.spawn(async move { (index, http.fetch(&request).await) });
-                }
-                Err(invalid) => done.push((
+            let requester = self.requester.clone();
+            let url = target.url.clone();
+            set.spawn(async move {
+                (
                     index,
-                    self.requester
-                        .refused(&target.url, RequestKind::Playlist, &invalid),
-                )),
-            }
+                    requester.fetch(&url, RequestKind::Playlist, pace).await,
+                )
+            });
         }
         while let Some(joined) = set.join_next().await {
             if let Ok(fetched) = joined {
@@ -344,11 +361,7 @@ impl Session {
         }
         done.sort_by_key(|(index, _)| *index);
         done.into_iter()
-            .filter_map(|(index, fetch)| {
-                let target = targets.get(index)?.clone();
-                record_fetch(RequestKind::Playlist, &fetch);
-                Some((target, fetch))
-            })
+            .filter_map(|(index, fetch)| Some((targets.get(index)?.clone(), fetch)))
             .collect()
     }
 

@@ -18,7 +18,7 @@ use crate::assignments::{poll_assignments, register};
 use crate::clock::ClockOffset;
 use crate::control::ControlPlane;
 use crate::health::Health;
-use crate::http::Http;
+use crate::http::{Http, PLAYLIST_FETCHES_PER_AGENT, PlaylistSlots};
 use crate::link::Link;
 use crate::probe_test::ProbeTests;
 use crate::registry::Registries;
@@ -56,6 +56,9 @@ pub struct AgentSettings {
     pub uploader: UploaderSettings,
     /// Probe tests running at once.
     pub probe_tests_at_once: usize,
+    /// Playlist fetches the whole agent runs at once, sessions and probe tests together
+    /// ([`PLAYLIST_FETCHES_PER_AGENT`]).
+    pub playlist_fetches_at_once: usize,
     /// Observations waiting between the sessions and the uploader. The uploader takes them as
     /// they come; this only absorbs a burst while it is busy, and past it they are dropped and
     /// counted.
@@ -68,6 +71,7 @@ impl Default for AgentSettings {
             sessions: SessionSettings::default(),
             uploader: UploaderSettings::default(),
             probe_tests_at_once: 4,
+            playlist_fetches_at_once: PLAYLIST_FETCHES_PER_AGENT,
             queue: 10_000,
         }
     }
@@ -115,13 +119,15 @@ impl Agent {
         let settings = parts.settings;
         let (sink, observations) = ObservationSink::channel(settings.queue);
         let (events, events_received) = mpsc::unbounded_channel();
+        let slots = PlaylistSlots::new(settings.playlist_fetches_at_once);
         let sessions = ProbeSessions::new(
             parts.registries.clone(),
             parts.http.clone(),
             parts.clock.clone(),
             sink,
             settings.sessions,
-        );
+        )
+        .sharing(slots.clone());
         let tests = ProbeTests::new(
             parts.registries,
             parts.http,
@@ -129,7 +135,8 @@ impl Agent {
             link.clone(),
             settings.probe_tests_at_once,
         )
-        .max_renditions(settings.sessions.max_renditions);
+        .max_renditions(settings.sessions.max_renditions)
+        .sharing(slots);
         let supervisor = Supervisor::new(Arc::new(sessions), Arc::new(tests));
         let uploader = Uploader::new(link.clone(), events.clone(), settings.uploader);
 

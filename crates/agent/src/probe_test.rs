@@ -25,7 +25,7 @@ use url::Url;
 
 use crate::backoff::Backoff;
 use crate::control::ControlError;
-use crate::http::{Http, Requester};
+use crate::http::{Http, PLAYLIST_FETCHES_PER_SESSION, PlaylistSlots, Requester};
 use crate::ladder;
 use crate::link::Link;
 use crate::records::request_record;
@@ -45,6 +45,7 @@ pub struct ProbeTests {
     link: Arc<Link>,
     running: Arc<Semaphore>,
     max_renditions: usize,
+    slots: PlaylistSlots,
 }
 
 impl std::fmt::Debug for ProbeTests {
@@ -72,7 +73,17 @@ impl ProbeTests {
             link,
             running: Arc::new(Semaphore::new(at_once.max(1))),
             max_renditions: ladder::DEFAULT_MAX_RENDITIONS,
+            slots: PlaylistSlots::default(),
         }
+    }
+
+    /// Tests take their playlist fetches from these slots, shared with the rest of the agent,
+    /// and run at most [`PLAYLIST_FETCHES_PER_SESSION`] each, as a session does. Without it
+    /// the tests have [`PlaylistSlots::default`] of their own.
+    #[must_use]
+    pub fn sharing(mut self, slots: PlaylistSlots) -> Self {
+        self.slots = slots;
+        self
     }
 
     /// The most renditions of one ladder a test reads ([`crate::ladder`]), as sessions do.
@@ -234,6 +245,8 @@ impl ProbeTests {
                 self.http.clone(),
                 self.clock.clone(),
                 scheme,
+                self.slots.clone(),
+                PLAYLIST_FETCHES_PER_SESSION,
             )),
             resolved.url,
         ))

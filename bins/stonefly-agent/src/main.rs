@@ -110,6 +110,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         },
         probe_tests_at_once: usize::try_from(cli.probe_tests_at_once)
             .context("probe tests at once too large")?,
+        playlist_fetches_at_once: usize::try_from(cli.playlist_fetches_at_once)
+            .context("playlist fetches at once too large")?,
         ..AgentSettings::default()
     };
 
