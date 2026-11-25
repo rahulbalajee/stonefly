@@ -49,7 +49,7 @@ use stonefly_application::agents::{
 use stonefly_application::audit::{AuditActor, AuditEntry};
 use stonefly_application::engine::{EngineService, EngineSettings, EngineStores, RetentionPlan};
 use stonefly_application::ingest::{IngestService, IngestWindow};
-use stonefly_application::monitoring::ProbeSecrets;
+use stonefly_application::monitoring::{IngestScrubber, ProbeSecrets};
 use stonefly_application::ports::{ChannelRepository, Clock, TenantRepository};
 use stonefly_application::system::{SystemClock, UuidV7Generator};
 use stonefly_domain::agents::{AgentName, Region};
@@ -169,13 +169,17 @@ async fn serve_agent_listener(pool: &PgPool, stop: CancellationToken) -> (Url, S
         )
         .await
         .unwrap();
+    let secrets = Arc::new(ProbeSecrets::new(
+        Arc::new(PgAuthProfileRepository::new(pool.clone())),
+        Arc::new(UnconfiguredCipher),
+    ));
+    // As the server builds it: ingestion scrubs what agents report of the same credentials the
+    // agents are handed (this test's endpoint has none, so nothing is opened).
+    let scrubber = Arc::new(IngestScrubber::new(secrets.clone(), clock.clone()));
     let agents = Arc::new(AgentService::new(
         Arc::new(PgAgentRepository::new(pool.clone())),
         Arc::new(PgProbeTestRepository::new(pool.clone())),
-        Arc::new(ProbeSecrets::new(
-            Arc::new(PgAuthProfileRepository::new(pool.clone())),
-            Arc::new(UnconfiguredCipher),
-        )),
+        secrets,
         clock.clone(),
         ids.clone(),
         ServerAgentSettings::default(),
@@ -192,6 +196,7 @@ async fn serve_agent_listener(pool: &PgPool, stop: CancellationToken) -> (Url, S
                             .with_connections(SIX, Duration::from_secs(5)),
                     ),
                     agents.clone(),
+                    scrubber,
                     clock,
                     ids,
                     IngestWindow::default(),
