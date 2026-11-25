@@ -25,6 +25,8 @@ import type {
   Permission,
   Poll,
   ProbeProfile,
+  ProbeTest,
+  ProbeTestResult,
   RequestRecord,
   Sample,
   Status,
@@ -221,6 +223,12 @@ export class FakeApi {
   readonly samples = new Map<string, Sample[]>();
   /** Timeline cells a test sets, by endpoint and resolution; minutes default to the strip. */
   readonly timelines = new Map<string, Partial<Record<TimelineResolution, TimelineCell[]>>>();
+  /** Probe tests by id; each read moves one along: pending, running, completed. */
+  readonly probeTests = new Map<string, ProbeTest>();
+  /** Tests a tenant may have waiting or running at once, as on the server. */
+  openProbeTestLimit = 10;
+  /** What an agent finds at a URL, or "expire" when no agent picks the test up. */
+  probeTestOutcome: (url: string) => ProbeTestResult | "expire" = exampleProbeTestResult;
   /** How far the minute rollup is behind, in ms (normally 2 to 3.5 min); null before its first pass. */
   rollupLagMs: number | null = 200_000;
 
@@ -502,6 +510,11 @@ export class FakeApi {
     if (method === "GET" && history?.[1] !== undefined) {
       return this.endpointHistory(history[1], history[2] ?? "", query);
     }
+
+    if (method === "POST" && path === `${API}/probe-tests`)
+      return this.startProbeTest(asRecord(body));
+    const probeTest = new RegExp(`^${API}/probe-tests/([^/]+)$`).exec(path)?.[1];
+    if (method === "GET" && probeTest !== undefined) return this.readProbeTest(probeTest);
 
     if (path === `${API}/channels`) {
       if (method === "GET") return this.listChannels(query);
@@ -786,6 +799,59 @@ export class FakeApi {
       status: 200,
       body: { resolution, from: this.stamp(from), to: this.stamp(to), cells, truncated: false },
     };
+  }
+
+  private startProbeTest(body: Record<string, unknown>): FakeResponse {
+    const errors = this.endpointProblems({ source: {}, ...body });
+    if (errors.length > 0) return validation(errors);
+    const url = String(asRecord(body["source"])["url"] ?? "").trim();
+    if (!this.hostAllowed(url, body["auth_profile_id"])) {
+      return validation([{ field: "source.url", reason: HOST_NOT_ALLOWED }]);
+    }
+    const open = [...this.probeTests.values()].filter(
+      (t) => t.status === "pending" || t.status === "running",
+    ).length;
+    if (open >= this.openProbeTestLimit) {
+      return {
+        status: 429,
+        body: {
+          type: "about:blank",
+          title: "Too Many Requests",
+          status: 429,
+          code: "too_many_probe_tests",
+          detail: `the tenant already has ${open} probe tests waiting or running; retry when one finishes`,
+        },
+      };
+    }
+    const at = this.tick();
+    const test: ProbeTest = {
+      id: this.id("0000000f"),
+      status: "pending",
+      format: "hls",
+      source: { kind: "static", url },
+      auth_profile_id: typeof body["auth_profile_id"] === "string" ? body["auth_profile_id"] : null,
+      created_at: at,
+      expires_at: this.stamp(this.now + 30_000),
+    };
+    this.probeTests.set(test.id, test);
+    return { status: 202, body: test };
+  }
+
+  private readProbeTest(id: string): FakeResponse {
+    const test = this.probeTests.get(id);
+    if (test === undefined) return problem(404, "not_found", "probe test not found");
+    let next: ProbeTest = test;
+    if (test.status === "pending") {
+      next = { ...test, status: "running", agent_id: FakeApi.AGENT_ID, claimed_at: this.tick() };
+    } else if (test.status === "running") {
+      const outcome = this.probeTestOutcome(test.source.url);
+      next =
+        outcome === "expire"
+          ? { ...test, status: "expired" }
+          : { ...test, status: "completed", completed_at: this.tick(), result: outcome };
+    }
+    this.probeTests.set(id, next);
+    return { status: 200, body: next };
   }
 
   private listEndpoints(query: URLSearchParams): FakeResponse {
@@ -1157,6 +1223,63 @@ export class FakeApi {
     this.storedSecrets.delete(id);
     return { status: 204 };
   }
+}
+
+/**
+ * What an agent finds at a URL: a live ladder of three renditions, or, for a path with
+ * "missing" in it, a 404 at the first request.
+ */
+export function exampleProbeTestResult(url: string): ProbeTestResult {
+  const started = "2027-01-15T08:00:02Z";
+  if (url.includes("missing")) {
+    return {
+      started_at: started,
+      requests: [exampleRequest("missing/master.m3u8", 404, 61.3)],
+      failure: { kind: "http_status", status: 404, detail: "the origin answered 404 Not Found" },
+      findings: null,
+    };
+  }
+  return {
+    started_at: started,
+    requests: [
+      exampleRequest("master.m3u8", 200, 92.4),
+      exampleRequest("1080p/index.m3u8", 200, 71.8),
+      exampleRequest("720p/index.m3u8", 200, 66.1),
+      exampleRequest("360p/index.m3u8", 200, 64.9),
+    ],
+    failure: null,
+    findings: {
+      manifest: "ladder",
+      live: true,
+      target_duration_ms: 4_000,
+      program_date_time: true,
+      encryption: "none",
+      renditions: [
+        {
+          key: "1080p/index.m3u8",
+          bandwidth: 6_000_000,
+          resolution: "1920x1080",
+          codecs: "avc1.640028,mp4a.40.2",
+        },
+        {
+          key: "720p/index.m3u8",
+          bandwidth: 3_000_000,
+          resolution: "1280x720",
+          codecs: "avc1.4d401f,mp4a.40.2",
+        },
+        {
+          key: "360p/index.m3u8",
+          bandwidth: 800_000,
+          resolution: "640x360",
+          codecs: "avc1.42c01e,mp4a.40.2",
+        },
+      ],
+      diagnostics: [
+        { line: 7, message: "EXT-X-PROGRAM-DATE-TIME jumps back 0.2 s between segments" },
+      ],
+      notes: [],
+    },
+  };
 }
 
 /** A documentation address (TEST-NET-3), never a real edge. */

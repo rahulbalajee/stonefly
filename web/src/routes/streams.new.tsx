@@ -6,6 +6,7 @@ import { useApiClient } from "@/api/context";
 import { monitoringKeys, useAuthProfilesAll, useCan, useProbeProfiles } from "@/api/monitoring";
 import { createFailureErrors } from "@/api/stream-save";
 import { Crumb, PageHeader } from "@/components/page-header";
+import { EndpointTest } from "@/components/probe-test";
 import { StreamForm } from "@/components/stream-form";
 import { buttonVariants } from "@/components/ui/button";
 import { type FormErrors, hasErrors } from "@/lib/form-errors";
@@ -18,8 +19,8 @@ export const Route = createFileRoute("/streams/new")({
 
 /**
  * Add a stream: one form, one request. The channel and its endpoints are created together or
- * not at all, then the stream's page opens. PR 1.6b adds a Test button per endpoint that probes
- * the URL through an agent before saving.
+ * not at all, then the stream's page opens. Each endpoint can be tested through an agent
+ * first, before anything is saved.
  */
 function AddStream() {
   const api = useApiClient();
@@ -27,6 +28,7 @@ function AddStream() {
   const navigate = useNavigate();
   const probeProfiles = useProbeProfiles();
   const canReadProfiles = useCan("auth_profiles:read");
+  const canTest = useCan("probe_tests:run");
   const authProfiles = useAuthProfilesAll(canReadProfiles);
   // Without the permission (or when they fail to load) the only choice is no profile.
   const profileOptions = !canReadProfiles || authProfiles.isError ? [] : authProfiles.data;
@@ -102,6 +104,17 @@ function AddStream() {
         authProfiles={profileOptions}
         probeProfiles={probeProfiles.data}
         defaultProbeProfileId={defaultProbe}
+        {...(canTest
+          ? {
+              endpointFooter: (endpoint, position) => (
+                <EndpointTest
+                  url={endpoint.url}
+                  authProfileId={endpoint.authProfileId}
+                  position={position}
+                />
+              ),
+            }
+          : {})}
       />
     </div>
   );

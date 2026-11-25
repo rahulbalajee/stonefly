@@ -61,6 +61,8 @@ interface StreamFormProps {
   probeProfiles: readonly ProbeProfile[] | undefined;
   /** The probe profile a new endpoint starts with. */
   defaultProbeProfileId: string;
+  /** Shown at the foot of each endpoint's group: the Test button and its result. */
+  endpointFooter?: (endpoint: EndpointDraft, position: number) => ReactNode;
 }
 
 /**
@@ -80,6 +82,7 @@ export function StreamForm({
   authProfiles,
   probeProfiles,
   defaultProbeProfileId,
+  endpointFooter,
 }: StreamFormProps) {
   const setEndpoint = (next: EndpointDraft) =>
     onChange({
@@ -171,6 +174,7 @@ export function StreamForm({
             onRemove={draft.endpoints.length > 1 ? () => removeEndpoint(endpoint.key) : undefined}
             authProfiles={authProfiles}
             probeProfiles={probeProfiles}
+            footer={endpointFooter?.(endpoint, index + 1)}
           />
         ))}
         <div>
@@ -200,12 +204,11 @@ interface EndpointFieldsetProps {
   onRemove: (() => void) | undefined;
   authProfiles: readonly AuthProfile[] | undefined;
   probeProfiles: readonly ProbeProfile[] | undefined;
+  /** At the foot of the group; it lives as long as the group, keyed by `endpoint.key`. */
+  footer: ReactNode;
 }
 
-/**
- * One endpoint of the form. PR 1.6b adds the Test button and its result to the foot of this
- * group, keyed by `endpoint.key` like the errors are.
- */
+/** One endpoint of the form, with its Test button and result at its foot. */
 function EndpointFieldset({
   endpoint,
   position,
@@ -214,6 +217,7 @@ function EndpointFieldset({
   onRemove,
   authProfiles,
   probeProfiles,
+  footer,
 }: EndpointFieldsetProps) {
   const path = (field: EndpointField) => endpointPath(endpoint.key, field);
   const groupId = fieldId(endpointPath(endpoint.key));
@@ -357,6 +361,7 @@ function EndpointFieldset({
           />
         </div>
       </details>
+      {footer}
     </fieldset>
   );
 }
