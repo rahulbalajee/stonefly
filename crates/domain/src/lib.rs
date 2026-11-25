@@ -4,6 +4,7 @@
 //! Every invariant lives here, encoded in types where possible, so the outer layers cannot
 //! construct an invalid value.
 
+pub mod agents;
 mod error;
 pub mod identity;
 pub mod monitoring;

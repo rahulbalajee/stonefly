@@ -1,0 +1,144 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select s.channel_id, s.status, s.status_since as \"status_since: Timestamp\",\n                s.reason, s.last_observation_at as \"last_observation_at: Timestamp\",\n                s.last_heard_at as \"last_heard_at: Timestamp\",\n                s.updated_at as \"updated_at: Timestamp\",\n                s.memory::text as \"memory!\", s.memory_format, s.recent_batches,\n                p.kind as profile\n           from endpoint_state s\n           join endpoints e on e.id = s.endpoint_id\n           join probe_profiles p on p.id = e.probe_profile_id\n          where s.tenant_id = $1 and s.endpoint_id = $2\n          for update of s",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "channel_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoint_state",
+            "name": "channel_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "endpoint_state",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "status_since: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "endpoint_state",
+            "name": "status_since"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "endpoint_state",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "last_observation_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "endpoint_state",
+            "name": "last_observation_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "last_heard_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "endpoint_state",
+            "name": "last_heard_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "updated_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "endpoint_state",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "memory!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "memory_format",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "endpoint_state",
+            "name": "memory_format"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "recent_batches",
+        "type_info": "UuidArray",
+        "origin": {
+          "Table": {
+            "table": "endpoint_state",
+            "name": "recent_batches"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "profile",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "probe_profiles",
+            "name": "kind"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      false,
+      null,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "7c070a137df67b47358fa3000272a093b6dbc719430a8347222dd3f7a6d05587"
+}

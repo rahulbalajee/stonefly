@@ -16,7 +16,7 @@ mod probe_secrets;
 
 pub use auth_profiles::{AuthProfileService, CreateAuthProfile, UpdateAuthProfile};
 pub use channels::{ChannelService, CreateChannel, UpdateChannel};
-pub use endpoints::{EndpointService, EndpointSpec, UpdateEndpoint};
+pub use endpoints::{EndpointService, EndpointSpec, UpdateEndpoint, UpdatedEndpoint};
 pub use probe_profiles::ProbeProfileService;
 pub use probe_secrets::ProbeSecrets;
 

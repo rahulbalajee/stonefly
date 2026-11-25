@@ -10,15 +10,16 @@ repository.workspace = true
 
 [dependencies]
 stonefly-application.workspace = true
+stonefly-domain.workspace = true
 aes-gcm.workspace = true
 async-trait.workspace = true
+getrandom.workspace = true
 secrecy.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-stonefly-domain.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true

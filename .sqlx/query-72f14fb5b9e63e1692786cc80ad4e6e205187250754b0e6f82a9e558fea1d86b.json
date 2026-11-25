@@ -1,0 +1,88 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select g.id, g.tenant_id, g.region, g.source_kinds, g.credential_kinds, g.formats\n               from agents g\n               join agent_tokens t on t.tenant_id = g.tenant_id and t.id = g.token_id\n              where g.last_seen_at >= $1 and g.deregistered_at is null\n                and t.revoked_at is null",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "agents",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "agents",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "region",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agents",
+            "name": "region"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "source_kinds",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "agents",
+            "name": "source_kinds"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "credential_kinds",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "agents",
+            "name": "credential_kinds"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "formats",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "agents",
+            "name": "formats"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "72f14fb5b9e63e1692786cc80ad4e6e205187250754b0e6f82a9e558fea1d86b"
+}

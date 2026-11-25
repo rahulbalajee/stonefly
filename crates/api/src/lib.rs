@@ -6,7 +6,10 @@
 //! * [`router`]: the public API under `/api`, plus its OpenAPI document and reference page.
 //! * [`ops_router`]: liveness, readiness and metrics on a separate internal port that is never
 //!   routed through the gateway.
+//! * [`agent_router`]: the agent protocol (`/agent/v1`) on a port of its own, for probe agents
+//!   only and never routed through the gateway either.
 
+mod agent;
 mod auth;
 mod auth_profiles;
 mod channels;
@@ -26,6 +29,7 @@ use axum::Router;
 use axum::routing::get;
 use utoipa_scalar::{Scalar, Servable};
 
+pub use agent::{AgentError, AgentState, LongPoll, agent_router, record_memory_reset};
 pub use auth::{
     AuthError, Authenticated, Authenticator, DevAuthRefused, DevAuthenticator, Environment,
 };

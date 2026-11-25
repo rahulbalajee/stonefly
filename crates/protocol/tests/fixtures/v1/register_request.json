@@ -1,0 +1,10 @@
+{
+  "name": "stonefly-agent-5c8d",
+  "agent_version": "0.1.0",
+  "protocol_version": 1,
+  "capabilities": {
+    "source_kinds": ["static"],
+    "credential_kinds": ["static"],
+    "formats": ["hls"]
+  }
+}

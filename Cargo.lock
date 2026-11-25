@@ -2789,9 +2789,11 @@ dependencies = [
  "serde_path_to_error",
  "stonefly-application",
  "stonefly-domain",
+ "stonefly-protocol",
  "stonefly-testkit",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tower",
  "tower-http 0.7.1",
  "tracing",
@@ -2806,6 +2808,7 @@ name = "stonefly-application"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures-util",
  "jiff",
  "secrecy",
  "serde",
@@ -2821,9 +2824,12 @@ dependencies = [
 name = "stonefly-domain"
 version = "0.1.0"
 dependencies = [
+ "insta",
  "jiff",
  "proptest",
  "secrecy",
+ "serde",
+ "serde_json",
  "thiserror",
  "url",
  "uuid",
@@ -2835,6 +2841,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
+ "getrandom 0.4.3",
  "secrecy",
  "sha2",
  "stonefly-application",
@@ -2888,6 +2895,8 @@ dependencies = [
  "async-trait",
  "jiff",
  "jiff-sqlx",
+ "metrics",
+ "metrics-exporter-prometheus",
  "secrecy",
  "serde",
  "serde_json",
@@ -2895,8 +2904,25 @@ dependencies = [
  "stonefly-application",
  "stonefly-domain",
  "stonefly-infra-crypto",
+ "stonefly-protocol",
  "stonefly-testkit",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "stonefly-protocol"
+version = "0.1.0"
+dependencies = [
+ "insta",
+ "jiff",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "stonefly-domain",
+ "thiserror",
  "uuid",
 ]
 
@@ -2908,13 +2934,16 @@ dependencies = [
  "axum",
  "clap",
  "jiff",
+ "metrics",
  "secrecy",
+ "serde_json",
  "stonefly-api",
  "stonefly-application",
  "stonefly-domain",
  "stonefly-infra-crypto",
  "stonefly-infra-postgres",
  "stonefly-telemetry",
+ "stonefly-testkit",
  "tokio",
  "tokio-util",
  "tracing",

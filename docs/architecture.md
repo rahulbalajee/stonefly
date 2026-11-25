@@ -13,7 +13,7 @@ Decisions with lasting effect are recorded in [adr/](adr/).
                         |                                     ^         ^        ^
                  Gateway API (HTTPS)                          |         |        |
                  /                \                           +---------+--------+
-        web (static SPA)        api  <------ HTTPS, agent token ------ agents    |
+        web (static SPA)        api  <---- /agent/v1, agent token ---- agents    |
                                  |  ^                                   |        |
                     SQL          |  | LISTEN/NOTIFY                     |        |
                                  v  |                                   |        |
@@ -24,15 +24,16 @@ Decisions with lasting effect are recorded in [adr/](adr/).
 
 | Component | Binary and role | Scales by | State |
 |---|---|---|---|
-| api | `stonefly-server api` | replicas behind the Gateway | none (PostgreSQL) |
-| engine | `stonefly-server engine` | 2 replicas; loops claim work with row locks | none (PostgreSQL) |
+| api | `stonefly-server api`: public API, and the agent listener (port 8081, a Service of its own that no route names) | replicas behind the Gateway | none (PostgreSQL) |
+| engine | `stonefly-server engine`: agent liveness and assignment, staleness, rollups, partitions, probe-test expiry | 2 replicas; loops claim work with row or advisory locks | none (PostgreSQL) |
 | probe agent | `stonefly-agent probe` | replicas per region | in-memory session state |
 | analyze agent | `stonefly-agent analyze` | replicas, CPU bound | in-memory |
 | web | static files on unprivileged nginx | replicas | none |
 | PostgreSQL | RDS in AWS, a container on kind | vertical first | all durable state |
 
-Phase 0 ships `api`, `migrate`, the web console and the chart. The engine and agents arrive
-with Phases 1 and 2.
+Phase 0 ships `api`, `migrate`, the web console and the chart. Phase 1 adds the agent
+listener, the engine and `agent-token` (create, list and revoke the tokens agents use), then the
+probe agent; the analyze agent arrives with Phase 5.
 
 ## Why this shape
 
@@ -42,16 +43,23 @@ with Phases 1 and 2.
   reads, so one agent owns a stream and keeps that state in memory.
 - **Agents use the API, never the database** (ADR 0003). One write path, credentials in one
   place, and the same agent can run in another region or network.
-- **Health is judged at ingestion, in one transaction.** The API locks the endpoint's state
-  row, runs the pure state machine on new observations, and writes observations, state,
-  incidents and outbox rows atomically. Statuses, checks and where each threshold comes from:
-  ADR 0012. A blind monitor reports `unknown`, never `down`.
+- **Health is judged at ingestion, in one transaction** (ADR 0015). The API locks the
+  endpoint's state row, restores the state machine's memory from it, runs the pure state
+  machine on new observations, and writes observations, state and status changes atomically.
+  The memory is versioned (`MEMORY_FORMAT`); a row of another format is never decoded: the
+  endpoint measures afresh and reads `unknown`. Statuses, checks and where each threshold
+  comes from: ADR 0012. A blind monitor reports `unknown`, never `down`.
+- **One agent per endpoint, fenced by generation** (ADR 0013). The engine places endpoints on
+  live, capable agents by rendezvous hashing; every move bumps the assignment's generation, and
+  ingestion refuses reports of an older one, so a stalled agent cannot write to an endpoint it
+  lost.
 - **Formats behind a reader port** (ADR 0011). An agent turns each manifest into
   format-neutral snapshots through a `ManifestReader`; HLS is the first reader, DASH the next,
   and the checks never see the format. A snapshot says what the checks need in their own terms,
   such as where the timeline breaks (an HLS discontinuity, later a DASH period).
-- **The engine owns time.** Staleness, "held for N seconds", notification retries,
-  schedules, rollups and partition upkeep, each loop claiming work with `SKIP LOCKED`.
+- **The engine owns time.** Assignment, staleness, "held for N seconds", notification
+  retries, schedules, rollups and partition upkeep, each loop claiming its work with
+  `SKIP LOCKED` or an advisory lock, so two replicas need no leader election.
 - **PostgreSQL only** (ADR 0002), until a measurement says otherwise.
 
 ## Code layers
@@ -126,10 +134,15 @@ each stream.
 - Audit entry for every mutation, written in the same transaction.
 - Containers run as non-root with a read-only root filesystem, no capabilities and the
   default seccomp profile, under the restricted Pod Security level. NetworkPolicies close
-  ingress by default and admit named peers per port; the server and the migration job reach
-  only DNS and PostgreSQL, and the fake origin (kind and CI only) reaches nothing.
-- The secrets key is mounted from a Kubernetes Secret the chart never creates; the chart
-  refuses a production install without one.
+  ingress by default and admit named peers per port; the server, the engine and the migration
+  job reach only DNS and PostgreSQL, and the fake origin (kind and CI only) reaches nothing.
+- The agent listener hands out opened credentials, so it is never on the Gateway: it has a
+  ClusterIP Service of its own that no HTTPRoute names, and its port admits only pods labelled
+  `app.kubernetes.io/component=agent` in the release's namespace. It is plain HTTP inside the
+  cluster until agents in other regions bring TLS (Phase 7).
+- The secrets key is mounted from a Kubernetes Secret the chart never creates, into the API
+  only, the one process that seals and opens credentials; the chart refuses a production
+  install without one.
 - The console is served with a strict Content Security Policy (no inline scripts or styles).
 - Pinned toolchain, pinned actions and base-image digests, `cargo deny`, Dependabot.
 
@@ -142,7 +155,9 @@ Structured JSON logs with request ids, Prometheus metrics on a separate operatio
 
 - **Inner loop:** `just deps-up`, `cargo run`, Vite.
 - **kind:** the full stack from the same chart (`just kind-up`), with Envoy Gateway and the
-  fake live origin (`stonefly-testorigin`) as the stream to probe.
+  fake live origin (`stonefly-testorigin`) as the stream to probe. `just kind-smoke` checks,
+  among the rest, that both engine replicas are ready, that the engine created today's
+  partitions, and that only agent-labelled pods reach the agent port.
 - **AWS:** Terraform builds EKS in Auto Mode, RDS, S3, KMS and the rest (ADR 0007), applied
   and destroyed by the account owner. Argo CD deploys the chart (ADR 0008).
 

@@ -1,8 +1,10 @@
-# Two throwaway client pods for kind-smoke, in the stonefly namespace beside the fake origin,
-# so the only difference between them is the label the origin's NetworkPolicy admits to its
-# control port (networkPolicy.testorigin.controlFrom). smoke.sh creates them and deletes them
-# when it ends. busybox for its wget; pinned by digest (the multi-platform index) and run
-# non-root, as the namespace's restricted Pod Security level requires.
+# Three throwaway client pods for kind-smoke, in the stonefly namespace beside the fake origin
+# and the server, so the only difference between them is the label a NetworkPolicy admits:
+# test-runner to the origin's control port (networkPolicy.testorigin.controlFrom), agent to
+# the server's agent port (networkPolicy.agentFrom), and the stranger to neither. smoke.sh
+# creates them and deletes them when it ends. busybox for its wget; pinned by digest (the
+# multi-platform index) and run non-root, as the namespace's restricted Pod Security level
+# requires.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -46,8 +48,45 @@ metadata:
   namespace: stonefly
   labels:
     app.kubernetes.io/name: kind-smoke
-    # Anything but test-runner: this pod must be refused on the control port.
+    # Neither test-runner nor agent: this pod must be refused on the control port and on
+    # the agent port.
     app.kubernetes.io/component: stranger
+spec:
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  # sleep ignores SIGTERM as process 1, so do not wait for it.
+  terminationGracePeriodSeconds: 1
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: client
+      image: busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
+      command: ["sleep", "600"]
+      resources:
+        requests:
+          cpu: 10m
+          memory: 8Mi
+        limits:
+          memory: 32Mi
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kind-smoke-agent
+  namespace: stonefly
+  labels:
+    app.kubernetes.io/name: kind-smoke
+    # The label the server's agent port admits, as the agent workload will carry.
+    app.kubernetes.io/component: agent
 spec:
   automountServiceAccountToken: false
   enableServiceLinks: false

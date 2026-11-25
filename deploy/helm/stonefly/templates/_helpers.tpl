@@ -55,19 +55,62 @@ seccompProfile:
   type: RuntimeDefault
 {{- end -}}
 
-{{/* Environment shared by the API and the migration job. */}}
-{{- define "stonefly.serverEnv" -}}
+{{/*
+Database and log settings of a process running the server image, with its own pool size:
+`root` is the chart's context, `maxConnections` the pool.
+*/}}
+{{- define "stonefly.databaseEnv" -}}
+{{- $server := .root.Values.server -}}
 - name: DATABASE_URL
   valueFrom:
     secretKeyRef:
-      name: {{ .Values.server.database.existingSecret }}
-      key: {{ .Values.server.database.urlKey }}
+      name: {{ $server.database.existingSecret }}
+      key: {{ $server.database.urlKey }}
 - name: STONEFLY_DB_MAX_CONNECTIONS
-  value: {{ .Values.server.database.maxConnections | quote }}
+  value: {{ .maxConnections | quote }}
 - name: STONEFLY_LOG_FORMAT
-  value: {{ .Values.server.log.format | quote }}
+  value: {{ $server.log.format | quote }}
 - name: STONEFLY_LOG
-  value: {{ .Values.server.log.filter | quote }}
+  value: {{ $server.log.filter | quote }}
+{{- end -}}
+
+{{/* Environment shared by the API and the migration job, which share a pool size. */}}
+{{- define "stonefly.serverEnv" -}}
+{{- include "stonefly.databaseEnv" (dict "root" . "maxConnections" .Values.server.database.maxConnections) -}}
+{{- end -}}
+
+{{/*
+STONEFLY_AGENT_LIVENESS_TIMEOUT: one value for the API, which holds an agent's assignments
+poll for it less 5 s, and the engine, which declares an agent dead after it. Two values could
+let a held poll outlast the engine's patience. Refuses what the schema refuses, in case it was
+bypassed or loosened: anything but whole seconds above 5.
+*/}}
+{{- define "stonefly.agentLivenessTimeout" -}}
+{{- $timeout := toString .Values.server.agents.livenessTimeout -}}
+{{- if not (regexMatch "^[0-9]+s$" $timeout) -}}
+{{- fail (printf "server.agents.livenessTimeout must be whole seconds such as 15s, got %q" $timeout) -}}
+{{- end -}}
+{{- if le (int (trimSuffix "s" $timeout)) 5 -}}
+{{- fail (printf "server.agents.livenessTimeout must be above 5s, got %s: the API holds an agent's poll for it less 5 s" $timeout) -}}
+{{- end -}}
+{{- $timeout -}}
+{{- end -}}
+
+{{/*
+Refuses an ingestion share the API would refuse at start (ADR 0015), in case the schema was
+bypassed: ingestion must leave 2 connections of the pool to the public API and the agents'
+polls (the server's INGEST_RESERVE), and a batch runs within ingestion's connections.
+*/}}
+{{- define "stonefly.ingest.check" -}}
+{{- $pool := int .Values.server.database.maxConnections -}}
+{{- $connections := int .Values.server.ingest.connections -}}
+{{- $batch := int .Values.server.ingest.batchConcurrency -}}
+{{- if gt (add $connections 2) $pool -}}
+{{- fail (printf "server.ingest.connections (%d) must leave at least 2 of server.database.maxConnections (%d) to the public API and the agents' polls: lower it or raise the pool" $connections $pool) -}}
+{{- end -}}
+{{- if gt $batch $connections -}}
+{{- fail (printf "server.ingest.batchConcurrency (%d) must be at most server.ingest.connections (%d)" $batch $connections) -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -84,8 +127,8 @@ was bypassed or loosened.
 {{- end -}}
 
 {{/*
-Egress rules of every process that runs the server image (the API, the migration job, the
-engine): DNS and PostgreSQL, nothing else.
+Egress rules of every process that runs the server image (the API, the engine, the migration
+job): DNS and PostgreSQL, nothing else.
 */}}
 {{- define "stonefly.serverEgress" -}}
 - ports:

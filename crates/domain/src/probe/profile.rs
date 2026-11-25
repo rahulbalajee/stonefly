@@ -208,6 +208,14 @@ impl Default for Thresholds {
 }
 
 impl Thresholds {
+    /// Whether an agent clock this far off the server's (as the agent measured it) is close
+    /// enough to judge the live edge by. `None` (not measured yet) is not. The offset is the
+    /// agent's word, so any value is answered, its type's extremes included: compared by
+    /// magnitude without negating, which overflows at the minimum.
+    pub fn trusts_clock_offset(&self, offset: Option<SignedDuration>) -> bool {
+        offset.is_some_and(|offset| offset.unsigned_abs() <= self.clock_offset_max.unsigned_abs())
+    }
+
     /// The span the live-edge trend needs for segments of `segment` seconds.
     pub fn lag_trend_min_span_for(&self, segment: f64) -> SignedDuration {
         SignedDuration::try_from_secs_f64(segment * self.lag_trend_min_span_segments)

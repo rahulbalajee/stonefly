@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "insert into endpoint_hour\n            (tenant_id, endpoint_id, hour, worst_status, polls_up, polls_degraded, polls_down,\n             polls_unknown, failed_reads, samples, failed_samples, max_lag_ms, max_speed_ratio,\n             bytes, computed_at)\n         select tenant_id, endpoint_id, date_trunc('hour', minute, 'UTC'),\n                case max(case worst_status when 'down' then 3 when 'degraded' then 2\n                                           when 'up' then 1 else 0 end)\n                     when 3 then 'down' when 2 then 'degraded' when 1 then 'up'\n                     else 'unknown' end,\n                sum(polls_up)::int, sum(polls_degraded)::int, sum(polls_down)::int,\n                sum(polls_unknown)::int, sum(failed_reads)::int, sum(samples)::int,\n                sum(failed_samples)::int, max(max_lag_ms), max(max_speed_ratio),\n                sum(bytes)::bigint, $3\n           from endpoint_minute\n          where minute >= $1 and minute < $2\n          group by tenant_id, endpoint_id, date_trunc('hour', minute, 'UTC')\n         on conflict (endpoint_id, hour) do update\n            set worst_status = excluded.worst_status, polls_up = excluded.polls_up,\n                polls_degraded = excluded.polls_degraded, polls_down = excluded.polls_down,\n                polls_unknown = excluded.polls_unknown, failed_reads = excluded.failed_reads,\n                samples = excluded.samples, failed_samples = excluded.failed_samples,\n                max_lag_ms = excluded.max_lag_ms, max_speed_ratio = excluded.max_speed_ratio,\n                bytes = excluded.bytes, computed_at = excluded.computed_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "27cd52b1e12cced7d6118e064671677b017c9f71f4ed75c9cd9edcbb62a70fda"
+}

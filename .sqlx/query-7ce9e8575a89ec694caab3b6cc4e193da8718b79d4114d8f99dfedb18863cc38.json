@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "with polls as (\n            select tenant_id, endpoint_id, date_trunc('minute', observed_at, 'UTC') as minute,\n                   max(case status when 'down' then 3 when 'degraded' then 2\n                                   when 'up' then 1 else 0 end) as worst,\n                   count(*) filter (where status = 'up') as up,\n                   count(*) filter (where status = 'degraded') as degraded,\n                   count(*) filter (where status = 'down') as down,\n                   count(*) filter (where status = 'unknown') as unknown,\n                   sum(failed_reads) as failed_reads,\n                   max(max_lag_ms) as max_lag_ms,\n                   sum(bytes) as bytes\n              from probe_polls\n             where observed_at >= $1 and observed_at < $2\n             group by 1, 2, 3\n         ), samples as (\n            select tenant_id, endpoint_id, date_trunc('minute', observed_at, 'UTC') as minute,\n                   count(*) as samples,\n                   count(*) filter (where outcome = 'failed') as failed_samples,\n                   max(speed_ratio) as max_speed_ratio,\n                   sum(bytes) as bytes\n              from segment_samples\n             where observed_at >= $1 and observed_at < $2\n             group by 1, 2, 3\n         )\n         insert into endpoint_minute\n            (tenant_id, endpoint_id, minute, worst_status, polls_up, polls_degraded,\n             polls_down, polls_unknown, failed_reads, samples, failed_samples, max_lag_ms,\n             max_speed_ratio, bytes, computed_at)\n         select coalesce(p.tenant_id, s.tenant_id), coalesce(p.endpoint_id, s.endpoint_id),\n                coalesce(p.minute, s.minute),\n                case coalesce(p.worst, 0) when 3 then 'down' when 2 then 'degraded'\n                                          when 1 then 'up' else 'unknown' end,\n                coalesce(p.up, 0)::int, coalesce(p.degraded, 0)::int, coalesce(p.down, 0)::int,\n                coalesce(p.unknown, 0)::int, coalesce(p.failed_reads, 0)::int,\n                coalesce(s.samples, 0)::int, coalesce(s.failed_samples, 0)::int,\n                p.max_lag_ms, s.max_speed_ratio,\n                (coalesce(p.bytes, 0) + coalesce(s.bytes, 0))::bigint, $3\n           from polls p\n           full outer join samples s on s.endpoint_id = p.endpoint_id and s.minute = p.minute\n         on conflict (endpoint_id, minute) do update\n            set worst_status = excluded.worst_status, polls_up = excluded.polls_up,\n                polls_degraded = excluded.polls_degraded, polls_down = excluded.polls_down,\n                polls_unknown = excluded.polls_unknown, failed_reads = excluded.failed_reads,\n                samples = excluded.samples, failed_samples = excluded.failed_samples,\n                max_lag_ms = excluded.max_lag_ms, max_speed_ratio = excluded.max_speed_ratio,\n                bytes = excluded.bytes, computed_at = excluded.computed_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7ce9e8575a89ec694caab3b6cc4e193da8718b79d4114d8f99dfedb18863cc38"
+}

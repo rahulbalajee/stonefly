@@ -118,7 +118,9 @@ async fn me_returns_the_dev_user_with_role_and_permissions() {
             "channels:read",
             "channels:write",
             "auth_profiles:read",
-            "auth_profiles:write"
+            "auth_profiles:write",
+            "probe_tests:run",
+            "agents:read"
         ])
     );
     assert!(response.headers().contains_key("x-request-id"));

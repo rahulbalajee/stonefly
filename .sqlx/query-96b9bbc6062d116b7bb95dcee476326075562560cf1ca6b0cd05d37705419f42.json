@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select done_through as \"done_through: jiff_sqlx::Timestamp\"\n           from rollup_progress where rollup = $1\n           for update skip locked",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "done_through: jiff_sqlx::Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "rollup_progress",
+            "name": "done_through"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "96b9bbc6062d116b7bb95dcee476326075562560cf1ca6b0cd05d37705419f42"
+}

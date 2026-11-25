@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update rollup_progress set done_through = greatest(done_through, $2) where rollup = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "555994e2acb0f8cd1eb35ae7822dc95ef652b539228873ed4d156cc22597f876"
+}

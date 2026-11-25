@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update channel_state set status = $3, status_since = $4, updated_at = $5\n              where tenant_id = $1 and channel_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9127c4dfa6bd9269a50d95c9e900be99ee2c9a7fb5c67b635dc863dc888736bd"
+}

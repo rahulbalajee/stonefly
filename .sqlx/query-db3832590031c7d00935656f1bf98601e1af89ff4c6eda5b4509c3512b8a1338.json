@@ -1,0 +1,233 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select e.id, e.tenant_id, e.channel_id, e.name, e.labels, e.format, e.source_kind,\n                    e.source_config, e.auth_profile_id, e.probe_profile_id, e.enabled,\n                    e.created_at as \"created_at: Timestamp\",\n                    e.updated_at as \"updated_at: Timestamp\", e.version,\n                    a.generation, p.kind as probe_kind,\n                    ap.allowed_hosts as \"allowed_hosts?\", ap.version as \"profile_version?\"\n               from assignments a\n               join endpoints e on e.id = a.endpoint_id and e.tenant_id = a.tenant_id\n               join probe_profiles p on p.id = e.probe_profile_id\n               left join auth_profiles ap\n                      on ap.id = e.auth_profile_id and ap.tenant_id = e.tenant_id\n                     and ap.deleted_at is null\n              where a.tenant_id = $1 and a.agent_id = $2\n                and e.deleted_at is null and e.enabled\n              order by e.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "channel_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "channel_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "labels",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "labels"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "format",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "format"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "source_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "source_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "source_config",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "source_config"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "auth_profile_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "auth_profile_id"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "probe_profile_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "probe_profile_id"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "enabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "enabled"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "created_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "updated_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "endpoints",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "generation",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "assignments",
+            "name": "generation"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "probe_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "probe_profiles",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "allowed_hosts?",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "auth_profiles",
+            "name": "allowed_hosts"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "profile_version?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "auth_profiles",
+            "name": "version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "db3832590031c7d00935656f1bf98601e1af89ff4c6eda5b4509c3512b8a1338"
+}

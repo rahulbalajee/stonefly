@@ -11,6 +11,7 @@ repository.workspace = true
 [dependencies]
 stonefly-domain.workspace = true
 stonefly-application.workspace = true
+stonefly-protocol.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 jiff.workspace = true
@@ -22,6 +23,7 @@ serde_json.workspace = true
 serde_path_to_error.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true

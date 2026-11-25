@@ -1,21 +1,29 @@
-//! `stonefly-server api`: the public API and the operations endpoints.
+//! `stonefly-server api`: the public API, the agent listener and the operations endpoints.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
+use jiff::SignedDuration;
 use secrecy::ExposeSecret;
 use stonefly_api::{
-    AppState, Authenticator, DevAuthenticator, HttpLimits, OpsState, ops_router, router,
+    AgentState, AppState, Authenticator, DevAuthenticator, HttpLimits, LongPoll, OpsState,
+    agent_router, ops_router, router,
 };
+use stonefly_application::agents::{AgentService, AgentSettings, AgentTokenService};
 use stonefly_application::identity::IdentityService;
+use stonefly_application::ingest::{IngestService, IngestWindow};
 use stonefly_application::monitoring::{
-    AuthProfileService, ChannelService, EndpointService, ProbeProfileService,
+    AuthProfileService, ChannelService, EndpointService, ProbeProfileService, ProbeSecrets,
 };
 use stonefly_application::ports::{Cipher, Clock, IdGenerator};
 use stonefly_application::system::{SystemClock, UuidV7Generator};
+use stonefly_infra_crypto::RandomTokenMinter;
 use stonefly_infra_postgres::{
-    PgAuthProfileRepository, PgChannelRepository, PgEndpointRepository, PgPool,
-    PgProbeProfileRepository, PgTenantRepository, PgUserRepository, PostgresCheck, connect_lazy,
+    PgAgentRepository, PgAgentTokenRepository, PgAuthProfileRepository, PgChannelRepository,
+    PgEndpointRepository, PgIngestStore, PgPool, PgProbeProfileRepository, PgProbeTestRepository,
+    PgTenantRepository, PgUserRepository, PostgresCheck, connect_lazy,
 };
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -51,6 +59,16 @@ pub(crate) async fn run(args: ApiArgs) -> anyhow::Result<()> {
         body_limit_bytes: usize::try_from(args.body_limit_bytes)
             .context("body limit does not fit this platform")?,
     };
+    let shutdown = CancellationToken::new();
+    let agent = agent_router(
+        agent_state(&pool, cipher.clone(), &args, shutdown.clone())?,
+        &HttpLimits {
+            // A held poll plus room for the answer.
+            request_timeout: args.agent.long_poll_hold() + Duration::from_secs(10),
+            body_limit_bytes: usize::try_from(args.agent.agent_body_limit_bytes)
+                .context("agent body limit does not fit this platform")?,
+        },
+    );
     let api = router(state(&pool, identity, auth, cipher), &limits);
     let ops_state = OpsState::new(
         vec![Arc::new(PostgresCheck::new(pool.clone()))],
@@ -65,15 +83,18 @@ pub(crate) async fn run(args: ApiArgs) -> anyhow::Result<()> {
     let ops_listener = TcpListener::bind(args.ops_listen)
         .await
         .with_context(|| format!("cannot listen on {}", args.ops_listen))?;
+    let agent_listener = TcpListener::bind(args.agent.agent_listen)
+        .await
+        .with_context(|| format!("cannot listen on {}", args.agent.agent_listen))?;
     tracing::info!(
         listen = %args.listen,
         ops_listen = %args.ops_listen,
+        agent_listen = %args.agent.agent_listen,
         environment = ?args.environment,
         auth = ?args.auth,
         "serving"
     );
 
-    let shutdown = CancellationToken::new();
     tokio::spawn({
         let shutdown = shutdown.clone();
         async move {
@@ -91,7 +112,15 @@ pub(crate) async fn run(args: ApiArgs) -> anyhow::Result<()> {
         axum::serve(api_listener, api).with_graceful_shutdown(shutdown.clone().cancelled_owned());
     let ops_server =
         axum::serve(ops_listener, ops).with_graceful_shutdown(shutdown.clone().cancelled_owned());
-    let servers = async { tokio::try_join!(api_server.into_future(), ops_server.into_future()) };
+    let agent_server = axum::serve(agent_listener, agent)
+        .with_graceful_shutdown(shutdown.clone().cancelled_owned());
+    let servers = async {
+        tokio::try_join!(
+            api_server.into_future(),
+            ops_server.into_future(),
+            agent_server.into_future()
+        )
+    };
     let grace = async {
         shutdown.cancelled().await;
         tokio::time::sleep(args.shutdown_grace).await;
@@ -108,6 +137,72 @@ pub(crate) async fn run(args: ApiArgs) -> anyhow::Result<()> {
     pool.close().await;
     tracing::info!("stopped");
     Ok(())
+}
+
+/// The agent listener's services over PostgreSQL. The only place `ProbeSecrets` is built:
+/// opened credentials go to agents and nowhere else.
+fn agent_state(
+    pool: &PgPool,
+    cipher: Arc<dyn Cipher>,
+    api: &ApiArgs,
+    shutdown: CancellationToken,
+) -> anyhow::Result<AgentState> {
+    let args = &api.agent;
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let ids: Arc<dyn IdGenerator> = Arc::new(UuidV7Generator);
+    let agents_repo = Arc::new(PgAgentRepository::new(pool.clone()));
+    let secrets = Arc::new(ProbeSecrets::new(
+        Arc::new(PgAuthProfileRepository::new(pool.clone())),
+        cipher,
+    ));
+    let agents = Arc::new(AgentService::new(
+        agents_repo,
+        Arc::new(PgProbeTestRepository::new(pool.clone())),
+        secrets,
+        clock.clone(),
+        ids.clone(),
+        AgentSettings {
+            liveness_timeout: SignedDuration::try_from(args.agent_liveness_timeout)
+                .context("liveness timeout out of range")?,
+            max_agents_per_token: args.agent_max_per_token,
+            ..AgentSettings::default()
+        },
+    ));
+    Ok(AgentState {
+        tokens: Arc::new(AgentTokenService::new(
+            Arc::new(PgAgentTokenRepository::new(pool.clone())),
+            Arc::new(RandomTokenMinter),
+            clock.clone(),
+            ids.clone(),
+        )),
+        ingest: Arc::new(
+            IngestService::new(
+                Arc::new(PgIngestStore::new(pool.clone()).with_connections(
+                    nonzero(api.ingest.ingest_connections)?,
+                    api.db.db_acquire_timeout,
+                )),
+                agents.clone(),
+                clock,
+                ids,
+                IngestWindow::default(),
+            )
+            .with_batch_concurrency(nonzero(api.ingest.ingest_batch_concurrency)?),
+        ),
+        agents,
+        long_poll: LongPoll {
+            hold: args.long_poll_hold(),
+            ..LongPoll::default()
+        },
+        shutdown,
+    })
+}
+
+/// A count clap already held to at least 1.
+fn nonzero(count: u32) -> anyhow::Result<NonZeroUsize> {
+    usize::try_from(count)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .context("a count that must be at least 1 is not")
 }
 
 /// The public API's services over PostgreSQL.

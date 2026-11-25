@@ -5,24 +5,37 @@
 //! builds offline from the committed `.sqlx` metadata; `just sqlx-prepare` refreshes it after
 //! a query or migration changes.
 
+mod agents;
 mod audit;
 mod auth_profiles;
 mod channels;
 mod endpoints;
+mod engine;
 mod error;
+mod ingest;
 mod pool;
 mod probe_profiles;
+mod probe_tests;
 mod rows;
+mod state;
 mod tenants;
 mod users;
 
+pub use agents::{PgAgentRepository, PgAgentTokenRepository};
 pub use auth_profiles::PgAuthProfileRepository;
 pub use channels::PgChannelRepository;
 pub use endpoints::PgEndpointRepository;
-pub use pool::{DbConfig, PostgresCheck, connect_lazy, statement_timeout_millis};
+pub use engine::{MAX_PASS_ADVANCE, PARTITION_LOCK_TIMEOUT, PgEngineStore};
+pub use ingest::PgIngestStore;
+pub use pool::{
+    DbConfig, POOL_IDLE_CHECK_AFTER, PostgresCheck, connect_lazy, needs_check,
+    statement_timeout_millis,
+};
 pub use probe_profiles::PgProbeProfileRepository;
+pub use probe_tests::PgProbeTestRepository;
 pub use sqlx::PgPool;
 pub use sqlx::migrate::MigrateError;
+pub use state::{STATUS_CHANNEL, STATUS_TRANSACTION_TIMEOUT};
 pub use tenants::PgTenantRepository;
 pub use users::PgUserRepository;
 

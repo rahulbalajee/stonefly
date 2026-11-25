@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update agents g\n                set deregistered_at = coalesce(g.deregistered_at, $3)\n               from agent_tokens t\n              where g.token_id = $1 and g.id = $2\n                and t.tenant_id = g.tenant_id and t.id = g.token_id and t.revoked_at is null",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5992e6d6ae2ae19e8e89c6ccb67f652ae3e2daaeadefb35021ac8aac77f87ab9"
+}

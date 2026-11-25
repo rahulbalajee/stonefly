@@ -1,8 +1,10 @@
 //! `stonefly-server`: the control plane binary. This file is the composition root: it parses
 //! configuration, installs telemetry and wires adapters into services. No business logic.
 
+mod agent_token;
 mod api;
 mod config;
+mod engine;
 mod migrate;
 
 use std::io::Write;
@@ -57,6 +59,11 @@ async fn run(command: Command) -> anyhow::Result<()> {
             log_start("api");
             api::run(*args).await
         }
+        Command::Engine(args) => {
+            log_start("engine");
+            engine::run(*args).await
+        }
+        Command::AgentToken(args) => agent_token::run(*args).await,
         Command::Migrate(args) => {
             log_start("migrate");
             migrate::run(args).await

@@ -1,0 +1,20 @@
+---
+source: crates/protocol/tests/messages.rs
+expression: "RegisterRequest\n{\n    name: \"stonefly-agent-7d9f\".to_owned(), agent_version: \"0.1.0\".to_owned(),\n    protocol_version: PROTOCOL_VERSION, capabilities:\n    Capabilities::from(&DomainCapabilities::all()),\n}"
+---
+{
+  "name": "stonefly-agent-7d9f",
+  "agent_version": "0.1.0",
+  "protocol_version": 1,
+  "capabilities": {
+    "source_kinds": [
+      "static"
+    ],
+    "credential_kinds": [
+      "static"
+    ],
+    "formats": [
+      "hls"
+    ]
+  }
+}

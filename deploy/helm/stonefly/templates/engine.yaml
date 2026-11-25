@@ -1,0 +1,159 @@
+{{- $ctx := dict "root" . "component" "engine" -}}
+{{- $e := .Values.engine -}}
+{{- if ge (int $e.shutdownGraceSeconds) (int $e.terminationGracePeriodSeconds) -}}
+{{- fail "engine.shutdownGraceSeconds must be less than engine.terminationGracePeriodSeconds, or Kubernetes kills the pod mid-turn" -}}
+{{- end -}}
+# The engine (`stonefly-server engine`, phase plan 4.5): agent liveness and assignment,
+# staleness, rollups, partitions and probe-test expiry. Every loop claims its work with a row or
+# advisory lock, so the replicas run side by side with no leader election. It is a plain
+# Deployment, not a Helm hook, so it starts after the migration job like the API.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "stonefly.component" $ctx }}
+  labels:
+    {{- include "stonefly.labels" $ctx | nindent 4 }}
+spec:
+  replicas: {{ $e.replicas }}
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "stonefly.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "stonefly.labels" $ctx | nindent 8 }}
+      {{- with $e.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "stonefly.component" $ctx }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ $e.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- include "stonefly.podSecurityContext" (dict "uid" 65532) | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "stonefly.selectorLabels" $ctx | nindent 14 }}
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "stonefly.selectorLabels" $ctx | nindent 14 }}
+      containers:
+        - name: engine
+          image: {{ include "stonefly.image" (dict "root" . "image" .Values.server.image) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["engine"]
+          # No secrets key: no engine loop opens a credential (the API hands them to agents),
+          # so the key stays readable only where it is used.
+          env:
+            {{- include "stonefly.databaseEnv" (dict "root" . "maxConnections" $e.database.maxConnections) | nindent 12 }}
+            - name: STONEFLY_OPS_LISTEN
+              value: "0.0.0.0:9090"
+            - name: STONEFLY_AGENT_LIVENESS_TIMEOUT
+              value: {{ include "stonefly.agentLivenessTimeout" . | quote }}
+            - name: STONEFLY_SHUTDOWN_GRACE
+              value: {{ printf "%ds" (int $e.shutdownGraceSeconds) | quote }}
+            {{- with $e.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: ops
+              containerPort: 9090
+              protocol: TCP
+          # The same probes as the server's: /livez while the process runs, /readyz while
+          # PostgreSQL answers.
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: ops
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: ops
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: ops
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          resources:
+            {{- toYaml $e.resources | nindent 12 }}
+          securityContext:
+            {{- include "stonefly.containerSecurityContext" . | nindent 12 }}
+      {{- with $e.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $e.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $e.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+# The engine serves nothing but its operations port, which gets a Service as the server's
+# does, so metrics scrapers can target it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "stonefly.component" $ctx }}-ops
+  labels:
+    {{- include "stonefly.labels" $ctx | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "stonefly.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - name: ops
+      port: 9090
+      targetPort: ops
+      protocol: TCP
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "stonefly.component" $ctx }}
+  labels:
+    {{- include "stonefly.labels" $ctx | nindent 4 }}
+automountServiceAccountToken: false
+{{- if $e.podDisruptionBudget.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "stonefly.component" $ctx }}
+  labels:
+    {{- include "stonefly.labels" $ctx | nindent 4 }}
+spec:
+  maxUnavailable: {{ $e.podDisruptionBudget.maxUnavailable }}
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      {{- include "stonefly.selectorLabels" $ctx | nindent 6 }}
+{{- end }}

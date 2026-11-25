@@ -1,0 +1,24 @@
+[package]
+name = "stonefly-protocol"
+description = "The agent protocol (/agent/v1): the messages the control plane and the probe agents exchange, shared by both."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+stonefly-domain.workspace = true
+jiff.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

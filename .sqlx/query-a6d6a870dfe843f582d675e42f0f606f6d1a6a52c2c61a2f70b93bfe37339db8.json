@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select pg_notify($1, json_build_object('id', $2::uuid, 'tenant_id', $3::uuid)::text)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pg_notify",
+        "type_info": "Void",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a6d6a870dfe843f582d675e42f0f606f6d1a6a52c2c61a2f70b93bfe37339db8"
+}

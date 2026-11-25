@@ -1,16 +1,20 @@
 //! What the checks remember about an endpoint: the recent past of each rendition and of the
 //! ladder. Recording is the only way to change it, so every check sees the same facts.
 
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use jiff::{SignedDuration, Timestamp};
+
+#[cfg(test)]
+pub(in crate::probe) mod representative;
 
 use super::{
     FailureKind, FetchFailure, LadderOutcome, LadderRead, ReadOutcome, RenditionKey, RenditionRead,
     RenditionSnapshot, SampleOutcome, SegmentSample, SpecWarning, Thresholds, TimelineBreak,
 };
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EndpointHistory {
     renditions: BTreeMap<RenditionKey, RenditionHistory>,
     ladder: LadderHistory,
@@ -92,7 +96,7 @@ impl EndpointHistory {
 }
 
 /// The recent past of one rendition.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenditionHistory {
     last_read_at: Timestamp,
     latest: Option<RenditionSnapshot>,
@@ -649,8 +653,7 @@ fn measure_lag(
     let Some(edge) = snapshot.live_edge() else {
         return LagReading::NoTimestamps;
     };
-    let trusted = clock_offset.is_some_and(|offset| offset.abs() <= thresholds.clock_offset_max);
-    if !trusted {
+    if !thresholds.trusts_clock_offset(clock_offset) {
         return LagReading::ClockUntrusted {
             offset: clock_offset,
         };
@@ -679,7 +682,7 @@ fn extend_run(run: &mut Option<FailureRun>, at: Timestamp, failure: &FetchFailur
 
 /// Consecutive failed reads. Its span runs from the first to the latest failed read, never to
 /// "now": time with no read at all says nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailureRun {
     pub first_at: Timestamp,
     pub last_at: Timestamp,
@@ -700,7 +703,11 @@ impl FailureRun {
 /// cache the copy changes only when it refreshes, so it refreshed after an earlier read that
 /// listed an older newest segment. The production rate and the live edge are judged on these
 /// bounds rather than on when the reads happened to look.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Stored compactly as an array of nanoseconds: each rendition keeps a few minutes of these,
+/// and every report reads and writes them all (see [`StoredProgress`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "StoredProgress", try_from = "StoredProgress")]
 pub struct Progress {
     /// Start of the read.
     pub at: Timestamp,
@@ -717,8 +724,71 @@ pub struct Progress {
     pub arrived_by: Timestamp,
 }
 
+/// [`Progress`] as stored: `[at, sequence, before, took]`, with `at` in nanoseconds since the
+/// Unix epoch, `before` the nanoseconds from `arrived_after` to `at` (`null` when unset) and
+/// `took` the nanoseconds from `at` to `arrived_by`. Ingestion rewrites an endpoint's whole
+/// memory with every report (ADR 0015), and the progress points and lag samples are most of
+/// it; as numbers in a short array they take under half the bytes of named fields with ISO
+/// 8601 strings, at the same nanosecond precision. The two arrival bounds lie a few target
+/// durations before the read and a fraction of a second after its start, so as distances
+/// from `at` they take about half the digits of two more epoch times, and they read back to
+/// the nanosecond all the same.
+#[derive(Serialize, Deserialize)]
+struct StoredProgress(i128, u64, Option<i128>, i128);
+
+impl From<Progress> for StoredProgress {
+    fn from(progress: Progress) -> Self {
+        let at = progress.at;
+        Self(
+            at.as_nanosecond(),
+            progress.sequence,
+            progress
+                .arrived_after
+                .map(|after| at.duration_since(after).as_nanos()),
+            progress.arrived_by.duration_since(at).as_nanos(),
+        )
+    }
+}
+
+impl TryFrom<StoredProgress> for Progress {
+    type Error = &'static str;
+
+    fn try_from(
+        StoredProgress(at, sequence, before, took): StoredProgress,
+    ) -> Result<Self, Self::Error> {
+        let at = stored_timestamp(at)?;
+        let arrived_after = before
+            .map(|before| {
+                at.checked_sub(stored_duration(before)?)
+                    .map_err(|_| TIMESTAMP_OUT_OF_RANGE)
+            })
+            .transpose()?;
+        let arrived_by = at
+            .checked_add(stored_duration(took)?)
+            .map_err(|_| TIMESTAMP_OUT_OF_RANGE)?;
+        Ok(Self {
+            at,
+            sequence,
+            arrived_after,
+            arrived_by,
+        })
+    }
+}
+
+const TIMESTAMP_OUT_OF_RANGE: &str = "a stored timestamp is out of range";
+
+/// A stored timestamp, in nanoseconds since the Unix epoch.
+fn stored_timestamp(nanos: i128) -> Result<Timestamp, &'static str> {
+    Timestamp::from_nanosecond(nanos).map_err(|_| TIMESTAMP_OUT_OF_RANGE)
+}
+
+/// A stored duration, in nanoseconds.
+fn stored_duration(nanos: i128) -> Result<SignedDuration, &'static str> {
+    SignedDuration::try_from_nanos_i128(nanos).ok_or("a stored duration is out of range")
+}
+
 /// The newest sequence went backwards: an encoder restart or a failover to another pipeline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Restart {
     pub at: Timestamp,
     pub from: u64,
@@ -729,7 +799,7 @@ pub struct Restart {
 /// the playlist as an earlier read saw it: DNS round robin over CDN edges whose caches refill
 /// at different times hands out such copies on a healthy stream. Not a restart; the checks
 /// ignore what it lists, since it shows the past, not the stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StaleCopy {
     /// Start of the read.
     pub at: Timestamp,
@@ -742,7 +812,7 @@ pub struct StaleCopy {
 /// A timeline break the playlist signalled, across which its timestamps jumped by more than
 /// [`Thresholds::timeline_jump_tolerance_for`]: the live edge's measurement started afresh at
 /// the read that first listed it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineStep {
     /// Start of the read that first listed the segment after the break.
     pub at: Timestamp,
@@ -753,7 +823,8 @@ pub struct TimelineStep {
 }
 
 /// Why the live edge's measurement last started afresh at a read that listed new segments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TimelineReset {
     /// The playlist signalled a timeline break across which its timestamps jumped.
     Step(TimelineStep),
@@ -776,7 +847,7 @@ impl TimelineReset {
 /// could not show whether the timestamps jump: it no longer listed what came before them (the
 /// window moved past, or an HLS delta update skipped them). The live edge's measurement
 /// started afresh at that read, since a clock step there cannot be ruled out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnseenSegments {
     /// Start of the next successful read after they reached the playlist, which started the
     /// measurement afresh.
@@ -787,7 +858,8 @@ pub struct UnseenSegments {
 }
 
 /// The live-edge lag of one successful read, or why it could not be measured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LagReading {
     /// `lag` is the read's completion time minus the end of the newest segment. Negative when
     /// the playlist's timestamps run ahead of the clock.
@@ -798,7 +870,10 @@ pub enum LagReading {
     ClockUntrusted { offset: Option<SignedDuration> },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Stored as `[at, lag, first_seen_within]` in nanoseconds, `at` since the Unix epoch and the
+/// last `null` when unset, for the reason [`StoredProgress`] gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "StoredLagSample", try_from = "StoredLagSample")]
 pub struct LagSample {
     pub at: Timestamp,
     pub lag: SignedDuration,
@@ -812,8 +887,34 @@ pub struct LagSample {
     pub first_seen_within: Option<SignedDuration>,
 }
 
+/// [`LagSample`] as stored.
+#[derive(Serialize, Deserialize)]
+struct StoredLagSample(i128, i128, Option<i128>);
+
+impl From<LagSample> for StoredLagSample {
+    fn from(sample: LagSample) -> Self {
+        Self(
+            sample.at.as_nanosecond(),
+            sample.lag.as_nanos(),
+            sample.first_seen_within.map(|within| within.as_nanos()),
+        )
+    }
+}
+
+impl TryFrom<StoredLagSample> for LagSample {
+    type Error = &'static str;
+
+    fn try_from(StoredLagSample(at, lag, within): StoredLagSample) -> Result<Self, Self::Error> {
+        Ok(Self {
+            at: stored_timestamp(at)?,
+            lag: stored_duration(lag)?,
+            first_seen_within: within.map(stored_duration).transpose()?,
+        })
+    }
+}
+
 /// Runs over sampled segment downloads.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SegmentRuns {
     pub sampled: bool,
     /// Consecutive samples that could not be downloaded.
@@ -825,6 +926,7 @@ pub struct SegmentRuns {
     pub slow_fail: u32,
     /// Speed ratio of the latest sample when it was timed; infinite for a timeout, `None`
     /// when the latest sample could not be downloaded.
+    #[serde(with = "ratio")]
     pub last_ratio: Option<f64>,
     /// Start of the latest sample recorded; an older one arriving later is ignored.
     last_sample_at: Option<Timestamp>,
@@ -846,14 +948,14 @@ impl SegmentRuns {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MissingSegment {
     pub sequence: u64,
     pub failure: FetchFailure,
 }
 
 /// The recent past of the ladder.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LadderHistory {
     baseline: Option<BTreeSet<RenditionKey>>,
     gap: Option<LadderGap>,
@@ -927,7 +1029,7 @@ impl LadderHistory {
 }
 
 /// Renditions of the baseline missing from the latest ladder read. Never empty.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LadderGap {
     /// Each missing rendition with the start of the first read that missed it.
     pub missing: BTreeMap<RenditionKey, Timestamp>,
@@ -937,5 +1039,45 @@ impl LadderGap {
     /// When the longest-missing rendition was first missed.
     pub fn since(&self) -> Option<Timestamp> {
         self.missing.values().min().copied()
+    }
+}
+
+/// How a speed ratio is kept in the state's memory. A timed-out download counts as infinitely
+/// slow, and JSON has no infinity (serde_json writes it as `null`, which would read back as
+/// "not timed"), so infinity is written as the word `"infinity"`. Ratios are download time over
+/// a positive duration, so no other value that is not a finite number arises.
+mod ratio {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Finite(f64),
+        Word(String),
+    }
+
+    const INFINITY: &str = "infinity";
+
+    #[allow(
+        clippy::ref_option,
+        reason = "serde's `with` hands the field over by reference"
+    )]
+    pub(super) fn serialize<S: Serializer>(ratio: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {
+        match ratio {
+            None => s.serialize_none(),
+            Some(value) if value.is_finite() => s.serialize_some(&Stored::Finite(*value)),
+            Some(_) => s.serialize_some(&Stored::Word(INFINITY.to_owned())),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+        match Option::<Stored>::deserialize(d)? {
+            None => Ok(None),
+            Some(Stored::Finite(value)) => Ok(Some(value)),
+            Some(Stored::Word(word)) if word == INFINITY => Ok(Some(f64::INFINITY)),
+            Some(Stored::Word(_)) => Err(serde::de::Error::custom(
+                "a speed ratio is a number or \"infinity\"",
+            )),
+        }
     }
 }

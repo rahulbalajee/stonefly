@@ -1,0 +1,185 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select id, tenant_id, requested_by, format, source_kind, source_config,\n                    auth_profile_id, status, agent_id, result,\n                    created_at as \"created_at: Timestamp\",\n                    claimed_at as \"claimed_at: Timestamp\",\n                    completed_at as \"completed_at: Timestamp\",\n                    expires_at as \"expires_at: Timestamp\"\n               from probe_tests\n              where tenant_id = $1 and id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "requested_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "requested_by"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "format",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "format"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "source_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "source_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "source_config",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "source_config"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "auth_profile_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "auth_profile_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "agent_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "agent_id"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "result",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "result"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "created_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "claimed_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "claimed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "completed_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "completed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "expires_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "probe_tests",
+            "name": "expires_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "7c3eed2c69e770e2e20907a6ccd0a2ca3b16848fec4d8c7756d34e0691387150"
+}

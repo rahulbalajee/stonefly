@@ -1,0 +1,366 @@
+---
+source: crates/domain/src/probe/state/memory_format.rs
+description: "The stored form of EndpointState for one MEMORY_FORMAT. If this changed, raise EndpointState::MEMORY_FORMAT and append to FORMATS instead of re-recording (CONTRIBUTING, \"Stored probe state\")."
+expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
+---
+{
+  "memory_format": 3,
+  "state": {
+    "history": {
+      "ladder": {
+        "baseline": [
+          "audio/en.m3u8",
+          "video/1080p.m3u8",
+          "video/360p.m3u8",
+          "video/720p.m3u8"
+        ],
+        "failures": {
+          "count": 1,
+          "first_at": "2027-01-15T08:00:10.25Z",
+          "last": {
+            "detail": "connection reset",
+            "kind": "network"
+          },
+          "last_at": "2027-01-15T08:00:10.25Z"
+        },
+        "gap": {
+          "missing": {
+            "video/1080p.m3u8": "2027-01-15T08:00:50.25Z"
+          }
+        },
+        "last_ok_at": "2027-01-15T08:00:56.25Z",
+        "last_read_at": "2027-01-15T08:00:56.25Z",
+        "spec_warnings": [
+          {
+            "line": null,
+            "message": "no EXT-X-VERSION"
+          }
+        ]
+      },
+      "renditions": {
+        "audio/en.m3u8": {
+          "advanced": false,
+          "copies_out_of_step": false,
+          "failures": null,
+          "known_starts": {},
+          "lag_samples": [],
+          "last_ok_at": null,
+          "last_read_at": "2027-01-15T08:00:58.25Z",
+          "latest": null,
+          "latest_lag": "no_timestamps",
+          "newest_first_seen_at": null,
+          "newest_last_listed_at": null,
+          "progress": [],
+          "restart": null,
+          "segments": {
+            "last_missing": null,
+            "last_ratio": 0.25,
+            "last_sample_at": null,
+            "missing": 0,
+            "sampled": true,
+            "slow_fail": 0,
+            "slow_warn": 0
+          },
+          "stale_copy": null,
+          "timeline_reset": null
+        },
+        "video/360p.m3u8": {
+          "advanced": true,
+          "copies_out_of_step": false,
+          "failures": null,
+          "known_starts": {
+            "220": "2027-01-15T08:00:54.25Z"
+          },
+          "lag_samples": [],
+          "last_ok_at": "2027-01-15T08:00:59.25Z",
+          "last_read_at": "2027-01-15T08:00:59.25Z",
+          "latest": {
+            "cadence_spread": "PT0.012S",
+            "ended": false,
+            "gaps": {
+              "count": 1,
+              "newest_sequence": 219
+            },
+            "mean_segment_duration": "PT5.994S",
+            "newest_segment_duration": "PT6.006S",
+            "newest_segment_start": "2027-01-15T08:00:54.25Z",
+            "newest_sequence": 220,
+            "segment_count": 5,
+            "spec_warnings": [
+              {
+                "line": 7,
+                "message": "EXTINF 6.6 rounds above the target duration 6"
+              }
+            ],
+            "target_duration": "PT6S",
+            "timeline_breaks": [
+              {
+                "sequence": 217,
+                "timestamp_jump": null
+              },
+              {
+                "sequence": 219,
+                "timestamp_jump": "-PT30S"
+              }
+            ],
+            "timeline_breaks_known_from": 216
+          },
+          "latest_lag": {
+            "clock_untrusted": {
+              "offset": "PT2.75S"
+            }
+          },
+          "newest_first_seen_at": "2027-01-15T08:00:59.25Z",
+          "newest_last_listed_at": "2027-01-15T08:00:59.25Z",
+          "progress": [
+            [
+              1800000059250000000,
+              220,
+              null,
+              90000000
+            ]
+          ],
+          "restart": null,
+          "segments": {
+            "last_missing": {
+              "failure": {
+                "detail": "no first byte in 5 s",
+                "kind": "timeout"
+              },
+              "sequence": 219
+            },
+            "last_ratio": null,
+            "last_sample_at": "2027-01-15T08:00:58.25Z",
+            "missing": 2,
+            "sampled": true,
+            "slow_fail": 0,
+            "slow_warn": 0
+          },
+          "stale_copy": null,
+          "timeline_reset": {
+            "unseen": {
+              "at": "2027-01-15T08:00:59.25Z",
+              "first": 211,
+              "last": 215
+            }
+          }
+        },
+        "video/720p.m3u8": {
+          "advanced": true,
+          "copies_out_of_step": true,
+          "failures": {
+            "count": 2,
+            "first_at": "2027-01-15T08:00:40.25Z",
+            "last": {
+              "detail": "503 from the origin",
+              "kind": {
+                "http_status": 503
+              }
+            },
+            "last_at": "2027-01-15T08:00:46.25Z"
+          },
+          "known_starts": {
+            "100": "2027-01-15T08:00:48.25Z",
+            "101": "2027-01-15T08:00:54.25Z",
+            "99": "2027-01-15T08:00:42.25Z"
+          },
+          "lag_samples": [
+            [
+              1800000055250000000,
+              13500000000,
+              6100000000
+            ]
+          ],
+          "last_ok_at": "2027-01-15T08:01:00.25Z",
+          "last_read_at": "2027-01-15T08:01:00.25Z",
+          "latest": {
+            "cadence_spread": "PT0.012S",
+            "ended": false,
+            "gaps": {
+              "count": 1,
+              "newest_sequence": 100
+            },
+            "mean_segment_duration": "PT5.994S",
+            "newest_segment_duration": "PT6.006S",
+            "newest_segment_start": "2027-01-15T08:00:54.25Z",
+            "newest_sequence": 101,
+            "segment_count": 5,
+            "spec_warnings": [
+              {
+                "line": 7,
+                "message": "EXTINF 6.6 rounds above the target duration 6"
+              }
+            ],
+            "target_duration": "PT6S",
+            "timeline_breaks": [
+              {
+                "sequence": 98,
+                "timestamp_jump": null
+              },
+              {
+                "sequence": 100,
+                "timestamp_jump": "-PT30S"
+              }
+            ],
+            "timeline_breaks_known_from": 97
+          },
+          "latest_lag": {
+            "measured": {
+              "at": "2027-01-15T08:00:55.25Z",
+              "lag": "PT13.5S"
+            }
+          },
+          "newest_first_seen_at": "2027-01-15T08:00:54.25Z",
+          "newest_last_listed_at": "2027-01-15T08:00:57.25Z",
+          "progress": [
+            [
+              1800000048250000000,
+              100,
+              3000000000,
+              150000000
+            ],
+            [
+              1800000054250000000,
+              101,
+              15000000000,
+              175000000
+            ]
+          ],
+          "restart": {
+            "at": "2027-01-15T08:00:30.25Z",
+            "from": 2000,
+            "to": 95
+          },
+          "segments": {
+            "last_missing": null,
+            "last_ratio": "infinity",
+            "last_sample_at": "2027-01-15T08:00:57.25Z",
+            "missing": 0,
+            "sampled": true,
+            "slow_fail": 1,
+            "slow_warn": 3
+          },
+          "stale_copy": {
+            "at": "2027-01-15T08:01:00.25Z",
+            "behind": 1,
+            "newest": 100
+          },
+          "timeline_reset": {
+            "step": {
+              "at": "2027-01-15T08:00:54.25Z",
+              "jump": "-PT30S",
+              "sequence": 100
+            }
+          }
+        }
+      }
+    },
+    "last_observation_at": "2027-01-15T08:01:00.25Z",
+    "results": {
+      "live_edge": {
+        "kind": "live_edge",
+        "since": "2027-01-15T08:00:59.25Z",
+        "verdict": {
+          "level": "unknown",
+          "rendition": null,
+          "summary": "measuring: the agent's clock is not trusted"
+        }
+      },
+      "manifest_unreachable": {
+        "kind": "manifest_unreachable",
+        "since": "2027-01-15T08:00:00.25Z",
+        "verdict": {
+          "level": "ok",
+          "rendition": null,
+          "summary": "reachable"
+        }
+      },
+      "playlist_stalled": {
+        "kind": "playlist_stalled",
+        "since": "2027-01-15T08:00:56.25Z",
+        "verdict": {
+          "level": "fail",
+          "rendition": "video/720p.m3u8",
+          "summary": "no new segment for 26.0 s (4.3 target durations)"
+        }
+      },
+      "segment_slow": {
+        "kind": "segment_slow",
+        "since": "2027-01-15T08:00:57.25Z",
+        "verdict": {
+          "level": "warn",
+          "rendition": null,
+          "summary": "a segment took 0.9 of its duration to download"
+        }
+      }
+    },
+    "status": "down",
+    "status_since": "2027-01-15T08:00:56.25Z"
+  },
+  "variants": {
+    "check_kind": [
+      "manifest_unreachable",
+      "manifest_invalid",
+      "stream_ended",
+      "playlist_stalled",
+      "production_rate",
+      "live_edge",
+      "segment_missing",
+      "segment_slow",
+      "rendition_missing",
+      "cadence_irregular"
+    ],
+    "failure_kind": [
+      {
+        "http_status": 404
+      },
+      "timeout",
+      "network",
+      "blocked",
+      "too_large",
+      "invalid"
+    ],
+    "lag_reading": [
+      {
+        "measured": {
+          "at": "2027-01-15T08:00:01.25Z",
+          "lag": "PT12.25S"
+        }
+      },
+      "no_timestamps",
+      {
+        "clock_untrusted": {
+          "offset": null
+        }
+      }
+    ],
+    "level": [
+      "ok",
+      "unknown",
+      "warn",
+      "fail"
+    ],
+    "status": [
+      "up",
+      "degraded",
+      "down",
+      "unknown"
+    ],
+    "timeline_reset": [
+      {
+        "step": {
+          "at": "2027-01-15T08:00:02.25Z",
+          "jump": "PT1H",
+          "sequence": 40
+        }
+      },
+      {
+        "unseen": {
+          "at": "2027-01-15T08:00:03.25Z",
+          "first": 41,
+          "last": 41
+        }
+      }
+    ]
+  }
+}

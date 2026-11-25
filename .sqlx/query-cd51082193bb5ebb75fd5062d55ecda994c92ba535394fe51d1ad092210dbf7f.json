@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update probe_tests set status = 'expired'\n              where status in ('pending', 'running') and expires_at <= $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cd51082193bb5ebb75fd5062d55ecda994c92ba535394fe51d1ad092210dbf7f"
+}

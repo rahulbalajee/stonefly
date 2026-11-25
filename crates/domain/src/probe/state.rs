@@ -1,5 +1,6 @@
 //! The state machine: observations in, check results and one status out.
 
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use jiff::{SignedDuration, Timestamp};
@@ -16,7 +17,7 @@ use super::{
 /// [`expire`](Self::expire) turns the endpoint unknown when reports stop. Both are pure and
 /// deterministic, which is what lets ingestion run them inside one database transaction on
 /// any API replica.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EndpointState {
     history: EndpointHistory,
     results: BTreeMap<CheckKind, CheckResult>,
@@ -32,6 +33,18 @@ impl Default for EndpointState {
 }
 
 impl EndpointState {
+    /// The version of the stored form: what the serde derives on this type, and on everything
+    /// it holds, write. Ingestion keeps the state in the endpoint's state row between reports
+    /// and reads it back only when the row's format is this one; any other row resumes afresh
+    /// ([`Self::resume`]) instead of being misread.
+    ///
+    /// The rule (ADR 0015, CONTRIBUTING): any change to the stored form raises this number in
+    /// the same change. A field added, removed, renamed or retyped, a variant added, a serde
+    /// attribute changed, a stored value given a new meaning: each would otherwise be decoded
+    /// blindly by the next build, or fail to decode and be set aside as damaged. The test in
+    /// `state/memory_format.rs` pins the form of each number and fails until it is raised.
+    pub const MEMORY_FORMAT: u32 = 3;
+
     pub fn new() -> Self {
         Self {
             history: EndpointHistory::default(),
@@ -40,6 +53,81 @@ impl EndpointState {
             status_since: None,
             last_observation_at: None,
         }
+    }
+
+    /// A fresh state for an endpoint whose stored memory is not read back: it was stored in
+    /// another [`Self::MEMORY_FORMAT`] (older, or unknown to this build), or it does not
+    /// decode. Nothing measured survives, so nothing is judged across what was lost, as after a
+    /// gap in observations, and the endpoint reads unknown until the checks have measured
+    /// afresh: it is never left down, or up, on measurements it can no longer show.
+    ///
+    /// `status` and its age are what the row kept. Unless that was unknown already, the second
+    /// value is the change to unknown, for the caller to record like any other. It is stamped
+    /// at the last observation the lost memory had seen (`now` without one), so it comes before
+    /// every change the next report judges. The time of that observation is kept, as after
+    /// [`Self::expire`]: a late observation still never moves the endpoint's clock backwards.
+    pub fn resume(
+        status: Status,
+        status_since: Option<Timestamp>,
+        last_observation_at: Option<Timestamp>,
+        now: Timestamp,
+    ) -> (Self, Option<StatusChange>) {
+        let at = [status_since, last_observation_at]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(now);
+        Self::afresh(
+            status,
+            status_since,
+            last_observation_at,
+            "measuring afresh: the measurements behind the previous status were stored in a \
+             form this version cannot read",
+            at,
+        )
+    }
+
+    /// A fresh state for an endpoint whose probe configuration changed (another source, format
+    /// or probe profile, [`Endpoint::probes_differently`]): what was measured describes the old
+    /// configuration, so nothing of it is kept, and the endpoint reads unknown until the checks
+    /// have measured the new one, never down, or up, on the old one's measurements.
+    ///
+    /// As [`Self::resume`], with the change to unknown stamped `changed_at`, when the new
+    /// configuration was stored (never before the status it leaves began).
+    ///
+    /// [`Endpoint::probes_differently`]: crate::monitoring::Endpoint::probes_differently
+    pub fn reconfigured(
+        status: Status,
+        status_since: Option<Timestamp>,
+        last_observation_at: Option<Timestamp>,
+        changed_at: Timestamp,
+    ) -> (Self, Option<StatusChange>) {
+        Self::afresh(
+            status,
+            status_since,
+            last_observation_at,
+            "measuring afresh: the endpoint's probe configuration changed (stream URL, format \
+             or probe profile)",
+            changed_at,
+        )
+    }
+
+    /// No measurements, the stored status and its age, and the change to unknown stamped `at`.
+    fn afresh(
+        status: Status,
+        status_since: Option<Timestamp>,
+        last_observation_at: Option<Timestamp>,
+        reason: &str,
+        at: Timestamp,
+    ) -> (Self, Option<StatusChange>) {
+        let mut state = Self {
+            status,
+            status_since,
+            last_observation_at,
+            ..Self::new()
+        };
+        let change = state.transition(Status::Unknown, reason.to_owned(), at);
+        (state, change)
     }
 
     pub fn status(&self) -> Status {
@@ -52,6 +140,15 @@ impl EndpointState {
 
     pub fn last_observation_at(&self) -> Option<Timestamp> {
         self.last_observation_at
+    }
+
+    /// Why the current results add up to the current status: the first failing check, else
+    /// the first warning one, else that every check passes (or nothing was read yet). The
+    /// reason can change while the status holds (down for a stall, then down because the
+    /// playlist is unreachable), which the console shows. After [`Self::expire`] the results
+    /// are gone and the expiry's own [`StatusChange`] carries the reason.
+    pub fn reason(&self) -> String {
+        self.derive_status().1
     }
 
     pub fn history(&self) -> &EndpointHistory {
@@ -168,27 +265,41 @@ impl EndpointState {
         scaled.max(thresholds.staleness_min)
     }
 
-    /// Turns the endpoint unknown when no report arrived within the staleness window before
-    /// `now`, and forgets what was measured so nothing is judged across the gap. The change is
-    /// stamped at the end of the window, not at `now`, so it does not depend on when the
-    /// engine happened to look.
-    pub fn expire(&mut self, now: Timestamp, thresholds: &Thresholds) -> Option<StatusChange> {
-        let last = self.last_observation_at?;
-        let window = self.staleness_window(thresholds);
-        if now.duration_since(last) <= window {
+    /// When the endpoint turns unknown unless another observation arrives: `heard_at` plus the
+    /// staleness window. `heard_at` is the newest observation on the server's clock, as
+    /// ingestion places it (the agent's time corrected by its reported clock offset, never
+    /// later than its arrival; ADR 0015): the engine compares the result with its own clock,
+    /// so an agent clock running behind or ahead must not move it. `None` before the first
+    /// observation. The engine schedules its staleness pass by this.
+    pub fn stale_after(&self, heard_at: Timestamp, thresholds: &Thresholds) -> Option<Timestamp> {
+        self.last_observation_at?;
+        heard_at.checked_add(self.staleness_window(thresholds)).ok()
+    }
+
+    /// Turns the endpoint unknown when `now` (the server's clock) is past
+    /// [`stale_after`](Self::stale_after) for `heard_at`, and forgets what was measured so
+    /// nothing is judged across the gap. The change is stamped at the end of the window, not
+    /// at `now`, so it does not depend on when the engine happened to look.
+    pub fn expire(
+        &mut self,
+        heard_at: Timestamp,
+        now: Timestamp,
+        thresholds: &Thresholds,
+    ) -> Option<StatusChange> {
+        let stale_after = self.stale_after(heard_at, thresholds)?;
+        if now <= stale_after {
             return None;
         }
+        let seconds = self.staleness_window(thresholds).as_secs_f64();
         self.history.reset_after_gap();
         self.results.clear();
-        let at = last.checked_add(window).unwrap_or(now);
-        let seconds = window.as_secs_f64();
         self.transition(
             Status::Unknown,
             format!(
                 "no observations for more than {seconds:.0} s: the agent probing this stream \
                  stopped reporting"
             ),
-            at,
+            stale_after,
         )
     }
 
@@ -209,6 +320,10 @@ impl EndpointState {
         }
     }
 
+    /// Moves to `status`, stamped `at` but never before the current status began: a batch
+    /// delayed past a change (staleness stamps the end of its window, which observations made
+    /// earlier can reach only later) records its change at that change instead, so the history
+    /// ordered by time ends on the status in force and `status_since` never moves backwards.
     fn transition(
         &mut self,
         status: Status,
@@ -218,6 +333,7 @@ impl EndpointState {
         if status == self.status {
             return None;
         }
+        let at = self.status_since.map_or(at, |since| since.max(at));
         let change = StatusChange {
             from: self.status,
             to: status,
@@ -243,3 +359,6 @@ fn describe(result: &CheckResult) -> String {
         None => format!("{}: {}", result.kind, result.verdict.summary),
     }
 }
+
+#[cfg(test)]
+mod memory_format;

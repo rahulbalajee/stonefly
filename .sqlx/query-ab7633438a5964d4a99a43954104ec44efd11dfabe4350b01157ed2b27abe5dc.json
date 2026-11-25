@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select c.relname as \"name!\", i.inhdetachpending as \"pending!\"\n           from pg_inherits i\n           join pg_class c on c.oid = i.inhrelid\n           join pg_class p on p.oid = i.inhparent\n          where p.relname = $1\n          order by c.relname",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Name",
+        "origin": {
+          "Table": {
+            "table": "pg_class",
+            "name": "relname"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "pending!",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "pg_inherits",
+            "name": "inhdetachpending"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Name"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "ab7633438a5964d4a99a43954104ec44efd11dfabe4350b01157ed2b27abe5dc"
+}

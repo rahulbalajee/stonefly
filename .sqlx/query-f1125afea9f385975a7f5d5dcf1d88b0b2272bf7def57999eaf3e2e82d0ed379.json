@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "insert into probe_tests\n                (id, tenant_id, requested_by, format, source_kind, source_config,\n                 auth_profile_id, status, created_at, expires_at)\n             values ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $9)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Uuid",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f1125afea9f385975a7f5d5dcf1d88b0b2272bf7def57999eaf3e2e82d0ed379"
+}

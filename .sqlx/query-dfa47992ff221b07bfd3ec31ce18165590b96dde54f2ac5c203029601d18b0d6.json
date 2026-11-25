@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select exists (select 1 from channel_state where tenant_id = $1 and channel_id = $2)\n             as \"judged!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "judged!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "dfa47992ff221b07bfd3ec31ce18165590b96dde54f2ac5c203029601d18b0d6"
+}

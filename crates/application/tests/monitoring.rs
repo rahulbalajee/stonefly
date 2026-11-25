@@ -825,7 +825,8 @@ async fn an_endpoint_update_is_versioned_and_audited_without_the_url_path() {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .endpoint;
     let err = h
         .endpoints
         .update(
@@ -872,6 +873,119 @@ async fn an_endpoint_update_is_versioned_and_audited_without_the_url_path() {
         matches!(err, AppError::NotFound { entity: "endpoint" }),
         "{err:?}"
     );
+}
+
+/// An update that changes how the endpoint is probed (its URL or its probe profile) asks the
+/// store to start its probing afresh, in the same write; one that changes only its name,
+/// labels, `enabled` or auth profile does not (ADR 0015). Nothing is asked for an update that
+/// changes nothing, or that is refused.
+#[tokio::test]
+async fn only_an_update_that_changes_how_an_endpoint_is_probed_starts_it_afresh() {
+    let h = harness();
+    h.channels
+        .create(
+            &operator(),
+            create_channel(
+                "Sports 1",
+                vec![spec("primary", "https://cdn.example.com/a.m3u8")],
+            ),
+        )
+        .await
+        .unwrap();
+    let profile = h
+        .auth
+        .create(
+            &operator(),
+            CreateAuthProfile {
+                name: AuthProfileName::parse("CDN token").unwrap(),
+                allowed_hosts: allowed(&["cdn.example.com"]),
+                credential: credential(SECRET_VALUE),
+            },
+        )
+        .await
+        .unwrap();
+    let id = h
+        .endpoints
+        .list(&operator(), &EndpointFilter::default(), first_page())
+        .await
+        .unwrap()
+        .items[0]
+        .id();
+    let mut version = 1;
+    let mut update = async |changes: EndpointChanges| {
+        let updated = h
+            .endpoints
+            .update(&operator(), id, UpdateEndpoint { version, changes })
+            .await
+            .unwrap();
+        version = updated.endpoint.version();
+        h.store.restarted().len()
+    };
+
+    let kept = [
+        EndpointChanges {
+            name: Some(EndpointName::parse("backup").unwrap()),
+            ..EndpointChanges::default()
+        },
+        EndpointChanges {
+            labels: Some(labels(&[("cdn", "b")])),
+            ..EndpointChanges::default()
+        },
+        EndpointChanges {
+            enabled: Some(false),
+            ..EndpointChanges::default()
+        },
+        EndpointChanges {
+            auth_profile_id: Some(Some(profile.id())),
+            ..EndpointChanges::default()
+        },
+        // Nothing changes.
+        EndpointChanges {
+            enabled: Some(false),
+            ..EndpointChanges::default()
+        },
+    ];
+    for changes in kept {
+        let shown = format!("{changes:?}");
+        assert_eq!(update(changes).await, 0, "{shown}");
+    }
+    let afresh = [
+        EndpointChanges {
+            source: Some(EndpointSource::Static {
+                url: PlaybackUrl::parse("https://cdn.example.com/a.m3u8?token=new").unwrap(),
+            }),
+            ..EndpointChanges::default()
+        },
+        EndpointChanges {
+            probe_profile_id: Some(ProbeProfileId::FULL),
+            name: Some(EndpointName::parse("primary").unwrap()),
+            ..EndpointChanges::default()
+        },
+    ];
+    for (n, changes) in (1..).zip(afresh) {
+        let shown = format!("{changes:?}");
+        assert_eq!(update(changes).await, n, "{shown}");
+    }
+    assert_eq!(h.store.restarted(), [id, id]);
+
+    // A stale version is refused before anything is asked of the store.
+    let err = h
+        .endpoints
+        .update(
+            &operator(),
+            id,
+            UpdateEndpoint {
+                version: 1,
+                changes: EndpointChanges {
+                    probe_profile_id: Some(ProbeProfileId::STANDARD),
+                    ..EndpointChanges::default()
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::VersionConflict { .. }), "{err:?}");
+    assert_eq!(h.store.restarted().len(), 2);
 }
 
 #[tokio::test]

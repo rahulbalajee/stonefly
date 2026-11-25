@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update assignments set unassigned_reason = $2 where endpoint_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9888c6d7e6913e1821ce89b0a16115218d955b1b8fa3f0ac0d5a1c043239d512"
+}

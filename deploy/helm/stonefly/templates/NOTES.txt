@@ -5,6 +5,13 @@ Routed through the Gateway {{ range .Values.gateway.parentRefs }}{{ .name }} {{ 
 No Gateway route (gateway.enabled=false). Reach it with a port-forward:
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "stonefly.component" (dict "root" . "component" "web") }} 8080:8080
 {{- end }}
+The agent listener, for probe agents only (never on the Gateway): http://{{ include "stonefly.component" (dict "root" . "component" "server") }}-agent.{{ .Release.Namespace }}.svc.cluster.local:8081
+{{- if .Values.networkPolicy.enabled }}
+It admits only the peers in networkPolicy.agentFrom.
+{{- else }}
+WARNING: networkPolicy.enabled is false, so every pod in the cluster can reach it; only the
+agent token then stands between them and the credentials it hands out.
+{{- end }}
 {{- if .Values.testorigin.enabled }}
 The fake live origin (kind and CI only): http://{{ include "stonefly.component" (dict "root" . "component" "testorigin") }}.{{ .Release.Namespace }}.svc.cluster.local:8080/live/demo/master.m3u8
 Its control API admits only the peers in networkPolicy.testorigin.controlFrom.

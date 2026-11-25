@@ -8,6 +8,7 @@
 #[cfg(feature = "origin")]
 pub mod origin;
 
+mod agents;
 mod cipher;
 mod monitoring;
 
@@ -17,13 +18,16 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use jiff::{SignedDuration, Timestamp};
+use secrecy::SecretString;
 use stonefly_application::audit::AuditEntry;
 use stonefly_application::ports::{
-    Clock, DependencyCheck, IdGenerator, InsertOutcome, RepoError, TenantRepository, UserRepository,
+    Clock, DependencyCheck, EntropyUnavailable, IdGenerator, InsertOutcome, RepoError,
+    TenantRepository, TokenHash, TokenMinter, UserRepository,
 };
 use stonefly_domain::identity::{Email, Tenant, TenantId, TenantSlug, User, UserId};
 use uuid::Uuid;
 
+pub use agents::{InMemoryAgentStore, StoredEndpoint};
 pub use cipher::FakeCipher;
 pub use monitoring::InMemoryMonitoringStore;
 
@@ -65,9 +69,40 @@ impl Clock for FixedClock {
 #[derive(Debug, Default)]
 pub struct SequentialIds(AtomicU64);
 
+impl SequentialIds {
+    /// Ids counting up from `n + 1`, for a service whose first id a test names (the agent
+    /// service mints agent ids, so `starting_after(0xa0)` makes the first agent `0xa1`).
+    pub fn starting_after(n: u64) -> Self {
+        Self(AtomicU64::new(n))
+    }
+}
+
 impl IdGenerator for SequentialIds {
     fn new_id(&self) -> Uuid {
         Uuid::from_u128(u128::from(self.0.fetch_add(1, Ordering::SeqCst) + 1))
+    }
+}
+
+/// Agent tokens of the real form, `sfa_` and 64 hexadecimal characters, counting up from
+/// `sfa_00..01`, so tests can present a token they know. The "hash" folds every byte of the
+/// whole string into 32, so tokens that differ anywhere, prefix included, are told apart, and
+/// it can be computed again in a test. Not a hash: test only.
+#[derive(Debug, Default)]
+pub struct FakeTokenMinter(AtomicU64);
+
+impl TokenMinter for FakeTokenMinter {
+    fn mint(&self) -> Result<SecretString, EntropyUnavailable> {
+        let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(SecretString::from(format!("sfa_{n:064x}")))
+    }
+
+    fn hash(&self, token: &str) -> TokenHash {
+        let mut hash = [0_u8; 32];
+        for (i, byte) in token.bytes().enumerate() {
+            let slot = &mut hash[i % 32];
+            *slot = slot.rotate_left(3) ^ byte;
+        }
+        TokenHash(hash)
     }
 }
 

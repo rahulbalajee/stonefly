@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "insert into channel_state (channel_id, tenant_id, status, updated_at)\n         values ($1, $2, 'unknown', $3)\n         on conflict (channel_id) do nothing",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9b4c0a2fb4d36f5565a1b1b30e76102bf768bcd4e897946df9d1643011d0cf15"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "delete from agents g\n              where g.last_seen_at < $1\n                and not exists (select 1 from assignments a where a.agent_id = g.id)\n                and not exists (select 1 from probe_tests t\n                                 where t.agent_id = g.id and t.status = 'running')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "afe525044127772ee61289ba152e21aa760fdf665c5536490e7166ea1d3333c2"
+}

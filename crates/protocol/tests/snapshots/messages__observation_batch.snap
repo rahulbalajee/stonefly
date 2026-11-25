@@ -1,0 +1,162 @@
+---
+source: crates/protocol/tests/messages.rs
+expression: batch()
+---
+{
+  "agent_id": "00000000-0000-0000-0000-0000000000a1",
+  "batch_id": "00000000-0000-0000-0000-0000000000b1",
+  "reports": [
+    {
+      "endpoint_id": "00000000-0000-0000-0000-0000000000e1",
+      "generation": 3,
+      "clock_offset": "-PT0.012S",
+      "polls": [
+        {
+          "ladder": {
+            "started_at": "2026-11-24T10:00:10Z",
+            "outcome": {
+              "ok": {
+                "renditions": [
+                  "720p.m3u8",
+                  "360p.m3u8"
+                ],
+                "spec_warnings": []
+              }
+            },
+            "request": {
+              "url": "https://cdn.example.com/live/720p.m3u8?token=REDACTED",
+              "status": 200,
+              "server_ip": "192.0.2.10",
+              "time_to_first_byte": "PT0.042S",
+              "elapsed": "PT0.057S",
+              "bytes": 812,
+              "headers": [
+                {
+                  "name": "age",
+                  "value": "3"
+                },
+                {
+                  "name": "x-cache",
+                  "value": "Hit from cloudfront"
+                }
+              ],
+              "redirects": []
+            }
+          },
+          "renditions": [
+            {
+              "rendition": "720p.m3u8",
+              "started_at": "2026-11-24T10:00:10.1Z",
+              "elapsed": "PT0.057S",
+              "outcome": {
+                "ok": {
+                  "target_duration": "PT6S",
+                  "newest_sequence": 1042,
+                  "segment_count": 5,
+                  "newest_segment_duration": "PT6.006S",
+                  "newest_segment_start": "2026-11-24T10:00:00.5Z",
+                  "mean_segment_duration": "PT6.006S",
+                  "cadence_spread": "PT0S",
+                  "ended": false,
+                  "gaps": null,
+                  "timeline_breaks": [
+                    {
+                      "sequence": 1040,
+                      "timestamp_jump": "-PT30S"
+                    }
+                  ],
+                  "timeline_breaks_known_from": 1039,
+                  "spec_warnings": [
+                    {
+                      "line": 7,
+                      "message": "EXTINF 6.6 rounds above the target duration 6"
+                    }
+                  ]
+                }
+              },
+              "request": {
+                "url": "https://cdn.example.com/live/720p.m3u8?token=REDACTED",
+                "status": 200,
+                "server_ip": "192.0.2.10",
+                "time_to_first_byte": "PT0.042S",
+                "elapsed": "PT0.057S",
+                "bytes": 812,
+                "headers": [
+                  {
+                    "name": "age",
+                    "value": "3"
+                  },
+                  {
+                    "name": "x-cache",
+                    "value": "Hit from cloudfront"
+                  }
+                ],
+                "redirects": []
+              }
+            },
+            {
+              "rendition": "360p.m3u8",
+              "started_at": "2026-11-24T10:00:10.1Z",
+              "elapsed": "PT5S",
+              "outcome": {
+                "failed": {
+                  "kind": "timeout",
+                  "detail": "no first byte in 5 s"
+                }
+              },
+              "request": null
+            }
+          ]
+        }
+      ],
+      "samples": [
+        {
+          "rendition": "720p.m3u8",
+          "sequence": 1042,
+          "started_at": "2026-11-24T10:00:10.2Z",
+          "segment_duration": "PT6.006S",
+          "outcome": {
+            "downloaded": {
+              "time_to_first_byte": "PT0.08S",
+              "total": "PT0.9S",
+              "bytes": 2400000
+            }
+          },
+          "request": {
+            "url": "https://cdn.example.com/live/720p.m3u8?token=REDACTED",
+            "status": 200,
+            "server_ip": "192.0.2.10",
+            "time_to_first_byte": "PT0.042S",
+            "elapsed": "PT0.057S",
+            "bytes": 812,
+            "headers": [
+              {
+                "name": "age",
+                "value": "3"
+              },
+              {
+                "name": "x-cache",
+                "value": "Hit from cloudfront"
+              }
+            ],
+            "redirects": []
+          }
+        },
+        {
+          "rendition": "360p.m3u8",
+          "sequence": 1041,
+          "started_at": "2026-11-24T10:00:10.3Z",
+          "segment_duration": "PT6S",
+          "outcome": {
+            "failed": {
+              "kind": "http_status",
+              "status": 404,
+              "detail": ""
+            }
+          },
+          "request": null
+        }
+      ]
+    }
+  ]
+}

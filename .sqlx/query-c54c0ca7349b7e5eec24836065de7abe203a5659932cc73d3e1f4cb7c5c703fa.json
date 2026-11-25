@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update agent_tokens set revoked_at = $3\n              where tenant_id = $1 and id = $2 and revoked_at is null",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c54c0ca7349b7e5eec24836065de7abe203a5659932cc73d3e1f4cb7c5c703fa"
+}

@@ -5,8 +5,10 @@
 
 use std::time::Duration;
 
-use sqlx::PgPool;
-use stonefly_infra_postgres::{DbConfig, connect_lazy, statement_timeout_millis};
+use sqlx::{Connection, PgConnection, PgPool};
+use stonefly_infra_postgres::{
+    DbConfig, POOL_IDLE_CHECK_AFTER, connect_lazy, needs_check, statement_timeout_millis,
+};
 
 fn pool(statement_timeout: Duration) -> PgPool {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must point at PostgreSQL");
@@ -48,6 +50,48 @@ async fn a_sub_millisecond_timeout_still_cancels_slow_statements() {
         .and_then(|db| db.code().map(|code| code.into_owned()));
     // 57014 is query_canceled, how PostgreSQL reports a statement timeout.
     assert_eq!(code.as_deref(), Some("57014"), "{err}");
+}
+
+/// The pool no longer checks every connection it hands out, but one left idle is still checked:
+/// a connection whose server end went away while it sat in the pool (a restart, a failover, an
+/// idle link dropped) is replaced, never handed to a caller to fail on.
+#[tokio::test]
+async fn a_connection_that_died_while_idle_is_replaced_not_handed_out() {
+    let pool = pool(Duration::from_secs(10));
+    let first: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let url = std::env::var("DATABASE_URL").unwrap();
+    let mut other = PgConnection::connect(&url).await.unwrap();
+    let ended: bool = sqlx::query_scalar("select pg_terminate_backend($1)")
+        .bind(first)
+        .fetch_one(&mut other)
+        .await
+        .unwrap();
+    assert!(ended);
+    other.close().await.unwrap();
+    tokio::time::sleep(POOL_IDLE_CHECK_AFTER + Duration::from_millis(300)).await;
+
+    let next: Result<i32, _> = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&pool)
+        .await;
+
+    pool.close().await;
+    let next = next.expect("a dead idle connection was handed out");
+    assert_ne!(next, first);
+}
+
+/// Only a connection idle for at least `POOL_IDLE_CHECK_AFTER` costs a check; one handed back
+/// a moment ago, as a busy ingestion's are, goes straight out.
+#[test]
+fn only_a_connection_left_idle_is_checked() {
+    assert!(!needs_check(Duration::ZERO));
+    assert!(!needs_check(
+        POOL_IDLE_CHECK_AFTER - Duration::from_millis(1)
+    ));
+    assert!(needs_check(POOL_IDLE_CHECK_AFTER));
+    assert!(needs_check(Duration::from_secs(600)));
 }
 
 #[test]

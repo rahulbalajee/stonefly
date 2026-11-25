@@ -13,7 +13,7 @@ use secrecy::{ExposeSecret, SecretString};
 use crate::{ValidationError, ValidationErrors, Validator};
 
 /// The registry of credential kinds. Each kind decides what it adds to a request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CredentialKind {
     /// Fixed headers, query parameters, cookies and a bearer token, sent as stored. Covers
     /// every standard Brightcove live stream (ADR 0014). Signed-URL generators for a CDN's

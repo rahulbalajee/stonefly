@@ -811,7 +811,7 @@ proptest! {
             }
         }
         let last = state.last_observation_at().unwrap_or_else(epoch);
-        if let Some(change) = state.expire(plus(last, silence), &thresholds) {
+        if let Some(change) = state.expire(last, plus(last, silence), &thresholds) {
             prop_assert_eq!(change.to, Status::Unknown);
         }
     }

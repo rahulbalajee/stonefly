@@ -19,7 +19,8 @@ use stonefly_application::monitoring::{
 };
 use stonefly_application::ports::{
     AuthProfileRepository, ChannelRepository, EndpointFilter, EndpointRepository, PageRequest,
-    ProbeProfileRepository, Reference, SealedSecret, StoredSecret, TenantRepository, WriteOutcome,
+    ProbeProfileRepository, ProbeRestart, Reference, SealedSecret, StoredSecret, TenantRepository,
+    WriteOutcome,
 };
 use stonefly_domain::identity::{Actor, Role, Tenant, TenantId, TenantName, TenantSlug, UserId};
 use stonefly_domain::monitoring::{
@@ -667,9 +668,15 @@ async fn an_endpoint_update_and_delete_follow_versions_and_names(pool: PgPool) {
         .unwrap();
     assert_eq!(
         endpoints
-            .update(&changed, 1, &audit(102, tenant(HOME), "endpoint.updated"))
+            .update(
+                &changed,
+                1,
+                &audit(102, tenant(HOME), "endpoint.updated"),
+                None
+            )
             .await
-            .unwrap(),
+            .unwrap()
+            .outcome,
         WriteOutcome::Written
     );
     assert_eq!(
@@ -678,9 +685,15 @@ async fn an_endpoint_update_and_delete_follow_versions_and_names(pool: PgPool) {
     );
     assert_eq!(
         endpoints
-            .update(&changed, 1, &audit(103, tenant(HOME), "endpoint.updated"))
+            .update(
+                &changed,
+                1,
+                &audit(103, tenant(HOME), "endpoint.updated"),
+                None
+            )
             .await
-            .unwrap(),
+            .unwrap()
+            .outcome,
         WriteOutcome::VersionConflict { current: 2 }
     );
     let onto_backup = backup
@@ -697,10 +710,12 @@ async fn an_endpoint_update_and_delete_follow_versions_and_names(pool: PgPool) {
             .update(
                 &onto_backup,
                 1,
-                &audit(104, tenant(HOME), "endpoint.updated")
+                &audit(104, tenant(HOME), "endpoint.updated"),
+                None
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .outcome,
         WriteOutcome::NameTaken
     );
 
@@ -782,10 +797,19 @@ async fn another_tenant_can_neither_change_nor_delete_a_row(pool: PgPool) {
             .update(&foreign_channel, 1, &audit(200, tenant(OTHER), "x"))
             .await
             .unwrap(),
+        // Asked to start the probing afresh too: nothing of the other tenant's is touched.
         endpoints
-            .update(&foreign_endpoint, 1, &audit(201, tenant(OTHER), "x"))
+            .update(
+                &foreign_endpoint,
+                1,
+                &audit(201, tenant(OTHER), "x"),
+                Some(ProbeRestart {
+                    ids: &SequentialIds::default(),
+                }),
+            )
             .await
-            .unwrap(),
+            .unwrap()
+            .outcome,
         profiles
             .update(
                 &foreign_profile,
@@ -1450,9 +1474,10 @@ async fn every_endpoint_write_with_a_profile_checks_its_host(pool: PgPool) {
     });
     assert_eq!(
         endpoints
-            .update(&moved, 1, &audit(104, tenant(HOME), "e"))
+            .update(&moved, 1, &audit(104, tenant(HOME), "e"), None)
             .await
-            .unwrap(),
+            .unwrap()
+            .outcome,
         WriteOutcome::HostNotAllowed {
             endpoint: allowed_one.id()
         }

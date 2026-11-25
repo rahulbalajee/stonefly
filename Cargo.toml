@@ -7,6 +7,7 @@ members = [
     "crates/infra-media",
     "crates/infra-crypto",
     "crates/infra-http",
+    "crates/protocol",
     "crates/api",
     "crates/telemetry",
     "crates/testkit",
@@ -29,6 +30,7 @@ stonefly-application = { path = "crates/application" }
 stonefly-infra-postgres = { path = "crates/infra-postgres" }
 stonefly-infra-crypto = { path = "crates/infra-crypto" }
 stonefly-infra-media = { path = "crates/infra-media" }
+stonefly-protocol = { path = "crates/protocol" }
 stonefly-api = { path = "crates/api" }
 stonefly-telemetry = { path = "crates/telemetry" }
 stonefly-testkit = { path = "crates/testkit" }
@@ -45,6 +47,9 @@ clap = { version = "4.6.9", features = ["derive", "env"] }
 # Test only: builds compression bombs for the fetcher's decompression cap.
 flate2 = "1.1.11"
 futures-util = { version = "0.3.34", default-features = false }
+# Agent tokens: 256 bits straight from the operating system (already in the tree through
+# aes-gcm). 0.4.3 checked on 2026-11-24.
+getrandom = "0.4.3"
 # Test only: an HTTP/2 origin that refuses streams, to prove the fetcher never retries.
 h2 = "0.4.20"
 http-body-util = "0.1.5"
@@ -63,7 +68,10 @@ metrics = "0.24.6"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 secrecy = "0.10.3"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+# float_roundtrip: a number read back is the number written, to the last bit. The probe state's
+# memory is stored as JSON between reports, and a speed ratio one bit off can land on the other
+# side of a threshold (found by the memory round-trip property, ADR 0015).
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 serde_path_to_error = "0.1.20"
 sha2 = "0.11.1"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "uuid", "json"] }

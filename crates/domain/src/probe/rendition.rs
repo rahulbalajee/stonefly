@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 use crate::ValidationError;
@@ -8,7 +9,8 @@ use crate::ValidationError;
 /// reload to the next even when a CDN token in the query changes. For HLS that is the media
 /// playlist URI of an `EXT-X-STREAM-INF` or `EXT-X-MEDIA` entry; for DASH it will be the
 /// representation id.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct RenditionKey(String);
 
 impl RenditionKey {

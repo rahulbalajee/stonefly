@@ -897,6 +897,60 @@ fn an_endpoint_change_bumps_the_version_and_a_no_op_does_not() {
     assert_eq!(restored, changed);
 }
 
+/// Only what decides which stream is read and how it is judged makes an update start the
+/// endpoint's measurements afresh: the source (its URL) and the probe profile (the format is
+/// fixed at creation). A new name, labels, `enabled` or auth profile keeps them.
+#[test]
+fn only_a_new_source_or_probe_profile_probes_an_endpoint_differently() {
+    let original = endpoint();
+    assert!(!original.probes_differently(&original));
+    let after = |changes: EndpointChanges| original.apply(changes, t(5)).unwrap();
+    let kept = [
+        EndpointChanges {
+            name: Some(EndpointName::parse("backup").unwrap()),
+            ..EndpointChanges::default()
+        },
+        EndpointChanges {
+            labels: Some(Labels::parse(pairs(&[("cdn", "b")])).unwrap()),
+            ..EndpointChanges::default()
+        },
+        EndpointChanges {
+            enabled: Some(false),
+            ..EndpointChanges::default()
+        },
+        EndpointChanges {
+            auth_profile_id: Some(Some(AuthProfileId::from_uuid(Uuid::from_u128(30)))),
+            ..EndpointChanges::default()
+        },
+    ];
+    for changes in kept {
+        let next = after(changes.clone());
+        assert!(!original.probes_differently(&next), "{changes:?}");
+    }
+    let afresh = [
+        EndpointChanges {
+            source: Some(EndpointSource::Static {
+                url: PlaybackUrl::parse("https://cdn.example.com/live.m3u8?token=new").unwrap(),
+            }),
+            ..EndpointChanges::default()
+        },
+        EndpointChanges {
+            probe_profile_id: Some(ProbeProfileId::FULL),
+            ..EndpointChanges::default()
+        },
+    ];
+    for changes in afresh {
+        let next = after(changes.clone());
+        assert!(original.probes_differently(&next), "{changes:?}");
+        // A rename in the same update does not hide it.
+        let renamed = after(EndpointChanges {
+            name: Some(EndpointName::parse("backup").unwrap()),
+            ..changes
+        });
+        assert!(original.probes_differently(&renamed));
+    }
+}
+
 #[test]
 fn an_auth_profile_change_bumps_the_version_and_a_no_op_does_not() {
     let summary = CredentialSummary::Static {

@@ -4,7 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,6 +14,7 @@ use axum::http::request::Parts;
 use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use http_body_util::BodyExt;
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use serde_json::{Value, json};
 use stonefly_api::{AppState, AuthError, Authenticator, HttpLimits, router};
 use stonefly_application::identity::IdentityService;
@@ -21,6 +22,7 @@ use stonefly_application::monitoring::{
     AuthProfileService, ChannelService, EndpointService, ProbeProfileService,
 };
 use stonefly_domain::identity::{Actor, Role, TenantId, UserId};
+use stonefly_domain::monitoring::EndpointId;
 use stonefly_testkit::{
     FakeCipher, FixedClock, InMemoryIdentityStore, InMemoryMonitoringStore, SequentialIds,
 };
@@ -579,6 +581,81 @@ async fn an_endpoint_is_created_patched_and_detached_from_its_profile() {
         body["probe_profile_id"],
         "00000000-0000-0000-0000-000000000b01"
     );
+}
+
+/// The process's metrics recorder, installed once for the whole test binary.
+fn metrics() -> &'static PrometheusHandle {
+    static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+    HANDLE.get_or_init(|| PrometheusBuilder::new().install_recorder().unwrap())
+}
+
+/// A new URL sets the endpoint's stored memory aside, and the operator-visible counter of
+/// memories set aside says why (cause `config_changed`, source `config`); a new name does not
+/// (ADR 0015).
+#[tokio::test]
+async fn a_new_url_counts_the_memory_it_sets_aside_and_a_new_name_does_not() {
+    let metrics = metrics();
+    let api = Api::new();
+    let (_, channel) = api
+        .send("POST", "/api/v1/channels", Some(channel_body("Sports 1")))
+        .await;
+    let (_, endpoints) = api
+        .send(
+            "GET",
+            &format!(
+                "/api/v1/endpoints?channel_id={}",
+                channel["id"].as_str().unwrap()
+            ),
+            None,
+        )
+        .await;
+    let id = EndpointId::from_uuid(
+        endpoints["items"][0]["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
+    api.store.mark_measured(id);
+    let path = format!("/api/v1/endpoints/{id}");
+    let counted = || {
+        metrics
+            .render()
+            .lines()
+            .filter(|line| line.starts_with("stonefly_state_memory_resets_total{"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    let (renamed, body) = api
+        .send(
+            "PATCH",
+            &path,
+            Some(json!({ "version": 1, "name": "main", "labels": { "cdn": "b" } })),
+        )
+        .await;
+    assert_eq!(renamed.status(), StatusCode::OK, "{body}");
+    assert!(counted().is_empty(), "{:?}", counted());
+
+    let (moved, body) = api
+        .send(
+            "PATCH",
+            &path,
+            Some(json!({
+                "version": 2,
+                "source": { "kind": "static", "url": "https://backup.example.com/live.m3u8" }
+            })),
+        )
+        .await;
+    assert_eq!(moved.status(), StatusCode::OK, "{body}");
+    let counted = counted();
+    assert_eq!(counted.len(), 1, "{counted:?}");
+    assert!(
+        counted[0].contains(r#"cause="config_changed""#),
+        "{counted:?}"
+    );
+    assert!(counted[0].contains(r#"source="config""#), "{counted:?}");
+    assert!(counted[0].ends_with(" 1"), "{counted:?}");
 }
 
 #[tokio::test]
