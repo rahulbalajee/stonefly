@@ -362,6 +362,51 @@ fn a_rendition_whose_uri_does_not_resolve_falls_due_and_fails_like_a_read() {
 }
 
 #[test]
+fn debug_shows_no_token_of_a_url_the_plan_holds() {
+    let now = Instant::now();
+    let secret_base =
+        Url::parse("https://cdn.example.com/live/demo/master.m3u8?token=s3cr3t-base").unwrap();
+    let mut plan = Plan::new(
+        RenditionSelection::All,
+        Sampling::EveryNewSegment {},
+        SETTINGS,
+    );
+    plan.due(now, &secret_base);
+    plan.ladder_read(now, &secret_base, &three());
+    let target = Target {
+        key: key("720p/index.m3u8"),
+        url: Url::parse("https://cdn.example.com/live/720p/index.m3u8?token=s3cr3t-target")
+            .unwrap(),
+    };
+    let read = ok(&target, 10, 1);
+    let order = SampleOrder {
+        key: target.key.clone(),
+        playlist: target.url.clone(),
+        segment: SegmentLink {
+            sequence: 10,
+            uri: "10.ts?token=s3cr3t-segment".to_owned(),
+            duration: SignedDuration::from_secs(4),
+            gap: false,
+            byte_range: false,
+        },
+    };
+    for shown in [
+        format!("{plan:?}"),
+        format!("{target:?}"),
+        format!("{:?}", Playlist::Rendition(target.clone())),
+        format!("{read:?}"),
+        format!("{order:?}"),
+    ] {
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(
+            shown.contains("REDACTED") || shown.contains("bytes"),
+            "{shown}"
+        );
+    }
+    assert!(format!("{target:?}").contains("cdn.example.com/live/720p/index.m3u8"));
+}
+
+#[test]
 fn top_and_bottom_without_bandwidths_takes_the_first_and_last_variants() {
     let now = Instant::now();
     let mut plan = after_ladder(

@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use secrecy::SecretString;
 use stonefly_domain::monitoring::AllowedHosts;
 use stonefly_infra_http::{
-    CredentialError, CredentialKind, CredentialScheme, CredentialSpec, OutgoingRequest,
+    CredentialError, CredentialKind, CredentialScheme, CredentialSpec, OutgoingRequest, Redaction,
     StaticCredentials,
 };
 use stonefly_infra_media::{ManifestFormat, ManifestReader, reader_for};
@@ -31,13 +31,22 @@ pub trait SourceResolver: Send + Sync {
     async fn resolve(&self, source: &Source) -> Result<Resolved, Unusable>;
 }
 
-/// A resolved source.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A resolved source. `Debug` shows the URL redacted: a source's URL carries its token.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Resolved {
     pub url: Url,
     /// Resolve again after this long (a URL whose token expires); `None` keeps it for the
     /// whole session.
     pub refresh_after: Option<Duration>,
+}
+
+impl std::fmt::Debug for Resolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resolved")
+            .field("url", &Redaction::new().url(&self.url).as_str())
+            .field("refresh_after", &self.refresh_after)
+            .finish()
+    }
 }
 
 /// Why an assignment cannot be probed by this agent. Says which part and why, never a secret.
@@ -383,6 +392,21 @@ mod tests {
         };
         assert!(!error.0.contains("v4lue-secret"), "{error}");
         assert!(error.0.contains("host"), "{error}");
+    }
+
+    #[test]
+    fn a_resolved_source_never_shows_its_token() {
+        let resolved = Resolved {
+            url: Url::parse("https://cdn.example.com/live/master.m3u8?token=s3cr3t").unwrap(),
+            refresh_after: Some(Duration::from_secs(60)),
+        };
+        let shown = format!("{resolved:?}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(
+            shown.contains("cdn.example.com/live/master.m3u8?token=REDACTED"),
+            "{shown}"
+        );
+        assert!(shown.contains("60s"), "{shown}");
     }
 
     #[tokio::test]

@@ -32,6 +32,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use stonefly_domain::probe::RenditionKey;
+use stonefly_infra_http::Redaction;
 use stonefly_infra_media::{LadderEntry, LadderView, RenditionView, SegmentLink};
 use stonefly_protocol::{RenditionSelection, Sampling};
 use tokio::time::Instant;
@@ -58,7 +59,7 @@ pub(crate) struct PlanSettings {
 }
 
 /// What the session knows the URL to be.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum Mode {
     /// Nothing read yet.
     Unknown,
@@ -69,6 +70,30 @@ enum Mode {
     },
     /// The URL is a rendition's own playlist: the stream has one rendition and no ladder.
     Direct { key: RenditionKey },
+}
+
+impl std::fmt::Debug for Mode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unknown => f.write_str("Unknown"),
+            Self::Ladder { base, entries } => f
+                .debug_struct("Ladder")
+                .field("base", &Shown(base))
+                .field("entries", entries)
+                .finish(),
+            Self::Direct { key } => f.debug_struct("Direct").field("key", key).finish(),
+        }
+    }
+}
+
+/// A URL as the plan's `Debug` output shows it: redacted as records are, since what the plan
+/// holds (the ladder's URL, each rendition's) carries the stream's tokens.
+struct Shown<'a>(&'a Url);
+
+impl std::fmt::Debug for Shown<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(Redaction::new().url(self.0).as_str(), f)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -88,10 +113,19 @@ struct RenditionState {
 }
 
 /// One rendition the session reads.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Target {
     pub(crate) key: RenditionKey,
     pub(crate) url: Url,
+}
+
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Target")
+            .field("key", &self.key)
+            .field("url", &Shown(&self.url))
+            .finish()
+    }
 }
 
 /// A playlist to read.
@@ -109,7 +143,7 @@ pub(crate) enum Playlist {
 }
 
 /// One rendition read, as the plan needs it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct RoundRead {
     pub(crate) key: RenditionKey,
     /// Where the read was served from, after redirects: the base of its segments' URIs.
@@ -118,14 +152,34 @@ pub(crate) struct RoundRead {
     pub(crate) read: Option<(RenditionView, u64)>,
 }
 
+impl std::fmt::Debug for RoundRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoundRead")
+            .field("key", &self.key)
+            .field("url", &Shown(&self.url))
+            .field("read", &self.read)
+            .finish()
+    }
+}
+
 /// A segment to download.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SampleOrder {
     pub(crate) key: RenditionKey,
     /// The URL the playlist that lists it was served from (after redirects), which its URI
     /// is relative to.
     pub(crate) playlist: Url,
     pub(crate) segment: SegmentLink,
+}
+
+impl std::fmt::Debug for SampleOrder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SampleOrder")
+            .field("key", &self.key)
+            .field("playlist", &Shown(&self.playlist))
+            .field("segment", &self.segment)
+            .finish()
+    }
 }
 
 #[derive(Debug)]

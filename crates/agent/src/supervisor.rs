@@ -20,8 +20,8 @@ use uuid::Uuid;
 /// How long a stopping agent waits for its sessions to end.
 const STOP_WAIT: Duration = Duration::from_secs(5);
 
-/// What the supervisor acts on.
-#[derive(Debug)]
+/// What the supervisor acts on. `Debug` names assignments and probe tests by id (and
+/// generation), never by what they carry: a source URL with its token, a credential.
 pub enum Event {
     /// The whole set of the agent's assignments, as the long poll answered it.
     Assignments(Vec<Assignment>),
@@ -29,6 +29,26 @@ pub enum Event {
     ProbeTests(Vec<ProbeTestJob>),
     /// Ingestion refused a session's report: the endpoint has moved on.
     Fenced(FencedEndpoint),
+}
+
+impl std::fmt::Debug for Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Assignments(set) => f
+                .debug_tuple("Assignments")
+                .field(
+                    &set.iter()
+                        .map(|assignment| (assignment.endpoint_id, assignment.generation))
+                        .collect::<Vec<_>>(),
+                )
+                .finish(),
+            Self::ProbeTests(jobs) => f
+                .debug_tuple("ProbeTests")
+                .field(&jobs.iter().map(|job| job.id).collect::<Vec<_>>())
+                .finish(),
+            Self::Fenced(fenced) => f.debug_tuple("Fenced").field(fenced).finish(),
+        }
+    }
 }
 
 /// Starts the session of one assignment. It runs until `stop` is cancelled.
@@ -216,4 +236,62 @@ pub async fn supervise(
         }
     }
     supervisor.stop_all().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::{SignedDuration, Timestamp};
+    use stonefly_protocol::{ProbeSettings, RenditionSelection, Sampling, Source};
+
+    use super::*;
+
+    #[test]
+    fn an_event_never_shows_the_urls_or_credentials_it_carries() {
+        let source = Source::Static {
+            url: "https://cdn.example.com/live/master.m3u8?token=s3cr3t".to_owned(),
+        };
+        let assignment = Assignment {
+            endpoint_id: Uuid::from_u128(0xe1),
+            channel_id: Uuid::from_u128(0xc1),
+            generation: 3,
+            config_version: "1".to_owned(),
+            format: "hls".to_owned(),
+            source: source.clone(),
+            credential: None,
+            allowed_hosts: vec!["cdn.example.com".to_owned()],
+            probe: ProbeSettings {
+                profile: "standard".to_owned(),
+                renditions: RenditionSelection::All,
+                sampling: Sampling::EachRenditionEvery {
+                    every: SignedDuration::from_mins(1),
+                },
+            },
+        };
+        let job = ProbeTestJob {
+            id: Uuid::from_u128(0x7e57),
+            format: "hls".to_owned(),
+            source,
+            credential: None,
+            allowed_hosts: Vec::new(),
+            deadline: Timestamp::UNIX_EPOCH,
+        };
+        let assignments = format!("{:?}", Event::Assignments(vec![assignment]));
+        let tests = format!("{:?}", Event::ProbeTests(vec![job]));
+        for shown in [&assignments, &tests] {
+            assert!(!shown.contains("s3cr3t"), "{shown}");
+        }
+        assert!(
+            assignments.contains("000000e1") && assignments.contains('3'),
+            "{assignments}"
+        );
+        assert!(tests.contains("00007e57"), "{tests}");
+        let fenced = format!(
+            "{:?}",
+            Event::Fenced(FencedEndpoint {
+                endpoint_id: Uuid::from_u128(0xe1),
+                current_generation: Some(4),
+            })
+        );
+        assert!(fenced.contains("000000e1"), "{fenced}");
+    }
 }

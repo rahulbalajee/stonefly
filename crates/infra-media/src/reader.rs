@@ -80,8 +80,8 @@ pub struct LadderView {
     pub encryption: Option<String>,
 }
 
-/// One rendition a ladder lists.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One rendition a ladder lists. `Debug` shows the URI's length, never the URI.
+#[derive(Clone, PartialEq, Eq)]
 pub struct LadderEntry {
     pub key: RenditionKey,
     /// The URI as the ladder writes it, query included: resolve it against the ladder's URL.
@@ -97,6 +97,19 @@ pub struct LadderEntry {
     pub codecs: Option<String>,
 }
 
+impl fmt::Debug for LadderEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LadderEntry")
+            .field("key", &self.key)
+            .field("uri", &Unshown(&self.uri))
+            .field("variant", &self.variant)
+            .field("bandwidth", &self.bandwidth)
+            .field("resolution", &self.resolution)
+            .field("codecs", &self.codecs)
+            .finish()
+    }
+}
+
 /// A rendition's segment list with its segments.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenditionView {
@@ -109,8 +122,8 @@ pub struct RenditionView {
     pub program_date_time: bool,
 }
 
-/// One segment a rendition lists.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One segment a rendition lists. `Debug` shows the URI's length, never the URI.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SegmentLink {
     pub sequence: u64,
     /// As the playlist writes it; like [`LadderEntry::uri`], for requests only.
@@ -122,6 +135,29 @@ pub struct SegmentLink {
     /// The segment is a byte range of the resource `uri` names (HLS `EXT-X-BYTERANGE`), not
     /// the whole of it.
     pub byte_range: bool,
+}
+
+impl fmt::Debug for SegmentLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SegmentLink")
+            .field("sequence", &self.sequence)
+            .field("uri", &Unshown(&self.uri))
+            .field("duration", &self.duration)
+            .field("gap", &self.gap)
+            .field("byte_range", &self.byte_range)
+            .finish()
+    }
+}
+
+/// A URI as `Debug` output shows it: by its length only. Playlists list URIs with tokens
+/// (a path JWT, a signed query), and anything formatted with `{:?}` may reach a log; this
+/// crate has no redaction of its own, so it shows none of the text.
+struct Unshown<'a>(&'a str);
+
+impl fmt::Debug for Unshown<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes, not shown>", self.0.len())
+    }
 }
 
 /// A manifest that arrived but cannot be used. Becomes a [`FailureKind::Invalid`] read.
@@ -210,5 +246,53 @@ impl ManifestReader for HlsReader {
 pub fn reader_for(format: ManifestFormat) -> &'static dyn ManifestReader {
     match format {
         ManifestFormat::Hls => &HlsReader,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests")]
+
+    use super::*;
+
+    const LADDER: &[u8] = b"#EXTM3U\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\n\
+        360p/index.m3u8?token=s3cr3t-ladder\n";
+
+    const MEDIA: &[u8] = b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:7\n\
+        #EXTINF:4.0,\n7.ts?token=s3cr3t-segment\n";
+
+    #[test]
+    fn debug_never_shows_a_uri_a_manifest_lists() {
+        let reader = reader_for(ManifestFormat::Hls);
+        let Ok(ManifestView::Ladder(ladder)) = reader.view(LADDER) else {
+            panic!("not a ladder");
+        };
+        let Ok(ManifestView::Rendition(rendition)) = reader.view(MEDIA) else {
+            panic!("not a media playlist");
+        };
+        // The URIs are kept for requests.
+        assert_eq!(
+            ladder.renditions[0].uri,
+            "360p/index.m3u8?token=s3cr3t-ladder"
+        );
+        assert_eq!(rendition.segments[0].uri, "7.ts?token=s3cr3t-segment");
+        for shown in [
+            format!("{ladder:?}"),
+            format!("{:?}", ladder.renditions[0]),
+            format!("{rendition:?}"),
+            format!("{:?}", rendition.segments[0]),
+            format!("{:?}", ManifestView::Ladder(ladder.clone())),
+        ] {
+            assert!(!shown.contains("s3cr3t"), "{shown}");
+            assert!(shown.contains("bytes"), "{shown}");
+        }
+        // What helps a reader of a log still shows.
+        let entry = format!("{:?}", ladder.renditions[0]);
+        assert!(
+            entry.contains("360p/index.m3u8") && entry.contains("800000"),
+            "{entry}"
+        );
+        assert!(format!("{:?}", rendition.segments[0]).contains("sequence: 7"));
     }
 }
