@@ -1,7 +1,7 @@
 //! The live event stream end to end on PostgreSQL: the public router, the process's event
 //! hub on a real listening connection, and ingestion committing status changes with their
 //! `NOTIFY`. A follower hears a failing batch's changes; a reconnecting follower is replayed
-//! what it missed; and when the listening connection is killed, the changes committed before
+//! the newest of what it missed; and when the listening connection is killed, the changes committed before
 //! the hub listens again still reach the follower. Start the database first: `just deps-up`.
 
 #![allow(
@@ -480,14 +480,15 @@ async fn a_follower_hears_a_failing_batch_resumes_and_loses_nothing_to_a_dead_li
         [("unknown", "up"), ("up", "degraded"), ("degraded", "down")]
     );
 
-    // A follower that saw only the first resumes with its id and is replayed the rest.
+    // A follower that saw only the first resumes with its id and is replayed the endpoint's
+    // newest change: it carries the status now, which is all the follower shows.
     let mut resumed = Follower::open(&server.app, Some(&changes[0].0)).await;
     let (_, _, ready) = resumed.next().await;
-    assert_eq!(ready["replayed"], 2);
+    assert_eq!(ready["replayed"], 1);
     let replayed = resumed.until("down").await;
     assert_eq!(
         replayed.iter().map(|c| c.0.clone()).collect::<Vec<_>>(),
-        [changes[1].0.clone(), changes[2].0.clone()]
+        [changes[2].0.clone()]
     );
 
     // The listening connection dies; the stream recovers before the hub listens again and

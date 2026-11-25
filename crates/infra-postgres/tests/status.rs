@@ -1018,7 +1018,9 @@ async fn a_listener_hears_each_change_as_it_commits_and_notices_a_lost_connectio
         .unwrap();
     assert_eq!(quiet, [Announcement::Alive]);
 
-    // Changes since a point, of one tenant or of all, in id order.
+    // The newest change of each endpoint since a point, of one tenant or of all, in id
+    // order: an incident's flapping replays as one event per endpoint, each with the status
+    // now. The other tenant's endpoint went up, degraded and down: only the last is read.
     ingest(&pool, OTHER, AGENT + 1, 2, &up_then_down(ENDPOINT + 3)).await;
     let home = feed
         .events_since(Some(tenant(HOME)), Uuid::nil(), 10)
@@ -1026,11 +1028,23 @@ async fn a_listener_hears_each_change_as_it_commits_and_notices_a_lost_connectio
         .unwrap();
     assert_eq!(home.len(), 1);
     let everyone = feed.events_since(None, Uuid::nil(), 10).await.unwrap();
-    assert_eq!(everyone.len(), 4);
+    assert_eq!(everyone.len(), 2);
     assert!(everyone.windows(2).all(|pair| pair[0].id() < pair[1].id()));
+    let flapped = status_of(&everyone[1]);
+    assert_eq!(
+        (
+            flapped.change.endpoint_id,
+            flapped.change.from,
+            flapped.change.to
+        ),
+        (endpoint_id(ENDPOINT + 3), Status::Degraded, Status::Down)
+    );
     let from_second = feed.events_since(None, everyone[1].id(), 2).await.unwrap();
-    assert_eq!(from_second.len(), 2);
-    assert_eq!(from_second[0].id(), everyone[1].id());
+    assert_eq!(from_second, everyone[1..]);
+    assert_eq!(
+        feed.events_since(None, Uuid::nil(), 1).await.unwrap(),
+        everyone[..1]
+    );
 
     // The other tenant's three changes were announced too; then the connection is cut.
     let mut announced = 0;
@@ -1239,13 +1253,14 @@ const WATCHED: [&str; 9] = [
     "channels",
     "endpoints",
 ];
-const LARGE: [&str; 6] = [
+/// `channel_changes` is watched but not large: only endpoint deletions write it, a few a day,
+/// so reading a small one whole is the planner's right call.
+const LARGE: [&str; 5] = [
     "probe_polls",
     "segment_samples",
     "endpoint_minute",
     "endpoint_hour",
     "status_changes",
-    "channel_changes",
 ];
 
 /// The non-empty relations of `tables` (or their partitions) that the generic plan of
@@ -1282,6 +1297,31 @@ async fn full_scans(
         }
     }
     full
+}
+
+/// The indexes the generic plan of `statement` uses.
+async fn indexes(conn: &mut sqlx::PgConnection, statement: &str) -> Vec<String> {
+    let row = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "explain (generic_plan, format json) {statement}"
+    )))
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    let plan: Value = sqlx::Row::try_get(&row, 0).unwrap();
+    let mut found = Vec::new();
+    index_names(&plan[0]["Plan"], &mut found);
+    found
+}
+
+fn index_names(plan: &Value, into: &mut Vec<String>) {
+    if let Some(name) = plan.get("Index Name").and_then(Value::as_str) {
+        into.push(name.to_owned());
+    }
+    if let Some(children) = plan.get("Plans").and_then(Value::as_array) {
+        for child in children {
+            index_names(child, into);
+        }
+    }
 }
 
 /// Scans in a plan: (node type, relation).
@@ -1431,6 +1471,15 @@ async fn every_status_query_is_served_by_an_index(pool: PgPool) {
             unserved.is_empty(),
             "{statement}\nno index for: {unserved:?}"
         );
+        // A replay skips every change a later one of its endpoint supersedes, with one probe
+        // each: never by walking the endpoint's whole history.
+        if statement.contains("not exists (select 1 from status_changes n") {
+            let used = indexes(&mut conn, statement).await;
+            assert!(
+                used.iter().any(|name| name == "status_changes_newest"),
+                "{statement}\nindexes: {used:?}"
+            );
+        }
         explained += 1;
     }
 

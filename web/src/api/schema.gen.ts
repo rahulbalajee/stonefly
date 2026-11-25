@@ -251,8 +251,8 @@ export interface paths {
          * Follow the tenant's status changes as Server-Sent Events.
          * @description The first event is `ready`; load what you show after it. Then `status` events, one per
          *     recorded status change, each with the change's id as its event id, and `channel` events
-         *     when a channel's status changes with no endpoint's (an endpoint was deleted). To resume after a
-         *     disconnection send the last id received as `Last-Event-ID` (browsers do this by
+         *     when a channel's status changes with no endpoint's (an endpoint was deleted). To resume
+         *     after a disconnection send the last id received as `Last-Event-ID` (browsers do this by
          *     themselves; a client opening a new stream itself passes `last_event_id`): the changes
          *     since are replayed, possibly with a few you already have (they carry the current status,
          *     so applying one twice is harmless). When they cannot all be replayed you get `resync`
@@ -260,6 +260,11 @@ export interface paths {
          *     resume cursor as its id and how fresh the server's view is. The server ends a stream with
          *     `closed`: when the client reads too slowly, at shutdown, and when this replica has not
          *     heard the changes for about 30 seconds; reconnect with `Last-Event-ID`.
+         *
+         *     A resume, and a client that falls behind, get the newest change of each endpoint and
+         *     channel rather than every one: each event carries the status now, so the older ones add
+         *     nothing to what is shown (the history endpoints have them all). Apply an event's
+         *     `endpoint` and `channel` views only when their `version` is higher than the one shown.
          */
         get: operations["streamEvents"];
         put?: never;

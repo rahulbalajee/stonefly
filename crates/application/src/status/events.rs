@@ -28,10 +28,12 @@ pub struct EventSettings {
     pub lookback: SignedDuration,
     /// A last event id older than this is not replayed: the client reloads instead.
     pub max_resume_age: SignedDuration,
-    /// The most changes one resume replays; more and the client reloads instead.
+    /// The most endpoints and channels with changes after the last event one resume
+    /// replays; more and the client reloads instead. Above a tenant's endpoint count at the
+    /// planned scale (2,000), so an incident that flips them all is replayed, not reloaded.
     pub max_replay: u32,
-    /// The most changes replayed to every follower after the listening connection was lost;
-    /// more and every follower reloads instead.
+    /// The most endpoints and channels with changes replayed to every follower after the
+    /// listening connection was lost; more and every follower reloads instead.
     pub max_gap_replay: u32,
 }
 
@@ -40,7 +42,7 @@ impl Default for EventSettings {
         Self {
             lookback: SignedDuration::from_mins(1),
             max_resume_age: SignedDuration::from_mins(15),
-            max_replay: 500,
+            max_replay: 2_500,
             max_gap_replay: 5_000,
         }
     }
@@ -75,8 +77,8 @@ impl ResyncReason {
 pub enum Resume {
     /// No last event: live from now.
     Fresh,
-    /// The changes since shortly before the last event, oldest first, the last event itself
-    /// left out. Some may repeat events the client has.
+    /// The newest change of each endpoint and channel since shortly before the last event,
+    /// oldest first, the last event itself left out. Some may repeat events the client has.
     Replay(Vec<FeedEvent>),
     /// The client must reload.
     Resync(ResyncReason),
@@ -170,16 +172,19 @@ impl StatusEvents {
             return Ok(Resume::Resync(ResyncReason::TooOld));
         }
         let from = cursor_floor(at.checked_sub(self.settings.lookback).unwrap_or(at));
-        let mut events = self
-            .feed
-            .events_since(
-                Some(tenant),
-                from,
-                self.settings.max_replay.saturating_add(2),
-            )
-            .await?;
+        // Only the newest change of each endpoint and channel is read: each carries the
+        // status now, so the ones before it add nothing, and an incident that flips
+        // endpoints many times replays as one event each. Only those after the last event
+        // count toward the limit: the ones of the lookback before it are read in case one
+        // committed late, and are mostly repeats. They are bounded by the same limit, so a
+        // read that fills both cannot tell what it left out, and asks for a reload.
+        let max = usize::try_from(self.settings.max_replay).unwrap_or(usize::MAX);
+        let limit = self.settings.max_replay.saturating_mul(2).saturating_add(2);
+        let mut events = self.feed.events_since(Some(tenant), from, limit).await?;
+        let filled = events.len() >= usize::try_from(limit).unwrap_or(usize::MAX);
         events.retain(|event| event.id() != id);
-        if events.len() > usize::try_from(self.settings.max_replay).unwrap_or(usize::MAX) {
+        let after = events.iter().filter(|event| event.id() > id).count();
+        if filled || after > max {
             return Ok(Resume::Resync(ResyncReason::TooMany));
         }
         Ok(Resume::Replay(events))
@@ -196,7 +201,8 @@ impl StatusEvents {
     }
 
     /// What the listener may have missed, every tenant's, when it last knew itself to be up
-    /// to date at `up_to_date_at`: the changes from shortly before then on.
+    /// to date at `up_to_date_at`: the newest change of each endpoint and channel from
+    /// shortly before then on.
     pub async fn missed_since(&self, up_to_date_at: Timestamp) -> Result<GapReplay, AppError> {
         let now = self.clock.now();
         if now.duration_since(up_to_date_at) > self.settings.max_resume_age {

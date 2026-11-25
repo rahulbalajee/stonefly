@@ -526,13 +526,22 @@ impl StatusFeed for FakeStatusFeed {
         limit: u32,
     ) -> Result<Vec<FeedEvent>, RepoError> {
         self.read()?;
-        Ok(lock(&self.events)
-            .iter()
-            .filter(|event| {
-                event.id() >= from && tenant.is_none_or(|tenant| event.tenant() == tenant)
-            })
-            .take(usize::try_from(limit).unwrap_or(usize::MAX))
-            .cloned()
-            .collect())
+        // The newest of each endpoint's and each channel's, as the adapter reads them.
+        let mut newest: BTreeMap<(bool, Uuid), FeedEvent> = BTreeMap::new();
+        for event in lock(&self.events).iter().filter(|event| {
+            event.id() >= from && tenant.is_none_or(|tenant| event.tenant() == tenant)
+        }) {
+            let key = match event {
+                FeedEvent::Status(event) => (false, event.change.endpoint_id.as_uuid()),
+                FeedEvent::Channel(event) => (true, event.change.channel_id.as_uuid()),
+            };
+            if newest.get(&key).is_none_or(|seen| seen.id() < event.id()) {
+                newest.insert(key, event.clone());
+            }
+        }
+        let mut events: Vec<FeedEvent> = newest.into_values().collect();
+        events.sort_by_key(FeedEvent::id);
+        events.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(events)
     }
 }

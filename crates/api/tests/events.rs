@@ -108,9 +108,16 @@ async fn problem_code(response: axum::response::Response) -> (StatusCode, String
     (status, problem["code"].as_str().unwrap().to_owned())
 }
 
-/// A status change taken now, as production ids are.
+/// A status change taken now, as production ids are, of an endpoint of its own (`on` gives
+/// it another).
 fn event(tenant_n: u128, to: Status) -> StatusEvent {
     event_ago(tenant_n, to, Duration::ZERO)
+}
+
+/// The same change, of endpoint `endpoint_n` instead.
+fn on(mut event: StatusEvent, endpoint_n: u128) -> StatusEvent {
+    event.change.endpoint_id = EndpointId::from_uuid(Uuid::from_u128(endpoint_n));
+    event
 }
 
 /// A status change whose id was taken `ago` before now.
@@ -119,14 +126,15 @@ fn event_ago(tenant_n: u128, to: Status, ago: Duration) -> StatusEvent {
     let now = Timestamp::now();
     let millis =
         u64::try_from(now.as_millisecond()).unwrap() - u64::try_from(ago.as_millis()).unwrap();
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
     let mut random = [0_u8; 10];
-    random[2..].copy_from_slice(&NEXT.fetch_add(1, Ordering::SeqCst).to_be_bytes());
+    random[2..].copy_from_slice(&n.to_be_bytes());
     let id = uuid::Builder::from_unix_timestamp_millis(millis, &random).into_uuid();
     StatusEvent {
         tenant_id: tenant(tenant_n),
         change: ChangeRow {
             id,
-            endpoint_id: EndpointId::from_uuid(Uuid::from_u128(21)),
+            endpoint_id: EndpointId::from_uuid(Uuid::from_u128(1_000 + u128::from(n))),
             channel_id: ChannelId::from_uuid(Uuid::from_u128(10)),
             from: Status::Up,
             to,
@@ -630,7 +638,10 @@ async fn a_slow_follower_is_dropped_with_a_reason_without_holding_up_another() {
     assert_eq!(named(&quick.next_event().await), "ready");
     assert_eq!(events.hub.followers(), 2);
 
-    let changes: Vec<_> = (0..5).map(|_| event(HOME, Status::Down)).collect();
+    // Five endpoints change: more than the slow one has room for.
+    let changes: Vec<_> = (0..5)
+        .map(|n| on(event(HOME, Status::Down), 30 + n))
+        .collect();
     for change in &changes {
         events.feed.commit(change.clone());
         let heard = quick.next_event().await;
@@ -645,6 +656,52 @@ async fn a_slow_follower_is_dropped_with_a_reason_without_holding_up_another() {
     assert_eq!(named(&closed), "closed");
     assert_eq!(closed.data.unwrap()["reason"], "slow_consumer");
     assert_eq!(slow.next().await, None);
+    events.stop().await;
+}
+
+#[tokio::test]
+async fn a_follower_behind_holds_the_newest_change_of_each_endpoint_and_is_not_dropped_for_more() {
+    let events = Events::start(
+        EventStreamSettings {
+            buffer: 2,
+            ..EventStreamSettings::default()
+        },
+        EventSettings::default(),
+    )
+    .await;
+    let mut behind = events.follow(HOME, None).await;
+    let mut quick = events.follow(HOME, None).await;
+    assert_eq!(named(&quick.next_event().await), "ready");
+
+    // An incident while one follower reads nothing: an endpoint flaps ten times, another
+    // changes once. Each event carries the status now, so the newest of each is all the
+    // follower needs, and it has room for two endpoints.
+    let flaps: Vec<_> = (0..10_u8)
+        .map(|n| {
+            let to = if n % 2 == 0 { Status::Down } else { Status::Up };
+            on(event(HOME, to), 21)
+        })
+        .collect();
+    let other = on(event(HOME, Status::Down), 22);
+    let delivered = [&flaps[0], &other].into_iter().chain(&flaps[1..]);
+    for change in delivered {
+        events.feed.commit(change.clone());
+        let heard = quick.next_event().await;
+        assert_eq!(heard.id.unwrap(), change.change.id.to_string());
+    }
+    assert_eq!(events.hub.followers(), 2, "nobody was let go");
+
+    // In the order the newest ones arrived: the flapping endpoint's newest change came last,
+    // so a client that drops after the other one keeps a cursor from before it.
+    assert_eq!(named(&behind.next_event().await), "ready");
+    let caught_up = [
+        behind.next_event().await.id.unwrap(),
+        behind.next_event().await.id.unwrap(),
+    ];
+    assert_eq!(
+        caught_up,
+        [other.change.id.to_string(), flaps[9].change.id.to_string()]
+    );
     events.stop().await;
 }
 

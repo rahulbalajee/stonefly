@@ -490,8 +490,9 @@ pub trait StatusFeed: Send + Sync {
     /// out.
     async fn events(&self, ids: &[Uuid]) -> Result<Vec<FeedEvent>, RepoError>;
 
-    /// The changes with an id of at least `from`, in id order, at most `limit`: of one tenant,
-    /// or of every tenant when `tenant` is `None`.
+    /// The newest change of each endpoint and of each channel among those with an id of at
+    /// least `from`, in id order, at most `limit`: of one tenant, or of every tenant when
+    /// `tenant` is `None`.
     async fn events_since(
         &self,
         tenant: Option<TenantId>,

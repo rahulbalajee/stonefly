@@ -552,12 +552,13 @@ fn id_at(seconds: i64, n: u8) -> Uuid {
     uuid::Builder::from_unix_timestamp_millis(millis, &[n; 10]).into_uuid()
 }
 
-fn event(id: Uuid, tenant_n: u128) -> StatusEvent {
+/// A change of endpoint `endpoint`.
+fn event_of(id: Uuid, tenant_n: u128, endpoint: u128) -> StatusEvent {
     StatusEvent {
         tenant_id: tenant(tenant_n),
         change: change(
             id,
-            21,
+            endpoint,
             Status::Up,
             Status::Down,
             at(0),
@@ -596,10 +597,10 @@ async fn a_follower_resumes_from_shortly_before_its_last_event_and_never_skips_o
     let early = id_at(59, 2);
     let last = id_at(60, 3);
     let later = id_at(90, 4);
-    for id in [old, early, last, later] {
-        feed.commit(event(id, HOME));
+    for (endpoint, id) in (21..).zip([old, early, last, later]) {
+        feed.commit(event_of(id, HOME, endpoint));
     }
-    feed.commit(event(id_at(95, 5), OTHER));
+    feed.commit(event_of(id_at(95, 5), OTHER, 30));
     let events = events(&feed, &clock, settings);
 
     let tenant_home = events.follower(&actor(HOME)).unwrap();
@@ -633,7 +634,11 @@ async fn a_follower_too_far_behind_is_told_to_reload_never_given_a_partial_repla
         ..EventSettings::default()
     };
     for n in 1..=3 {
-        feed.commit(event(id_at(3_500 + i64::from(n), n), HOME));
+        feed.commit(event_of(
+            id_at(3_500 + i64::from(n), n),
+            HOME,
+            20 + u128::from(n),
+        ));
     }
     let events = events(&feed, &clock, settings);
     let home = tenant(HOME);
@@ -661,7 +666,59 @@ async fn a_follower_too_far_behind_is_told_to_reload_never_given_a_partial_repla
         .unwrap();
     assert_eq!(
         fits,
-        Resume::Replay(vec![FeedEvent::Status(event(id_at(3_502, 2), HOME))])
+        Resume::Replay(vec![FeedEvent::Status(event_of(id_at(3_502, 2), HOME, 22))])
+    );
+}
+
+/// An incident flips many endpoints, many times. A resume replays the newest change of each
+/// endpoint (each carries the status now, so the ones before it add nothing), and only the
+/// changes after the last event count toward the limit: those of the lookback before it are
+/// there in case one committed late, and are mostly repeats.
+#[tokio::test]
+async fn a_resume_replays_each_endpoints_newest_change_and_counts_only_those_after_the_last() {
+    let feed = Arc::new(FakeStatusFeed::default());
+    let clock = Arc::new(FixedClock::at(at(120)));
+    let settings = EventSettings {
+        max_replay: 2,
+        ..EventSettings::default()
+    };
+    // In the lookback before the last event: endpoint 31 three times, 32 once.
+    for (n, (seconds, endpoint)) in [(10, 31), (20, 31), (25, 31), (30, 32)]
+        .into_iter()
+        .enumerate()
+    {
+        feed.commit(event_of(
+            id_at(seconds, u8::try_from(n).unwrap()),
+            HOME,
+            endpoint,
+        ));
+    }
+    let last = id_at(60, 9);
+    feed.commit(event_of(last, HOME, 33));
+    // After it: endpoint 34 twice, 35 once; two endpoints in all, as many as a resume takes.
+    let after = [id_at(70, 10), id_at(80, 11), id_at(90, 12)];
+    for (id, endpoint) in after.into_iter().zip([34, 34, 35]) {
+        feed.commit(event_of(id, HOME, endpoint));
+    }
+    let events = events(&feed, &clock, settings);
+    let resume = events
+        .resume(tenant(HOME), Some(&last.to_string()))
+        .await
+        .unwrap();
+    let Resume::Replay(replayed) = resume else {
+        panic!("{resume:?}");
+    };
+    let ids: Vec<_> = replayed.iter().map(FeedEvent::id).collect();
+    assert_eq!(ids, [id_at(25, 2), id_at(30, 3), after[1], after[2]]);
+
+    // A third endpoint changing after the last event is one more than a resume takes.
+    feed.commit(event_of(id_at(100, 13), HOME, 36));
+    assert_eq!(
+        events
+            .resume(tenant(HOME), Some(&last.to_string()))
+            .await
+            .unwrap(),
+        Resume::Resync(ResyncReason::TooMany)
     );
 }
 
@@ -674,8 +731,8 @@ async fn after_losing_its_connection_the_listener_replays_every_tenants_gap_or_a
         max_gap_replay: 3,
         ..EventSettings::default()
     };
-    feed.commit_unannounced(event(id_at(500, 1), HOME));
-    feed.commit_unannounced(event(id_at(510, 2), OTHER));
+    feed.commit_unannounced(event_of(id_at(500, 1), HOME, 21));
+    feed.commit_unannounced(event_of(id_at(510, 2), OTHER, 30));
     let events = events(&feed, &clock, settings);
     let GapReplay::Replay(missed) = events.missed_since(at(505)).await.unwrap() else {
         panic!("not replayed");
@@ -686,7 +743,11 @@ async fn after_losing_its_connection_the_listener_replays_every_tenants_gap_or_a
         "from a lookback before the last good moment"
     );
     for n in 3..=4 {
-        feed.commit_unannounced(event(id_at(520 + i64::from(n), n), HOME));
+        feed.commit_unannounced(event_of(
+            id_at(520 + i64::from(n), n),
+            HOME,
+            20 + u128::from(n),
+        ));
     }
     assert_eq!(
         events.missed_since(at(505)).await.unwrap(),

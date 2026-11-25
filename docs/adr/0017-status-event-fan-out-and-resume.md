@@ -29,10 +29,17 @@ stream never holds a database connection. The hub reads the announced changes ba
 their endpoint's and channel's status as it is when read, and skips changes of tenants nobody
 follows.
 
-**A bounded buffer per follower.** Each stream gets 256 events of buffer. A follower whose
-buffer is full is dropped at once: its stream ends with a `closed` event (`slow_consumer`),
-sent ahead of what was still buffered, and the client reconnects with `Last-Event-ID`. One slow
-client never delays another or grows the server's memory. A process serves at most 2,000
+**A bounded, coalescing buffer per follower.** The hub hands each stream's changes to a
+queue that holds at most one change per endpoint and per channel, the newest: every event
+carries the status now, so an older pending change of the same endpoint adds nothing, and a
+follower behind during an incident holds one change per endpoint however often each flips. A
+replaced change moves to the back, so the stream keeps the order the hub delivered in and a
+client's cursor never runs ahead of a change it has not been sent. A follower with changes of
+more than 4,096 endpoints and channels pending (above a tenant's at the planned scale) is
+dropped at once: its stream ends with a `closed` event (`slow_consumer`), sent ahead of what
+was still pending, and the client reconnects with `Last-Event-ID`. One slow client never
+delays another, and a client that never reads holds at most 4,096 changes, most of them
+shared with the other followers. A process serves at most 2,000
 streams; more are refused with 503. One user may hold at most 64 of them and one tenant at
 most 1,000, so neither can take every stream of a replica; beyond, 429
 (`too_many_streams`). A resume reads the database, so each user may start 64 at once and
@@ -50,8 +57,10 @@ treat both alike; without it a channel shown down because of a deleted endpoint 
 every console until a reload.
 
 **Resume from a change id, from a minute before it.** Every `status` event's id is its change's
-id. A client that reconnects with `Last-Event-ID` is replayed the tenant's changes recorded
-from one minute (the lookback) before that id's time, minus the change it names. The lookback
+id. A client that reconnects with `Last-Event-ID` is replayed the newest change of each of the
+tenant's endpoints and channels recorded from one minute (the lookback) before that id's
+time, minus the change it names. Only the newest, so an incident that flips 2,000 endpoints
+many times replays as 2,000 events, bounded by the endpoint count and not the change count. The lookback
 covers the time between taking an id and committing, and the clock difference between
 replicas. So a resume may repeat a few changes the client has, and never skips one. Every
 event carries the current status of its endpoint and channel, so applying one twice is
@@ -69,7 +78,9 @@ one it shows; a change's own fields (from, to, at, reason) are history and alway
 
 **Never a silent gap.** A resume that cannot be complete is refused in favour of a `resync`
 event, which tells the client to reload what it shows: an id this API did not issue, an id
-older than 15 minutes, or more than 500 changes to replay. The stream goes on after it.
+older than 15 minutes, or more than 2,500 endpoints and channels changed after the last
+event (those of the lookback before it do not count: they are mostly repeats). The stream
+goes on after it.
 
 **The hub knows when it was last up to date.** It records the moment it last knew it had
 heard every change committed before it: on each announcement and on each heartbeat. A quiet
@@ -85,8 +96,9 @@ cannot be read, the hub listens again on a new connection first and then replays
 tenant's changes from a lookback before that moment, so the changes of the outage reach their
 followers. The first listening connection is no exception: streams open as soon as the server
 serves, while that connection may still be refused and backing off, so the hub replays from
-a lookback before the moment it was made. More than 5,000 such changes, or none readable,
-and every follower gets `resync` (`server_gap`) instead.
+a lookback before the moment it was made, again the newest change of each endpoint and
+channel. More than 5,000 of them, or none readable, and every follower gets `resync`
+(`server_gap`) instead.
 
 **Cursors that stay fresh.** Every stream starts with a `ready` event. On a fresh stream (no
 `Last-Event-ID`) its id is a cursor for the hub's up-to-date moment (the smallest UUIDv7 of
@@ -121,14 +133,20 @@ period on streams that never end; clients reconnect to another replica.
   limit must allow for them. Followers' resumes are requests and use the shared pool.
 - A process's event streams depend on one connection: losing it costs the followers a replay
   (or a reload), never a lost change.
-- Changes of the minute before a resume point are sent again on every resume. Clients apply
-  events by their contents, not by counting them.
+- The newest change of each endpoint changed in the minute before a resume point is sent
+  again on every resume, and a follower behind is sent only the newest change of each
+  endpoint. Clients apply events by their contents and versions, not by counting them; the
+  full history is the history endpoints'.
+- The lookback is only safe while every transaction that writes `status_changes` or
+  `channel_changes` commits within N seconds of taking its change's id, N well under the
+  lookback: the time budget of the ingestion and staleness transactions (PR 1.4), and the
+  endpoint delete's, which is a handful of short statements.
 - The Gateway must not time out the event stream: Envoy's default 15 second route timeout would
   cut every stream, so the HTTPRoute rule for `/api/v1/events` sets its request timeout to none
   (master plan 4.10, in the chart PR).
 - Permissions are checked when a stream opens. A permission revoked later takes effect when
   the stream next reconnects, at the latest at the next deployment; revoking sessions will
   have to end their streams too.
-- Revisit when one process must serve far more followers than 2,000, or when a tenant's change
-  rate makes 500 changes a normal gap: then a per-tenant sequence number would make replays
-  exact instead of windowed.
+- Revisit when one process must serve far more followers than 2,000, or when a tenant has
+  more than 2,500 endpoints and channels: then a per-tenant sequence number (or a commit
+  watermark) would make replays exact instead of windowed.

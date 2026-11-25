@@ -247,6 +247,13 @@ impl StatusFeed for PgStatusFeed {
         from: Uuid,
         limit: u32,
     ) -> Result<Vec<FeedEvent>, RepoError> {
+        // Only the newest change of each endpoint (and of each channel) is read: each event
+        // carries the status now, so an older change of the same endpoint adds nothing, and
+        // an incident that flips endpoints many times reads as one row each, bounded by the
+        // endpoint count instead of the change count. Picked by id, which per endpoint is
+        // the order of its changes but for clock skew between replicas; the status it
+        // carries is read now either way.
+        //
         // Statements of their own with and without a tenant, so each keeps its own index:
         // (tenant_id, id) for a follower's resume, the primary key for the fan-out. A
         // follower's resume is a request and draws on the shared pool; the fan-out's catch-up
@@ -270,6 +277,9 @@ impl StatusFeed for PgStatusFeed {
                        left join endpoint_state s on s.endpoint_id = c.endpoint_id
                        left join channel_state cs on cs.channel_id = c.channel_id
                       where c.tenant_id = $1 and c.id >= $2
+                        and not exists (select 1 from status_changes n
+                                         where n.tenant_id = c.tenant_id
+                                           and n.endpoint_id = c.endpoint_id and n.id > c.id)
                       order by c.id
                       limit $3",
                     tenant.as_uuid(),
@@ -290,6 +300,9 @@ impl StatusFeed for PgStatusFeed {
                        from channel_changes c
                        left join channel_state cs on cs.channel_id = c.channel_id
                       where c.tenant_id = $1 and c.id >= $2
+                        and not exists (select 1 from channel_changes n
+                                         where n.tenant_id = c.tenant_id
+                                           and n.channel_id = c.channel_id and n.id > c.id)
                       order by c.id
                       limit $3",
                     tenant.as_uuid(),
@@ -317,6 +330,9 @@ impl StatusFeed for PgStatusFeed {
                        left join endpoint_state s on s.endpoint_id = c.endpoint_id
                        left join channel_state cs on cs.channel_id = c.channel_id
                       where c.id >= $1
+                        and not exists (select 1 from status_changes n
+                                         where n.tenant_id = c.tenant_id
+                                           and n.endpoint_id = c.endpoint_id and n.id > c.id)
                       order by c.id
                       limit $2",
                     from,
@@ -336,6 +352,9 @@ impl StatusFeed for PgStatusFeed {
                        from channel_changes c
                        left join channel_state cs on cs.channel_id = c.channel_id
                       where c.id >= $1
+                        and not exists (select 1 from channel_changes n
+                                         where n.tenant_id = c.tenant_id
+                                           and n.channel_id = c.channel_id and n.id > c.id)
                       order by c.id
                       limit $2",
                     from,
