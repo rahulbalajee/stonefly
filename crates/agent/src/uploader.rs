@@ -112,10 +112,12 @@ pub const OFFSET_AGREEMENT: SignedDuration = SignedDuration::from_millis(100);
 
 /// The default of [`UploaderSettings::report_observations`]. A report costs ingestion about the
 /// same whatever it carries, so a backlog drains about as many times faster as its reports
-/// are fuller: the ingestion benchmark (ADR 0015) took reports of 20 at 10.7 times the load of
-/// 300 busy endpoints and reports of 8 (a window) at 5.3 times. More per report would make each
-/// batch fewer reports, and ingestion runs a batch's reports side by side, so a batch of a few
-/// long reports takes as long as its longest.
+/// are fuller. Measured with the ingestion benchmark (ADR 0015) on 300 busy endpoints, backlog
+/// reports of up to 20 (16 on average, as rounds go whole) were taken at 7.3 to 8.1 times the
+/// load and drained a 5-minute backlog in 39 to 42 s of ingestion; reports of up to 8, 6.2
+/// times. More per report drains faster still (up to 40: 13.5 times) but makes each batch
+/// fewer reports, and ingestion runs a batch's reports side by side, so a batch of a few long
+/// reports takes as long as its longest.
 pub const BACKLOG_REPORT_OBSERVATIONS: usize = 20;
 
 /// How the uploader batches and buffers. The defaults are plan 4.2's, with each endpoint's

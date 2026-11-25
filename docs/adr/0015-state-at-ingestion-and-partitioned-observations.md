@@ -265,21 +265,27 @@ Measured with the `ingestion_load` benchmark (release build, 300 endpoints at a 
 duration, 1,250 observations a second, warm state through ingestion itself; PostgreSQL 18 in
 Docker Desktop on an Apple laptop, a prepared `select 1` round trip 0.27 ms mean): one report
 after another with ten round trips and the memory as `jsonb` managed 73 to 76 reports a second
-(13 ms each, 0.2 to 0.4 times the load), and 127 to 138 with five round trips; now, at 6
-connections,
-763 to 777 reports a second with audio half a target duration apart from video (the worst case,
-about 310 reports a second: 2.3 to 2.5 times the load) and 718 to 776 in step (3.9 to 4.2
-times), with 5.3 ms of client time per report. More connections do not help on this machine:
-Docker's virtual machine is then the limit, moving the memory both ways. A 5-minute backlog
-(375,000 observations, 1,250 a second still arriving) takes 202 s to drain with audio apart and
-93 s in step, because a report in a backlog batch of 500 carries 4 to 7 observations and costs
-the same as one of 20. Batches that carry more of each endpoint's observations per report are
-the remaining lever, and they are the agent's cadence: cut at 2,500 observations (about 2 s of
-every endpoint) the same server ingests 6,607 a second (5.3 times the load), and at 10,000 (20
-observations a report) 13,413 (10.7 times, a 5-minute backlog in about 31 s). In production the
-round trip to a managed PostgreSQL in the same region is similar or longer and there is no
-virtual machine in between; budget by the per-report figure (about 1.3 ms of a connection
-for each report, whatever it carries).
+(13 ms each, 0.2 to 0.4 times the load), and 127 to 138 with five round trips; then, at 6
+connections, 763 to 777 reports a second with audio half a target duration apart from video (the
+worst case, about 310 reports a second as the agent then cut its batches: 2.3 to 2.5 times the
+load) and 718 to 776 in step (3.9 to 4.2 times), with 5.3 ms of client time per report. More
+connections do not help on this machine: Docker's virtual machine is then the limit, moving the
+memory both ways. A report then carried 4 observations and cost the same as one of 20, so the
+agent's cadence was the remaining lever, and the agent now gathers each endpoint's observations
+into one report (its 2 s window, about 8 observations; in a backlog up to 20, the endpoints
+taking turns oldest first; ADR 0013's batches of up to 500 are unchanged). Its batches, replayed
+by the benchmark as the agent's uploader cuts them (8.3 observations a report and 60 reports a
+batch live, 16.4 and 30 in a backlog, the shapes the agent's own tests measure from the same
+load), at 6 connections over two runs: live, 4,984 to 5,763 observations a second with audio
+apart (4.0 to 4.6 times the load, about 150 reports a second against 597 to 691 the server took)
+and 5,293 to 5,603 in step (4.2 to 4.5 times); in a backlog, 9,070 to 10,180 (7.3 to 8.1 times).
+A real 5-minute backlog (374,700 observations) drained in 39.0 to 41.6 s of ingestion, so with
+1,250 a second still arriving the queue empties 45 to 48 s after the agent starts sending. On
+the same server the cut before (200 in arrival order live, 500 in a backlog) managed 1.7 and 2.1
+times and a 280 s drain; backlog reports of 8 or 40 instead of 20 managed 6.2 and 13.5 times. In
+production the round trip to a managed PostgreSQL in the same region is similar or longer and
+there is no virtual machine in between; budget by the per-report figure (about 1.3 to 1.8 ms of
+a connection for each report, whatever it carries).
 
 **Partitions.** The engine creates partitions from two days behind to three days ahead, and
 drops a partition once its whole range is past retention: retention is a `DROP TABLE`, never a
