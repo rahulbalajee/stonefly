@@ -1,12 +1,16 @@
 //! What sessions hand the uploader: one reload round or one segment sample at a time, tagged
-//! with the endpoint and the generation of the session that saw it.
+//! with the endpoint and the generation of the session that saw it, and stamped with the
+//! agent's clock offset as it was when the observation was made.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use jiff::SignedDuration;
 use stonefly_protocol::{Poll, Sample};
 use tokio::sync::mpsc;
 use uuid::Uuid;
+
+use crate::clock::ClockOffset;
 
 /// One observation of one session.
 #[derive(Debug, Clone, PartialEq)]
@@ -16,6 +20,12 @@ pub struct Observed {
     /// ingestion can fence a session that lost it (ADR 0013).
     pub generation: i64,
     pub item: Item,
+    /// The agent's clock offset, as last measured when the observation was handed over. The
+    /// sink stamps it, replacing whatever the session put here: the observation's times are
+    /// on the agent's clock as it was then, so that is the offset they are judged by (ADR
+    /// 0013), not the one measured when the batch goes, which after an outage during which
+    /// the clock was stepped would be another clock's.
+    pub clock_offset: Option<SignedDuration>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +52,7 @@ impl Item {
 pub struct ObservationSink {
     sender: mpsc::Sender<Observed>,
     dropped: QueueDrops,
+    offset: ClockOffset,
 }
 
 /// Observations the sink could not hand over: the queue was full, or the uploader had gone.
@@ -67,9 +78,19 @@ impl ObservationSink {
             Self {
                 sender,
                 dropped: QueueDrops::default(),
+                offset: ClockOffset::default(),
             },
             receiver,
         )
+    }
+
+    /// Stamps each observation with `offset` as it stands when the observation is handed
+    /// over: the agent's, which its link measures. Without it observations carry none, and
+    /// the live edge is not judged by them.
+    #[must_use]
+    pub fn stamping(mut self, offset: ClockOffset) -> Self {
+        self.offset = offset;
+        self
     }
 
     /// What this sink (and every clone of it) has dropped.
@@ -77,8 +98,10 @@ impl ObservationSink {
         self.dropped.clone()
     }
 
-    /// Hands one observation over; `false` when it was dropped.
-    pub fn emit(&self, observed: Observed) -> bool {
+    /// Hands one observation over, stamped with the clock offset; `false` when it was
+    /// dropped.
+    pub fn emit(&self, mut observed: Observed) -> bool {
+        observed.clock_offset = self.offset.get();
         match self.sender.try_send(observed) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -123,20 +146,49 @@ mod tests {
                 },
                 request: None,
             }),
+            clock_offset: None,
         }
+    }
+
+    #[test]
+    fn each_observation_is_stamped_with_the_offset_of_its_moment() {
+        let offset = ClockOffset::default();
+        let (sink, mut receiver) = ObservationSink::channel(10);
+        let sink = sink.stamping(offset.clone());
+        // Every session holds a clone: each stamps with the one offset.
+        let session = sink.clone();
+        assert!(sink.emit(sample(1)));
+        offset.set(SignedDuration::from_secs(3));
+        let mut stale = sample(2);
+        stale.clock_offset = Some(SignedDuration::from_secs(99));
+        assert!(sink.emit(stale));
+        offset.set(SignedDuration::from_millis(-20));
+        assert!(session.emit(sample(3)));
+        let stamped: Vec<Option<SignedDuration>> = (0..3)
+            .map(|_| receiver.try_recv().unwrap().clock_offset)
+            .collect();
+        assert_eq!(
+            stamped,
+            [
+                None,
+                Some(SignedDuration::from_secs(3)),
+                Some(SignedDuration::from_millis(-20))
+            ]
+        );
     }
 
     #[test]
     fn a_full_queue_drops_and_a_closed_one_refuses() {
         let (sink, mut receiver) = ObservationSink::channel(1);
+        // Counted across clones: every session holds one.
+        let session = sink.clone();
         assert!(sink.emit(sample(1)));
         assert!(!sink.emit(sample(2)), "the queue holds one");
         assert_eq!(sink.drops().get(), 1);
         assert_eq!(receiver.try_recv().unwrap().item.observation_count(), 1);
         drop(receiver);
-        assert!(!sink.emit(sample(3)));
-        // Counted across clones: every session holds one.
-        assert_eq!(sink.clone().drops().get(), 2);
+        assert!(!session.emit(sample(3)));
+        assert_eq!(sink.drops().get(), 2);
         let poll = Item::Poll(Poll {
             ladder: None,
             renditions: Vec::new(),

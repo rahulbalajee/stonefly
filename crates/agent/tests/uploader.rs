@@ -260,6 +260,7 @@ fn heavy(sequence: u64, at: Timestamp, length: usize) -> Observed {
         endpoint_id: Uuid::from_u128(1),
         generation: 1,
         item: Item::Sample(sample),
+        clock_offset: None,
     }
 }
 
@@ -289,6 +290,7 @@ fn round(renditions: usize, at: Timestamp) -> Observed {
                 })
                 .collect(),
         }),
+        clock_offset: None,
     }
 }
 
@@ -297,12 +299,15 @@ fn observed(endpoint: u128, generation: i64, sequence: u64, at: Timestamp) -> Ob
         endpoint_id: Uuid::from_u128(endpoint),
         generation,
         item: Item::Sample(sample(sequence, at)),
+        clock_offset: None,
     }
 }
 
 struct Running {
     plane: Arc<FakePlane>,
     clock: PausedClock,
+    /// The agent's clock offset, shared by the link and the sink as the agent shares it.
+    offset: ClockOffset,
     sink: ObservationSink,
     events: mpsc::UnboundedReceiver<Event>,
     uploader: Uploader,
@@ -313,6 +318,7 @@ struct Running {
 fn start(settings: UploaderSettings) -> Running {
     let plane = FakePlane::new();
     let clock = plane.clock.clone();
+    let offset = ClockOffset::default();
     let link = Arc::new(Link::new(
         plane.clone(),
         Arc::new(clock.clone()),
@@ -323,9 +329,10 @@ fn start(settings: UploaderSettings) -> Running {
             protocol_version: 1,
             capabilities: Capabilities::default(),
         },
-        ClockOffset::default(),
+        offset.clone(),
     ));
     let (sink, receiver) = ObservationSink::channel(100_000);
+    let sink = sink.stamping(offset.clone());
     let (events_tx, events) = mpsc::unbounded_channel();
     let uploader = Uploader::new(link, events_tx, settings);
     let stop = CancellationToken::new();
@@ -333,6 +340,7 @@ fn start(settings: UploaderSettings) -> Running {
     Running {
         plane,
         clock,
+        offset,
         sink,
         events,
         uploader,
@@ -577,6 +585,116 @@ async fn observations_lost_before_the_uploader_took_them_count_as_dropped() {
     assert_eq!(plane.stored_sequences(), [0]);
     let stats = uploader.stats();
     assert_eq!((stats.delivered, stats.dropped), (1, 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_observation_is_judged_by_the_clock_offset_of_its_moment() {
+    // Made while the agent's clock ran 3 s ahead; then, during an outage, the clock is
+    // stepped right and the next poll measures it. Sent after the outage, the first must
+    // still carry 3 s: its times are on the clock as it was.
+    let running = start(UploaderSettings::default());
+    running.plane.down.store(true, Ordering::SeqCst);
+    running.offset.set(SignedDuration::from_secs(3));
+    running.sink.emit(observed(1, 1, 0, running.clock.now()));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    running.offset.set(SignedDuration::from_millis(5));
+    running.sink.emit(observed(1, 1, 1, running.clock.now()));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    running.plane.down.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let (plane, uploader) = running.finish().await;
+    let reports: Vec<(Vec<u64>, Option<SignedDuration>)> = plane
+        .stored_reports()
+        .iter()
+        .map(|report| {
+            (
+                report
+                    .samples
+                    .iter()
+                    .map(|sample| sample.sequence)
+                    .collect(),
+                report.clock_offset,
+            )
+        })
+        .collect();
+    assert_eq!(
+        reports,
+        [
+            (vec![0], Some(SignedDuration::from_secs(3))),
+            (vec![1], Some(SignedDuration::from_millis(5)))
+        ]
+    );
+    assert_eq!(uploader.stats().delivered, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn offsets_apart_by_measurement_jitter_share_a_report() {
+    let running = start(UploaderSettings::default());
+    for (sequence, millis) in [(0, 3_000), (1, 3_040), (2, 2_960), (3, 3_090)] {
+        running.offset.set(SignedDuration::from_millis(millis));
+        running
+            .sink
+            .emit(observed(1, 1, sequence, running.clock.now()));
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (plane, _) = running.finish().await;
+    let received = plane.received();
+    assert_eq!(received.len(), 1, "one batch");
+    let report = &received[0].batch.reports[0];
+    assert_eq!(report.samples.len(), 4);
+    // The first observation's: each of the others is within 100 ms of it.
+    assert_eq!(report.clock_offset, Some(SignedDuration::from_secs(3)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_endpoint_has_one_report_in_a_batch_whatever_its_generations() {
+    // Ingestion remembers a batch id per endpoint, so a second report of an endpoint in one
+    // batch would be taken for a duplicate and lost: a session restarted under a new
+    // generation goes in the next batch, after what its predecessor saw.
+    let running = start(UploaderSettings::default());
+    let now = running.clock.now();
+    for (endpoint, generation, sequence) in [(1, 1, 0), (2, 1, 100), (1, 2, 1), (2, 1, 101)] {
+        running
+            .sink
+            .emit(observed(endpoint, generation, sequence, now));
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (plane, uploader) = running.finish().await;
+    for received in plane.received() {
+        let endpoints: Vec<Uuid> = received
+            .batch
+            .reports
+            .iter()
+            .map(|report| report.endpoint_id)
+            .collect();
+        let unique: BTreeSet<&Uuid> = endpoints.iter().collect();
+        assert_eq!(unique.len(), endpoints.len(), "{endpoints:?}");
+    }
+    let stored: Vec<(u128, i64, Vec<u64>)> = plane
+        .stored_reports()
+        .iter()
+        .map(|report| {
+            (
+                report.endpoint_id.as_u128(),
+                report.generation,
+                report
+                    .samples
+                    .iter()
+                    .map(|sample| sample.sequence)
+                    .collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        stored,
+        [
+            (1, 1, vec![0]),
+            (2, 1, vec![100]),
+            (1, 2, vec![1]),
+            (2, 1, vec![101])
+        ]
+    );
+    assert_eq!(uploader.stats().delivered, 4);
 }
 
 #[tokio::test(start_paused = true)]

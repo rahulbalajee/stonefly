@@ -240,6 +240,8 @@ fn report_unusable(parts: &Parts, assignment: &Assignment, unusable: &Unusable) 
             ladder: Some(LadderRead::from_domain(&read, None)),
             renditions: Vec::new(),
         }),
+        // Stamped by the sink.
+        clock_offset: None,
     });
 }
 
@@ -630,6 +632,8 @@ impl Session {
                 endpoint_id,
                 generation,
                 item: Item::Sample(Sample::from_domain(&sample, Some(request_record(record)))),
+                // Stamped by the sink.
+                clock_offset: None,
             });
         });
         self.downloads.insert(download.id(), key);
@@ -640,6 +644,8 @@ impl Session {
             endpoint_id: self.endpoint_id,
             generation: self.generation,
             item,
+            // Stamped by the sink.
+            clock_offset: None,
         });
     }
 

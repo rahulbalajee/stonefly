@@ -104,6 +104,7 @@ impl Agent {
     /// Starts the agent: it registers, then polls and probes until stopped.
     pub fn start(parts: AgentParts) -> Self {
         let health = Health::default();
+        let offset = ClockOffset::default();
         let link = Arc::new(Link::new(
             parts.plane,
             parts.clock.clone(),
@@ -114,10 +115,12 @@ impl Agent {
                 protocol_version: PROTOCOL_VERSION,
                 capabilities: parts.registries.capabilities(),
             },
-            ClockOffset::default(),
+            offset.clone(),
         ));
         let settings = parts.settings;
         let (sink, observations) = ObservationSink::channel(settings.queue);
+        // Each observation carries the offset measured when it was made (ADR 0013).
+        let sink = sink.stamping(offset);
         let (events, events_received) = mpsc::unbounded_channel();
         let uploader =
             Uploader::new(link.clone(), events.clone(), settings.uploader).counting_drops_of(&sink);

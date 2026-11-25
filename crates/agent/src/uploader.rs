@@ -28,12 +28,21 @@
 //! A 409 `stale_generation` lists sessions that no longer hold their assignment: the
 //! supervisor stops them, their buffered observations are dropped, and the rest of the batch,
 //! which was stored, counts as delivered.
+//!
+//! A batch reports each endpoint once, with one generation and one clock offset: ingestion
+//! remembers a batch id per endpoint, so a second report of the endpoint in the same batch
+//! would be answered as a duplicate and never stored. Each
+//! observation carries the offset measured when it was made; an observation whose endpoint is
+//! already in the batch under another generation, or with an offset more than
+//! [`OFFSET_AGREEMENT`] away from the report's, ends the batch and goes first in the next, so
+//! nothing is reordered and nothing is judged by another moment's clock.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use jiff::SignedDuration;
 use stonefly_protocol::{
     BatchReceipt, EndpointReport, FencedEndpoint, MAX_OBSERVATIONS_PER_BATCH, ObservationBatch,
     Poll,
@@ -62,6 +71,13 @@ pub const DEFAULT_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 /// as two invalid observations in one batch need. More than that means the server refuses
 /// everything this agent sends, and halving would only multiply its requests.
 pub const MAX_ISOLATING_REFUSALS: u32 = 32;
+
+/// How far apart two clock offsets may be and still share a report. Offsets measured from
+/// successive polls differ by a few milliseconds of network jitter, which must not cut every
+/// batch in two; a step of the clock (NTP stepping it, a host waking from sleep) is seconds.
+/// A tenth of the probe profile's `clock_offset_max` (1 s) leaves the report's offset within
+/// 100 ms of each observation's.
+pub const OFFSET_AGREEMENT: SignedDuration = SignedDuration::from_millis(100);
 
 /// How the uploader batches and buffers. The defaults are plan 4.2's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,7 +336,7 @@ impl Uploader {
         let batch = ObservationBatch {
             agent_id: self.link.agent_id(),
             batch_id: pending.batch_id,
-            reports: reports(&pending.entries, self.link.offset().get()),
+            reports: reports(&pending.entries),
         };
         state.retry_at = None;
         state.in_flight = true;
@@ -637,6 +653,7 @@ fn fit(observed: Observed, most: usize) -> Vec<Observed> {
             endpoint_id: observed.endpoint_id,
             generation: observed.generation,
             item: Item::Poll(poll),
+            clock_offset: observed.clock_offset,
         })
         .collect()
 }
@@ -682,6 +699,7 @@ fn shrink(entry: Entry) -> Shrunk {
                 endpoint_id,
                 generation,
                 mut item,
+                clock_offset,
             } = observed;
             let trimmed = trim(&mut item);
             let entry = Entry::new(
@@ -689,6 +707,7 @@ fn shrink(entry: Entry) -> Shrunk {
                     endpoint_id,
                     generation,
                     item,
+                    clock_offset,
                 },
                 at,
             );
@@ -713,6 +732,7 @@ fn halve(entry: Entry) -> Result<Box<(Entry, Entry)>, Entry> {
         endpoint_id,
         generation,
         item,
+        clock_offset,
     } = observed;
     let part = |item: Item| {
         Entry::new(
@@ -720,6 +740,7 @@ fn halve(entry: Entry) -> Result<Box<(Entry, Entry)>, Entry> {
                 endpoint_id,
                 generation,
                 item,
+                clock_offset,
             },
             at,
         )
@@ -878,16 +899,29 @@ impl State {
     }
 
     /// Takes the oldest observations, up to `most` and `most_bytes` (at least one entry,
-    /// however large).
+    /// however large), stopping before one whose endpoint the batch already reports under
+    /// another generation or another clock offset ([`OFFSET_AGREEMENT`]).
     fn take_batch(&mut self, most: usize, most_bytes: usize) -> Option<Pending> {
         let mut entries = Vec::new();
         let (mut count, mut bytes) = (0_usize, 0_usize);
+        // Each endpoint the batch reports: its generation and its report's clock offset.
+        let mut reported: HashMap<Uuid, (i64, Option<SignedDuration>)> = HashMap::new();
         while let Some(next) = self.buffer.front() {
             if !entries.is_empty()
                 && (count + next.count > most || bytes.saturating_add(next.bytes) > most_bytes)
             {
                 break;
             }
+            let observed = &next.observed;
+            if let Some((generation, offset)) = reported.get(&observed.endpoint_id)
+                && (*generation != observed.generation
+                    || !offsets_agree(*offset, observed.clock_offset))
+            {
+                break;
+            }
+            reported
+                .entry(observed.endpoint_id)
+                .or_insert((observed.generation, observed.clock_offset));
             count += next.count;
             bytes = bytes.saturating_add(next.bytes);
             if let Some(entry) = self.buffer.pop_front() {
@@ -918,9 +952,22 @@ impl State {
     }
 }
 
-/// The batch's reports: one per endpoint and generation, in the order first seen, each with
-/// its rounds and samples oldest first.
-fn reports(entries: &[Entry], clock_offset: Option<jiff::SignedDuration>) -> Vec<EndpointReport> {
+/// Whether two observations' clock offsets may share a report: both unmeasured, or both
+/// measured within [`OFFSET_AGREEMENT`] of each other.
+fn offsets_agree(report: Option<SignedDuration>, observation: Option<SignedDuration>) -> bool {
+    match (report, observation) {
+        (None, None) => true,
+        (Some(report), Some(observation)) => {
+            report.saturating_sub(observation).abs() <= OFFSET_AGREEMENT
+        }
+        (None, Some(_)) | (Some(_), None) => false,
+    }
+}
+
+/// The batch's reports: one per endpoint (`take_batch` keeps one generation of each), in the
+/// order first seen, each with its rounds and samples oldest first, and the clock offset of
+/// its first observation, which every other is within [`OFFSET_AGREEMENT`] of.
+fn reports(entries: &[Entry]) -> Vec<EndpointReport> {
     let mut reports: Vec<EndpointReport> = Vec::new();
     for entry in entries {
         let observed = &entry.observed;
@@ -932,7 +979,7 @@ fn reports(entries: &[Entry], clock_offset: Option<jiff::SignedDuration>) -> Vec
                 reports.push(EndpointReport {
                     endpoint_id: observed.endpoint_id,
                     generation: observed.generation,
-                    clock_offset,
+                    clock_offset: observed.clock_offset,
                     polls: Vec::new(),
                     samples: Vec::new(),
                 });
