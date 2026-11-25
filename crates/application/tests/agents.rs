@@ -22,7 +22,7 @@ use stonefly_application::monitoring::{AuthProfileService, CreateAuthProfile, Pr
 use stonefly_application::ports::{
     AssignedProfile, Clock, IdGenerator, IngestOutcome, IngestStore, IngestUnit, MemoryReset,
     MemoryResetCause, PollInput, ProbeTestStatus, ReadInput, RepoError, ReportInput, ReportJudge,
-    SampleInput,
+    RequestedProfile, SampleInput,
 };
 use stonefly_domain::agents::{AgentId, AgentName, Capabilities, Region};
 use stonefly_domain::identity::{Actor, Forbidden, Permission, Role, TenantId, UserId};
@@ -510,7 +510,10 @@ async fn credentials_are_opened_for_the_agent_with_their_allowed_hosts() {
         version: 1,
     };
     h.agents
-        .assign(endpoint(21, None), Some(agent()), 1, Some(gone));
+        .assign(endpoint(21, Some(gone.id)), Some(agent()), 1, Some(gone));
+    // Nor is one whose profile the assignment read did not find at all.
+    h.agents
+        .assign(endpoint(22, Some(profile.id())), Some(agent()), 1, None);
 
     let view = h.service.poll(&who, agent(), None, None).await.unwrap();
     let assignments = view.assignments.unwrap();
@@ -527,10 +530,19 @@ async fn credentials_are_opened_for_the_agent_with_their_allowed_hosts() {
             .unwrap()
             .permits("cdn.example.com")
     );
-    assert_eq!(view.withheld.len(), 1);
     assert_eq!(
-        view.withheld[0].0,
-        EndpointId::from_uuid(Uuid::from_u128(21))
+        view.withheld.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [
+            EndpointId::from_uuid(Uuid::from_u128(21)),
+            EndpointId::from_uuid(Uuid::from_u128(22))
+        ]
+    );
+    assert!(
+        view.withheld
+            .iter()
+            .all(|(_, reason)| reason.contains("no longer exists")),
+        "{:?}",
+        view.withheld
     );
     // Nothing about the secret reached the monitoring store's audit trail from this path.
     assert!(
@@ -539,6 +551,41 @@ async fn credentials_are_opened_for_the_agent_with_their_allowed_hosts() {
             .iter()
             .all(|entry| !entry.details.to_string().contains(SECRET_VALUE))
     );
+}
+
+/// What an endpoint or a probe test names decides which profile it runs with: one that named a
+/// profile the read did not find, or found another, is gone, never one that runs without.
+#[test]
+fn a_named_profile_the_read_did_not_find_is_gone_never_none() {
+    use stonefly_domain::monitoring::AuthProfileId;
+    let id = |n: u128| AuthProfileId::from_uuid(Uuid::from_u128(n));
+    let found = |n: u128| AssignedProfile {
+        id: id(n),
+        allowed_hosts: AllowedHosts::parse(&["cdn.example.com"]).unwrap(),
+        version: 1,
+    };
+    assert_eq!(
+        RequestedProfile::resolve(None, None),
+        RequestedProfile::None
+    );
+    assert_eq!(
+        RequestedProfile::resolve(None, Some(found(1))),
+        RequestedProfile::None
+    );
+    assert_eq!(
+        RequestedProfile::resolve(Some(id(1)), Some(found(1))),
+        RequestedProfile::Found(found(1))
+    );
+    assert_eq!(
+        RequestedProfile::resolve(Some(id(1)), None),
+        RequestedProfile::Gone(id(1))
+    );
+    assert_eq!(
+        RequestedProfile::resolve(Some(id(1)), Some(found(2))),
+        RequestedProfile::Gone(id(1))
+    );
+    assert_eq!(RequestedProfile::Found(found(1)).found(), Some(&found(1)));
+    assert_eq!(RequestedProfile::Gone(id(1)).found(), None);
 }
 
 async fn profile_with_secret(h: &Harness) -> AssignedProfile {

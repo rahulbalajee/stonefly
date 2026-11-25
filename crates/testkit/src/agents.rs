@@ -446,10 +446,7 @@ impl ProbeTestRepository for InMemoryAgentStore {
                     allowed_hosts: AllowedHosts::restore(vec![test.source.host().to_owned()]),
                     version: 1,
                 });
-                claimed.push(ClaimedProbeTest {
-                    test: test.clone(),
-                    auth_profile,
-                });
+                claimed.push(ClaimedProbeTest::new(test.clone(), auth_profile));
             }
         }
         Ok(claimed)

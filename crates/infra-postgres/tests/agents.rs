@@ -3231,10 +3231,7 @@ async fn probe_tests_are_claimed_once_completed_by_their_agent_and_expire(pool: 
         .chain(&b)
         .find(|c| c.test.id == Uuid::from_u128(503))
         .unwrap();
-    assert_eq!(
-        with_profile.auth_profile.as_ref().map(|p| p.id),
-        Some(profile)
-    );
+    assert_eq!(with_profile.profile().found().map(|p| p.id), Some(profile));
     assert_eq!(with_profile.test.status, ProbeTestStatus::Running);
 
     let mine = a[0].test.id;
@@ -3322,6 +3319,78 @@ async fn an_agent_claims_only_the_tests_it_can_run(pool: PgPool) {
         claimed.iter().map(|c| c.test.id).collect::<Vec<_>>(),
         [Uuid::from_u128(504)]
     );
+}
+
+/// An operator queues a test with an auth profile, then deletes the profile before an agent
+/// polls: a deletion checks the endpoints that use a profile, not the tests waiting for it.
+/// The claim still takes the test, and the poll fails it with the reason instead of handing it
+/// to the agent without the credential it asked for, which would report what the URL answers
+/// to a request nobody asked for. A test without a profile in the same poll runs as usual.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_probe_test_whose_auth_profile_was_deleted_is_failed_not_run_without_it(pool: PgPool) {
+    seed_tenants(&pool).await;
+    seed_token(&pool).await;
+    register(&pool, AGENT_A, now()).await;
+    let profile = seed_profile(&pool).await;
+    let tests = PgProbeTestRepository::new(pool.clone());
+    let url = "https://cdn.example.com/live/master.m3u8";
+    for (n, auth) in [(503, Some(profile)), (504, None)] {
+        tests
+            .insert(
+                &probe_test(n, auth, url),
+                &audit(400 + n, tenant(HOME), "probe_test.requested"),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        PgAuthProfileRepository::new(pool.clone())
+            .delete(
+                tenant(HOME),
+                profile,
+                1,
+                plus(1.0),
+                &audit(450, tenant(HOME), "auth_profile.deleted"),
+            )
+            .await
+            .unwrap(),
+        WriteOutcome::Written
+    );
+
+    let server = server(&pool, plus(5.0));
+    let view = server
+        .agents
+        .poll(&server.who, agent_id(AGENT_A), None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        view.probe_tests
+            .iter()
+            .map(|job| job.test.id)
+            .collect::<Vec<_>>(),
+        [Uuid::from_u128(504)]
+    );
+    assert_eq!(view.failed_probe_tests.len(), 1, "{view:?}");
+    let failed = &view.failed_probe_tests[0];
+    assert_eq!(
+        (failed.id, failed.auth_profile),
+        (Uuid::from_u128(503), Some(profile))
+    );
+    assert!(
+        failed.reason.contains("no longer exists"),
+        "{}",
+        failed.reason
+    );
+    let done = tests
+        .get(tenant(HOME), Uuid::from_u128(503))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, ProbeTestStatus::Completed);
+    let result = done.result.unwrap();
+    assert_eq!(result["outcome"]["failed"]["kind"], "blocked");
+    let detail = result["outcome"]["failed"]["detail"].as_str().unwrap();
+    assert!(detail.starts_with("not run:"), "{detail}");
 }
 
 // --- another tenant's ids on the agent paths --------------------------------------------------

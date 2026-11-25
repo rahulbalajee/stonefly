@@ -364,8 +364,10 @@ impl AgentRepository for PgAgentRepository {
         .map_err(map_sqlx)?;
         rows.into_iter()
             .map(|row| {
-                // A profile deleted under the endpoint leaves no hosts: the endpoint is then
-                // probed without a credential rather than with one it may no longer use.
+                // A profile deleted under the endpoint is not found here. The endpoint still names
+                // it, so the agent service withholds the endpoint rather than send it without its
+                // credential (`RequestedProfile::Gone`); a deletion refuses a profile that live
+                // endpoints use, so only a broken row gets here.
                 let auth_profile = row
                     .auth_profile_id
                     .zip(row.allowed_hosts.zip(row.profile_version))

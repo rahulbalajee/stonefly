@@ -148,7 +148,11 @@ a digest of what was withheld, so the agent never holds a version that claims th
 the next poll opens the withheld ones again; a held poll does not reopen them on each recheck,
 and a set still lacking the same ones is not news. A probe test whose credential cannot be
 opened is never handed out without it: the server completes it as failed (`blocked`, "not
-run: ...") and counts it (`kind="probe_test"`). In kind the listener is plain HTTP inside the
+run: ...") and counts it (`kind="probe_test"`). The same holds when the profile a test or an
+endpoint names is gone by the time an agent's poll reads it (a profile deleted after a test was
+queued: a deletion checks the endpoints that use it, not the tests waiting for it): the read
+yields `RequestedProfile::Gone`, never "no profile", so the test is failed and the endpoint
+withheld, as "the auth profile no longer exists". In kind the listener is plain HTTP inside the
 cluster behind a NetworkPolicy; TLS on this path arrives with remote regions in Phase 7.
 
 **Versioning.** `/agent/v1` speaks protocol version 1. Messages may gain fields with defaults

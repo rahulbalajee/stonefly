@@ -160,6 +160,42 @@ pub struct AssignedProfile {
     pub version: i64,
 }
 
+/// The auth profile an endpoint or a probe test names, as the read that hands it to an agent
+/// found it. What was named decides, so something that named a profile is never one without:
+/// a profile the read did not find (deleted after a test was queued, since a deletion checks
+/// the endpoints that use a profile and not the tests waiting for it) is [`Self::Gone`], and
+/// whatever runs it is withheld or failed. Sent without the credential, a probe would report
+/// what the URL answers to a request nobody asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestedProfile {
+    /// Named none: it runs without a credential.
+    None,
+    /// The profile it names, live when read.
+    Found(AssignedProfile),
+    /// It names this profile, which the read did not find.
+    Gone(AuthProfileId),
+}
+
+impl RequestedProfile {
+    /// `named` is the profile the endpoint or test names, `found` what the read found for it.
+    /// A profile found for something that named none, or one with another id, is never used.
+    pub fn resolve(named: Option<AuthProfileId>, found: Option<AssignedProfile>) -> Self {
+        match (named, found) {
+            (None, _) => Self::None,
+            (Some(id), Some(profile)) if profile.id == id => Self::Found(profile),
+            (Some(id), _) => Self::Gone(id),
+        }
+    }
+
+    /// The profile, when it was found.
+    pub fn found(&self) -> Option<&AssignedProfile> {
+        match self {
+            Self::Found(profile) => Some(profile),
+            Self::None | Self::Gone(_) => None,
+        }
+    }
+}
+
 /// One endpoint assigned to an agent, with everything its assignment payload needs except the
 /// opened credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -286,7 +322,21 @@ pub struct ProbeTest {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClaimedProbeTest {
     pub test: ProbeTest,
-    pub auth_profile: Option<AssignedProfile>,
+    /// Private and set only by [`Self::new`], from the profile the test names: a claim cannot
+    /// hand out a test that named a profile as one that named none.
+    profile: RequestedProfile,
+}
+
+impl ClaimedProbeTest {
+    /// `found` is the test's auth profile as the claim read it, `None` when it read none.
+    pub fn new(test: ProbeTest, found: Option<AssignedProfile>) -> Self {
+        let profile = RequestedProfile::resolve(test.auth_profile_id, found);
+        Self { test, profile }
+    }
+
+    pub fn profile(&self) -> &RequestedProfile {
+        &self.profile
+    }
 }
 
 /// What posting a probe test's result did.

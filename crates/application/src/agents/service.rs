@@ -14,9 +14,9 @@ use super::{AgentPrincipal, digest};
 use crate::AppError;
 use crate::monitoring::ProbeSecrets;
 use crate::ports::{
-    AgentCap, AgentRegistration, AgentRepository, AssignedEndpoint, AssignedProfile, CipherError,
-    Clock, CompleteOutcome, IdGenerator, ProbeTest, ProbeTestRepository, RegisterOutcome,
-    RepoError, Standing,
+    AgentCap, AgentRegistration, AgentRepository, AssignedEndpoint, CipherError, Clock,
+    CompleteOutcome, IdGenerator, ProbeTest, ProbeTestRepository, RegisterOutcome, RepoError,
+    RequestedProfile, Standing,
 };
 
 /// Settings of the agent protocol that the server decides.
@@ -136,9 +136,9 @@ enum Look {
 /// Why a credential was not opened.
 enum Unopened {
     /// The stored value cannot be opened or decoded by this server (no key for it, another
-    /// key, tampering, a stored form it does not read), or the profile went between the
-    /// assignment's read and the opening. Retrying soon will not help; the rest of the set is
-    /// still served.
+    /// key, tampering, a stored form it does not read), or the profile is gone (deleted before
+    /// the read, or between the read and the opening). Retrying soon will not help; the rest
+    /// of the set is still served.
     Withheld(String),
     /// A dependency could not answer (the database, the key source). Retrying may help, so
     /// the poll fails with 503 and the agent retries it, instead of being served a set
@@ -359,13 +359,16 @@ impl AgentService {
         } else {
             let mut out = Vec::with_capacity(assigned.len());
             for assignment in assigned {
-                match self.open(who, assignment.auth_profile.as_ref()).await {
+                // The profile the endpoint names, so an endpoint whose profile the read did not
+                // find is withheld rather than probed without its credential.
+                let profile = RequestedProfile::resolve(
+                    assignment.endpoint.auth_profile_id(),
+                    assignment.auth_profile.clone(),
+                );
+                match self.open(who, &profile).await {
                     Ok(credential) => out.push(AgentAssignment {
                         config_version: config_version(&assignment),
-                        allowed_hosts: assignment
-                            .auth_profile
-                            .as_ref()
-                            .map(|profile| profile.allowed_hosts.clone()),
+                        allowed_hosts: profile.found().map(|found| found.allowed_hosts.clone()),
                         probe: ProbeProfile::builtin(assignment.probe_profile),
                         generation: assignment.generation,
                         credential,
@@ -397,7 +400,7 @@ impl AgentService {
             )
             .await?;
         for claimed in claimed {
-            let opened = match self.open(who, claimed.auth_profile.as_ref()).await {
+            let opened = match self.open(who, claimed.profile()).await {
                 Ok(credential) => Ok(credential),
                 Err(Unopened::Withheld(reason)) => Err(format!(
                     "not run: the server could not open the auth profile's credential \
@@ -410,7 +413,10 @@ impl AgentService {
             };
             match opened {
                 Ok(credential) => probe_tests.push(ProbeTestJobView {
-                    allowed_hosts: claimed.auth_profile.map(|profile| profile.allowed_hosts),
+                    allowed_hosts: claimed
+                        .profile()
+                        .found()
+                        .map(|profile| profile.allowed_hosts.clone()),
                     credential,
                     test: claimed.test,
                 }),
@@ -476,22 +482,25 @@ impl AgentService {
     async fn open(
         &self,
         who: &AgentPrincipal,
-        profile: Option<&AssignedProfile>,
+        profile: &RequestedProfile,
     ) -> Result<Option<Credential>, Unopened> {
-        let Some(profile) = profile else {
-            return Ok(None);
+        let profile = match profile {
+            RequestedProfile::None => return Ok(None),
+            RequestedProfile::Found(profile) => profile,
+            // Deleted before this read (a probe test queued earlier): never sent without it.
+            RequestedProfile::Gone(_) => return Err(Unopened::Withheld(PROFILE_GONE.to_owned())),
         };
         match self.secrets.credential(who.tenant, profile.id).await {
             Ok(Some(credential)) => Ok(Some(credential)),
-            // Deleted between the assignment's read and now: the next look sends the endpoint
-            // without it.
-            Ok(None) => Err(Unopened::Withheld(
-                "the auth profile no longer exists".to_owned(),
-            )),
+            // Deleted between the read and now: the next look finds it gone.
+            Ok(None) => Err(Unopened::Withheld(PROFILE_GONE.to_owned())),
             Err(err) => Err(Unopened::of(err)),
         }
     }
 }
+
+/// Why an endpoint or a probe test named an auth profile the server does not hand out.
+const PROFILE_GONE: &str = "the auth profile no longer exists";
 
 /// A probe test's result when the server failed it before an agent ran it, in the agent
 /// protocol's form (`ProbeTestResult` with a `blocked` failure: nothing was sent).

@@ -197,7 +197,10 @@ impl ProbeTestRepository for PgProbeTestRepository {
         let mut claimed: Vec<ClaimedProbeTest> = rows
             .into_iter()
             .map(|row| {
-                let auth_profile = row
+                // A profile deleted after the test was queued is not found here, and the test,
+                // which names it, is then claimed as one whose profile is gone (failed, never
+                // run without it). The foreign key keeps the profile in the test's tenant.
+                let found = row
                     .auth_profile_id
                     .zip(row.allowed_hosts.zip(row.profile_version))
                     .map(|(id, (hosts, version))| AssignedProfile {
@@ -221,7 +224,7 @@ impl ProbeTestRepository for PgProbeTestRepository {
                     completed_at: row.completed_at,
                     expires_at: row.expires_at,
                 })?;
-                Ok(ClaimedProbeTest { test, auth_profile })
+                Ok(ClaimedProbeTest::new(test, found))
             })
             .collect::<Result<_, RepoError>>()?;
         claimed.sort_by_key(|claimed| (claimed.test.created_at, claimed.test.id));
