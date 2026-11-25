@@ -324,3 +324,49 @@ async fn the_deny_list_wins_over_the_allowlist_for_literals_and_names() {
         assert_eq!(fetch.record.response, None);
     }
 }
+
+#[tokio::test]
+async fn a_url_over_8_kib_is_refused_before_it_is_requested_or_followed() {
+    // CloudFront refuses URLs over 8,192 bytes, and so do most servers; a longer one in a
+    // playlist is garbage or abuse, and every one of them would be stored in records.
+    let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let long = format!("/{}", "a".repeat(9_000));
+    let router = Router::new()
+        .route(
+            "/long",
+            get({
+                let long = long.clone();
+                move || async move { redirect(&long) }
+            }),
+        )
+        .fallback({
+            let served = served.clone();
+            move || async move {
+                served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                "#EXTM3U\n"
+            }
+        });
+    let server = serve(router).await;
+    let fetcher = fetcher(&no_dns());
+
+    let fetch = fetcher.fetch(&playlist(url(server, &long))).await;
+    assert_eq!(kind(&fetch), FailureKind::Blocked, "{fetch:?}");
+    assert!(
+        failure(&fetch).detail.contains("over the 8192-byte limit"),
+        "{fetch:?}"
+    );
+    assert_eq!(fetch.record.response, None);
+
+    let fetch = fetcher.fetch(&playlist(url(server, "/long"))).await;
+    assert_eq!(kind(&fetch), FailureKind::Blocked, "{fetch:?}");
+    assert!(failure(&fetch).detail.contains("8192"), "{fetch:?}");
+    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // One at the limit is requested.
+    let at_limit = url(server, "/").as_str().len();
+    let fits = format!("/{}", "b".repeat(8_192 - at_limit));
+    let fetch = fetcher.fetch(&playlist(url(server, &fits))).await;
+    assert_eq!(fetch.final_url().as_str().len(), 8_192);
+    assert!(fetch.outcome.is_ok(), "{fetch:?}");
+    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

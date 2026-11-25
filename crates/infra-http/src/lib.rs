@@ -17,6 +17,7 @@ pub use auth::{
     StaticCredentials,
 };
 pub use fetcher::{BuildError, DEFAULT_USER_AGENT, Fetch, FetchRequest, Fetcher, FetcherBuilder};
+pub use guard::MAX_URL_BYTES;
 pub use limits::{InvalidLimits, Limits, RequestKind};
 pub use policy::{AddressPolicy, InvalidNat64Prefix, Nat64Prefix, Refused};
 pub use record::{

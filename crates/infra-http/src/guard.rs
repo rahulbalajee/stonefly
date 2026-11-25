@@ -9,6 +9,12 @@ use url::{Host, Url};
 
 use crate::policy::{AddressPolicy, Refused};
 
+/// The longest URL the fetcher requests or follows, in bytes. CloudFront refuses URLs over
+/// 8,192 bytes, as most servers do; a longer one in a playlist or a Location is garbage or
+/// abuse, and each URL is kept in records for days. Stream URLs with their tokens run to a
+/// kilobyte or two.
+pub const MAX_URL_BYTES: usize = 8 * 1024;
+
 /// The most redirects one fetch follows. Browsers allow 20; a stream URL that needs more than
 /// a CDN hop and a token hop is misconfigured, and every hop costs the probe time.
 pub(crate) const MAX_REDIRECTS: usize = 5;
@@ -22,6 +28,8 @@ pub(crate) enum Rejection {
     Userinfo,
     #[error("the URL has no host")]
     NoHost,
+    #[error("the URL is {0} bytes, over the {MAX_URL_BYTES}-byte limit")]
+    TooLong(usize),
     #[error(transparent)]
     Address(#[from] Refused),
     #[error("a redirect from https to http is not allowed")]
@@ -34,6 +42,10 @@ pub(crate) enum Rejection {
 
 /// Checks a URL the fetcher is about to request: the first one and every redirect target.
 pub(crate) fn check_target(url: &Url, policy: &AddressPolicy) -> Result<(), Rejection> {
+    let length = url.as_str().len();
+    if length > MAX_URL_BYTES {
+        return Err(Rejection::TooLong(length));
+    }
     match url.scheme() {
         "http" | "https" => {}
         other => return Err(Rejection::Scheme(other.to_owned())),

@@ -4,10 +4,31 @@
 use stonefly_infra_http::FetchRecord;
 use stonefly_protocol::{Header, Redirect, RequestRecord};
 
+/// The longest URL a record keeps, in bytes, the cut marked. Redacted stream URLs run to a few
+/// hundred bytes; the fetcher allows 8 KiB per URL and five redirects, and every record is
+/// stored for days, so a longer URL is kept as its start, which names the host and the path.
+pub(crate) const MAX_RECORDED_URL: usize = 2_048;
+
+const CUT: &str = " [cut]";
+
+/// The URL as a record keeps it: whole when short enough, else its start and the marker.
+pub(crate) fn cut(url: &str) -> String {
+    if url.len() <= MAX_RECORDED_URL {
+        return url.to_owned();
+    }
+    // A URL is ASCII once parsed, but the redaction's text is not promised to be: cut on a
+    // character boundary.
+    let mut end = MAX_RECORDED_URL - CUT.len();
+    while !url.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{CUT}", &url[..end])
+}
+
 pub(crate) fn request_record(record: &FetchRecord) -> RequestRecord {
     let response = record.response.as_ref();
     RequestRecord {
-        url: record.url.as_str().to_owned(),
+        url: cut(record.url.as_str()),
         status: response.map(|response| response.status),
         server_ip: response.and_then(|response| response.server_ip),
         time_to_first_byte: response.map(|response| response.time_to_first_byte),
@@ -30,7 +51,7 @@ pub(crate) fn request_record(record: &FetchRecord) -> RequestRecord {
             .iter()
             .map(|redirect| Redirect {
                 status: redirect.status,
-                to: redirect.to.as_str().to_owned(),
+                to: cut(redirect.to.as_str()),
             })
             .collect(),
     }
@@ -97,5 +118,37 @@ mod tests {
         let converted = request_record(&failed);
         assert_eq!((converted.status, converted.bytes), (None, 0));
         assert!(converted.headers.is_empty());
+    }
+
+    #[test]
+    fn long_urls_are_cut_in_the_record() {
+        // Up to the fetcher's 8 KiB per URL and five redirects, each record stored for days.
+        let long = |host: &str| {
+            Redaction::new().url(
+                &Url::parse(&format!("https://{host}.example.com/{}", "é".repeat(4_000))).unwrap(),
+            )
+        };
+        let record = FetchRecord {
+            started_at: Timestamp::constant(1_800_000_000, 0),
+            kind: RequestKind::Segment,
+            url: long("cdn"),
+            redirects: vec![FetchRedirect {
+                status: 302,
+                to: long("edge"),
+            }],
+            elapsed: SignedDuration::ZERO,
+            response: None,
+        };
+        let converted = request_record(&record);
+        for url in [&converted.url, &converted.redirects[0].to] {
+            assert_eq!(url.len(), MAX_RECORDED_URL, "{url}");
+            assert!(url.ends_with(" [cut]"), "{url}");
+        }
+        assert!(converted.url.starts_with("https://cdn.example.com/%C3%A9"));
+        let short = "https://cdn.example.com/a.m3u8";
+        assert_eq!(cut(short), short);
+        // Cut on a character boundary whatever the text.
+        let wide = cut(&"é".repeat(2_000));
+        assert!(wide.len() <= MAX_RECORDED_URL && wide.ends_with(" [cut]"));
     }
 }
