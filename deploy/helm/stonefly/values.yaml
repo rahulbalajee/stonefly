@@ -160,11 +160,12 @@ agent:
   # at 4 s, standard profile) on kind: 0.06 cores mean, 0.09 at peak, 150 MiB working set, about
   # 0.4 MiB a stream (29 MiB with 20 streams). The upload buffer may add up to 128 MiB while the
   # control plane is unreachable (STONEFLY_AGENT_UPLOAD_BUFFER_BYTES). Size the memory request
-  # for the streams one agent is expected to hold.
+  # for the streams one agent is expected to hold: 192Mi covers the 300 streams Phase 1 plans
+  # per agent with headroom; the limit leaves room for a full upload buffer.
   resources:
     requests:
       cpu: 100m
-      memory: 128Mi
+      memory: 192Mi
     limits:
       memory: 512Mi
   podDisruptionBudget:
