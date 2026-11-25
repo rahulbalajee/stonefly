@@ -84,12 +84,24 @@ use crate::supervisor::{Event, Fence};
 pub const DEFAULT_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 
 /// Refusals as invalid without a delivery after which a refused batch is no longer halved to
-/// find what was refused, but dropped whole. Isolating one observation in a full batch takes
-/// at most one refusal per halving: 9 halvings of 500 observations, then 7 of a round of 65
-/// reads (the ladder and 64 renditions), 16 in all; this allows two such searches back to back,
-/// as two invalid observations in one batch need. More than that means the server refuses
-/// everything this agent sends, and halving would only multiply its requests.
-pub const MAX_ISOLATING_REFUSALS: u32 = 32;
+/// find what was refused, but dropped whole. Derived from the protocol's limit of observations
+/// a batch, which bounds both what is halved: a batch's entries (each at least one
+/// observation) and a round alone (cut to a batch's limit, by `fit`). One search for a refused
+/// observation is a refusal at each size the entries halve through down to the one entry, and
+/// one at each size that entry halves through down to one read: at most twice the halvings
+/// of the limit, and one (19 at 500). This allows two searches back to back, as two invalid
+/// observations in one batch need. More than that means the server refuses everything this
+/// agent sends, and halving would only multiply its requests.
+pub const MAX_ISOLATING_REFUSALS: u32 = 2 * (2 * halvings(MAX_OBSERVATIONS_PER_BATCH) + 1);
+
+/// How many halvings bring `count` things down to one: the base-2 logarithm, rounded up.
+const fn halvings(count: usize) -> u32 {
+    if count <= 1 {
+        0
+    } else {
+        usize::BITS - (count - 1).leading_zeros()
+    }
+}
 
 /// How far apart two clock offsets may be and still share a report. Offsets measured from
 /// successive polls differ by a few milliseconds of network jitter, which must not cut every
@@ -1210,5 +1222,27 @@ async fn sleep_until(at: Option<Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn halvings_round_the_logarithm_up() {
+        let cases = [
+            (0, 0),
+            (1, 0),
+            (2, 1),
+            (3, 2),
+            (65, 7),
+            (500, 9),
+            (512, 9),
+            (513, 10),
+        ];
+        for (count, expected) in cases {
+            assert_eq!(halvings(count), expected, "{count}");
+        }
     }
 }

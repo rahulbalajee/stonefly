@@ -21,7 +21,9 @@ use stonefly_agent_core::control::{ControlError, ControlPlane, PollQuery};
 use stonefly_agent_core::link::Link;
 use stonefly_agent_core::sink::{Item, ObservationSink, Observed};
 use stonefly_agent_core::supervisor::Event;
-use stonefly_agent_core::uploader::{UploadStats, Uploader, UploaderSettings};
+use stonefly_agent_core::uploader::{
+    MAX_ISOLATING_REFUSALS, UploadStats, Uploader, UploaderSettings,
+};
 use stonefly_application::ports::Clock;
 use stonefly_protocol::{
     AssignmentsResponse, BatchReceipt, Capabilities, DeregisterRequest, EndpointReport, Failure,
@@ -1490,11 +1492,59 @@ async fn a_round_refused_as_invalid_loses_only_the_read_it_cannot_take() {
     assert_eq!((stats.delivered, stats.dropped), (6, 1));
 }
 
+#[test]
+fn the_isolation_budget_follows_the_protocols_batch_limit() {
+    // A batch holds at most the protocol's limit of observations, so of entries, and a round
+    // alone is cut to at most that limit too. One search for a refused observation is then a
+    // refusal at each size the entries halve through down to the one entry, and one at each
+    // size that entry halves through down to one read: at most twice the halvings of the
+    // limit, and one. The budget allows two searches back to back.
+    let mut halvings = 0;
+    while (1_usize << halvings) < MAX_OBSERVATIONS_PER_BATCH {
+        halvings += 1;
+    }
+    assert_eq!(MAX_ISOLATING_REFUSALS, 2 * (2 * halvings + 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_refused_reads_of_a_round_at_the_protocols_limit_are_each_lost_alone() {
+    // The largest round a batch carries, two of its reads refused: two searches back to back,
+    // within the budget, and only those two lost.
+    let running = start(UploaderSettings::default());
+    let mut round = round(MAX_OBSERVATIONS_PER_BATCH - 1, running.clock.now());
+    if let Item::Poll(poll) = &mut round.item {
+        poll.renditions[0].rendition = "bad-0/index.m3u8".to_owned();
+        poll.renditions[1].rendition = "bad-1/index.m3u8".to_owned();
+    }
+    running.sink.emit(round);
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let (plane, uploader) = running.finish().await;
+    let stats = uploader.stats();
+    let total = u64::try_from(MAX_OBSERVATIONS_PER_BATCH).unwrap();
+    assert_eq!((stats.delivered, stats.dropped), (total - 2, 2));
+    // The longest run of refusals without a delivery between.
+    let mut run = 0_u32;
+    let mut longest = 0_u32;
+    for received in plane.received() {
+        if received.answered {
+            run = 0;
+        } else {
+            run += 1;
+            longest = longest.max(run);
+        }
+    }
+    assert!(
+        longest <= MAX_ISOLATING_REFUSALS,
+        "{longest} refusals in a row"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_plane_that_refuses_everything_is_not_flooded_with_halves() {
-    // Isolating one invalid observation in a full batch takes at most 15 refusals; a plane
-    // that refuses everything would take about twice the batch size per batch. Past 32
-    // refusals without a delivery, refused batches are dropped whole until one is delivered.
+    // Isolating one invalid observation in a full batch takes at most 19 refusals; a plane
+    // that refuses everything would take about twice the batch size per batch. Past the
+    // budget's refusals without a delivery, refused batches are dropped whole until one is
+    // delivered.
     let running = start(UploaderSettings::default());
     running.plane.refuse_all.store(true, Ordering::SeqCst);
     for second in 0..60 {
@@ -1506,8 +1556,10 @@ async fn a_plane_that_refuses_everything_is_not_flooded_with_halves() {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     let sends = running.plane.received().len();
-    // Thirty batches of 40 at a 2 s flush: 32 refusals isolating, then one send per batch.
-    assert!(sends <= 32 + 30, "{sends} sends");
+    // Thirty batches of 40 at a 2 s flush: the budget's refusals isolating, then one send per
+    // batch.
+    let budget = usize::try_from(MAX_ISOLATING_REFUSALS).unwrap();
+    assert!(sends <= budget + 30, "{sends} sends");
     let before = running.uploader.stats();
     assert_eq!(before.delivered, 0);
     // The plane takes them again: delivered, and isolation is back for the next refusal.
