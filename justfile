@@ -370,6 +370,11 @@ kind-up: images
 kind-smoke:
     deploy/kind/smoke.sh
 
+# STONEFLY_LOAD_STREAMS and STONEFLY_LOAD_SECONDS change the size; the release is restored after.
+# E5, a measurement: one agent probes 300 fake origin streams for 15 minutes; prints the cost.
+kind-load:
+    deploy/kind/load.sh
+
 # Delete the kind cluster.
 kind-down:
     kind delete cluster --name "${STONEFLY_KIND_CLUSTER:-stonefly}"

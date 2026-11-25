@@ -156,8 +156,11 @@ agent:
   # Must stay below terminationGracePeriodSeconds.
   shutdownGraceSeconds: 10
   terminationGracePeriodSeconds: 20
-  # The upload buffer alone may hold 128 MiB while the control plane is unreachable
-  # (STONEFLY_AGENT_UPLOAD_BUFFER_BYTES); E5 measures the agent under load.
+  # E5 (deploy/kind/load.sh, 2026-11-25) measured one agent holding 300 streams (3 renditions
+  # at 4 s, standard profile) on kind: 0.06 cores mean, 0.09 at peak, 150 MiB working set, about
+  # 0.4 MiB a stream (29 MiB with 20 streams). The upload buffer may add up to 128 MiB while the
+  # control plane is unreachable (STONEFLY_AGENT_UPLOAD_BUFFER_BYTES). Size the memory request
+  # for the streams one agent is expected to hold.
   resources:
     requests:
       cpu: 100m
