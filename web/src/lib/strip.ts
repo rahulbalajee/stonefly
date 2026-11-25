@@ -4,22 +4,8 @@
  */
 
 import type { Status } from "@/api/client";
-import { STATUS_RANK } from "@/api/live-cache";
 
 export type StripCell = Status | null;
-
-/** A channel's strip: the worst status of its endpoints in each minute. */
-export function worstStrip(strips: readonly (readonly StripCell[])[]): StripCell[] {
-  const length = Math.max(0, ...strips.map((s) => s.length));
-  return Array.from({ length }, (_, index) => {
-    let worst: StripCell = null;
-    for (const strip of strips) {
-      const cell = strip[index] ?? null;
-      if (cell !== null && (worst === null || STATUS_RANK[cell] > STATUS_RANK[worst])) worst = cell;
-    }
-    return worst;
-  });
-}
 
 export interface StripRun {
   status: StripCell;

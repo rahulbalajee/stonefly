@@ -75,18 +75,75 @@ describe("the overview", () => {
     expect(cells.map((c) => c.textContent)).toEqual([
       "Degraded",
       "Example Sports 1tier=premium",
-      "cdn-b: segment_slow: downloads take 1.4x their duration",
-      "",
+      "cdn-b: segment_slow: downloads take 1.4x their duration1 of 2 endpoints up",
+      "cdn-b",
       "12.4 s",
       "1.40x",
     ]);
-    // The stream's strip is its worst endpoint in each minute; the newest minutes are open.
+    // The stream's strip is its worst endpoint's, the one its reason names; the newest
+    // minutes are open.
     const hour = within(row).getByRole("img");
     expect(hour).toHaveAccessibleName(
       "Last 60 minutes, oldest first: up for 56 min, degraded for 4 min. The last 5 min are still counting.",
     );
     expect(hour.querySelectorAll("[data-provisional]")).toHaveLength(5);
     expect(within(rowOf("Example News")).getAllByRole("cell")[4]).toHaveTextContent("None");
+    // One endpoint: nothing to say which, and nothing disagrees.
+    expect(within(rowOf("Example News")).getAllByRole("cell")[3]).toHaveTextContent(/^$/);
+    expect(within(rowOf("Example News")).getAllByRole("cell")[2]).toHaveTextContent(
+      /^primary: all checks pass$/,
+    );
+  });
+
+  it("takes a stream's strip, lag and speed from its worst endpoint, not the largest of each", async () => {
+    const fake = new FakeApi();
+    const { endpoints } = fake.addChannel("Example Sports 1", {}, [
+      { name: "primary", url: "https://origin.example.com/sports/master.m3u8" },
+      { name: "backup", url: "https://backup.example.com/sports/master.m3u8" },
+    ]);
+    const [primary, backup] = endpoints;
+    if (primary === undefined || backup === undefined) throw new Error();
+    fake.setStatus(primary.id, "down", "manifest_unreachable: 404", {
+      strip: strip("up", "down", 3),
+      lagMs: 2_000,
+      speedRatio: 0.2,
+    });
+    // Healthy, yet slower and further behind: the largest values, from the wrong endpoint.
+    fake.setStatus(backup.id, "up", "all checks pass", {
+      strip: strip("up", "up", 0),
+      lagMs: 30_000,
+      speedRatio: 1.5,
+    });
+    render(fake);
+    await screen.findByRole("table", { name: "Streams" });
+    const cells = within(rowOf("Example Sports 1")).getAllByRole("cell");
+    expect(cells[3]).toHaveTextContent("primary");
+    expect(within(cells[3] as HTMLElement).getByRole("img")).toHaveAccessibleName(
+      /up for 57 min, down for 3 min/,
+    );
+    expect(cells[4]).toHaveTextContent("2.0 s");
+    expect(cells[5]).toHaveTextContent("0.20x");
+  });
+
+  it("says when an Up stream has an endpoint nobody can see", async () => {
+    const fake = new FakeApi();
+    const { endpoints } = fake.addChannel("Example Sports 1", {}, [
+      { name: "primary", url: "https://origin.example.com/sports/master.m3u8" },
+      { name: "backup", url: "https://backup.example.com/sports/master.m3u8" },
+      { name: "cdn-c", url: "https://cdn.example.net/sports/master.m3u8" },
+      { name: "spare", url: "https://spare.example.net/sports/master.m3u8" },
+    ]);
+    const [primary, backup, , spare] = endpoints;
+    if (primary === undefined || backup === undefined || spare === undefined) throw new Error();
+    fake.setStatus(primary.id, "up", "all checks pass");
+    fake.setStatus(backup.id, "up", "all checks pass");
+    // cdn-c has no report: its agent died. The spare is paused on purpose, so it does not count.
+    fake.editEndpoint(spare.id, { enabled: false });
+    render(fake);
+    await screen.findByRole("table", { name: "Streams" });
+    const cells = within(rowOf("Example Sports 1")).getAllByRole("cell");
+    expect(cells[0]).toHaveTextContent("Up");
+    expect(cells[2]).toHaveTextContent("1 of 3 endpoints unknown");
   });
 
   it("counts streams by status, and filters by status through the address", async () => {

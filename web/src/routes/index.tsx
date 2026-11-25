@@ -11,7 +11,7 @@ import {
 } from "@/api/client";
 import { useApiClient } from "@/api/context";
 import { type LiveSnapshot, useLiveEvents } from "@/api/events";
-import { STATUS_RANK } from "@/api/live-cache";
+import { STATUS_RANK, worstEndpoint } from "@/api/live-cache";
 import { useCan } from "@/api/monitoring";
 import { ATTENTION_STATUSES, attentionQuery, STATUSES, statusOverviewQuery } from "@/api/status";
 import { ErrorPanel } from "@/components/error-panel";
@@ -29,7 +29,7 @@ import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatMs, formatRatio, formatShortTime } from "@/lib/format";
-import { provisionalIndex, worstStrip } from "@/lib/strip";
+import { provisionalIndex } from "@/lib/strip";
 import { cn } from "@/lib/utils";
 
 interface OverviewSearch {
@@ -165,32 +165,45 @@ function NeedsAttention({ live }: { live: LiveSnapshot }) {
   );
 }
 
-/** The worst of a stream's endpoints for a measure, with the endpoint it comes from. */
-function worstMeasure(
-  channel: ChannelOverview,
-  pick: (endpoint: ChannelOverview["endpoints"][number]) => number | null | undefined,
-): { value: number; endpoint: string } | undefined {
-  let worst: { value: number; endpoint: string } | undefined;
-  for (const endpoint of channel.endpoints) {
-    const value = pick(endpoint);
-    if (value !== null && value !== undefined && (worst === undefined || value > worst.value)) {
-      worst = { value, endpoint: endpoint.name };
-    }
-  }
-  return worst;
+type EndpointOverview = ChannelOverview["endpoints"][number];
+
+/**
+ * When a stream's watched endpoints do not all say what the stream says, how many say what:
+ * "1 of 3 endpoints unknown". A stream takes its worst endpoint's status and unknown ranks
+ * below up, so without this an Up stream hides an endpoint nobody can see (its agent died,
+ * or stopped reporting). Paused endpoints are left out: nobody is meant to see them.
+ */
+function endpointDisagreement(channel: ChannelOverview): string | undefined {
+  const watched = channel.endpoints.filter((e) => e.enabled);
+  const [first, ...rest] = STATUSES.filter((status) => status !== channel.status)
+    .map((status) => ({ status, count: watched.filter((e) => e.status === status).length }))
+    .filter(({ count }) => count > 0);
+  if (first === undefined) return undefined;
+  return [
+    `${first.count} of ${watched.length} endpoints ${first.status}`,
+    ...rest.map(({ status, count }) => `${count} ${status}`),
+  ].join(", ");
 }
 
+/**
+ * A measure of the stream's worst endpoint, the one its reason names: the stream's strip,
+ * lag and speed all come from that one endpoint, never the largest value of each across
+ * endpoints, which would mix a healthy endpoint's numbers into a failing stream's row.
+ */
 function Measure({
-  measure,
+  endpoint,
+  pick,
   format,
 }: {
-  measure: { value: number; endpoint: string } | undefined;
+  endpoint: EndpointOverview | undefined;
+  pick: (endpoint: EndpointOverview) => number | null | undefined;
   format: (value: number) => string;
 }) {
-  if (measure === undefined) return <span className="text-muted">None</span>;
-  return (
-    <span title={`${measure.endpoint}: ${format(measure.value)}`}>{format(measure.value)}</span>
-  );
+  const value = endpoint === undefined ? undefined : pick(endpoint);
+  if (endpoint === undefined || value === null || value === undefined) {
+    return <span className="text-muted">None</span>;
+  }
+  return <span title={`${endpoint.name}: ${format(value)}`}>{format(value)}</span>;
 }
 
 function overviewColumns(page: StatusOverview): StreamColumn<ChannelOverview>[] {
@@ -218,31 +231,58 @@ function overviewColumns(page: StatusOverview): StreamColumn<ChannelOverview>[] 
     {
       header: "Reason",
       className: "max-w-sm break-words text-muted",
-      cell: (channel) => channel.reason,
+      cell: (channel) => {
+        const disagreement = endpointDisagreement(channel);
+        return (
+          <div className="flex flex-col gap-1">
+            <span>{channel.reason}</span>
+            {disagreement !== undefined && (
+              <span className="font-medium text-foreground">{disagreement}</span>
+            )}
+          </div>
+        );
+      },
     },
     {
       header: "Last hour",
       className: "min-w-48",
-      cell: (channel) => (
-        <StatusStrip
-          cells={worstStrip(channel.endpoints.map((e) => e.strip))}
-          start={page.strip_start}
-          provisionalFrom={openFrom}
-        />
-      ),
+      cell: (channel) => {
+        const worst = worstEndpoint(channel.endpoints);
+        return (
+          <div className="flex flex-col gap-1">
+            <StatusStrip
+              cells={worst?.strip ?? []}
+              start={page.strip_start}
+              provisionalFrom={openFrom}
+            />
+            {/* Which endpoint, once there is a choice: the strip, lag and speed are its. */}
+            {worst !== undefined && channel.endpoints.length > 1 && (
+              <span className="text-xs text-muted">{worst.name}</span>
+            )}
+          </div>
+        );
+      },
     },
     {
       header: "Live-edge lag",
       className: "whitespace-nowrap tabular-nums",
       cell: (channel) => (
-        <Measure measure={worstMeasure(channel, (e) => e.live_edge_lag_ms)} format={formatMs} />
+        <Measure
+          endpoint={worstEndpoint(channel.endpoints)}
+          pick={(e) => e.live_edge_lag_ms}
+          format={formatMs}
+        />
       ),
     },
     {
       header: "Speed",
       className: "whitespace-nowrap tabular-nums",
       cell: (channel) => (
-        <Measure measure={worstMeasure(channel, (e) => e.speed_ratio)} format={formatRatio} />
+        <Measure
+          endpoint={worstEndpoint(channel.endpoints)}
+          pick={(e) => e.speed_ratio}
+          format={formatRatio}
+        />
       ),
     },
   ];

@@ -1,18 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { provisionalIndex, stripRuns, stripSummary, worstStrip } from "./strip";
+import { provisionalIndex, stripRuns, stripSummary } from "./strip";
 
 describe("status strips", () => {
-  it("take the worst endpoint in each minute, and no data only when none has any", () => {
-    expect(
-      worstStrip([
-        ["up", "up", null, "unknown"],
-        ["degraded", null, null, "up"],
-        ["down", "up", null],
-      ]),
-    ).toEqual(["down", "up", null, "up"]);
-    expect(worstStrip([])).toEqual([]);
-  });
-
   it("say what they show in runs, and which minutes are still counting", () => {
     const cells = [null, null, "up", "up", "up", "down", "down"] as const;
     expect(stripRuns(cells).map((r) => [r.status, r.length])).toEqual([
