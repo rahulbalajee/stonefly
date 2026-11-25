@@ -293,12 +293,16 @@ pub trait EndpointRepository: Send + Sync {
         restart: Option<ProbeRestart<'_>>,
     ) -> Result<EndpointUpdate, RepoError>;
 
+    /// Deletes the endpoint. When that moves its channel's status (the endpoint was the
+    /// reason for it), the channel change is recorded and announced as `change_id`, a UUIDv7
+    /// taken like a status change's (ADR 0017).
     async fn delete(
         &self,
         tenant: TenantId,
         id: EndpointId,
         expected_version: i64,
         at: Timestamp,
+        change_id: Uuid,
         audit: &AuditEntry,
     ) -> Result<WriteOutcome, RepoError>;
 }

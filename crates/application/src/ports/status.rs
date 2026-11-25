@@ -376,6 +376,88 @@ pub struct StatusEvent {
     pub channel: StatusNow,
 }
 
+/// What moved a channel's status when no endpoint's status moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelChangeCause {
+    /// One of its endpoints was deleted, and the others add up to another status.
+    EndpointDeleted,
+}
+
+impl ChannelChangeCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EndpointDeleted => "endpoint_deleted",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        [Self::EndpointDeleted]
+            .into_iter()
+            .find(|cause| cause.as_str() == raw)
+    }
+}
+
+/// A recorded change of a channel's status that no change of an endpoint's status caused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelChangeRow {
+    /// A UUIDv7, taken when the change was recorded; also its event id.
+    pub id: Uuid,
+    pub channel_id: ChannelId,
+    pub from: Status,
+    pub to: Status,
+    pub at: Timestamp,
+    pub cause: ChannelChangeCause,
+    /// The endpoint concerned: the one deleted.
+    pub endpoint_id: Option<EndpointId>,
+    pub recorded_at: Timestamp,
+}
+
+/// A recorded channel change with the channel's state when it was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelEvent {
+    pub tenant_id: TenantId,
+    pub change: ChannelChangeRow,
+    pub channel: StatusNow,
+}
+
+/// One live event: what the feed reads back and the fan-out hands to followers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedEvent {
+    /// An endpoint's status changed (and its channel's may have with it).
+    Status(StatusEvent),
+    /// A channel's status changed on its own.
+    Channel(ChannelEvent),
+}
+
+impl FeedEvent {
+    /// Its change's id, which is also its event id.
+    pub fn id(&self) -> Uuid {
+        match self {
+            Self::Status(event) => event.change.id,
+            Self::Channel(event) => event.change.id,
+        }
+    }
+
+    pub fn tenant(&self) -> TenantId {
+        match self {
+            Self::Status(event) => event.tenant_id,
+            Self::Channel(event) => event.tenant_id,
+        }
+    }
+}
+
+impl From<StatusEvent> for FeedEvent {
+    fn from(event: StatusEvent) -> Self {
+        Self::Status(event)
+    }
+}
+
+impl From<ChannelEvent> for FeedEvent {
+    fn from(event: ChannelEvent) -> Self {
+        Self::Channel(event)
+    }
+}
+
 /// What a status listener heard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Announcement {
@@ -397,7 +479,8 @@ pub trait StatusListener: Send {
     async fn next(&mut self) -> Result<Vec<Announcement>, RepoError>;
 }
 
-/// The status changes as they happen, and as they were recorded.
+/// The status changes as they happen, and as they were recorded: endpoint status changes and
+/// channel changes alike, which share one sequence of ids.
 #[async_trait]
 pub trait StatusFeed: Send + Sync {
     /// Starts listening. Every change committed after this returns is announced on it.
@@ -405,7 +488,7 @@ pub trait StatusFeed: Send + Sync {
 
     /// The changes with these ids, as events, in id order. Ids that name no change are left
     /// out.
-    async fn events(&self, ids: &[Uuid]) -> Result<Vec<StatusEvent>, RepoError>;
+    async fn events(&self, ids: &[Uuid]) -> Result<Vec<FeedEvent>, RepoError>;
 
     /// The changes with an id of at least `from`, in id order, at most `limit`: of one tenant,
     /// or of every tenant when `tenant` is `None`.
@@ -414,5 +497,5 @@ pub trait StatusFeed: Send + Sync {
         tenant: Option<TenantId>,
         from: Uuid,
         limit: u32,
-    ) -> Result<Vec<StatusEvent>, RepoError>;
+    ) -> Result<Vec<FeedEvent>, RepoError>;
 }

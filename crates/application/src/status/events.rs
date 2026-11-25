@@ -17,7 +17,7 @@ use stonefly_domain::identity::{Actor, Permission, TenantId};
 use uuid::Uuid;
 
 use crate::AppError;
-use crate::ports::{Clock, StatusEvent, StatusFeed, StatusListener};
+use crate::ports::{Clock, FeedEvent, StatusFeed, StatusListener};
 
 /// How far a resume reaches back, and when it gives up and asks the client to reload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +77,7 @@ pub enum Resume {
     Fresh,
     /// The changes since shortly before the last event, oldest first, the last event itself
     /// left out. Some may repeat events the client has.
-    Replay(Vec<StatusEvent>),
+    Replay(Vec<FeedEvent>),
     /// The client must reload.
     Resync(ResyncReason),
 }
@@ -85,7 +85,7 @@ pub enum Resume {
 /// What the listener missed while it was away.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GapReplay {
-    Replay(Vec<StatusEvent>),
+    Replay(Vec<FeedEvent>),
     /// Too long ago or too many: every follower must reload.
     Resync,
 }
@@ -178,7 +178,7 @@ impl StatusEvents {
                 self.settings.max_replay.saturating_add(2),
             )
             .await?;
-        events.retain(|event| event.change.id != id);
+        events.retain(|event| event.id() != id);
         if events.len() > usize::try_from(self.settings.max_replay).unwrap_or(usize::MAX) {
             return Ok(Resume::Resync(ResyncReason::TooMany));
         }
@@ -191,7 +191,7 @@ impl StatusEvents {
     }
 
     /// The changes announced with these ids, as events.
-    pub async fn fetch(&self, ids: &[Uuid]) -> Result<Vec<StatusEvent>, AppError> {
+    pub async fn fetch(&self, ids: &[Uuid]) -> Result<Vec<FeedEvent>, AppError> {
         Ok(self.feed.events(ids).await?)
     }
 

@@ -32,7 +32,8 @@ use stonefly_application::monitoring::{
     AuthProfileService, ChannelService, EndpointService, ProbeProfileService,
 };
 use stonefly_application::ports::{
-    Announcement, ChangeRow, ChangeSource, Clock, StatusEvent, StatusNow,
+    Announcement, ChangeRow, ChangeSource, ChannelChangeCause, ChannelChangeRow, ChannelEvent,
+    Clock, StatusEvent, StatusNow,
 };
 use stonefly_application::status::{EventSettings, StatusEvents, StatusService, StatusSettings};
 use stonefly_domain::identity::{Actor, Role, TenantId, UserId};
@@ -144,6 +145,29 @@ fn event_ago(tenant_n: u128, to: Status, ago: Duration) -> StatusEvent {
             status: to,
             since: Some(now),
             version: 4,
+        },
+    }
+}
+
+/// A channel's own change: an endpoint of it was deleted and it went from `from` to `to`.
+fn channel_event(tenant_n: u128, from: Status, to: Status) -> ChannelEvent {
+    let now = Timestamp::now();
+    ChannelEvent {
+        tenant_id: tenant(tenant_n),
+        change: ChannelChangeRow {
+            id: event(tenant_n, to).change.id,
+            channel_id: ChannelId::from_uuid(Uuid::from_u128(10)),
+            from,
+            to,
+            at: now,
+            cause: ChannelChangeCause::EndpointDeleted,
+            endpoint_id: Some(EndpointId::from_uuid(Uuid::from_u128(22))),
+            recorded_at: now,
+        },
+        channel: StatusNow {
+            status: to,
+            since: Some(now),
+            version: 7,
         },
     }
 }
@@ -422,6 +446,46 @@ async fn a_follower_hears_its_own_tenants_changes_as_they_commit() {
     let mut shape: Vec<_> = data.as_object().unwrap().keys().cloned().collect();
     shape.sort();
     insta::assert_json_snapshot!("status_event_fields", shape);
+    events.stop().await;
+}
+
+#[tokio::test]
+async fn a_channels_own_change_reaches_its_followers_and_a_resume() {
+    let events = Events::default().await;
+    let mut follower = events.follow(HOME, None).await;
+    assert_eq!(named(&follower.next_event().await), "ready");
+    let before = event(HOME, Status::Down);
+    events.feed.commit(before.clone());
+    assert_eq!(named(&follower.next_event().await), "status");
+
+    // The endpoint that held the channel down was deleted: no endpoint changed status, the
+    // channel did.
+    let moved = channel_event(HOME, Status::Down, Status::Up);
+    events.feed.commit(moved.clone());
+    let heard = follower.next_event().await;
+    assert_eq!(named(&heard), "channel");
+    assert_eq!(
+        heard.id.as_deref(),
+        Some(moved.change.id.to_string().as_str())
+    );
+    let data = heard.data.unwrap();
+    assert_eq!(data["channel_id"], Uuid::from_u128(10).to_string());
+    assert_eq!((&data["from"], &data["to"]), (&"down".into(), &"up".into()));
+    assert_eq!(data["cause"], "endpoint_deleted");
+    assert_eq!(data["endpoint_id"], Uuid::from_u128(22).to_string());
+    assert_eq!(data["channel"]["status"], "up");
+    assert_eq!(data["channel"]["version"], 7);
+    let mut shape: Vec<_> = data.as_object().unwrap().keys().cloned().collect();
+    shape.sort();
+    insta::assert_json_snapshot!("channel_event_fields", shape);
+
+    // A follower that missed it gets it on resume, in id order with the status changes.
+    let last = before.change.id.to_string();
+    let mut resumed = events.follow(HOME, Some(&last)).await;
+    assert_eq!(resumed.next_event().await.data.unwrap()["replayed"], 1);
+    let replayed = resumed.next_event().await;
+    assert_eq!(named(&replayed), "channel");
+    assert_eq!(replayed.id.unwrap(), moved.change.id.to_string());
     events.stop().await;
 }
 

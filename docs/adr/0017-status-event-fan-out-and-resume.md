@@ -40,6 +40,15 @@ one more every 2 seconds after that (enough for a deploy that reconnects all of 
 streams); beyond, 429 (`too_many_resumes`). The caps are per process, the user is the
 session's subject.
 
+**A channel's own changes are events too.** A channel's status is the worst of its live
+endpoints', so deleting the endpoint that held it down moves it with no endpoint status
+change. Such a move is recorded in `channel_changes` and announced on the same notification
+channel, in the deleting transaction, and reaches followers as a `channel` event carrying
+the cause (`endpoint_deleted`, with the endpoint) and the channel's versioned view. Its id
+comes from the same kind of UUIDv7 as a status change's, so resumes, catch-ups and cursors
+treat both alike; without it a channel shown down because of a deleted endpoint stays down on
+every console until a reload.
+
 **Resume from a change id, from a minute before it.** Every `status` event's id is its change's
 id. A client that reconnects with `Last-Event-ID` is replayed the tenant's changes recorded
 from one minute (the lookback) before that id's time, minus the change it names. The lookback

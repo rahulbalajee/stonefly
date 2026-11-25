@@ -250,7 +250,8 @@ export interface paths {
         /**
          * Follow the tenant's status changes as Server-Sent Events.
          * @description The first event is `ready`; load what you show after it. Then `status` events, one per
-         *     recorded status change, each with the change's id as its event id. To resume after a
+         *     recorded status change, each with the change's id as its event id, and `channel` events
+         *     when a channel's status changes with no endpoint's (an endpoint was deleted). To resume after a
          *     disconnection send the last id received as `Last-Event-ID` (browsers do this by
          *     themselves; a client opening a new stream itself passes `last_event_id`): the changes
          *     since are replayed, possibly with a few you already have (they carry the current status,
@@ -520,6 +521,42 @@ export interface components {
              * @description Send it back with an update or delete; it moves on every change.
              */
             version: number;
+        };
+        /**
+         * @description What moved a channel's status on its own.
+         * @enum {string}
+         */
+        ChannelChangeCause: "endpoint_deleted";
+        /**
+         * @description The data of a `channel` event: a channel's status changed when none of its endpoints'
+         *     did (its endpoints changed instead), and the channel's status when the event was read.
+         *     Its event id is the change's id, from the same sequence as `status` events'.
+         */
+        ChannelChangeEvent: {
+            /**
+             * Format: date-time
+             * @description When the change happened, RFC 3339, UTC.
+             */
+            at: string;
+            cause: components["schemas"]["ChannelChangeCause"];
+            /** @description Apply only when its `version` is higher than the one shown, as for `status` events. */
+            channel: components["schemas"]["StatusNowDto"];
+            /** Format: uuid */
+            channel_id: string;
+            /**
+             * Format: uuid
+             * @description The endpoint concerned: the one deleted.
+             */
+            endpoint_id?: string | null;
+            from: components["schemas"]["Status"];
+            /** Format: uuid */
+            id: string;
+            /**
+             * Format: date-time
+             * @description RFC 3339, UTC.
+             */
+            recorded_at: string;
+            to: components["schemas"]["Status"];
         };
         /** @description A channel in the overview: the worst status of its endpoints. */
         ChannelOverview: {
@@ -3135,7 +3172,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description An endless `text/event-stream`. Events: `ready` (`StreamReadyEvent`), `status` (`StatusChangeEvent`), `resync` (`StreamResyncEvent`), `heartbeat` (`StreamHeartbeatEvent`), `closed` (`StreamClosedEvent`) */
+            /** @description An endless `text/event-stream`. Events: `ready` (`StreamReadyEvent`), `status` (`StatusChangeEvent`), `channel` (`ChannelChangeEvent`), `resync` (`StreamResyncEvent`), `heartbeat` (`StreamHeartbeatEvent`), `closed` (`StreamClosedEvent`) */
             200: {
                 headers: {
                     [name: string]: unknown;

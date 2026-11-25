@@ -8,6 +8,7 @@
 mod agents;
 mod audit;
 mod auth_profiles;
+mod channel_changes;
 mod channels;
 mod endpoints;
 mod engine;

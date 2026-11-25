@@ -10,10 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use jiff::Timestamp;
 use stonefly_application::ports::{
-    Announcement, Bucket, ChangeCursor, ChangeRow, ChannelStatusRow, EndpointDetailRow,
+    Announcement, Bucket, ChangeCursor, ChangeRow, ChannelStatusRow, EndpointDetailRow, FeedEvent,
     LatestMeasures, OverviewFilter, Page, PageRequest, PollCursor, PollRow, RepoError, Resolution,
-    SampleCursor, SampleRow, StatusCounts, StatusEvent, StatusFeed, StatusListener, StatusStore,
-    TimeRange,
+    SampleCursor, SampleRow, StatusCounts, StatusFeed, StatusListener, StatusStore, TimeRange,
 };
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{ChannelId, EndpointId, LabelSelector};
@@ -405,7 +404,7 @@ type Heard = Result<Vec<Announcement>, &'static str>;
 /// listener.
 #[derive(Debug, Default)]
 pub struct FakeStatusFeed {
-    events: Mutex<Vec<StatusEvent>>,
+    events: Mutex<Vec<FeedEvent>>,
     listeners: Mutex<Vec<mpsc::UnboundedSender<Heard>>>,
     listens: AtomicUsize,
     refuse_listen: Mutex<bool>,
@@ -414,10 +413,11 @@ pub struct FakeStatusFeed {
 
 impl FakeStatusFeed {
     /// Records a change and announces it, as a commit with its `NOTIFY` does.
-    pub fn commit(&self, event: StatusEvent) {
+    pub fn commit(&self, event: impl Into<FeedEvent>) {
+        let event = event.into();
         let announcement = Announcement::Change {
-            id: event.change.id,
-            tenant: event.tenant_id,
+            id: event.id(),
+            tenant: event.tenant(),
         };
         self.commit_unannounced(event);
         self.tell(&Ok(vec![announcement]));
@@ -425,10 +425,10 @@ impl FakeStatusFeed {
 
     /// Records a change nobody hears of, as one committed while the listening connection was
     /// down.
-    pub fn commit_unannounced(&self, event: StatusEvent) {
+    pub fn commit_unannounced(&self, event: impl Into<FeedEvent>) {
         let mut events = lock(&self.events);
-        events.push(event);
-        events.sort_by_key(|event| event.change.id);
+        events.push(event.into());
+        events.sort_by_key(FeedEvent::id);
     }
 
     /// Tells every listener what it heard: an `Alive` heartbeat, or `Missed` after a
@@ -510,11 +510,11 @@ impl StatusFeed for FakeStatusFeed {
         Ok(Box::new(FakeListener { heard }))
     }
 
-    async fn events(&self, ids: &[Uuid]) -> Result<Vec<StatusEvent>, RepoError> {
+    async fn events(&self, ids: &[Uuid]) -> Result<Vec<FeedEvent>, RepoError> {
         self.read()?;
         Ok(lock(&self.events)
             .iter()
-            .filter(|event| ids.contains(&event.change.id))
+            .filter(|event| ids.contains(&event.id()))
             .cloned()
             .collect())
     }
@@ -524,12 +524,12 @@ impl StatusFeed for FakeStatusFeed {
         tenant: Option<TenantId>,
         from: Uuid,
         limit: u32,
-    ) -> Result<Vec<StatusEvent>, RepoError> {
+    ) -> Result<Vec<FeedEvent>, RepoError> {
         self.read()?;
         Ok(lock(&self.events)
             .iter()
             .filter(|event| {
-                event.change.id >= from && tenant.is_none_or(|tenant| event.tenant_id == tenant)
+                event.id() >= from && tenant.is_none_or(|tenant| event.tenant() == tenant)
             })
             .take(usize::try_from(limit).unwrap_or(usize::MAX))
             .cloned()

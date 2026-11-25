@@ -4,7 +4,8 @@ use utoipa_axum::routes;
 
 use crate::error::{FieldError, Problem};
 use crate::events::{
-    StatusChangeEvent, StreamClosedEvent, StreamHeartbeatEvent, StreamReadyEvent, StreamResyncEvent,
+    ChannelChangeEvent, StatusChangeEvent, StreamClosedEvent, StreamHeartbeatEvent,
+    StreamReadyEvent, StreamResyncEvent,
 };
 use crate::state::AppState;
 use crate::{
@@ -28,6 +29,7 @@ use crate::{
         Problem,
         FieldError,
         StatusChangeEvent,
+        ChannelChangeEvent,
         StreamReadyEvent,
         StreamResyncEvent,
         StreamHeartbeatEvent,

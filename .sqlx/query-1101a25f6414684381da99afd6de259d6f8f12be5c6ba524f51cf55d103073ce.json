@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select c.id, c.tenant_id, c.endpoint_id, c.channel_id, c.from_status,\n                        c.to_status, c.at as \"at: Timestamp\", c.reason, c.source,\n                        c.recorded_at as \"recorded_at: Timestamp\",\n                        coalesce(s.status, 'unknown') as \"endpoint_status!\",\n                        s.status_since as \"endpoint_since?: Timestamp\",\n                        coalesce(s.reason, '') as \"endpoint_reason!\",\n                        coalesce(s.version, 0) as \"endpoint_version!\",\n                        coalesce(cs.status, 'unknown') as \"channel_status!\",\n                        cs.status_since as \"channel_since?: Timestamp\",\n                        coalesce(cs.version, 0) as \"channel_version!\"\n                   from status_changes c\n                   left join endpoint_state s on s.endpoint_id = c.endpoint_id\n                   left join channel_state cs on cs.channel_id = c.channel_id\n                  where c.id >= $1\n                  order by c.id\n                  limit $2",
+  "query": "select c.id, c.tenant_id, c.endpoint_id, c.channel_id, c.from_status,\n                            c.to_status, c.at as \"at: Timestamp\", c.reason, c.source,\n                            c.recorded_at as \"recorded_at: Timestamp\",\n                            coalesce(s.status, 'unknown') as \"endpoint_status!\",\n                            s.status_since as \"endpoint_since?: Timestamp\",\n                            coalesce(s.reason, '') as \"endpoint_reason!\",\n                            coalesce(s.version, 0) as \"endpoint_version!\",\n                            coalesce(cs.status, 'unknown') as \"channel_status!\",\n                            cs.status_since as \"channel_since?: Timestamp\",\n                            coalesce(cs.version, 0) as \"channel_version!\"\n                       from status_changes c\n                       left join endpoint_state s on s.endpoint_id = c.endpoint_id\n                       left join channel_state cs on cs.channel_id = c.channel_id\n                      where c.tenant_id = $1 and c.id >= $2\n                      order by c.id\n                      limit $3",
   "describe": {
     "columns": [
       {
@@ -169,6 +169,7 @@
     "parameters": {
       "Left": [
         "Uuid",
+        "Uuid",
         "Int8"
       ]
     },
@@ -192,5 +193,5 @@
       null
     ]
   },
-  "hash": "c101fa8b011219c081ba56219d738103836c6270ea11ac3d8e8202701ec7ca2d"
+  "hash": "1101a25f6414684381da99afd6de259d6f8f12be5c6ba524f51cf55d103073ce"
 }

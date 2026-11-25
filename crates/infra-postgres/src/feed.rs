@@ -14,13 +14,14 @@ use serde::Deserialize;
 use sqlx::PgPool;
 use sqlx::postgres::PgListener;
 use stonefly_application::ports::{
-    Announcement, ChangeRow, RepoError, StatusEvent, StatusFeed, StatusListener, StatusNow,
+    Announcement, ChangeRow, ChannelChangeCause, ChannelChangeRow, ChannelEvent, FeedEvent,
+    RepoError, StatusEvent, StatusFeed, StatusListener, StatusNow,
 };
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{ChannelId, EndpointId};
 use uuid::Uuid;
 
-use crate::error::map_sqlx;
+use crate::error::{corrupt, map_sqlx};
 use crate::state::{STATUS_CHANNEL, status_from};
 use crate::status::source_from;
 
@@ -133,6 +134,52 @@ impl TryFrom<EventRecord> for StatusEvent {
     }
 }
 
+struct ChannelEventRecord {
+    id: Uuid,
+    tenant_id: Uuid,
+    channel_id: Uuid,
+    from_status: String,
+    to_status: String,
+    at: Timestamp,
+    cause: String,
+    endpoint_id: Option<Uuid>,
+    recorded_at: Timestamp,
+    channel_status: String,
+    channel_since: Option<Timestamp>,
+    channel_version: i64,
+}
+
+impl TryFrom<ChannelEventRecord> for ChannelEvent {
+    type Error = RepoError;
+
+    fn try_from(row: ChannelEventRecord) -> Result<Self, Self::Error> {
+        let cause = ChannelChangeCause::parse(&row.cause).ok_or_else(|| {
+            corrupt(stonefly_domain::ValidationError::new(
+                "cause",
+                "is not a known channel change cause",
+            ))
+        })?;
+        Ok(Self {
+            tenant_id: TenantId::from_uuid(row.tenant_id),
+            change: ChannelChangeRow {
+                id: row.id,
+                channel_id: ChannelId::from_uuid(row.channel_id),
+                from: status_from(&row.from_status)?,
+                to: status_from(&row.to_status)?,
+                at: row.at.to_jiff(),
+                cause,
+                endpoint_id: row.endpoint_id.map(EndpointId::from_uuid),
+                recorded_at: row.recorded_at.to_jiff(),
+            },
+            channel: StatusNow {
+                status: status_from(&row.channel_status)?,
+                since: row.channel_since.map(|t| t.to_jiff()),
+                version: row.channel_version,
+            },
+        })
+    }
+}
+
 #[async_trait]
 impl StatusFeed for PgStatusFeed {
     async fn listen(&self) -> Result<Box<dyn StatusListener>, RepoError> {
@@ -151,8 +198,8 @@ impl StatusFeed for PgStatusFeed {
         }))
     }
 
-    async fn events(&self, ids: &[Uuid]) -> Result<Vec<StatusEvent>, RepoError> {
-        let rows = sqlx::query_as!(
+    async fn events(&self, ids: &[Uuid]) -> Result<Vec<FeedEvent>, RepoError> {
+        let changes = sqlx::query_as!(
             EventRecord,
             "select c.id, c.tenant_id, c.endpoint_id, c.channel_id, c.from_status, c.to_status,
                     c.at as \"at: Timestamp\", c.reason, c.source,
@@ -174,7 +221,24 @@ impl StatusFeed for PgStatusFeed {
         .fetch_all(&self.hub)
         .await
         .map_err(map_sqlx)?;
-        rows.into_iter().map(StatusEvent::try_from).collect()
+        let channels = sqlx::query_as!(
+            ChannelEventRecord,
+            "select c.id, c.tenant_id, c.channel_id, c.from_status, c.to_status,
+                    c.at as \"at: Timestamp\", c.cause, c.endpoint_id,
+                    c.recorded_at as \"recorded_at: Timestamp\",
+                    coalesce(cs.status, 'unknown') as \"channel_status!\",
+                    cs.status_since as \"channel_since?: Timestamp\",
+                    coalesce(cs.version, 0) as \"channel_version!\"
+               from channel_changes c
+               left join channel_state cs on cs.channel_id = c.channel_id
+              where c.id = any($1)
+              order by c.id",
+            ids,
+        )
+        .fetch_all(&self.hub)
+        .await
+        .map_err(map_sqlx)?;
+        merged(changes, channels, u32::MAX)
     }
 
     async fn events_since(
@@ -182,64 +246,128 @@ impl StatusFeed for PgStatusFeed {
         tenant: Option<TenantId>,
         from: Uuid,
         limit: u32,
-    ) -> Result<Vec<StatusEvent>, RepoError> {
-        // Two statements rather than one with an optional tenant, so each keeps its own
-        // index: (tenant_id, id) for a follower's resume, the primary key for the fan-out.
-        // A follower's resume is a request and draws on the shared pool; the fan-out's
-        // catch-up is the hub's and has connections of its own.
-        let rows = match tenant {
-            Some(tenant) => sqlx::query_as!(
-                EventRecord,
-                "select c.id, c.tenant_id, c.endpoint_id, c.channel_id, c.from_status,
-                        c.to_status, c.at as \"at: Timestamp\", c.reason, c.source,
-                        c.recorded_at as \"recorded_at: Timestamp\",
-                        coalesce(s.status, 'unknown') as \"endpoint_status!\",
-                        s.status_since as \"endpoint_since?: Timestamp\",
-                        coalesce(s.reason, '') as \"endpoint_reason!\",
-                        coalesce(s.version, 0) as \"endpoint_version!\",
-                        coalesce(cs.status, 'unknown') as \"channel_status!\",
-                        cs.status_since as \"channel_since?: Timestamp\",
-                        coalesce(cs.version, 0) as \"channel_version!\"
-                   from status_changes c
-                   left join endpoint_state s on s.endpoint_id = c.endpoint_id
-                   left join channel_state cs on cs.channel_id = c.channel_id
-                  where c.tenant_id = $1 and c.id >= $2
-                  order by c.id
-                  limit $3",
-                tenant.as_uuid(),
-                from,
-                i64::from(limit),
-            )
-            .fetch_all(&self.pool)
-            .await
-            .map_err(map_sqlx)?,
-            None => sqlx::query_as!(
-                EventRecord,
-                "select c.id, c.tenant_id, c.endpoint_id, c.channel_id, c.from_status,
-                        c.to_status, c.at as \"at: Timestamp\", c.reason, c.source,
-                        c.recorded_at as \"recorded_at: Timestamp\",
-                        coalesce(s.status, 'unknown') as \"endpoint_status!\",
-                        s.status_since as \"endpoint_since?: Timestamp\",
-                        coalesce(s.reason, '') as \"endpoint_reason!\",
-                        coalesce(s.version, 0) as \"endpoint_version!\",
-                        coalesce(cs.status, 'unknown') as \"channel_status!\",
-                        cs.status_since as \"channel_since?: Timestamp\",
-                        coalesce(cs.version, 0) as \"channel_version!\"
-                   from status_changes c
-                   left join endpoint_state s on s.endpoint_id = c.endpoint_id
-                   left join channel_state cs on cs.channel_id = c.channel_id
-                  where c.id >= $1
-                  order by c.id
-                  limit $2",
-                from,
-                i64::from(limit),
-            )
-            .fetch_all(&self.hub)
-            .await
-            .map_err(map_sqlx)?,
+    ) -> Result<Vec<FeedEvent>, RepoError> {
+        // Statements of their own with and without a tenant, so each keeps its own index:
+        // (tenant_id, id) for a follower's resume, the primary key for the fan-out. A
+        // follower's resume is a request and draws on the shared pool; the fan-out's catch-up
+        // is the hub's and has connections of its own. Each table gives at most `limit`, so
+        // the first `limit` of the two together are among them.
+        let (changes, channels) = match tenant {
+            Some(tenant) => (
+                sqlx::query_as!(
+                    EventRecord,
+                    "select c.id, c.tenant_id, c.endpoint_id, c.channel_id, c.from_status,
+                            c.to_status, c.at as \"at: Timestamp\", c.reason, c.source,
+                            c.recorded_at as \"recorded_at: Timestamp\",
+                            coalesce(s.status, 'unknown') as \"endpoint_status!\",
+                            s.status_since as \"endpoint_since?: Timestamp\",
+                            coalesce(s.reason, '') as \"endpoint_reason!\",
+                            coalesce(s.version, 0) as \"endpoint_version!\",
+                            coalesce(cs.status, 'unknown') as \"channel_status!\",
+                            cs.status_since as \"channel_since?: Timestamp\",
+                            coalesce(cs.version, 0) as \"channel_version!\"
+                       from status_changes c
+                       left join endpoint_state s on s.endpoint_id = c.endpoint_id
+                       left join channel_state cs on cs.channel_id = c.channel_id
+                      where c.tenant_id = $1 and c.id >= $2
+                      order by c.id
+                      limit $3",
+                    tenant.as_uuid(),
+                    from,
+                    i64::from(limit),
+                )
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx)?,
+                sqlx::query_as!(
+                    ChannelEventRecord,
+                    "select c.id, c.tenant_id, c.channel_id, c.from_status, c.to_status,
+                            c.at as \"at: Timestamp\", c.cause, c.endpoint_id,
+                            c.recorded_at as \"recorded_at: Timestamp\",
+                            coalesce(cs.status, 'unknown') as \"channel_status!\",
+                            cs.status_since as \"channel_since?: Timestamp\",
+                            coalesce(cs.version, 0) as \"channel_version!\"
+                       from channel_changes c
+                       left join channel_state cs on cs.channel_id = c.channel_id
+                      where c.tenant_id = $1 and c.id >= $2
+                      order by c.id
+                      limit $3",
+                    tenant.as_uuid(),
+                    from,
+                    i64::from(limit),
+                )
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx)?,
+            ),
+            None => (
+                sqlx::query_as!(
+                    EventRecord,
+                    "select c.id, c.tenant_id, c.endpoint_id, c.channel_id, c.from_status,
+                            c.to_status, c.at as \"at: Timestamp\", c.reason, c.source,
+                            c.recorded_at as \"recorded_at: Timestamp\",
+                            coalesce(s.status, 'unknown') as \"endpoint_status!\",
+                            s.status_since as \"endpoint_since?: Timestamp\",
+                            coalesce(s.reason, '') as \"endpoint_reason!\",
+                            coalesce(s.version, 0) as \"endpoint_version!\",
+                            coalesce(cs.status, 'unknown') as \"channel_status!\",
+                            cs.status_since as \"channel_since?: Timestamp\",
+                            coalesce(cs.version, 0) as \"channel_version!\"
+                       from status_changes c
+                       left join endpoint_state s on s.endpoint_id = c.endpoint_id
+                       left join channel_state cs on cs.channel_id = c.channel_id
+                      where c.id >= $1
+                      order by c.id
+                      limit $2",
+                    from,
+                    i64::from(limit),
+                )
+                .fetch_all(&self.hub)
+                .await
+                .map_err(map_sqlx)?,
+                sqlx::query_as!(
+                    ChannelEventRecord,
+                    "select c.id, c.tenant_id, c.channel_id, c.from_status, c.to_status,
+                            c.at as \"at: Timestamp\", c.cause, c.endpoint_id,
+                            c.recorded_at as \"recorded_at: Timestamp\",
+                            coalesce(cs.status, 'unknown') as \"channel_status!\",
+                            cs.status_since as \"channel_since?: Timestamp\",
+                            coalesce(cs.version, 0) as \"channel_version!\"
+                       from channel_changes c
+                       left join channel_state cs on cs.channel_id = c.channel_id
+                      where c.id >= $1
+                      order by c.id
+                      limit $2",
+                    from,
+                    i64::from(limit),
+                )
+                .fetch_all(&self.hub)
+                .await
+                .map_err(map_sqlx)?,
+            ),
         };
-        rows.into_iter().map(StatusEvent::try_from).collect()
+        merged(changes, channels, limit)
     }
+}
+
+/// Endpoint and channel changes as one list of events in id order, at most `limit`.
+fn merged(
+    changes: Vec<EventRecord>,
+    channels: Vec<ChannelEventRecord>,
+    limit: u32,
+) -> Result<Vec<FeedEvent>, RepoError> {
+    let mut events = changes
+        .into_iter()
+        .map(|row| StatusEvent::try_from(row).map(FeedEvent::Status))
+        .chain(
+            channels
+                .into_iter()
+                .map(|row| ChannelEvent::try_from(row).map(FeedEvent::Channel)),
+        )
+        .collect::<Result<Vec<_>, _>>()?;
+    events.sort_by_key(FeedEvent::id);
+    events.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    Ok(events)
 }
 
 /// The payload ingestion sends (state.rs): `{"id": ..., "tenant_id": ...}`.

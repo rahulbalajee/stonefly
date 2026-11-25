@@ -229,9 +229,12 @@ impl EndpointService {
             id.as_uuid(),
             details::endpoint(&current),
         );
+        // The channel change the deletion may cause gets an id of its own, taken like a status
+        // change's, so the live events can carry it.
+        let change_id = self.ids.new_id();
         let outcome = self
             .endpoints
-            .delete(actor.tenant(), id, version, now, &audit)
+            .delete(actor.tenant(), id, version, now, change_id, &audit)
             .await?;
         written(
             "endpoint",

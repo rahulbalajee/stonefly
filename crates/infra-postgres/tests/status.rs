@@ -20,11 +20,11 @@ use stonefly_application::engine::{RendezvousPlanner, RetentionPlan};
 use stonefly_application::ingest::judge_report;
 use stonefly_application::ports::{
     AgentRegistration, AgentRepository, AgentSeen, AgentToken, AgentTokenRepository, Announcement,
-    AssignmentStore, ChangeCursor, ChannelRepository, EndpointRepository, IngestOutcome,
-    IngestStore, IngestUnit, Judgement, OverviewFilter, PageRequest, PartitionStore, PollCursor,
-    PollInput, ReadInput, RepoError, ReportInput, ReportJudge, Resolution, RollupStore,
-    SampleCursor, SampleInput, StatusFeed, StatusStore, TenantRepository, TimeRange, TokenHash,
-    WriteOutcome,
+    AssignmentStore, ChangeCursor, ChannelChangeCause, ChannelRepository, EndpointRepository,
+    FeedEvent, IngestOutcome, IngestStore, IngestUnit, Judgement, OverviewFilter, PageRequest,
+    PartitionStore, PollCursor, PollInput, ReadInput, RepoError, ReportInput, ReportJudge,
+    Resolution, RollupStore, SampleCursor, SampleInput, StatusEvent, StatusFeed, StatusStore,
+    TenantRepository, TimeRange, TokenHash, WriteOutcome,
 };
 use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
 use stonefly_domain::identity::{Tenant, TenantId, TenantName, TenantSlug};
@@ -512,12 +512,16 @@ async fn deleting_an_endpoint_brings_its_channel_status_in_step(pool: PgPool) {
         .unwrap()
         .unwrap();
     assert_eq!(before.status, Status::Down);
+    let feed = PgStatusFeed::new(pool.clone(), Duration::from_millis(500));
+    let mut listener = feed.listen().await.unwrap();
+    let change = Uuid::now_v7();
     let outcome = PgEndpointRepository::new(pool.clone())
         .delete(
             tenant(HOME),
             endpoint_id(ENDPOINT + 1),
             1,
             plus(90.0),
+            change,
             &audit(300, tenant(HOME)),
         )
         .await
@@ -529,13 +533,67 @@ async fn deleting_an_endpoint_brings_its_channel_status_in_step(pool: PgPool) {
         .unwrap()
         .unwrap();
     assert_eq!((after.status, after.since), (Status::Up, Some(plus(90.0))));
-    // Deleting an endpoint of a channel nothing judged yet leaves it without a state.
+
+    // Announced like a status change, so every console hears of it; then read back as a
+    // channel event, which a resume replays as well.
+    let heard = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let heard = listener.next().await.unwrap();
+            if let Some(id) = heard.iter().find_map(|a| match a {
+                Announcement::Change { id, tenant: from } if *from == tenant(HOME) => Some(*id),
+                Announcement::Change { .. } | Announcement::Alive | Announcement::Missed => None,
+            }) {
+                return id;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(heard, change);
+    let read = feed.events(&[change]).await.unwrap();
+    let [FeedEvent::Channel(event)] = &read[..] else {
+        panic!("{read:?}");
+    };
+    assert_eq!(event.tenant_id, tenant(HOME));
+    let moved = &event.change;
+    assert_eq!(
+        (moved.channel_id, moved.from, moved.to, moved.at),
+        (channel_id(CHANNEL), Status::Down, Status::Up, plus(90.0))
+    );
+    assert_eq!(
+        (moved.cause, moved.endpoint_id),
+        (
+            ChannelChangeCause::EndpointDeleted,
+            Some(endpoint_id(ENDPOINT + 1))
+        )
+    );
+    assert_eq!(
+        (event.channel.status, event.channel.version),
+        (Status::Up, after.version)
+    );
+    let replayed = feed
+        .events_since(Some(tenant(HOME)), Uuid::nil(), 10)
+        .await
+        .unwrap();
+    assert_eq!(replayed.last().map(FeedEvent::id), Some(change));
+    let everyone = feed.events_since(None, change, 10).await.unwrap();
+    assert_eq!(everyone, read);
+    assert!(
+        feed.events_since(Some(tenant(OTHER)), Uuid::nil(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Deleting an endpoint of a channel nothing judged yet leaves it without a state, and
+    // announces nothing: no status moved.
     PgEndpointRepository::new(pool.clone())
         .delete(
             tenant(HOME),
             endpoint_id(ENDPOINT + 2),
             1,
             plus(91.0),
+            Uuid::now_v7(),
             &audit(301, tenant(HOME)),
         )
         .await
@@ -546,6 +604,7 @@ async fn deleting_an_endpoint_brings_its_channel_status_in_step(pool: PgPool) {
         .unwrap()
         .unwrap();
     assert_eq!((premium.status, premium.since), (Status::Unknown, None));
+    assert_eq!(feed.events_since(None, change, 10).await.unwrap(), read);
 }
 
 // --- measurements and buckets ------------------------------------------------------------------
@@ -819,6 +878,14 @@ async fn the_request_log_and_the_changes_page_newest_first_without_repeats(pool:
 
 // --- versions ---------------------------------------------------------------------------------
 
+/// The endpoint status change an event carries; a channel's own change fails the test.
+fn status_of(event: &FeedEvent) -> &StatusEvent {
+    match event {
+        FeedEvent::Status(event) => event,
+        FeedEvent::Channel(event) => panic!("a channel change: {event:?}"),
+    }
+}
+
 /// The versions of the endpoint and of its channel, as the status reads give them.
 async fn versions(store: &PgStatusStore) -> (i64, i64) {
     let endpoint = store
@@ -881,7 +948,7 @@ async fn versions_move_whenever_what_a_console_shows_moves_and_only_then(pool: P
         .events_since(Some(tenant(HOME)), Uuid::nil(), 10)
         .await
         .unwrap();
-    let newest = events.last().unwrap();
+    let newest = status_of(events.last().unwrap());
     assert_eq!(newest.endpoint.status, Status::Down);
     assert_eq!((newest.endpoint.version, newest.channel.version), down);
     let overview = store
@@ -935,7 +1002,7 @@ async fn a_listener_hears_each_change_as_it_commits_and_notices_a_lost_connectio
     assert_eq!(from, tenant(HOME));
     let events = feed.events(&[id, Uuid::from_u128(999)]).await.unwrap();
     assert_eq!(events.len(), 1);
-    let event = &events[0];
+    let event = status_of(&events[0]);
     assert_eq!(
         (event.change.from, event.change.to),
         (Status::Unknown, Status::Up)
@@ -960,17 +1027,10 @@ async fn a_listener_hears_each_change_as_it_commits_and_notices_a_lost_connectio
     assert_eq!(home.len(), 1);
     let everyone = feed.events_since(None, Uuid::nil(), 10).await.unwrap();
     assert_eq!(everyone.len(), 4);
-    assert!(
-        everyone
-            .windows(2)
-            .all(|pair| pair[0].change.id < pair[1].change.id)
-    );
-    let from_second = feed
-        .events_since(None, everyone[1].change.id, 2)
-        .await
-        .unwrap();
+    assert!(everyone.windows(2).all(|pair| pair[0].id() < pair[1].id()));
+    let from_second = feed.events_since(None, everyone[1].id(), 2).await.unwrap();
     assert_eq!(from_second.len(), 2);
-    assert_eq!(from_second[0].change.id, everyone[1].change.id);
+    assert_eq!(from_second[0].id(), everyone[1].id());
 
     // The other tenant's three changes were announced too; then the connection is cut.
     let mut announced = 0;
@@ -1041,7 +1101,7 @@ async fn the_hub_listens_and_reads_on_connections_requests_cannot_take(pool: PgP
         .unwrap()
         .unwrap();
     assert_eq!(everyone.len(), 1);
-    let ids = [everyone[0].change.id];
+    let ids = [everyone[0].id()];
     assert_eq!(feed.events(&ids).await.unwrap().len(), 1);
     assert_eq!(
         tokio::time::timeout(patience, listener.next())
@@ -1150,26 +1210,42 @@ async fn seed_volume(pool: &PgPool) {
     .execute(pool)
     .await
     .unwrap();
+    sqlx::query(
+        "insert into channel_changes
+            (id, tenant_id, channel_id, from_status, to_status, at, cause, endpoint_id,
+             recorded_at)
+         select gen_random_uuid(), $1, e.channel_id, 'down', 'up', $2, 'endpoint_deleted', e.id,
+                $2
+           from endpoints e
+          where e.tenant_id = $1",
+    )
+    .bind(Uuid::from_u128(HOME))
+    .bind(now().to_sqlx())
+    .execute(pool)
+    .await
+    .unwrap();
     sqlx::query("analyze").execute(pool).await.unwrap();
 }
 
 /// The tables whose statements are checked, and of those the ones that grow with time.
-const WATCHED: [&str; 8] = [
+const WATCHED: [&str; 9] = [
     "agents",
     "probe_polls",
     "segment_samples",
     "endpoint_minute",
     "endpoint_hour",
     "status_changes",
+    "channel_changes",
     "channels",
     "endpoints",
 ];
-const LARGE: [&str; 5] = [
+const LARGE: [&str; 6] = [
     "probe_polls",
     "segment_samples",
     "endpoint_minute",
     "endpoint_hour",
     "status_changes",
+    "channel_changes",
 ];
 
 /// The non-empty relations of `tables` (or their partitions) that the generic plan of
@@ -1360,7 +1436,7 @@ async fn every_status_query_is_served_by_an_index(pool: PgPool) {
 
     // Every store, feed and agent list statement above.
     assert!(
-        explained >= 19,
+        explained >= 22,
         "{explained} statements explained: {statements:#?}"
     );
 }

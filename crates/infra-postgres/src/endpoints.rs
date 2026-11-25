@@ -3,8 +3,8 @@ use jiff_sqlx::{Timestamp, ToSqlx};
 use sqlx::{PgConnection, PgPool};
 use stonefly_application::audit::AuditEntry;
 use stonefly_application::ports::{
-    EndpointFilter, EndpointRepository, EndpointUpdate, MemoryReset, Page, PageRequest,
-    ProbeRestart, RepoError, WriteOutcome,
+    ChannelChangeCause, EndpointFilter, EndpointRepository, EndpointUpdate, MemoryReset, Page,
+    PageRequest, ProbeRestart, RepoError, WriteOutcome,
 };
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{
@@ -14,6 +14,7 @@ use stonefly_domain::monitoring::{
 use uuid::Uuid;
 
 use crate::audit;
+use crate::channel_changes::{self, ChannelMove};
 use crate::error::{corrupt, map_sqlx};
 use crate::rows::{
     fetch_limit, labels_from_json, labels_to_json, page, refusal, selector_to_json,
@@ -330,6 +331,7 @@ impl EndpointRepository for PgEndpointRepository {
         id: EndpointId,
         expected_version: i64,
         at: jiff::Timestamp,
+        change_id: Uuid,
         audit: &AuditEntry,
     ) -> Result<WriteOutcome, RepoError> {
         // Bounded as a status change's transaction is: it moves the channel's status, which
@@ -355,7 +357,23 @@ impl EndpointRepository for PgEndpointRepository {
         };
         // The channel's status is the worst of its live endpoints'; without this one it may be
         // another, and nothing else recomputes it until one of the others changes status.
-        state::refresh_channel(&mut tx, tenant, ChannelId::from_uuid(channel), at).await?;
+        // A move is recorded and announced too, or every console would go on showing the old
+        // status until a reload.
+        let channel = ChannelId::from_uuid(channel);
+        let before = channel_changes::lock_status(&mut tx, tenant, channel).await?;
+        state::refresh_channel(&mut tx, tenant, channel, at).await?;
+        if let Some(before) = before {
+            let moved = ChannelMove {
+                id: change_id,
+                tenant,
+                channel,
+                before,
+                at,
+                cause: ChannelChangeCause::EndpointDeleted,
+                endpoint: Some(id),
+            };
+            channel_changes::record_if_moved(&mut tx, &moved).await?;
+        }
         audit::append(&mut tx, audit).await.map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(WriteOutcome::Written)

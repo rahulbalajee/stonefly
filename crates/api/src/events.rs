@@ -21,7 +21,9 @@ use futures_util::stream::{self, Stream};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use stonefly_application::AppError;
-use stonefly_application::ports::{Announcement, StatusEvent, StatusListener};
+use stonefly_application::ports::{
+    Announcement, ChannelChangeCause, ChannelEvent, FeedEvent, StatusEvent, StatusListener,
+};
 use stonefly_application::status::{GapReplay, Resume, ResyncReason, StatusEvents, cursor_floor};
 use stonefly_domain::identity::{TenantId, UserId};
 use tokio::sync::{mpsc, oneshot};
@@ -109,7 +111,7 @@ impl Closed {
 /// What the hub hands a follower.
 #[derive(Debug, Clone)]
 enum Delivery {
-    Event(Arc<StatusEvent>),
+    Event(Arc<FeedEvent>),
     Resync(ResyncReason),
 }
 
@@ -440,9 +442,9 @@ impl EventHub {
         }
     }
 
-    fn deliver_events(&self, events: Vec<StatusEvent>) {
+    fn deliver_events(&self, events: Vec<FeedEvent>) {
         for event in events {
-            let tenant = event.tenant_id;
+            let tenant = event.tenant();
             self.deliver(&Delivery::Event(Arc::new(event)), |of| of == tenant);
         }
     }
@@ -532,7 +534,7 @@ impl EventHub {
             Ok(GapReplay::Replay(events)) => {
                 let events = events
                     .into_iter()
-                    .filter(|event| self.has_followers(event.tenant_id))
+                    .filter(|event| self.has_followers(event.tenant()))
                     .collect();
                 self.deliver_events(events);
             }
@@ -633,6 +635,67 @@ impl From<&StatusEvent> for StatusChangeEvent {
     }
 }
 
+/// What moved a channel's status on its own.
+#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = ChannelChangeCause)]
+pub(crate) enum ChannelChangeCauseDto {
+    /// An endpoint of the channel was deleted (`endpoint_id`), and the others add up to
+    /// another status. Drop the endpoint from what you show.
+    EndpointDeleted,
+}
+
+impl From<ChannelChangeCause> for ChannelChangeCauseDto {
+    fn from(cause: ChannelChangeCause) -> Self {
+        match cause {
+            ChannelChangeCause::EndpointDeleted => Self::EndpointDeleted,
+        }
+    }
+}
+
+/// The data of a `channel` event: a channel's status changed when none of its endpoints'
+/// did (its endpoints changed instead), and the channel's status when the event was read.
+/// Its event id is the change's id, from the same sequence as `status` events'.
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct ChannelChangeEvent {
+    id: Uuid,
+    channel_id: Uuid,
+    from: StatusDto,
+    to: StatusDto,
+    /// When the change happened, RFC 3339, UTC.
+    #[schema(value_type = String, format = DateTime)]
+    at: Timestamp,
+    cause: ChannelChangeCauseDto,
+    /// The endpoint concerned: the one deleted.
+    endpoint_id: Option<Uuid>,
+    /// RFC 3339, UTC.
+    #[schema(value_type = String, format = DateTime)]
+    recorded_at: Timestamp,
+    /// Apply only when its `version` is higher than the one shown, as for `status` events.
+    channel: StatusNowDto,
+}
+
+impl From<&ChannelEvent> for ChannelChangeEvent {
+    fn from(event: &ChannelEvent) -> Self {
+        let change = &event.change;
+        Self {
+            id: change.id,
+            channel_id: change.channel_id.as_uuid(),
+            from: change.from.into(),
+            to: change.to.into(),
+            at: change.at,
+            cause: change.cause.into(),
+            endpoint_id: change.endpoint_id.map(|endpoint| endpoint.as_uuid()),
+            recorded_at: change.recorded_at,
+            channel: StatusNowDto {
+                status: event.channel.status.into(),
+                since: event.channel.since,
+                version: event.channel.version,
+            },
+        }
+    }
+}
+
 /// The data of the `ready` event, the first of every stream.
 #[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct StreamReadyEvent {
@@ -714,12 +777,20 @@ fn sse(name: &'static str, id: Option<Uuid>, data: &impl Serialize) -> Event {
         .unwrap_or_else(|_| Event::default().event(name))
 }
 
-fn status_event(event: &StatusEvent) -> Event {
-    sse(
-        "status",
-        Some(event.change.id),
-        &StatusChangeEvent::from(event),
-    )
+/// A change as its event: `status` for an endpoint's, `channel` for a channel's own.
+fn feed_event(event: &FeedEvent) -> Event {
+    match event {
+        FeedEvent::Status(event) => sse(
+            "status",
+            Some(event.change.id),
+            &StatusChangeEvent::from(event),
+        ),
+        FeedEvent::Channel(event) => sse(
+            "channel",
+            Some(event.change.id),
+            &ChannelChangeEvent::from(event),
+        ),
+    }
 }
 
 /// One follower's stream: what is queued first (`ready`, then a replay or `resync`), then
@@ -755,10 +826,10 @@ impl Following {
                 }
                 delivery = self.subscription.deliveries.recv() => match delivery {
                     Some(Delivery::Event(event)) => {
-                        if self.replayed.remove(&event.change.id) {
+                        if self.replayed.remove(&event.id()) {
                             continue;
                         }
-                        return Some(status_event(&event));
+                        return Some(feed_event(&event));
                     }
                     Some(Delivery::Resync(reason)) => {
                         return Some(sse(
@@ -818,7 +889,8 @@ fn last_event_id<'a>(headers: &'a HeaderMap, params: &'a EventParams) -> Option<
 /// Follow the tenant's status changes as Server-Sent Events.
 ///
 /// The first event is `ready`; load what you show after it. Then `status` events, one per
-/// recorded status change, each with the change's id as its event id. To resume after a
+/// recorded status change, each with the change's id as its event id, and `channel` events
+/// when a channel's status changes with no endpoint's (an endpoint was deleted). To resume after a
 /// disconnection send the last id received as `Last-Event-ID` (browsers do this by
 /// themselves; a client opening a new stream itself passes `last_event_id`): the changes
 /// since are replayed, possibly with a few you already have (they carry the current status,
@@ -838,8 +910,9 @@ fn last_event_id<'a>(headers: &'a HeaderMap, params: &'a EventParams) -> Option<
     ),
     responses(
         (status = 200, description = "An endless `text/event-stream`. Events: `ready` \
-            (`StreamReadyEvent`), `status` (`StatusChangeEvent`), `resync` (`StreamResyncEvent`), \
-            `heartbeat` (`StreamHeartbeatEvent`), `closed` (`StreamClosedEvent`)",
+            (`StreamReadyEvent`), `status` (`StatusChangeEvent`), `channel` \
+            (`ChannelChangeEvent`), `resync` (`StreamResyncEvent`), `heartbeat` \
+            (`StreamHeartbeatEvent`), `closed` (`StreamClosedEvent`)",
             content_type = "text/event-stream", body = String),
         EventProblems
     )
@@ -917,8 +990,8 @@ pub(crate) async fn stream_events(
         ));
     }
     for event in &replay {
-        replayed.insert(event.change.id);
-        queued.push_back(status_event(event));
+        replayed.insert(event.id());
+        queued.push_back(feed_event(event));
     }
     let following = Following {
         hub,

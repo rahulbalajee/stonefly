@@ -11,7 +11,8 @@ use serde_json::json;
 use stonefly_application::AppError;
 use stonefly_application::ports::{
     Bucket, ChangeRow, ChangeSource, ChannelStatusRow, EndpointDetailRow, EndpointStatusRow,
-    LatestMeasures, OverviewFilter, PageRequest, PollRow, Resolution, StatusEvent, StatusNow,
+    FeedEvent, LatestMeasures, OverviewFilter, PageRequest, PollRow, Resolution, StatusEvent,
+    StatusNow,
 };
 use stonefly_application::status::{
     EventSettings, GapReplay, Resume, ResyncReason, StatusEvents, StatusService, StatusSettings,
@@ -609,7 +610,7 @@ async fn a_follower_resumes_from_shortly_before_its_last_event_and_never_skips_o
     let Resume::Replay(replayed) = resume else {
         panic!("{resume:?}");
     };
-    let ids: Vec<_> = replayed.iter().map(|event| event.change.id).collect();
+    let ids: Vec<_> = replayed.iter().map(FeedEvent::id).collect();
     assert_eq!(ids, [early, later], "the last event itself is left out");
 
     assert_eq!(
@@ -658,7 +659,10 @@ async fn a_follower_too_far_behind_is_told_to_reload_never_given_a_partial_repla
         .resume(home, Some(&id_at(3_503, 3).to_string()))
         .await
         .unwrap();
-    assert_eq!(fits, Resume::Replay(vec![event(id_at(3_502, 2), HOME)]));
+    assert_eq!(
+        fits,
+        Resume::Replay(vec![FeedEvent::Status(event(id_at(3_502, 2), HOME))])
+    );
 }
 
 #[tokio::test]
