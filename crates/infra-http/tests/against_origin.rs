@@ -207,6 +207,8 @@ struct Probe {
     /// Successful reads that listed an older newest segment than the read of the same
     /// playlist before them.
     steps_back: usize,
+    /// Each warning `production_rate` gave since the last `forget`, as it was first given.
+    rate_warnings: Vec<String>,
 }
 
 impl Probe {
@@ -270,6 +272,7 @@ impl Probe {
             reached: BTreeMap::new(),
             down: None,
             steps_back: 0,
+            rate_warnings: Vec::new(),
         }
     }
 
@@ -301,6 +304,7 @@ impl Probe {
         self.worst.clear();
         self.reached.clear();
         self.down = None;
+        self.rate_warnings.clear();
     }
 
     fn result(&self, kind: CheckKind) -> &CheckResult {
@@ -574,6 +578,12 @@ impl Probe {
         let results: Vec<CheckResult> = self.state.results().cloned().collect();
         for result in results {
             let level = result.verdict.level;
+            if result.kind == CheckKind::ProductionRate
+                && level == Level::Warn
+                && self.rate_warnings.last() != Some(&result.verdict.summary)
+            {
+                self.rate_warnings.push(result.verdict.summary.clone());
+            }
             if !self.reached.contains_key(&(result.kind, level.as_str())) {
                 let unchanged_for = self.unchanged_for(result.verdict.rendition.as_ref());
                 self.reached
@@ -673,6 +683,16 @@ async fn a_stall_fails_playlist_stalled_once_the_playlist_stood_still_past_4_tar
         result.verdict.summary.contains("no new segment"),
         "{result:?}"
     );
+    // Nothing new arrives, so the live edge cannot say segments flow, nor that this is not a
+    // stall: neither its latest nor its worst verdict may.
+    for edge in [
+        probe.result(CheckKind::LiveEdge),
+        &probe.worst[&CheckKind::LiveEdge],
+    ] {
+        for claim in ["not a stall", "segments flow"] {
+            assert!(!edge.verdict.summary.contains(claim), "{edge:?}");
+        }
+    }
 
     // Each level lands on the first read past its factor. A playlist that stands still is
     // reloaded every half target duration, so that read comes at most half of one later.
@@ -918,7 +938,7 @@ async fn without_the_token_every_read_fails_403_and_the_record_shows_who_refused
 #[derive(Debug, Clone, Copy)]
 struct TwoEdges {
     segment: SignedDuration,
-    /// Each edge's cache TTL.
+    /// Each edge's cache TTL; zero for an edge that serves the origin's playlist uncached.
     ttls: [SignedDuration; 2],
     /// How far the program date times run behind the timeline from the first read on: the
     /// stream's latency, constant, so the stream is healthy throughout.
@@ -936,7 +956,9 @@ impl TwoEdges {
         setup.jitter = self.jitter;
         let probe = Probe::start(setup).await;
         for (edge, ttl) in self.ttls.into_iter().enumerate() {
-            probe.fault_on(edge, &Fault::StaleCache { ttl });
+            if ttl.is_positive() {
+                probe.fault_on(edge, &Fault::StaleCache { ttl });
+            }
             probe.fault_on(
                 edge,
                 &Fault::PdtSkew {
@@ -1039,25 +1061,116 @@ async fn a_starving_encoder_behind_edges_whose_copies_never_step_back_goes_down(
     );
 }
 
-/// The counterexample the two-edge runs found, for a rule PR to take up: the same starve as
-/// above, behind edges refilling every 1 and 2.5 target durations, is never called down. Each
-/// step back between the copies reads as a sequence restart, which clears the live edge's lag
-/// samples and the production rate's progress, so the live edge keeps "measuring" while the
-/// lag grows past 60 s, and the endpoint stays degraded on `production_rate` ("went back ...
-/// encoder restart or failover"). In a sweep (segments of 4 and 3.84 s, rates of 0.85 and
-/// 0.9 x, three start phases, reloads on time and jittered), the live edge had not failed
-/// after 15 minutes in 11 of the 24 runs with these TTLs and alternating reads, and in all 24
-/// with one edge uncached and the other at 10 s. Behind one edge, or two whose copies never
-/// step back, it fails 34 to 110 s after the encoder slows.
+/// The counterexample the two-edge runs found: the same starve, behind edges refilling every 1
+/// and 2.5 target durations, or behind an uncached edge and one refilling every 2.5. Read as a
+/// sequence restart, each step back between the copies cleared the live edge's lag samples
+/// and the production rate's progress, so the live edge kept "measuring" while the lag grew
+/// past 60 s and the endpoint stayed degraded on `production_rate` ("went back ... encoder
+/// restart or failover"); in a sweep the live edge had not failed after 15 minutes in 11 of
+/// 24 runs with TTLs of 4 and 10 s, and in all 24 with 0 and 10 s. A copy that lists what
+/// earlier reads already saw is now a stale copy, not a restart: it neither clears the
+/// measurement nor feeds it. The live edge fails 92 s after the encoder slows behind TTLs of 4
+/// and 10 s (40 steps back) and 108 s behind 0 and 10 s (52), against 38 s behind the edges
+/// above that never step back: once copies step back, any edge may serve any read, so a new
+/// segment's arrival is bounded by the oldest a copy may be (2.5 target durations) rather
+/// than by the previous read.
 #[tokio::test]
-#[ignore = "counterexample: copies stepping back mask a starving encoder; un-ignore with the rule fix"]
 async fn a_starving_encoder_behind_edges_whose_copies_step_back_goes_down() {
-    let (probe, failed) = starve_behind([secs(4), secs(10)]).await;
+    for ttls in [[secs(4), secs(10)], [SignedDuration::ZERO, secs(10)]] {
+        let (probe, failed) = starve_behind(ttls).await;
+        assert!(probe.steps_back > 0, "{ttls:?}: the copies never disagreed");
+        assert!(
+            failed.is_some_and(|failed| failed <= 120.0),
+            "{ttls:?}: {failed:?}, {} steps back\n{:?}\n{}",
+            probe.steps_back,
+            probe.result(CheckKind::LiveEdge),
+            probe.worst_levels()
+        );
+        assert!(
+            probe
+                .rate_warnings
+                .iter()
+                .all(|warning| !warning.contains("went back")),
+            "{ttls:?}: {:?}",
+            probe.rate_warnings
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_healthy_stream_behind_edges_whose_copies_step_back_never_reads_as_a_restart() {
+    // Every step back here is a copy from the staler edge, listing segments the reads already
+    // saw with the timestamps they had: never a sequence restart. So production_rate never
+    // warns "went back", and no rendition's history records a restart.
+    for ttls in [[secs(4), secs(10)], [SignedDuration::ZERO, secs(10)]] {
+        for (spread, jitter) in SPREADS {
+            let case = TwoEdges {
+                segment: secs(4),
+                ttls,
+                latency: secs(10),
+                spread,
+                jitter,
+            };
+            let mut probe = case.start().await;
+            probe.run(SignedDuration::from_mins(5)).await;
+            assert!(probe.steps_back > 0, "{case:?}: the copies never disagreed");
+            assert!(
+                probe.rate_warnings.is_empty(),
+                "{case:?}: {:?}",
+                probe.rate_warnings
+            );
+            for (key, rendition) in probe.state.history().renditions() {
+                assert_eq!(rendition.restart(), None, "{case:?}: {key}");
+            }
+            assert_eq!(probe.down, None, "{case:?}\n{}", probe.worst_levels());
+        }
+    }
+}
+
+// --- production_rate from the first read ----------------------------------------------------
+
+/// One edge caching for 6 s (1.5 target durations) in front of 3.84 s segments, read from
+/// the first request on: the first read's copy is as old as the cache made it, which no read
+/// before it can bound.
+async fn behind_one_cache_from_the_first_read() -> Probe {
+    let config = stream(millis(3_840), 6, &[("720p", 200_000), ("360p", 60_000)]);
+    let probe = Probe::start(Setup::new(config)).await;
+    probe.fault(&Fault::StaleCache { ttl: secs(6) });
+    probe
+}
+
+#[tokio::test]
+async fn a_cache_older_than_the_first_read_is_not_slow_production() {
+    // The cache refilled 0.3 s before the first read, just after a segment completed. The
+    // reads 4, 6 and 10 s later listed one new segment (the refill at 6 s): from the first
+    // read to the latest, 1 segment in 10 s where 2.6 were due, which warned "slower than
+    // real time" on a healthy stream 10 to 12 s in. Counted between the reads that first
+    // listed each segment, and judged on the shortest time they allow, it never warns.
+    let mut probe = behind_one_cache_from_the_first_read().await;
+    probe.run(SignedDuration::from_mins(2)).await;
+    assert!(probe.rate_warnings.is_empty(), "{:?}", probe.rate_warnings);
+    assert_eq!(probe.level(CheckKind::ProductionRate), Level::Ok);
+    assert_eq!(probe.down, None, "{}", probe.worst_levels());
+}
+
+#[tokio::test]
+async fn an_encoder_slow_from_the_first_read_still_warns_production_rate() {
+    // The same stream produced at 0.3 x real time from the start: a segment every 12.8 s.
+    let mut probe = behind_one_cache_from_the_first_read().await;
+    let started = probe.now();
+    probe.fault(&Fault::Drift { rate: 0.3 });
+    probe.run(SignedDuration::from_mins(2)).await;
+    let warned = probe
+        .reached(CheckKind::ProductionRate, Level::Warn)
+        .map(|reached| reached.at.duration_since(started).as_secs_f64());
     assert!(
-        failed.is_some_and(|failed| failed <= 120.0),
-        "{} steps back\n{:?}\n{}",
-        probe.steps_back,
-        probe.result(CheckKind::LiveEdge),
-        probe.worst_levels()
+        warned.is_some_and(|warned| warned <= 60.0),
+        "{warned:?}: {:?}",
+        probe.rate_warnings
+    );
+    assert!(
+        probe.rate_warnings[0].contains("slower than real time"),
+        "{:?}",
+        probe.rate_warnings
     );
 }

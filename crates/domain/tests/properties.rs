@@ -11,6 +11,10 @@
 //! - An encoder clock step the playlist signals never takes a healthy stream down, however far
 //!   either way, and an encoder that starves after one is still caught within that bound,
 //!   counted from the first read that could see the step.
+//! - Behind two to six CDN edges whose copies are out of step, handed out in turn or at
+//!   random, no read is taken for a restart; once one has served a stale copy, no new
+//!   segment's arrival is bounded later than the refresh of the copy that served it, nothing
+//!   takes a healthy stream down, and a slow encoder is still caught.
 //! - How reports are batched never changes a transition or the verdict.
 //! - No input panics, and the status always agrees with the check results.
 //!
@@ -32,10 +36,13 @@ use jiff::{SignedDuration, Timestamp};
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 use stonefly_domain::probe::{
-    CheckSet, EndpointState, FailureKind, FetchFailure, Level, Observations, ReadOutcome,
-    RenditionRead, RenditionSnapshot, Status, StatusChange, Thresholds,
+    CheckKind, CheckSet, EndpointState, FailureKind, FetchFailure, Level, Observations,
+    ReadOutcome, RenditionRead, RenditionSnapshot, Status, StatusChange, Thresholds,
 };
-use support::sim::{ClockStep, Origin, Pacing, Slow, agent_reads, agent_reads_paced, batches};
+use support::sim::{
+    ClockStep, Origin, Pacing, Served, Slow, Spread, agent_reads, agent_reads_paced,
+    agent_reads_served, agent_reads_through, batches,
+};
 use support::{key, plus, secs, ts};
 
 fn epoch() -> Timestamp {
@@ -70,6 +77,81 @@ fn run(reports: &[Observations]) -> (EndpointState, Vec<StatusChange>) {
         .flat_map(|report| state.apply(report, &checks, &thresholds))
         .collect();
     (state, changes)
+}
+
+/// What judging reads one report each showed: every status change, each warning of the
+/// production rate as it was first given, when a read first served a stale copy (a copy of the
+/// playlist older than one an earlier read saw), if one did, and each read from then on whose
+/// copy refreshed before the time the history bounds the arrival of its new segments by.
+struct Judged {
+    changes: Vec<StatusChange>,
+    rate_warnings: Vec<String>,
+    first_stale_copy: Option<Timestamp>,
+    late_bounds: Vec<String>,
+}
+
+/// Judges `reads` one report each, so every verdict between them is seen.
+fn run_each(reads: Vec<RenditionRead>) -> Judged {
+    judge_each(reads.into_iter().map(|read| (read, None)))
+}
+
+/// [`run_each`] over reads whose copy's last refresh the simulation knows.
+fn run_served(served: Vec<Served>) -> Judged {
+    judge_each(
+        served
+            .into_iter()
+            .map(|served| (served.read, Some(served.refreshed_at))),
+    )
+}
+
+fn judge_each(reads: impl Iterator<Item = (RenditionRead, Option<Timestamp>)>) -> Judged {
+    let checks = CheckSet::transport();
+    let thresholds = Thresholds::default();
+    let mut state = EndpointState::new();
+    let mut judged = Judged {
+        changes: Vec::new(),
+        rate_warnings: Vec::new(),
+        first_stale_copy: None,
+        late_bounds: Vec::new(),
+    };
+    for (read, refreshed_at) in reads {
+        let rendition = read.rendition.clone();
+        let started = read.started_at;
+        let report = Observations {
+            rendition_reads: vec![read],
+            clock_offset: Some(SignedDuration::ZERO),
+            ..Observations::default()
+        };
+        judged
+            .changes
+            .extend(state.apply(&report, &checks, &thresholds));
+        if let Some(rate) = state.result(CheckKind::ProductionRate)
+            && rate.verdict.level == Level::Warn
+            && judged.rate_warnings.last() != Some(&rate.verdict.summary)
+        {
+            judged.rate_warnings.push(rate.verdict.summary.clone());
+        }
+        let history = state.history().rendition(&rendition);
+        if judged.first_stale_copy.is_some()
+            && let Some(refreshed_at) = refreshed_at
+            && let Some(progress) = history.and_then(|history| history.progress().back())
+            && progress.at == started
+            && let Some(after) = progress.arrived_after
+            && after > refreshed_at
+        {
+            judged.late_bounds.push(format!(
+                "the read at {started} lists {} first, its copy refreshed at {refreshed_at}, \
+                 bounded after {after}",
+                progress.sequence
+            ));
+        }
+        if judged.first_stale_copy.is_none() {
+            judged.first_stale_copy = history
+                .and_then(|history| history.stale_copy())
+                .map(|copy| copy.at);
+        }
+    }
+    judged
 }
 
 fn origin(segment: f64, latency: f64, cache_ttl: f64, cache_phase: f64) -> Origin {
@@ -224,6 +306,258 @@ fn starve_after_step_deadline(
         .lag_trend_min_span_for(origin.segment)
         .as_secs_f64();
     growing.max(seen + span + sight)
+}
+
+/// Which edge serves each read: in turn, or at random.
+fn spread() -> impl Strategy<Value = Spread> {
+    prop_oneof![
+        2 => Just(Spread::Alternate),
+        1 => any::<u64>().prop_map(Spread::Shuffled),
+    ]
+}
+
+/// `origin` behind two CDN edges, as DNS round robin hands them out: each edge caches the
+/// playlist for its own TTL (`ttls`, in segments) and refills at its own phase (`phases`, as
+/// shares of its TTL), so consecutive reads can list an older newest segment than the read
+/// before.
+fn two_caches(origin: &Origin, ttls: (f64, f64), phases: (f64, f64)) -> [Origin; 2] {
+    let cache = |segments: f64, phase: f64| {
+        let cache_ttl = origin.segment * segments;
+        Origin {
+            cache_ttl,
+            cache_phase: cache_ttl * phase,
+            ..origin.clone()
+        }
+    };
+    [cache(ttls.0, phases.0), cache(ttls.1, phases.1)]
+}
+
+/// `origin` behind one CDN edge per entry of `caches`, each with its own TTL (in segments) and
+/// refill phase (as a share of its TTL): DNS round robin over more records than two, or a
+/// resolver that spreads requests at random, puts a read on any of them.
+fn several_caches(origin: &Origin, caches: &[(f64, f64)]) -> Vec<Origin> {
+    caches
+        .iter()
+        .map(|&(segments, phase)| {
+            let cache_ttl = origin.segment * segments;
+            Origin {
+                cache_ttl,
+                cache_phase: cache_ttl * phase,
+                ..origin.clone()
+            }
+        })
+        .collect()
+}
+
+/// [`slow_encoder_deadline`] behind several caches, judged as behind the stalest. Once a stale
+/// copy has shown the copies out of step, a read's new segment is taken to have reached its
+/// copy no earlier than the oldest a copy may be ([`Thresholds::copy_age_max_for`]) before the
+/// read, rather than at the previous read: that much more lag must build up in place of one
+/// reload interval.
+fn several_caches_deadline(
+    copies: &[Origin],
+    pacing: Pacing,
+    rate: f64,
+    start: f64,
+    read_time: f64,
+) -> f64 {
+    let stalest = copies
+        .iter()
+        .max_by(|one, other| one.cache_ttl.total_cmp(&other.cache_ttl))
+        .unwrap();
+    let oldest_copy = Thresholds::default()
+        .copy_age_max_for(secs(stalest.target()))
+        .as_secs_f64();
+    let reload = longest_reload(pacing, stalest) + read_time;
+    let further = (oldest_copy + read_time - reload).max(0.0);
+    slow_encoder_deadline(stalest, pacing, rate, start, read_time) + further / (1.0 - rate)
+}
+
+proptest! {
+    #![proptest_config(config(256))]
+
+    #[test]
+    fn a_healthy_cached_stream_never_warns_its_production_rate(
+        (mut origin, read_time, _) in field_stream(),
+        cache_segments in 0.0..2.5_f64,
+        phase_share in 0.0..1.0_f64,
+        first_share in 0.0..1.0_f64,
+        cadence in cadence(),
+    ) {
+        // From the very first read, whose copy may be as old as the cache's TTL, the count of
+        // new segments never reads as slower or faster than real time.
+        origin.cache_ttl = origin.segment * cache_segments;
+        origin.cache_phase = origin.cache_ttl * phase_share;
+        let pacing = cadence.pacing(&origin);
+        let first = origin.segment * (2.0 + first_share);
+        let reads = agent_reads_paced(&origin, "v.m3u8", first, 600.0, read_time, pacing);
+        let warnings = run_each(reads).rate_warnings;
+        prop_assert!(warnings.is_empty(), "read with {:?}: {:?}", pacing, warnings);
+    }
+
+    #[test]
+    fn a_healthy_stream_behind_two_caches_never_reads_a_restart_or_goes_down(
+        (origin, read_time, _) in field_stream(),
+        ttls in (0.0..2.5_f64, 0.0..2.5_f64),
+        phases in (0.0..1.0_f64, 0.0..1.0_f64),
+        cadence in cadence(),
+        spread in spread(),
+    ) {
+        // Every read that lists an older newest segment than the one before is a copy from
+        // the staler edge: never a sequence restart, and nothing it shows takes the stream
+        // down. playlist_stalled may warn, as behind one cache this old. Until a read has
+        // served such a copy, nothing tells two copies from one, and the live edge bounds a
+        // new segment's arrival as behind one cache; two copies whose sawtooths alias can
+        // then pass for growth, as they did before stale copies were told apart (pinned as
+        // `two_copies_that_never_step_back_can_alias`, measured in ADR 0012).
+        let copies = two_caches(&origin, ttls, phases);
+        let pacing = cadence.pacing(&copies[1]);
+        let reads = agent_reads_through(&copies, "v.m3u8", origin.segment * 2.0, 900.0, read_time, pacing, spread);
+        let judged = run_each(reads);
+        let restarts: Vec<_> = judged.rate_warnings.iter().filter(|warning| warning.contains("went back")).collect();
+        prop_assert!(restarts.is_empty(), "read with {:?} {:?}: {:?}", pacing, spread, restarts);
+        if let Some(stale) = judged.first_stale_copy {
+            for change in judged.changes.iter().filter(|change| change.at >= stale) {
+                prop_assert!(
+                    change.to != Status::Down,
+                    "healthy stream behind two caches read with {:?} {:?} went down at {}, after a stale copy at {}: {}",
+                    pacing,
+                    spread,
+                    change.at,
+                    stale,
+                    change.reason
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_healthy_stream_behind_several_caches_never_goes_down_from_the_first_stale_copy(
+        (origin, read_time, _) in field_stream(),
+        caches in prop::collection::vec((0.0..2.5_f64, 0.0..1.0_f64), 2..=6),
+        paced_by in any::<prop::sample::Index>(),
+        cadence in cadence(),
+        spread in spread(),
+    ) {
+        // Two to six edges, each caching for its own TTL within the stall tolerance, read in
+        // turn or at random: the edge serving a read may have served any earlier read, not
+        // the one two back. Once a stale copy has shown the copies out of step, a read that
+        // lists a segment first never bounds its arrival later than the refresh of the copy
+        // that served it (what the live edge's proof and the production rate rest on), and
+        // nothing any copy serves takes a healthy stream down or reads as a restart.
+        let copies = several_caches(&origin, &caches);
+        let pacing = cadence.pacing(&copies[paced_by.index(copies.len())]);
+        let served = agent_reads_served(&copies, "v.m3u8", origin.segment * 2.0, 900.0, read_time, pacing, spread);
+        let judged = run_served(served);
+        prop_assert!(
+            judged.late_bounds.is_empty(),
+            "behind {} caches read with {:?} {:?}: {:?}",
+            copies.len(),
+            pacing,
+            spread,
+            &judged.late_bounds[..judged.late_bounds.len().min(3)]
+        );
+        let restarts: Vec<_> = judged.rate_warnings.iter().filter(|warning| warning.contains("went back")).collect();
+        prop_assert!(restarts.is_empty(), "read with {:?} {:?}: {:?}", pacing, spread, restarts);
+        if let Some(stale) = judged.first_stale_copy {
+            for change in judged.changes.iter().filter(|change| change.at >= stale) {
+                prop_assert!(
+                    change.to != Status::Down,
+                    "healthy stream behind {} caches read with {:?} {:?} went down at {}, after a stale copy at {}: {}",
+                    copies.len(),
+                    pacing,
+                    spread,
+                    change.at,
+                    stale,
+                    change.reason
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_slow_encoder_behind_several_caches_takes_the_stream_down_within_the_bound(
+        (mut origin, read_time, _) in field_stream(),
+        caches in prop::collection::vec((0.0..2.5_f64, 0.0..1.0_f64), 2..=6),
+        paced_by in any::<prop::sample::Index>(),
+        rate in 0.85..0.97_f64,
+        cadence in cadence(),
+        spread in spread(),
+    ) {
+        // Two to six edges in turn or at random: the arrival bound that holds for any of them
+        // still catches a starve, within the looser bound it costs.
+        let start = 300.0;
+        origin.slow.push(Slow { from: start, until: f64::INFINITY, rate });
+        let copies = several_caches(&origin, &caches);
+        let pacing = cadence.pacing(&copies[paced_by.index(copies.len())]);
+        let deadline = several_caches_deadline(&copies, pacing, rate, start, read_time);
+        let reads = agent_reads_through(&copies, "v.m3u8", origin.segment * 2.0, deadline + 1.0, read_time, pacing, spread);
+        let judged = run_each(reads);
+
+        // Down while still healthy only before any read served a stale copy.
+        let started = plus(epoch(), start);
+        let early: Vec<_> = judged
+            .changes
+            .iter()
+            .filter(|change| change.at < started && change.to == Status::Down)
+            .filter(|change| judged.first_stale_copy.is_some_and(|stale| change.at >= stale))
+            .collect();
+        prop_assert!(early.is_empty(), "down while still healthy: {early:?}");
+        let down = judged
+            .changes
+            .iter()
+            .find(|change| change.at >= started && change.to == Status::Down);
+        prop_assert!(
+            down.is_some_and(|down| down.at <= plus(epoch(), deadline)),
+            "{rate:.3}x behind {} caches read with {pacing:?} {spread:?} not down {:.0} s after it turned slow: {:?}",
+            copies.len(),
+            deadline - start,
+            judged.changes.last()
+        );
+        let reason = &down.unwrap().reason;
+        prop_assert!(reason.contains("live_edge") && reason.contains("falling behind"), "{reason}");
+    }
+
+    #[test]
+    fn a_slow_encoder_behind_two_caches_takes_the_stream_down_within_the_bound(
+        (mut origin, read_time, _) in field_stream(),
+        ttls in (0.0..2.5_f64, 0.0..2.5_f64),
+        phases in (0.0..1.0_f64, 0.0..1.0_f64),
+        rate in 0.85..0.97_f64,
+        cadence in cadence(),
+        spread in spread(),
+    ) {
+        let start = 300.0;
+        origin.slow.push(Slow { from: start, until: f64::INFINITY, rate });
+        let copies = two_caches(&origin, ttls, phases);
+        let pacing = cadence.pacing(&copies[1]);
+        let deadline = several_caches_deadline(&copies, pacing, rate, start, read_time);
+        let reads = agent_reads_through(&copies, "v.m3u8", origin.segment * 2.0, deadline + 1.0, read_time, pacing, spread);
+        let judged = run_each(reads);
+
+        // Down while still healthy only before any read served a stale copy, as in the
+        // property above.
+        let started = plus(epoch(), start);
+        let early: Vec<_> = judged
+            .changes
+            .iter()
+            .filter(|change| change.at < started && change.to == Status::Down)
+            .filter(|change| judged.first_stale_copy.is_some_and(|stale| change.at >= stale))
+            .collect();
+        prop_assert!(early.is_empty(), "down while still healthy: {early:?}");
+        let down = judged
+            .changes
+            .iter()
+            .find(|change| change.at >= started && change.to == Status::Down);
+        prop_assert!(
+            down.is_some_and(|down| down.at <= plus(epoch(), deadline)),
+            "{rate:.3}x behind two caches read with {pacing:?} {spread:?} not down {:.0} s after it turned slow: {:?}",
+            deadline - start,
+            judged.changes.last()
+        );
+        let reason = &down.unwrap().reason;
+        prop_assert!(reason.contains("live_edge") && reason.contains("falling behind"), "{reason}");
+    }
 }
 
 proptest! {
@@ -420,6 +754,7 @@ proptest! {
         stalled in any::<bool>(),
         slowed in any::<bool>(),
         stepped in any::<bool>(),
+        second_cache in prop::option::of(0.5..2.5_f64),
     ) {
         if stalled {
             origin.stalls.push((200.0, 200.0 + origin.target() * 6.0));
@@ -432,7 +767,19 @@ proptest! {
             // Fast enough to fall behind within the run, so the failing path is covered too.
             origin.slow.push(Slow { from: 100.0, until: 400.0, rate: 0.6 });
         }
-        let reads = agent_reads(&origin, "v.m3u8", origin.segment * 2.0, 400.0, read_time);
+        let reads = match second_cache {
+            // Behind a second edge, whose copies step back, read in turn with the first.
+            Some(segments) => {
+                let staler = Origin {
+                    cache_ttl: origin.segment * segments,
+                    cache_phase: origin.segment * segments * 0.37,
+                    ..origin.clone()
+                };
+                let copies = [origin.clone(), staler];
+                agent_reads_through(&copies, "v.m3u8", origin.segment * 2.0, 400.0, read_time, Pacing::Rfc, Spread::Alternate)
+            }
+            None => agent_reads(&origin, "v.m3u8", origin.segment * 2.0, 400.0, read_time),
+        };
         let (fine, fine_changes) = run(&batches(epoch(), reads.clone(), small, SignedDuration::ZERO));
         let (coarse, coarse_changes) = run(&batches(epoch(), reads, large, SignedDuration::ZERO));
         prop_assert_eq!(fine_changes, coarse_changes);
@@ -533,6 +880,143 @@ fn a_starve_right_after_a_signalled_step_waits_for_the_trend() {
         "{after} s: {down:?}"
     );
     assert!(down.reason.contains("falling behind"), "{}", down.reason);
+}
+
+/// Pinned from the first soak of the two-cache properties: a known limit, not a requirement.
+/// Two caches (TTLs of 7.93 and 8.92 s over 3.84 s segments) read in turn every 4.32 s, about
+/// half the staler TTL, never serve a copy older than the read before, so nothing shows that
+/// two copies serve the reads, and a new segment is taken to have reached its copy after the
+/// previous read, which came from the other copy. For 22 s each read lists one new segment
+/// while the lag climbs 0.48 s a read, and the live edge calls it falling behind; the stream
+/// recovers at the next read. Stonefly behaved the same before stale copies were told apart,
+/// since no read here steps back. Bounding every arrival from the first read on as once copies
+/// are out of step closes it, at the cost ADR 0012 measures; the `Age` header would tell the
+/// copies apart.
+#[test]
+fn two_copies_that_never_step_back_can_alias() {
+    let origin = origin(3.84, 2.955_764_376_053_357, 0.0, 0.0);
+    let copies = two_caches(
+        &origin,
+        (2.064_688_404_562_888, 2.323_134_113_366_168),
+        (0.403_112_466_211_733_7, 0.0),
+    );
+    let pacing = Cadence::Ttls(0.484_384_836_019_556_56).pacing(&copies[1]);
+    assert_eq!(
+        pacing,
+        Pacing::Every(copies[1].cache_ttl * 0.484_384_836_019_556_56)
+    );
+    let reads = agent_reads_through(
+        &copies,
+        "v.m3u8",
+        3.84 * 2.0,
+        300.0,
+        0.02,
+        pacing,
+        Spread::Alternate,
+    );
+    let Judged {
+        changes,
+        rate_warnings,
+        first_stale_copy,
+        ..
+    } = run_each(reads);
+    assert!(rate_warnings.is_empty(), "{rate_warnings:?}");
+    let down: Vec<_> = changes
+        .iter()
+        .filter(|change| change.to == Status::Down)
+        .map(|change| change.at.duration_since(epoch()).as_secs_f64())
+        .collect();
+    assert_eq!(down.len(), 1, "{changes:#?}");
+    assert!((141.0..142.0).contains(&down[0]), "{down:?}");
+    // The first stale copy comes 17 s after: from then on the arrival bound reaches back as
+    // far as a copy may be old, and the stream stays up.
+    let stale = first_stale_copy.map(|stale| stale.duration_since(epoch()).as_secs_f64());
+    assert!(stale.is_some_and(|stale| stale > down[0]), "{stale:?}");
+}
+
+/// Found by the random sweep in `edge_copies_sweep.rs` with the arrival bound kept at one
+/// cache's after stale copies: two edges (TTLs of 7.64 and 9.03 s over 3.84 s segments) read
+/// in turn at RFC pacing serve stale copies from early on, and a new segment that reached the
+/// copy serving a read before the read before it (served by the other copy) looked up to a
+/// reload interval fresher than it was, which passed for growth. Bounded by the oldest a copy
+/// may be once a stale copy has shown the copies out of step, the stream stays up.
+#[test]
+fn a_healthy_stream_behind_copies_out_of_step_stays_up() {
+    let origin = Origin {
+        window: 6,
+        ..origin(3.84, 13.792_859_817_048_514, 0.0, 0.0)
+    };
+    let copies = two_caches(
+        &origin,
+        (1.989_263_838_573_753_8, 2.351_342_498_460_437),
+        (0.428_149_732_198_079_5, 0.213_293_988_409_670_84),
+    );
+    let reads = agent_reads_through(
+        &copies,
+        "v.m3u8",
+        3.84 * 2.0,
+        900.0,
+        0.02,
+        Pacing::Rfc,
+        Spread::Alternate,
+    );
+    let judged = run_each(reads);
+    assert!(judged.first_stale_copy.is_some());
+    assert!(
+        judged.rate_warnings.is_empty(),
+        "{:?}",
+        judged.rate_warnings
+    );
+    let down: Vec<_> = judged
+        .changes
+        .iter()
+        .filter(|change| change.to == Status::Down)
+        .collect();
+    assert!(down.is_empty(), "{down:#?}");
+}
+
+/// Pinned from `healthy_streams_behind_several_edges` in `edge_copies_sweep.rs`: four edges
+/// (TTLs of 0, 1.92, 7.68 and 9.6 s over 3.84 s segments, refreshing in step) handed out at
+/// random, read at RFC pacing. The read two back is not the previous read of the copy serving
+/// a read once more than two copies take turns: bounded by it, a new segment from a copy last
+/// read further back was taken to have reached that copy later than it had, and the live edge
+/// called the healthy stream falling behind after stale copies had shown the copies out of
+/// step. Bounded by the oldest a copy may be, whichever served the read, it stays up.
+#[test]
+fn a_healthy_stream_behind_four_copies_handed_out_at_random_stays_up() {
+    for latency in [1.0, 3.5] {
+        let origin = Origin {
+            window: 6,
+            ..origin(3.84, 3.84 * latency, 0.0, 0.0)
+        };
+        let copies = several_caches(&origin, &[(0.0, 0.0), (0.5, 0.0), (2.0, 0.0), (2.5, 0.0)]);
+        let served = agent_reads_served(
+            &copies,
+            "v.m3u8",
+            3.84 * 2.0,
+            900.0,
+            0.02,
+            Pacing::Rfc,
+            Spread::Shuffled(7),
+        );
+        let judged = run_served(served);
+        let stale = judged.first_stale_copy.unwrap();
+        let down: Vec<_> = judged
+            .changes
+            .iter()
+            .filter(|change| change.to == Status::Down)
+            .map(|change| (change.at, &change.reason))
+            .collect();
+        assert!(
+            down.is_empty(),
+            "latency {latency}, stale copy at {stale}: {down:#?}"
+        );
+        assert!(
+            judged.late_bounds.is_empty(),
+            "{:?}",
+            &judged.late_bounds[..judged.late_bounds.len().min(3)]
+        );
+    }
 }
 
 fn arbitrary_report() -> impl Strategy<Value = Observations> {

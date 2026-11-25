@@ -42,6 +42,10 @@ fn steady(probe: &mut Probe, rendition: &str, from: f64, count: u32, first_seque
 }
 
 mod production_rate {
+    use stonefly_domain::probe::ReadOutcome;
+
+    use crate::support::sim::{Origin, Pacing, Slow, agent_reads, agent_reads_paced};
+
     use super::*;
 
     #[test]
@@ -160,6 +164,117 @@ mod production_rate {
             Level::Warn,
             "2 reads in a row failed: invalid playlist: the playlist's target duration is not positive",
         );
+    }
+
+    #[test]
+    fn a_cache_older_than_the_first_read_is_not_slow_production() {
+        // Pinned from the fake origin: 3.84 s segments under a 4 s target, a cache refilled
+        // every 6 s, the first read 0.3 s after a refill that brought a new segment. Reads 4,
+        // 6 and 10 s later saw one new segment, the copy refilled at 6 s; counted from the
+        // first read to the latest, that was 1 segment in 10 s where 2.6 were due, and the
+        // check warned on a healthy stream. (The refills fall 0.01 s after a segment
+        // completes, as they do on the origin, whose clock has no rounding.)
+        let origin = Origin {
+            epoch: t0(),
+            segment: 3.84,
+            latency: 0.0,
+            cache_ttl: 6.0,
+            cache_phase: 0.01,
+            stalls: Vec::new(),
+            slow: Vec::new(),
+            steps: Vec::new(),
+            window: 6,
+        };
+        let first = 3.84 * 25.0 + 0.3;
+        let mut probe = Probe::default();
+        for read in agent_reads(&origin, KEY, first, first + 120.0, 0.02) {
+            let started = read.started_at;
+            probe.read(read);
+            let rate = probe.verdict(CheckKind::ProductionRate);
+            assert_ne!(rate.level, Level::Warn, "at {started}: {rate:?}");
+        }
+        assert_verdict(
+            probe.verdict(CheckKind::ProductionRate),
+            Level::Ok,
+            "new segments in",
+        );
+    }
+
+    #[test]
+    fn a_segment_counted_from_the_reads_that_first_listed_it_is_not_slow_production() {
+        // 4 s segments behind a cache refilling every 7.96 s, read every 6 s from 0.01 s
+        // after a refill that brought a new segment. The next refill, 0.04 s before a segment
+        // completes, brings one segment; the read 12 s after the first lists it first. One
+        // segment in the 12 s between those reads is below 0.4x of the 3 due, but it reached
+        // the copy after the second read, 6 s after the first ended: too short a time to judge
+        // (8 s). The next refill brings two more, and the count is right.
+        let origin = Origin {
+            epoch: t0(),
+            segment: 4.0,
+            latency: 0.0,
+            cache_ttl: 7.96,
+            cache_phase: 0.01,
+            stalls: Vec::new(),
+            slow: Vec::new(),
+            steps: Vec::new(),
+            window: 6,
+        };
+        let first = 0.01 + 7.96 * 100.0 + 0.01;
+        let mut probe = Probe::default();
+        let reads = agent_reads_paced(&origin, KEY, first, first + 120.0, 0.02, Pacing::Every(6.0));
+        let listed: Vec<u64> = reads
+            .iter()
+            .take(4)
+            .filter_map(|read| match &read.outcome {
+                ReadOutcome::Ok(snapshot) => Some(snapshot.newest_sequence),
+                ReadOutcome::Failed(_) => None,
+            })
+            .collect();
+        assert_eq!(listed[1], listed[0], "{listed:?}");
+        assert_eq!(listed[2], listed[0] + 1, "{listed:?}");
+        assert_eq!(listed[3], listed[0] + 3, "{listed:?}");
+        for read in reads {
+            let started = read.started_at;
+            probe.read(read);
+            let rate = probe.verdict(CheckKind::ProductionRate);
+            assert_ne!(rate.level, Level::Warn, "at {started}: {rate:?}");
+        }
+    }
+
+    #[test]
+    fn an_encoder_slow_from_the_first_read_still_warns() {
+        // The same stream produced at 0.3 x real time from the start: a segment every 12.8 s.
+        // The first read's copy may be any age, so the count runs from it only as the latest
+        // possible arrival of its segment; the slow production still shows within a minute.
+        let origin = Origin {
+            epoch: t0(),
+            segment: 3.84,
+            latency: 0.0,
+            cache_ttl: 6.0,
+            cache_phase: 0.0,
+            stalls: Vec::new(),
+            slow: vec![Slow {
+                from: 0.0,
+                until: f64::INFINITY,
+                rate: 0.3,
+            }],
+            steps: Vec::new(),
+            window: 6,
+        };
+        let first = 100.3;
+        let mut probe = Probe::default();
+        let mut warned = None;
+        for read in agent_reads(&origin, KEY, first, first + 120.0, 0.02) {
+            let started = read.started_at;
+            probe.read(read);
+            let rate = probe.verdict(CheckKind::ProductionRate);
+            if rate.level == Level::Warn && warned.is_none() {
+                assert!(rate.summary.contains("slower than real time"), "{rate:?}");
+                warned = Some(started.duration_since(at(first)).as_secs_f64());
+            }
+        }
+        let warned = warned.unwrap();
+        assert!(warned <= 60.0, "warned {warned} s after the first read");
     }
 
     #[test]
@@ -698,6 +813,303 @@ mod live_edge {
             "not advancing for 21 s",
         );
         assert_eq!(probe.status(), Status::Degraded);
+    }
+
+    #[test]
+    fn a_stall_is_never_called_steady_latency() {
+        // The newest segment stops at 119 for 51 s: the lag climbs with the clock, through
+        // the 3 segments above which it counts as behind and the 6 above which it warns. No
+        // new segment arrives, so the live edge cannot know whether segments flow or at what
+        // rate: it must not say so, and it names the stall it sees instead.
+        let mut probe = Probe::default();
+        steady_lag(&mut probe, 0.0, 100, 25.0);
+        for step in 1..=17_u32 {
+            let offset = 114.0 + 3.0 * f64::from(step);
+            probe.read(lagging(offset, 119, 25.0 + 3.0 * f64::from(step)));
+            let verdict = probe.verdict(CheckKind::LiveEdge);
+            for claim in ["not a stall", "segments flow", "right rate"] {
+                assert!(!verdict.summary.contains(claim), "{offset}: {verdict:?}");
+            }
+            // Past the stall warning (2.5 target durations) nothing calls the lag steady.
+            if offset - 114.0 > 15.0 {
+                assert!(!verdict.summary.contains("steady"), "{offset}: {verdict:?}");
+            }
+        }
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Warn,
+            "live edge 76 s behind real time and rising: the playlist has listed no new segment \
+             for 51 s (judged by playlist_stalled)",
+        );
+        assert_eq!(probe.verdict(CheckKind::PlaylistStalled).level, Level::Fail);
+    }
+}
+
+/// Copies of one playlist from CDN edges out of step with each other (DNS round robin hands
+/// out edges whose caches refill at different times), against restarts and failovers, which
+/// also list an older newest segment than the read before.
+mod copies {
+    use stonefly_domain::probe::{RenditionRead, RenditionSnapshot, Restart};
+
+    use super::*;
+
+    /// Segment `sequence` as the newest of a playlist on one timeline of 6 s segments, segment
+    /// 100 starting 31 s before `at(0)`: a read at `at(6k)` listing segment `100 + k` sees the
+    /// live edge 25 s behind.
+    fn on_timeline(sequence: u64) -> RenditionSnapshot {
+        let mut listed = snapshot(sequence);
+        let index = f64::from(u32::try_from(sequence).unwrap()) - 100.0;
+        listed.newest_segment_start = Some(at(6.0 * index - 31.0));
+        listed
+    }
+
+    fn read(offset: f64, listed: RenditionSnapshot) -> RenditionRead {
+        ok_read(KEY, at(offset), listed)
+    }
+
+    /// Twenty reads 6 s apart from `at(0)`, listing segments 100 to 119 as they arrive.
+    fn warm_up(probe: &mut Probe) {
+        for index in 0..20_u32 {
+            let offset = 6.0 * f64::from(index);
+            probe.read(read(offset, on_timeline(100 + u64::from(index))));
+        }
+    }
+
+    fn restart(probe: &Probe) -> Option<Restart> {
+        probe
+            .state
+            .history()
+            .rendition(&support::key(KEY))
+            .unwrap()
+            .restart()
+            .copied()
+    }
+
+    #[test]
+    fn a_copy_from_an_edge_one_segment_behind_is_not_a_restart() {
+        // Reads alternate between an edge that keeps up and one whose cache holds the
+        // playlist a segment longer: every other read lists the segment before the newest
+        // already seen, with the timestamps it had then.
+        let mut probe = Probe::default();
+        warm_up(&mut probe);
+        for index in 0..20_u32 {
+            let offset = 120.0 + 6.0 * f64::from(index);
+            let newest = 120 + u64::from(index);
+            probe.read(read(offset, on_timeline(newest)));
+            probe.read(read(offset + 3.0, on_timeline(newest - 1)));
+            assert_eq!(restart(&probe), None, "at {offset}");
+        }
+        assert_verdict(
+            probe.verdict(CheckKind::ProductionRate),
+            Level::Ok,
+            "new segments in",
+        );
+        assert_verdict(
+            probe.verdict(CheckKind::PlaylistStalled),
+            Level::Ok,
+            "advancing, newest segment 139",
+        );
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Ok,
+            "pipeline latency",
+        );
+        assert!(probe.changes.iter().all(|change| change.to == Status::Up));
+    }
+
+    #[test]
+    fn a_starving_encoder_behind_copies_that_step_back_is_still_caught() {
+        // From 120 s the encoder delivers a 6 s segment every 7.5 s (0.8 x real time): the
+        // edge that keeps up lists one more at each of its reads, the lag 1.5 s higher each
+        // time, and the other edge lists the segment before in between. Read as restarts, the
+        // copies would clear the lags at every other read and the live edge would never judge.
+        let mut probe = Probe::default();
+        warm_up(&mut probe);
+        for index in 0..18_u32 {
+            let offset = 120.0 + 7.5 * f64::from(index);
+            let newest = 120 + u64::from(index);
+            probe.read(read(offset, on_timeline(newest)));
+            probe.read(read(offset + 3.75, on_timeline(newest - 1)));
+        }
+        assert_eq!(restart(&probe), None);
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Fail,
+            "falling behind real time",
+        );
+        let down = probe
+            .changes
+            .iter()
+            .find(|change| change.to == Status::Down)
+            .unwrap();
+        // Copies out of step: any edge may serve any read, so a new segment reached the copy
+        // serving it no earlier than that copy may be old, 2.5 target durations (15 s) before
+        // the read: 15.1 s before its end. The lag less that must top the 25.1 s floor by a
+        // segment and the margin (7.5 s) at two new segments in a row: at the reads 120 and
+        // 127.5 s into the starve, when the lag is 49.1 and 50.6 s.
+        assert_eq!(down.at, at(120.0 + 7.5 * 17.0 + READ_TIME));
+        assert!(down.reason.contains("live_edge"), "{}", down.reason);
+    }
+
+    #[test]
+    fn a_new_segment_is_bounded_by_the_age_of_whichever_copy_served_it() {
+        // Three edges take turns once a stale copy has shown the copies out of step. Edge A
+        // lists 120 at 120 s; B and C, refreshed since, list 120 too at 122 and 124 s; A lists
+        // 121 at 126 s. A was last read at 120 s and may have refreshed right after, so 121 can
+        // have reached it any time from then: the read two back, at 122 s, was another edge's.
+        // DNS may hand out any edge for any read, so the bound reaches back as far as a copy may
+        // be old, the stall tolerance (2.5 target durations, 15 s), whichever edge served it.
+        let mut probe = Probe::default();
+        warm_up(&mut probe);
+        probe.read(read(117.0, on_timeline(118)));
+        for (offset, newest) in [(120.0, 120), (122.0, 120), (124.0, 120), (126.0, 121)] {
+            probe.read(read(offset, on_timeline(newest)));
+        }
+        let history = probe.state.history().rendition(&support::key(KEY)).unwrap();
+        assert!(history.stale_copy().is_some());
+        let latest = history.progress().back().unwrap();
+        assert_eq!(latest.sequence, 121);
+        assert!(
+            latest.arrived_after.is_some_and(|after| after <= at(120.0)),
+            "{latest:?}"
+        );
+        assert_eq!(latest.arrived_after, Some(at(126.0 - 15.0)));
+        assert_eq!(
+            history
+                .lag_samples()
+                .back()
+                .and_then(|sample| sample.first_seen_within),
+            Some(SignedDuration::from_secs_f64(15.0 + READ_TIME))
+        );
+    }
+
+    #[test]
+    fn a_copy_age_past_any_time_bounds_no_arrival() {
+        // A target duration so long that the oldest a copy may be reaches back past any time
+        // there is. Once copies are out of step, a new segment's arrival is then bounded by
+        // nothing, as at a first read, and is never taken to be the read itself.
+        let long = |sequence| {
+            let mut listed = snapshot(sequence);
+            listed.target_duration = SignedDuration::from_secs(i64::MAX / 2);
+            listed
+        };
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), long(100)));
+        probe.read(ok_read(KEY, at(6.0), long(101)));
+        probe.read(ok_read(KEY, at(9.0), long(100)));
+        probe.read(ok_read(KEY, at(12.0), long(102)));
+        let history = probe.state.history().rendition(&support::key(KEY)).unwrap();
+        assert!(history.stale_copy().is_some());
+        let latest = history.progress().back().unwrap();
+        assert_eq!(latest.sequence, 102);
+        assert_eq!(latest.arrived_after, None);
+    }
+
+    #[test]
+    fn a_stale_copy_does_not_hide_a_stall() {
+        // The edge that keeps up stops at 119 (the encoder stalled); the other still serves
+        // its copy listing 118. The older copy must neither restart the stall's clock nor
+        // count as an advance when the newer one is read again.
+        let mut probe = Probe::default();
+        warm_up(&mut probe);
+        for index in 0..5_u32 {
+            let offset = 117.0 + 6.0 * f64::from(index);
+            probe.read(read(offset, on_timeline(118)));
+            probe.read(read(offset + 3.0, on_timeline(119)));
+        }
+        assert_eq!(restart(&probe), None);
+        assert_verdict(
+            probe.verdict(CheckKind::PlaylistStalled),
+            Level::Fail,
+            "no new segment for 30 s",
+        );
+        assert_eq!(probe.status(), Status::Down);
+    }
+
+    #[test]
+    fn a_restart_that_reuses_recent_numbers_on_a_new_timeline_is_a_restart() {
+        // An encoder restarted with numbers a segment or two below the newest seen: segment
+        // 117 again, but stamped now, 18 s after the 117 read before. Not a copy of anything
+        // seen, so a restart: reported, and the live edge measured afresh.
+        let mut probe = Probe::default();
+        warm_up(&mut probe);
+        let completed = at(120.0 + READ_TIME);
+        probe.read(read(120.0, with_lag(snapshot(117), completed, 25.0)));
+        assert_eq!(
+            restart(&probe).map(|restart| (restart.from, restart.to)),
+            Some((119, 117))
+        );
+        assert_verdict(
+            probe.verdict(CheckKind::ProductionRate),
+            Level::Warn,
+            "went back from 119 to 117",
+        );
+        assert_verdict(
+            probe.verdict(CheckKind::LiveEdge),
+            Level::Unknown,
+            "measuring whether it is steady",
+        );
+    }
+
+    #[test]
+    fn a_failover_that_signals_a_break_the_known_timeline_lacks_is_a_restart() {
+        // A failover to a pipeline a segment behind, which signals the switch with a
+        // discontinuity before 117 where the reads before listed none: the same numbers
+        // and timestamps, but not the same playlist.
+        let mut probe = Probe::default();
+        warm_up(&mut probe);
+        probe.read(read(120.0, with_break(on_timeline(118), 117, None)));
+        assert_eq!(
+            restart(&probe).map(|restart| (restart.from, restart.to)),
+            Some((119, 118))
+        );
+    }
+
+    #[test]
+    fn a_copy_further_behind_than_the_stall_tolerance_is_a_restart() {
+        // Without timestamps only the distance can tell. A cache the stall check tolerates
+        // (up to 2.5 target durations, 15 s) holds a copy at most three 6 s segments behind
+        // the newest; four is further than any copy a healthy edge serves.
+        let mut probe = Probe::default();
+        steady(&mut probe, KEY, 0.0, 20, 100);
+        probe.read(ok_read(KEY, at(117.0), snapshot(116)));
+        assert_eq!(restart(&probe), None);
+        assert_ne!(probe.verdict(CheckKind::ProductionRate).level, Level::Warn);
+        probe.read(ok_read(KEY, at(120.0), snapshot(115)));
+        assert_verdict(
+            probe.verdict(CheckKind::ProductionRate),
+            Level::Warn,
+            "went back from 119 to 115",
+        );
+    }
+
+    #[test]
+    fn a_copy_from_before_a_signalled_clock_step_is_not_a_restart() {
+        // The encoder's clock stepped back 60 s at segment 118 and the playlist said so. The
+        // reads that keep up listed 116 and then 119, so 117 and 118 were never anyone's
+        // newest; a copy listing 117, on the old clock, still fits: it ends one segment
+        // before 119 starts, once the signalled jump is taken out.
+        let mut probe = Probe::default();
+        for index in 0..17_u32 {
+            let offset = 6.0 * f64::from(index);
+            probe.read(read(offset, on_timeline(100 + u64::from(index))));
+        }
+        let mut stepped = on_timeline(119);
+        stepped.newest_segment_start = Some(at(6.0 * 19.0 - 31.0 - 60.0));
+        probe.read(read(108.0, with_break(stepped, 118, Some(-60.0))));
+        probe.read(read(111.0, on_timeline(117)));
+        assert_eq!(restart(&probe), None);
+        assert_ne!(probe.verdict(CheckKind::ProductionRate).level, Level::Warn);
+
+        // On a clock that never stepped, a copy listing 117 ends 60 s too late: not this
+        // timeline.
+        let mut unstepped = on_timeline(117);
+        unstepped.newest_segment_start = Some(at(6.0 * 17.0 - 31.0 + 60.0));
+        probe.read(read(114.0, unstepped));
+        assert_eq!(
+            restart(&probe).map(|restart| (restart.from, restart.to)),
+            Some((119, 117))
+        );
     }
 }
 

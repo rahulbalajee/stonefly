@@ -97,11 +97,22 @@ pub struct RenditionHistory {
     last_read_at: Timestamp,
     latest: Option<RenditionSnapshot>,
     last_ok_at: Option<Timestamp>,
+    /// Whether a read has served a stale copy: the rendition is read through several copies
+    /// of the playlist out of step (DNS round robin over CDN edges whose caches refill at
+    /// different times), so a read may come from any copy, not only the one that served the
+    /// read before it. Kept across restarts, since how the endpoint is delivered does not
+    /// change with the encoder.
+    copies_out_of_step: bool,
     newest_first_seen_at: Option<Timestamp>,
+    newest_last_listed_at: Option<Timestamp>,
     advanced: bool,
     failures: Option<FailureRun>,
     progress: VecDeque<Progress>,
     restart: Option<Restart>,
+    stale_copy: Option<StaleCopy>,
+    /// Where the reads placed the newest segment of each, by sequence number, from a little
+    /// further back than a stale copy may reach: what a step back is compared with.
+    known_starts: BTreeMap<u64, Timestamp>,
     timeline_reset: Option<TimelineReset>,
     latest_lag: Option<LagReading>,
     lag_samples: VecDeque<LagSample>,
@@ -114,11 +125,15 @@ impl RenditionHistory {
             last_read_at: first_seen,
             latest: None,
             last_ok_at: None,
+            copies_out_of_step: false,
             newest_first_seen_at: None,
+            newest_last_listed_at: None,
             advanced: false,
             failures: None,
             progress: VecDeque::new(),
             restart: None,
+            stale_copy: None,
+            known_starts: BTreeMap::new(),
             timeline_reset: None,
             latest_lag: None,
             lag_samples: VecDeque::new(),
@@ -131,12 +146,16 @@ impl RenditionHistory {
         self.last_read_at
     }
 
-    /// The latest successful read. Its target duration is always positive: a read without
-    /// one is recorded as an invalid read instead, so every check may divide by it.
+    /// The freshest successful read: the latest one that did not serve a stale copy (see
+    /// [`Self::stale_copy`]), so its newest segment is the newest seen since the latest
+    /// restart. Its target duration is always positive: a read without one is recorded as an
+    /// invalid read instead, so every check may divide by it.
     pub fn latest(&self) -> Option<&RenditionSnapshot> {
         self.latest.as_ref()
     }
 
+    /// Start of the latest successful read, stale copies included: each is a read that found
+    /// nothing newer than what was already seen.
     pub fn last_ok_at(&self) -> Option<Timestamp> {
         self.last_ok_at
     }
@@ -156,13 +175,19 @@ impl RenditionHistory {
         self.failures.as_ref()
     }
 
-    /// Newest sequence per successful read, oldest first.
+    /// Each read that first listed its newest segment, oldest first, since the latest
+    /// restart and over the production rate's horizon.
     pub fn progress(&self) -> &VecDeque<Progress> {
         &self.progress
     }
 
     pub fn restart(&self) -> Option<&Restart> {
         self.restart.as_ref()
+    }
+
+    /// The latest read that served a stale copy since the latest restart.
+    pub fn stale_copy(&self) -> Option<&StaleCopy> {
+        self.stale_copy.as_ref()
     }
 
     /// What last started the live edge's measurement afresh on a read that listed new
@@ -178,7 +203,8 @@ impl RenditionHistory {
     /// Measured lags, oldest first, ending with the latest one, over the live edge's growth
     /// window (see [`Thresholds::lag_growth_window_for`]). Cleared on a sequence restart, and
     /// on a [`TimelineReset`]: when the playlist signals a timeline break across which its
-    /// timestamps jump, or when a read cannot show whether they jump before a new segment.
+    /// timestamps jump, or when a read cannot show whether they jump before a new segment. A
+    /// stale copy adds none: its lag is how old the copy is, not how far the stream is behind.
     pub fn lag_samples(&self) -> &VecDeque<LagSample> {
         &self.lag_samples
     }
@@ -228,21 +254,46 @@ impl RenditionHistory {
     ) {
         let at = read.started_at;
         let sequence = snapshot.newest_sequence;
-        // The start of the previous successful read: it did not list the segment this read
-        // lists first, so that segment reached the playlist after it.
-        let previous_ok = self.last_ok_at;
-        let mut first_listed = false;
         self.failures = None;
-        match self
+        self.last_ok_at = Some(at);
+        // A time after which the copy that served this read last refreshed, when it took the
+        // origin's playlist with the newest segment this read lists. Behind one cache, the
+        // latest read that listed the newest segment seen so far: that copy did not hold this
+        // one then (a stale copy in between says nothing of it), so it refreshed since. Once a
+        // stale copy has shown copies out of step, the copy serving this read may not have
+        // served that read, nor any read since its own refresh: DNS round robin over more
+        // records than two, or a resolver that spreads requests at random, may hand out any
+        // edge for any read. What still bounds its refresh then is how old a copy can be,
+        // which holds whichever edge served the read and however many there are.
+        let previously_listed = self.newest_last_listed_at;
+        let arrived_after = if self.copies_out_of_step {
+            previously_listed.and_then(|_| copy_refreshed_after(at, snapshot, thresholds))
+        } else {
+            previously_listed
+        };
+        let growth_window =
+            thresholds.lag_growth_window_for(snapshot.target_duration, snapshot.segment_seconds());
+        let newest = match self
             .latest
             .as_ref()
-            .map(|previous| previous.newest_sequence)
+            .map(|freshest| freshest.newest_sequence)
         {
-            None => self.newest_first_seen_at = Some(at),
-            Some(previous) if sequence > previous => {
+            None => Newest::First,
+            Some(previous) if sequence > previous => Newest::Advanced(previous),
+            Some(previous) if sequence < previous => {
+                if self.is_stale_copy(snapshot, thresholds) {
+                    Newest::StaleCopy(previous)
+                } else {
+                    Newest::Restarted(previous)
+                }
+            }
+            Some(_) => Newest::Same,
+        };
+        match newest {
+            Newest::First => self.newest_first_seen_at = Some(at),
+            Newest::Advanced(previous) => {
                 self.advanced = true;
                 self.newest_first_seen_at = Some(at);
-                first_listed = true;
                 // The playlist says the timeline broke among the segments this read lists
                 // first, and the clock jumped there: an encoder that stepped its clock or a
                 // failover to another pipeline. Or the read cannot show whether it did, and a
@@ -257,13 +308,30 @@ impl RenditionHistory {
                     self.timeline_reset = Some(reset);
                 }
             }
-            Some(previous) if sequence < previous => {
+            Newest::StaleCopy(previous) => {
+                // A copy of the playlist as an earlier read saw it, from an edge whose cache
+                // refilled earlier: no restart, and nothing newer than what is known. Its lag
+                // is the copy's age, not the stream's latency; its newest segment neither
+                // advances nor restarts the stall; and it shows no production. It only adds
+                // where it places its newest segment, for the next copy to be compared with.
+                self.copies_out_of_step = true;
+                self.stale_copy = Some(StaleCopy {
+                    at,
+                    newest: sequence,
+                    behind: previous - sequence,
+                });
+                self.remember_start(snapshot, thresholds);
+                return;
+            }
+            Newest::Restarted(previous) => {
                 self.restart = Some(Restart {
                     at,
                     from: previous,
                     to: sequence,
                 });
                 self.progress.clear();
+                self.stale_copy = None;
+                self.known_starts.clear();
                 // A restart or a failover starts a new timeline, whose latency says nothing
                 // about the old one's, so the live edge is measured afresh.
                 self.lag_samples.clear();
@@ -271,17 +339,31 @@ impl RenditionHistory {
                 self.advanced = false;
                 self.newest_first_seen_at = Some(at);
             }
-            Some(_) => {}
+            Newest::Same => {}
         }
+        self.newest_last_listed_at = Some(at);
+        self.latest = Some(snapshot.clone());
+        self.remember_start(snapshot, thresholds);
 
-        self.progress.push_back(Progress { at, sequence });
-        let keep = progress_retention(snapshot, thresholds);
-        while self
-            .progress
-            .front()
-            .is_some_and(|oldest| at.duration_since(oldest.at) > keep)
-        {
-            self.progress.pop_front();
+        let first_listed = match newest {
+            Newest::First | Newest::Restarted(_) | Newest::Advanced(_) => true,
+            Newest::Same | Newest::StaleCopy(_) => false,
+        };
+        if first_listed {
+            self.progress.push_back(Progress {
+                at,
+                sequence,
+                arrived_after,
+                arrived_by: read.completed_at(),
+            });
+            let keep = progress_retention(snapshot, thresholds);
+            while self
+                .progress
+                .front()
+                .is_some_and(|oldest| at.duration_since(oldest.at) > keep)
+            {
+                self.progress.pop_front();
+            }
         }
 
         let reading = measure_lag(read, snapshot, clock_offset, thresholds);
@@ -290,27 +372,120 @@ impl RenditionHistory {
             lag,
         } = reading
         {
-            let first_seen_within = previous_ok
-                .filter(|_| first_listed)
-                .map(|previous| measured_at.duration_since(previous));
+            let first_seen_within = arrived_after
+                .filter(|_| matches!(newest, Newest::Advanced(_)))
+                .map(|after| measured_at.duration_since(after));
             self.lag_samples.push_back(LagSample {
                 at: measured_at,
                 lag,
                 first_seen_within,
             });
-            let window = thresholds
-                .lag_growth_window_for(snapshot.target_duration, snapshot.segment_seconds());
             while self
                 .lag_samples
                 .front()
-                .is_some_and(|oldest| measured_at.duration_since(oldest.at) > window)
+                .is_some_and(|oldest| measured_at.duration_since(oldest.at) > growth_window)
             {
                 self.lag_samples.pop_front();
             }
         }
         self.latest_lag = Some(reading);
-        self.last_ok_at = Some(at);
-        self.latest = Some(snapshot.clone());
+    }
+
+    /// Whether `copy`, whose newest segment is older than the freshest read's, is that
+    /// playlist as it stood earlier, served by a CDN edge whose cache refilled before the one
+    /// behind the freshest read, rather than a restart or a failover. A stale copy lists what
+    /// earlier reads saw, so all of these hold:
+    ///
+    /// - its newest segment is within [`Thresholds::stale_copy_reach_for`] of the freshest
+    ///   one, as far back as the stall tolerance holds; a restart usually renumbers from far
+    ///   below, and an edge holding older copies than that is a fault, reported as a restart;
+    /// - it signals the timeline breaks the freshest read signals among the segments both
+    ///   describe, and no others: a failover that announces itself with a discontinuity adds
+    ///   one where earlier reads listed none;
+    /// - its newest segment sits where the reads placed it on the wall clock (see
+    ///   [`Self::placed_as_known`]): a restart re-uses sequence numbers on a new timeline.
+    ///
+    /// A copy whose timestamps cannot be compared (none on either side, or a break between
+    /// whose jump is unknown) is judged by the first two alone.
+    fn is_stale_copy(&self, copy: &RenditionSnapshot, thresholds: &Thresholds) -> bool {
+        let Some(freshest) = self.latest.as_ref() else {
+            return false;
+        };
+        let behind = freshest
+            .newest_sequence
+            .saturating_sub(copy.newest_sequence);
+        let reach =
+            thresholds.stale_copy_reach_for(freshest.target_duration, freshest.segment_seconds());
+        behind <= reach
+            && breaks_agree(copy, freshest)
+            && self.placed_as_known(copy, freshest, thresholds)
+    }
+
+    /// Whether the newest segment of `copy` starts where the reads placed it, within the
+    /// largest timestamp jump the live edge measures through (0.25 TD by default). A segment
+    /// some read listed as its newest must start where that read said. Any other must end
+    /// where the next segment a read placed starts, less the segments in between (each at
+    /// least nothing and at most a target duration and that tolerance long) and the jumps of
+    /// the breaks the freshest read signals among them: the timeline runs on from one segment
+    /// to the next except where the playlist says it breaks.
+    fn placed_as_known(
+        &self,
+        copy: &RenditionSnapshot,
+        freshest: &RenditionSnapshot,
+        thresholds: &Thresholds,
+    ) -> bool {
+        let Some(start) = copy.newest_segment_start else {
+            return true;
+        };
+        let tolerance = thresholds.timeline_jump_tolerance_for(freshest.target_duration);
+        let sequence = copy.newest_sequence;
+        if let Some(known) = self.known_starts.get(&sequence) {
+            return start.duration_since(*known).unsigned_abs() <= tolerance.unsigned_abs();
+        }
+        let Some((&later, &later_start)) =
+            self.known_starts.range(sequence.saturating_add(1)..).next()
+        else {
+            return true;
+        };
+        // The freshest read describes the breaks from `timeline_breaks_known_from` on; before
+        // that, a jump between the two segments would be unseen, and nothing can be compared.
+        if sequence.saturating_add(1) < freshest.timeline_breaks_known_from {
+            return true;
+        }
+        let mut jumps = 0.0;
+        for signalled in freshest
+            .timeline_breaks
+            .iter()
+            .filter(|signalled| signalled.sequence > sequence && signalled.sequence <= later)
+        {
+            let Some(jump) = signalled.timestamp_jump else {
+                return true;
+            };
+            jumps += jump.as_secs_f64();
+        }
+        let filled = later_start.duration_since(start).as_secs_f64()
+            - copy.newest_segment_duration.as_secs_f64()
+            - jumps;
+        let between = f64::from(u32::try_from(later - sequence - 1).unwrap_or(u32::MAX));
+        let tolerance = tolerance.as_secs_f64();
+        let longest = freshest.target_duration.as_secs_f64() + tolerance;
+        filled >= -tolerance && filled <= between * longest + tolerance
+    }
+
+    /// Records where `snapshot` places its newest segment, unless a read placed it already,
+    /// and forgets the segments further back than any stale copy may reach.
+    fn remember_start(&mut self, snapshot: &RenditionSnapshot, thresholds: &Thresholds) {
+        if let Some(start) = snapshot.newest_segment_start {
+            self.known_starts
+                .entry(snapshot.newest_sequence)
+                .or_insert(start);
+        }
+        if let Some(freshest) = self.latest.as_ref() {
+            let reach = thresholds
+                .stale_copy_reach_for(freshest.target_duration, freshest.segment_seconds());
+            let oldest = freshest.newest_sequence.saturating_sub(reach);
+            self.known_starts = self.known_starts.split_off(&oldest);
+        }
     }
 
     fn record_sample(&mut self, sample: &SegmentSample, thresholds: &Thresholds) {
@@ -352,6 +527,41 @@ impl RenditionHistory {
             }
         }
     }
+}
+
+/// How a successful read's newest segment relates to the freshest read's before it, whose
+/// newest segment each variant carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Newest {
+    /// No successful read before.
+    First,
+    /// Newer: the read lists segments first.
+    Advanced(u64),
+    /// The same segment.
+    Same,
+    /// Older, and the read is a copy of the playlist as an earlier read saw it.
+    StaleCopy(u64),
+    /// Older, and not a copy of anything seen: an encoder restart or a failover.
+    Restarted(u64),
+}
+
+/// Whether two reads of a playlist signal the same timeline breaks among the segments both
+/// describe in full: from the later of the segments each knows its breaks from, up to the
+/// newest segment of `copy`. A copy of the playlist as it stood earlier lists the breaks it
+/// listed then, which later reads keep listing while their window holds them.
+fn breaks_agree(copy: &RenditionSnapshot, freshest: &RenditionSnapshot) -> bool {
+    let shared = copy
+        .timeline_breaks_known_from
+        .max(freshest.timeline_breaks_known_from)..=copy.newest_sequence;
+    let signalled = |snapshot: &RenditionSnapshot| {
+        snapshot
+            .timeline_breaks
+            .iter()
+            .map(|signalled| signalled.sequence)
+            .filter(|sequence| shared.contains(sequence))
+            .collect::<Vec<_>>()
+    };
+    signalled(copy) == signalled(freshest)
 }
 
 /// The break among the segments this read lists first, those after `previous` (the newest
@@ -405,6 +615,24 @@ fn unseen_segments(
         .checked_sub(1)?
         .min(snapshot.newest_sequence);
     (first <= last).then_some(UnseenSegments { at, first, last })
+}
+
+/// A time after which the copy of the playlist that served a read starting `at` last
+/// refreshed, whichever CDN edge served it: no copy on a healthy stream is older than
+/// [`Thresholds::copy_age_max_for`] when it answers, so it refreshed after the read started
+/// less that. `None` when that reaches back past any time there is (an absurd target
+/// duration): then nothing bounds the refresh, as for a first read.
+///
+/// This is where a read's own account of its copy's age belongs: the HTTP `Age` header (ADR
+/// 0012), once the agent carries it on each read, dates the refresh of the copy that answered,
+/// for one edge or many, and replaces the tolerance here.
+fn copy_refreshed_after(
+    at: Timestamp,
+    snapshot: &RenditionSnapshot,
+    thresholds: &Thresholds,
+) -> Option<Timestamp> {
+    at.checked_sub(thresholds.copy_age_max_for(snapshot.target_duration))
+        .ok()
 }
 
 /// How long progress points are kept: as far back as the production-rate check looks.
@@ -465,10 +693,28 @@ impl FailureRun {
     }
 }
 
+/// A read that first listed its newest segment, and when the copy of the playlist the read came
+/// from took that segment, as closely as the reads show: the copy last refreshed after
+/// `arrived_after`, taking the origin's playlist with this segment as its newest, so the origin
+/// had not yet completed the next one; and it held the segment by `arrived_by`. Behind one CDN
+/// cache the copy changes only when it refreshes, so it refreshed after an earlier read that
+/// listed an older newest segment. The production rate and the live edge are judged on these
+/// bounds rather than on when the reads happened to look.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Progress {
+    /// Start of the read.
     pub at: Timestamp,
+    /// Its newest segment.
     pub sequence: u64,
+    /// A time after which the copy that served the read last refreshed: the start of the
+    /// latest read before it that listed the newest segment then known, whose copy did not
+    /// hold this one yet; or, once stale copies have shown copies out of step, so that any
+    /// edge may serve any read, the start of this read less the oldest a copy may be
+    /// ([`Thresholds::copy_age_max_for`]). `None` for the first read, whose copy may be any
+    /// age.
+    pub arrived_after: Option<Timestamp>,
+    /// End of the read.
+    pub arrived_by: Timestamp,
 }
 
 /// The newest sequence went backwards: an encoder restart or a failover to another pipeline.
@@ -477,6 +723,20 @@ pub struct Restart {
     pub at: Timestamp,
     pub from: u64,
     pub to: u64,
+}
+
+/// A read whose newest segment was older than the newest already seen, taken for a copy of
+/// the playlist as an earlier read saw it: DNS round robin over CDN edges whose caches refill
+/// at different times hands out such copies on a healthy stream. Not a restart; the checks
+/// ignore what it lists, since it shows the past, not the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaleCopy {
+    /// Start of the read.
+    pub at: Timestamp,
+    /// Its newest segment.
+    pub newest: u64,
+    /// How many segments that is behind the newest already seen.
+    pub behind: u64,
 }
 
 /// A timeline break the playlist signalled, across which its timestamps jumped by more than
@@ -542,10 +802,13 @@ pub enum LagReading {
 pub struct LagSample {
     pub at: Timestamp,
     pub lag: SignedDuration,
-    /// Set when this read was the first to list its newest segment: the time from the start
-    /// of the previous successful read, which did not list it, to the end of this one. The
-    /// segment reached the playlist (and any cache in front of it) somewhere in that time, so
-    /// it bounds how much of the lag is the playlist's staleness rather than the stream's.
+    /// Set when this read was the first to list its newest segment: the time from
+    /// [`Progress::arrived_after`] to the end of this read. Behind one cache that starts at
+    /// the latest earlier read that listed the newest segment then known (and so not this
+    /// one; a stale copy in between does not count), and behind copies out of step at the
+    /// oldest a copy may be before this read. The copy read refreshed within it, taking this
+    /// segment as the origin's newest, so it bounds how much of the lag is the playlist's
+    /// staleness rather than the stream's.
     pub first_seen_within: Option<SignedDuration>,
 }
 
