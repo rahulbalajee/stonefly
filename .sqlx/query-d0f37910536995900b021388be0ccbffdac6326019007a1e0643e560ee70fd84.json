@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update assignments\n            set generation = generation + 1, changed_at = $3\n          where tenant_id = $1 and endpoint_id = $2 and agent_id is not null",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d0f37910536995900b021388be0ccbffdac6326019007a1e0643e560ee70fd84"
+}

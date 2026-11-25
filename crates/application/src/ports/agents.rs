@@ -462,6 +462,9 @@ pub enum MemoryResetCause {
     /// This build's format, yet it does not decode: the stored form changed without a new
     /// format, which the memory format test exists to stop, or the row is damaged.
     Undecodable,
+    /// The endpoint's probe configuration changed (another source, format or probe profile):
+    /// the memory describes what the old one read, whatever its format (ADR 0015).
+    ConfigChanged,
 }
 
 impl MemoryResetCause {
@@ -471,6 +474,7 @@ impl MemoryResetCause {
             Self::OlderFormat => "older_format",
             Self::UnknownFormat => "unknown_format",
             Self::Undecodable => "undecodable",
+            Self::ConfigChanged => "config_changed",
         }
     }
 

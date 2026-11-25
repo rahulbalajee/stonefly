@@ -219,6 +219,40 @@ pub trait ChannelRepository: Send + Sync {
 /// Builds the audit entry for one endpoint a channel delete takes with it.
 pub type EndpointAudit<'a> = &'a (dyn Fn(&Endpoint) -> AuditEntry + Send + Sync);
 
+/// An endpoint update that starts the endpoint's probing afresh ([`EndpointRepository::update`]).
+/// `ids` mints the id of the status change to unknown, inside the update's transaction, so the
+/// change commits within the bound of a status change's transaction after its id (ADR 0015).
+#[derive(Clone, Copy)]
+pub struct ProbeRestart<'a> {
+    pub ids: &'a dyn IdGenerator,
+}
+
+impl fmt::Debug for ProbeRestart<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProbeRestart").finish_non_exhaustive()
+    }
+}
+
+/// What an endpoint update did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndpointUpdate {
+    pub outcome: WriteOutcome,
+    /// The endpoint's stored probe memory, set aside because the update changed how it is
+    /// probed (cause [`MemoryResetCause::ConfigChanged`]); `None` without a restart or before
+    /// the endpoint's first report. For the transport to log and count.
+    pub memory_reset: Option<MemoryReset>,
+}
+
+impl EndpointUpdate {
+    /// An outcome that set nothing aside.
+    pub fn plain(outcome: WriteOutcome) -> Self {
+        Self {
+            outcome,
+            memory_reset: None,
+        }
+    }
+}
+
 /// Endpoints, with the same transaction, version and soft-delete rules as channels. A write
 /// that names a channel or an auth profile holds it for the length of the transaction, so a
 /// concurrent delete of either cannot leave the endpoint pointing at a deleted row. A write
@@ -242,12 +276,20 @@ pub trait EndpointRepository: Send + Sync {
         audit: &AuditEntry,
     ) -> Result<WriteOutcome, RepoError>;
 
+    /// Stores `endpoint`, whose version the caller already advanced, if the stored version is
+    /// still `expected_version`. With `restart` (the update changes how the endpoint is probed,
+    /// [`Endpoint::probes_differently`]) the same transaction starts its probing afresh (ADR
+    /// 0015): the assignment's generation moves on, so reports of sessions running the old
+    /// configuration are fenced, and the endpoint's stored probe memory is set aside, the
+    /// endpoint turning unknown with a recorded status change. Without it the assignment and
+    /// the memory stay as they are.
     async fn update(
         &self,
         endpoint: &Endpoint,
         expected_version: i64,
         audit: &AuditEntry,
-    ) -> Result<WriteOutcome, RepoError>;
+        restart: Option<ProbeRestart<'_>>,
+    ) -> Result<EndpointUpdate, RepoError>;
 
     async fn delete(
         &self,

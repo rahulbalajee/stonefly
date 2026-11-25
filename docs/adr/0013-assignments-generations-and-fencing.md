@@ -81,7 +81,10 @@ from each of the others. Phase 1 endpoints have no regions, so every live agent 
 a candidate; Phase 7 narrows this to the endpoint's regions.
 
 **Generations and fencing.** `assignments` keeps one row per endpoint for good. Its
-`generation` grows by one on every change of agent, "nobody" included, and never goes back. An
+`generation` grows by one on every change of agent, "nobody" included, and on every change of
+the endpoint's probe configuration while it is assigned (its source, format or probe profile:
+ADR 0015, so a session still reading the old stream cannot feed the fresh memory), and never
+goes back. An
 assignment payload carries it; every report of a session carries it back. Ingestion share-locks
 the assignment row and refuses (409 `stale_generation`) a report whose agent or generation is not
 the current one. The engine's move takes the row exclusively, so it waits for reports being

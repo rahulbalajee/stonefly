@@ -69,12 +69,46 @@ observation the lost memory had seen, so the history of changes stays continuous
 report's changes come after it, and the channel's status follows. Each set-aside is logged (a
 warning with the endpoint, the stored and current formats and the cause) and counted in
 `stonefly_state_memory_resets_total`, labelled `cause` (`older_format`, `unknown_format`,
-`undecodable`) and `source` (`ingest`, `staleness`). The decoding error itself is not logged:
+`undecodable`, and `config_changed`, below) and `source` (`ingest`, `staleness`, `config`). The
+decoding error itself is not logged:
 it can quote stored values, rendition URIs among them, and those may carry a path token.
 
 Old memories are set aside rather than migrated: an upgrade per format would be code to write
 and test for every rule change, to save memory that rebuilds itself within minutes, and
 measuring afresh is already what happens after a gap in observations.
+
+**A new probe configuration measures afresh.** The memory describes what the endpoint's
+configuration read, so an update that changes what is read, or how it is judged, sets it aside
+in the update's own transaction, as an unreadable memory is set aside: the endpoint reads
+`unknown` ("measuring afresh: the endpoint's probe configuration changed"), never `down` or
+`up` on measurements of the old configuration, with the change recorded (source `config`,
+stamped at the update, never before the status it leaves began) and the channel's status in
+step, logged and counted in `stonefly_state_memory_resets_total{cause="config_changed",
+source="config"}`. The same transaction moves the assignment's generation on (ADR 0013), so
+reports of sessions still running the old configuration, a batch in flight included, are
+fenced instead of being judged into the fresh memory; the agent restarts the session on the
+new assignment. Probe-relevant (`Endpoint::probes_differently`) are:
+
+- the source: its kind and its configuration, the stream URL among them. Another URL may be
+  another stream, origin or CDN, and nothing tells the server when it is not, so sequence
+  numbers, lag history and failure runs read from the old one say nothing of it;
+- the format: another reader, another snapshot (fixed when the endpoint is created today, and
+  listed so that an update path added later cannot miss it);
+- the probe profile: it decides which renditions are read and every threshold the memory was
+  judged against, and one profile's verdicts over another's history is how a Light profile
+  once counted renditions it never read.
+
+Not probe-relevant, so the measurements and the generation stay: the name and labels (what
+people call and group it), `enabled` (disabling stops the reports, and the staleness pass
+already forgets the measurements; enabling assigns it with a new generation), and the auth
+profile, which profile it is and what that profile holds. A credential decides whether the
+origin answers, not what the stream is: measurements of the live edge stay true under another
+token, a failure run caused by a wrong credential ends at the first successful read after the
+fix, and rotating a credential, routine on some CDNs, must not blind the live-edge trend for
+minutes each time. The agent still restarts its session on any change of the assignment's
+`config_version`, credentials included. A memory a newer build wrote is set aside all the
+same (the change voids it whatever its format); that build then sets this build's fresh memory
+aside once more, an extra count during a rollout only.
 
 **Staleness.** Staleness is counted on the server's clock, because the engine compares it with
 its own. Each state row carries `last_heard_at`, the newest observation on the server's clock:

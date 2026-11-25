@@ -72,24 +72,61 @@ impl EndpointState {
         last_observation_at: Option<Timestamp>,
         now: Timestamp,
     ) -> (Self, Option<StatusChange>) {
+        let at = [status_since, last_observation_at]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(now);
+        Self::afresh(
+            status,
+            status_since,
+            last_observation_at,
+            "measuring afresh: the measurements behind the previous status were stored in a \
+             form this version cannot read",
+            at,
+        )
+    }
+
+    /// A fresh state for an endpoint whose probe configuration changed (another source, format
+    /// or probe profile, [`Endpoint::probes_differently`]): what was measured describes the old
+    /// configuration, so nothing of it is kept, and the endpoint reads unknown until the checks
+    /// have measured the new one, never down, or up, on the old one's measurements.
+    ///
+    /// As [`Self::resume`], with the change to unknown stamped `changed_at`, when the new
+    /// configuration was stored (never before the status it leaves began).
+    ///
+    /// [`Endpoint::probes_differently`]: crate::monitoring::Endpoint::probes_differently
+    pub fn reconfigured(
+        status: Status,
+        status_since: Option<Timestamp>,
+        last_observation_at: Option<Timestamp>,
+        changed_at: Timestamp,
+    ) -> (Self, Option<StatusChange>) {
+        Self::afresh(
+            status,
+            status_since,
+            last_observation_at,
+            "measuring afresh: the endpoint's probe configuration changed (stream URL, format \
+             or probe profile)",
+            changed_at,
+        )
+    }
+
+    /// No measurements, the stored status and its age, and the change to unknown stamped `at`.
+    fn afresh(
+        status: Status,
+        status_since: Option<Timestamp>,
+        last_observation_at: Option<Timestamp>,
+        reason: &str,
+        at: Timestamp,
+    ) -> (Self, Option<StatusChange>) {
         let mut state = Self {
             status,
             status_since,
             last_observation_at,
             ..Self::new()
         };
-        let at = [status_since, last_observation_at]
-            .into_iter()
-            .flatten()
-            .max()
-            .unwrap_or(now);
-        let change = state.transition(
-            Status::Unknown,
-            "measuring afresh: the measurements behind the previous status were stored in a \
-             form this version cannot read"
-                .to_owned(),
-            at,
-        );
+        let change = state.transition(Status::Unknown, reason.to_owned(), at);
         (state, change)
     }
 

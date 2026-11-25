@@ -20,7 +20,7 @@ use stonefly_application::engine::{
 use stonefly_application::ingest::{
     BatchInput, IngestService, IngestWindow, heard_at, judge_report,
 };
-use stonefly_application::monitoring::ProbeSecrets;
+use stonefly_application::monitoring::{EndpointService, ProbeSecrets, UpdateEndpoint};
 use stonefly_application::ports::{
     AgentCap, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository,
     AssignmentStore, CompleteOutcome, Expiry, IngestOutcome, IngestStore, IngestUnit, Judgement,
@@ -32,11 +32,11 @@ use stonefly_application::ports::{
     AuthProfileRepository, ChannelRepository, EndpointRepository, TenantRepository,
 };
 use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
-use stonefly_domain::identity::{Tenant, TenantId, TenantName, TenantSlug};
+use stonefly_domain::identity::{Actor, Role, Tenant, TenantId, TenantName, TenantSlug, UserId};
 use stonefly_domain::monitoring::{
     AllowedHosts, AuthProfile, AuthProfileId, AuthProfileName, Channel, ChannelId, ChannelName,
-    CredentialSummary, Endpoint, EndpointId, EndpointName, EndpointSource, Labels, NewAuthProfile,
-    NewChannel, NewEndpoint, PlaybackUrl, ProbeProfileId, StreamFormat,
+    CredentialSummary, Endpoint, EndpointChanges, EndpointId, EndpointName, EndpointSource, Labels,
+    NewAuthProfile, NewChannel, NewEndpoint, PlaybackUrl, ProbeProfileId, StreamFormat,
 };
 use stonefly_domain::probe::{
     EndpointState, FailureKind, FetchFailure, ProbeProfile, ProfileKind, ReadOutcome, RenditionKey,
@@ -2061,6 +2061,283 @@ async fn the_staleness_pass_sets_an_unreadable_memory_aside_too(pool: PgPool) {
     assert_eq!(status, "unknown");
     assert!(reason.contains("measuring afresh"), "{reason}");
     assert_eq!(format, current_format());
+}
+
+// --- a new probe configuration measures afresh (ADR 0015) -------------------------------------
+
+/// An operator of the home tenant, with the user row their audit entries point at.
+async fn operator(pool: &PgPool) -> Actor {
+    let actor = Actor::new(
+        tenant(HOME),
+        UserId::from_uuid(Uuid::from_u128(5)),
+        Role::Operator,
+    );
+    sqlx::query(
+        "insert into users (id, tenant_id, email, display_name, role, created_at, updated_at, version)
+         values ($1, $2, 'ops@example.com', 'Ops', 'operator', now(), now(), 1)
+         on conflict do nothing",
+    )
+    .bind(actor.user().as_uuid())
+    .bind(tenant(HOME).as_uuid())
+    .execute(pool)
+    .await
+    .unwrap();
+    actor
+}
+
+/// The console's endpoint service over the real repository, its clock at `at`.
+fn endpoint_service(pool: &PgPool, at: Timestamp) -> EndpointService {
+    EndpointService::new(
+        Arc::new(PgEndpointRepository::new(pool.clone())),
+        Arc::new(FixedClock::at(at)),
+        // Clear of the ids the tests' ingestions give their status changes.
+        Arc::new(SequentialIds::starting_after(1_000_000)),
+    )
+}
+
+fn new_url() -> EndpointChanges {
+    EndpointChanges {
+        source: Some(EndpointSource::Static {
+            url: PlaybackUrl::parse("https://backup.example.com/live/master.m3u8").unwrap(),
+        }),
+        ..EndpointChanges::default()
+    }
+}
+
+async fn assignment(pool: &PgPool, endpoint: u128) -> (Option<Uuid>, i64) {
+    sqlx::query_as("select agent_id, generation from assignments where endpoint_id = $1")
+        .bind(Uuid::from_u128(endpoint))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A down endpoint whose URL is changed reads unknown at once, with a recorded change from the
+/// update, never down on the old stream's measurements; a batch of the session still reading
+/// the old URL is fenced, and the new session's first read is judged from nothing. A new name
+/// or labels keep the measurements and the session, and an endpoint never reported has no
+/// memory to set aside, though its old session is fenced all the same.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_new_probe_configuration_measures_afresh_and_fences_the_old_session(pool: PgPool) {
+    seed_assigned(&pool, 2).await;
+    let ids = SequentialIds::default();
+    ingest(&pool, AGENT_A, 1, &up_then_down(ENDPOINT), &ids).await;
+    let before = changes_of(&pool, ENDPOINT).await;
+    assert_eq!(state_row(&pool, ENDPOINT).await.0, "down");
+    let actor = operator(&pool).await;
+    let service = endpoint_service(&pool, plus(25.0));
+    let assigned = (Some(Uuid::from_u128(AGENT_A)), 1);
+
+    let mut version = 1;
+    let kept = [
+        EndpointChanges {
+            name: Some(EndpointName::parse("renamed").unwrap()),
+            ..EndpointChanges::default()
+        },
+        EndpointChanges {
+            labels: Some(Labels::parse([("cdn".to_owned(), "b".to_owned())]).unwrap()),
+            ..EndpointChanges::default()
+        },
+    ];
+    for changes in kept {
+        let updated = service
+            .update(
+                &actor,
+                endpoint_id(ENDPOINT),
+                UpdateEndpoint { version, changes },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.memory_reset, None);
+        version = updated.endpoint.version();
+    }
+    assert_eq!(changes_of(&pool, ENDPOINT).await, before);
+    assert_eq!(state_row(&pool, ENDPOINT).await.0, "down");
+    assert_eq!(assignment(&pool, ENDPOINT).await, assigned);
+    assert_eq!(channel_state(&pool).await.unwrap().0, "down");
+
+    let updated = service
+        .update(
+            &actor,
+            endpoint_id(ENDPOINT),
+            UpdateEndpoint {
+                version,
+                changes: new_url(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        updated.memory_reset,
+        Some(MemoryReset {
+            endpoint: endpoint_id(ENDPOINT),
+            stored_format: i64::from(current_format()),
+            cause: MemoryResetCause::ConfigChanged,
+        })
+    );
+    let after = changes_of(&pool, ENDPOINT).await;
+    assert_eq!(after.len(), before.len() + 1);
+    let (from, to, source, reason, at) = after.last().unwrap();
+    assert_eq!(
+        (from.as_str(), to.as_str(), source.as_str(), *at),
+        ("down", "unknown", "config", plus(25.0))
+    );
+    assert!(reason.contains("probe configuration changed"), "{reason}");
+    let (status, reason, format, _) = state_row(&pool, ENDPOINT).await;
+    assert_eq!(status, "unknown");
+    assert!(reason.contains("probe configuration changed"), "{reason}");
+    assert_eq!(format, current_format());
+    // The same agent, a new generation; the channel follows its endpoint.
+    assert_eq!(
+        assignment(&pool, ENDPOINT).await,
+        (Some(Uuid::from_u128(AGENT_A)), 2)
+    );
+    assert_eq!(
+        channel_state(&pool).await,
+        Some(("unknown".to_owned(), plus(25.0)))
+    );
+
+    // A batch the old session sent before it learnt of the change is fenced...
+    assert_eq!(
+        ingest(
+            &pool,
+            AGENT_A,
+            2,
+            &report(ENDPOINT, 1, vec![failed(22.0)]),
+            &ids
+        )
+        .await,
+        IngestOutcome::Fenced {
+            current_generation: Some(2)
+        }
+    );
+    // ...and the new session's first read is judged from nothing.
+    let outcome = ingest(
+        &pool,
+        AGENT_A,
+        3,
+        &report(ENDPOINT, 2, vec![ok(27.0, 900)]),
+        &ids,
+    )
+    .await;
+    let IngestOutcome::Stored {
+        changes: judged,
+        memory_reset: None,
+    } = outcome
+    else {
+        panic!("not stored: {outcome:?}");
+    };
+    assert_eq!(
+        judged
+            .iter()
+            .map(|change| (change.from, change.to))
+            .collect::<Vec<_>>(),
+        [(Status::Unknown, Status::Up)]
+    );
+
+    // Never reported: nothing to set aside, no change, but its session moves on all the same.
+    let quiet = service
+        .update(
+            &actor,
+            endpoint_id(ENDPOINT + 1),
+            UpdateEndpoint {
+                version: 1,
+                changes: new_url(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(quiet.memory_reset, None);
+    assert!(changes_of(&pool, ENDPOINT + 1).await.is_empty());
+    assert_eq!(
+        assignment(&pool, ENDPOINT + 1).await,
+        (Some(Uuid::from_u128(AGENT_A)), 2)
+    );
+    assert_eq!(count(&pool, "endpoint_state").await, 1);
+}
+
+/// A report of the old configuration already past the fence when an operator changes the URL:
+/// the update waits for it and starts afresh after it, so nothing of the old configuration is
+/// judged into the fresh memory. The report's own status change references the endpoint row
+/// the update holds, so the two would deadlock if the update locked that row against key
+/// shares.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_report_written_while_its_endpoint_is_reconfigured_lands_before_the_restart(
+    pool: PgPool,
+) {
+    seed_assigned(&pool, 1).await;
+    let ids = Arc::new(SequentialIds::default());
+    // The state row, still unknown: a failed first read changes nothing.
+    ingest(
+        &pool,
+        AGENT_A,
+        1,
+        &report(ENDPOINT, 1, vec![failed(0.0)]),
+        &ids,
+    )
+    .await;
+    let actor = operator(&pool).await;
+
+    let gate = hold_state(&pool, ENDPOINT).await;
+    let writer = {
+        let pool = pool.clone();
+        let ids = ids.clone();
+        tokio::spawn(async move {
+            ingest(
+                &pool,
+                AGENT_A,
+                2,
+                &report(ENDPOINT, 1, vec![ok(1.0, 7)]),
+                &ids,
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let updater = {
+        let service = endpoint_service(&pool, plus(25.0));
+        tokio::spawn(async move {
+            service
+                .update(
+                    &actor,
+                    endpoint_id(ENDPOINT),
+                    UpdateEndpoint {
+                        version: 1,
+                        changes: new_url(),
+                    },
+                )
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !updater.is_finished(),
+        "the endpoint was reconfigured under a report being written"
+    );
+    gate.commit().await.unwrap();
+    assert!(matches!(
+        writer.await.unwrap(),
+        IngestOutcome::Stored { .. }
+    ));
+    let updated = updater.await.unwrap().unwrap();
+    assert!(updated.memory_reset.is_some());
+    let transitions: Vec<_> = changes_of(&pool, ENDPOINT)
+        .await
+        .into_iter()
+        .map(|(from, to, source, _, _)| (from, to, source))
+        .collect();
+    assert_eq!(
+        transitions,
+        [
+            ("unknown".into(), "up".into(), "ingest".into()),
+            ("up".into(), "unknown".into(), "config".into()),
+        ]
+    );
+    assert_eq!(state_row(&pool, ENDPOINT).await.0, "unknown");
+    assert_eq!(
+        assignment(&pool, ENDPOINT).await,
+        (Some(Uuid::from_u128(AGENT_A)), 2)
+    );
 }
 
 // --- rollups ----------------------------------------------------------------------------------

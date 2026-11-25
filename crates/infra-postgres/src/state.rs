@@ -306,6 +306,8 @@ pub(crate) async fn write(
 pub(crate) enum ChangeSource {
     Ingest,
     Staleness,
+    /// An update of the endpoint's probe configuration started its measurements afresh.
+    Config,
 }
 
 impl ChangeSource {
@@ -313,8 +315,79 @@ impl ChangeSource {
         match self {
             Self::Ingest => "ingest",
             Self::Staleness => "staleness",
+            Self::Config => "config",
         }
     }
+}
+
+/// Sets an endpoint's stored memory aside because its probe configuration changed (ADR 0015),
+/// inside the update's transaction: the endpoint turns unknown with a recorded change stamped
+/// `at` and measures afresh from its next report; nothing is expired until then. The memory is
+/// never decoded, whatever its format, since nothing in it holds for the new configuration.
+/// `None` when the endpoint has no state row yet (no report so far): nothing to set aside.
+pub(crate) async fn reconfigure(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    endpoint: EndpointId,
+    at: jiff::Timestamp,
+    ids: &dyn IdGenerator,
+) -> Result<(Option<MemoryReset>, Minted), RepoError> {
+    // The probe profile is read through the endpoint row this transaction just updated: the
+    // new one, which the row's next judgement uses.
+    let row = sqlx::query!(
+        "select s.channel_id, s.status, s.status_since as \"status_since: Timestamp\",
+                s.last_observation_at as \"last_observation_at: Timestamp\",
+                s.last_heard_at as \"last_heard_at: Timestamp\",
+                s.memory_format, s.recent_batches, p.kind as profile
+           from endpoint_state s
+           join endpoints e on e.id = s.endpoint_id
+           join probe_profiles p on p.id = e.probe_profile_id
+          where s.tenant_id = $1 and s.endpoint_id = $2
+          for update of s",
+        tenant.as_uuid(),
+        endpoint.as_uuid(),
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    let Some(row) = row else {
+        return Ok((None, Minted::default()));
+    };
+    let (state, change) = EndpointState::reconfigured(
+        status_from(&row.status)?,
+        row.status_since.map(|t| t.to_jiff()),
+        row.last_observation_at.map(|t| t.to_jiff()),
+        at,
+    );
+    let locked = LockedState {
+        tenant,
+        endpoint,
+        channel: ChannelId::from_uuid(row.channel_id),
+        profile: profile_from(&row.profile)?,
+        reason: change
+            .as_ref()
+            .map_or_else(|| state.reason(), |change| change.reason.clone()),
+        state,
+        heard_at: row.last_heard_at.map(|t| t.to_jiff()),
+        recent_batches: row.recent_batches,
+        reset: None,
+    };
+    write(conn, &locked, None, at).await?;
+    let minted = record_changes(
+        conn,
+        &locked,
+        change.as_slice(),
+        ChangeSource::Config,
+        ids,
+        at,
+    )
+    .await?;
+    let reset = MemoryReset {
+        endpoint,
+        stored_format: i64::from(row.memory_format),
+        cause: MemoryResetCause::ConfigChanged,
+    };
+    Ok((Some(reset), minted))
 }
 
 /// Records each change, announces it on commit, and brings the channel's status in step. Run

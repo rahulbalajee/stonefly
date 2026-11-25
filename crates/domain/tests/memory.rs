@@ -230,6 +230,67 @@ fn resuming_an_unknown_endpoint_changes_nothing() {
     assert_eq!(change.map(|change| change.at), Some(since));
 }
 
+/// A new probe configuration voids whatever was measured under the old one: the endpoint reads
+/// unknown from when the configuration changed, never down or up on the old measurements, and
+/// its next reads are judged from nothing. The change is never stamped before the status it
+/// leaves began, and an endpoint unknown already changes nothing.
+#[test]
+fn a_reconfigured_state_reads_unknown_from_the_change_and_measures_afresh() {
+    let since = epoch();
+    let last = plus(since, 30.0);
+    let changed_at = plus(last, 5.0);
+    let (mut state, change) =
+        EndpointState::reconfigured(Status::Down, Some(since), Some(last), changed_at);
+    let change = change.expect("leaving down is a change");
+    assert_eq!(
+        (change.from, change.to, change.at),
+        (Status::Down, Status::Unknown, changed_at)
+    );
+    assert!(
+        change.reason.contains("probe configuration changed"),
+        "{}",
+        change.reason
+    );
+    assert_eq!(state.status(), Status::Unknown);
+    assert_eq!(state.status_since(), Some(changed_at));
+    assert_eq!(state.last_observation_at(), Some(last));
+    assert!(!state.history().has_successful_read());
+    assert_eq!(state.results().count(), 0);
+
+    let reads = vec![RenditionRead {
+        rendition: key("v.m3u8"),
+        started_at: plus(changed_at, 2.0),
+        elapsed: secs(0.1),
+        outcome: ReadOutcome::Ok(healthy(10)),
+    }];
+    let changes = state.apply(
+        &Observations {
+            rendition_reads: reads,
+            clock_offset: Some(SignedDuration::ZERO),
+            ..Observations::default()
+        },
+        &CheckSet::transport(),
+        &Thresholds::default(),
+    );
+    assert_eq!(
+        changes
+            .iter()
+            .map(|change: &StatusChange| (change.from, change.to))
+            .collect::<Vec<_>>(),
+        [(Status::Unknown, Status::Up)]
+    );
+
+    // Stored on a clock behind the status's start: stamped at that start instead.
+    let later_since = plus(changed_at, 10.0);
+    let (_, change) =
+        EndpointState::reconfigured(Status::Up, Some(later_since), Some(last), changed_at);
+    assert_eq!(change.map(|change| change.at), Some(later_since));
+    let (state, change) =
+        EndpointState::reconfigured(Status::Unknown, Some(since), Some(last), changed_at);
+    assert_eq!(change, None);
+    assert_eq!(state.status_since(), Some(since));
+}
+
 fn healthy(sequence: u64) -> RenditionSnapshot {
     RenditionSnapshot {
         target_duration: secs(6.0),

@@ -409,11 +409,15 @@ pub(crate) async fn update_endpoint(
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<UpdateEndpointRequest>,
 ) -> Result<Json<EndpointResponse>, ApiError> {
-    let endpoint = state
+    let updated = state
         .endpoints
         .update(&actor, EndpointId::from_uuid(id), body.into_command()?)
         .await?;
-    Ok(Json(endpoint.into()))
+    if let Some(reset) = &updated.memory_reset {
+        // A new probe configuration: the endpoint reads unknown until it is measured again.
+        crate::agent::record_memory_reset(reset, "config");
+    }
+    Ok(Json(updated.endpoint.into()))
 }
 
 /// Delete an endpoint. Its history is kept.

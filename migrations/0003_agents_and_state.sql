@@ -3,11 +3,12 @@
 -- The conventions of 0001 and 0002 apply. In addition:
 --   * agent tokens are stored as their SHA-256 only. `stonefly-server agent-token create`
 --     shows a token once; nothing can show it again.
---   * an agent row is one agent process. The process picks its id when it starts, so a restart
---     is a new agent and its endpoints move with a new generation.
+--   * an agent row is one agent process. The server mints its id when the process registers,
+--     so a restart is a new agent and its endpoints move with a new generation.
 --   * assignments keep one row per endpoint for good, and its generation only grows: a report
---     from an earlier owner is told apart by its generation however often the endpoint moved,
---     was disabled or came back.
+--     from an earlier owner, or from a session started under an earlier probe configuration,
+--     is told apart by its generation however often the endpoint moved, was reconfigured, was
+--     disabled or came back.
 --   * endpoint_state holds the state machine's memory between reports. Ingestion locks the
 --     row, judges a report and writes the row, the observations and any status change in one
 --     transaction (ADR 0015).
@@ -67,7 +68,8 @@ create table assignments (
     -- Null while nobody probes the endpoint: no live agent, none supporting its kinds, or the
     -- endpoint is disabled or deleted. `unassigned_reason` says which.
     agent_id          uuid,
-    -- The fencing token: moves on every change of agent_id, null included. 0 until the
+    -- The fencing token: moves on every change of agent_id, null included, and on every change
+    -- of the endpoint's probe configuration while it is assigned (ADR 0015). 0 until the
     -- endpoint is first assigned.
     generation        bigint      not null check (generation >= 0),
     changed_at        timestamptz not null,
@@ -143,11 +145,13 @@ create table status_changes (
     channel_id  uuid        not null,
     from_status text        not null check (from_status in ('up', 'degraded', 'down', 'unknown')),
     to_status   text        not null check (to_status in ('up', 'degraded', 'down', 'unknown')),
-    -- When the observation that caused it was made (or, for staleness, when the window ended).
+    -- When the observation that caused it was made (for staleness, when the window ended; for
+    -- a configuration change, when the new configuration was stored).
     at          timestamptz not null,
     reason      text        not null,
-    -- What judged it: ingestion of a report, or the engine finding the reports had stopped.
-    source      text        not null check (source in ('ingest', 'staleness')),
+    -- What judged it: ingestion of a report, the engine finding the reports had stopped, or an
+    -- update of the endpoint's probe configuration that started its measurements afresh.
+    source      text        not null check (source in ('ingest', 'staleness', 'config')),
     recorded_at timestamptz not null,
     check (from_status <> to_status),
     foreign key (tenant_id, endpoint_id) references endpoints (tenant_id, id)

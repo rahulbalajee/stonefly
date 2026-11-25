@@ -10,7 +10,10 @@ use stonefly_domain::monitoring::{
 
 use super::{Fields, details, written};
 use crate::AppError;
-use crate::ports::{Clock, EndpointFilter, EndpointRepository, IdGenerator, Page, PageRequest};
+use crate::ports::{
+    Clock, EndpointFilter, EndpointRepository, IdGenerator, MemoryReset, Page, PageRequest,
+    ProbeRestart,
+};
 
 /// An endpoint to create, on its own or inside a new channel.
 #[derive(Debug, Clone)]
@@ -54,6 +57,15 @@ pub struct UpdateEndpoint {
     /// The version the caller read.
     pub version: i64,
     pub changes: EndpointChanges,
+}
+
+/// An endpoint as an update left it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatedEndpoint {
+    pub endpoint: Endpoint,
+    /// The endpoint's stored probe memory, set aside because the update changed how the
+    /// endpoint is probed (ADR 0015): the transport logs and counts it.
+    pub memory_reset: Option<MemoryReset>,
 }
 
 pub struct EndpointService {
@@ -129,12 +141,18 @@ impl EndpointService {
         Ok(endpoint)
     }
 
+    /// Applies `cmd` to the endpoint. An update that changes how the endpoint is probed (its
+    /// source, format or probe profile, [`Endpoint::probes_differently`]) also starts its
+    /// probing afresh, in the same transaction: the measurements of the old configuration are
+    /// set aside (it reads unknown until the new one is measured, never down) and the sessions
+    /// still running it are fenced (ADR 0015). Its name, labels, `enabled` or auth profile
+    /// keep both.
     pub async fn update(
         &self,
         actor: &Actor,
         id: EndpointId,
         cmd: UpdateEndpoint,
-    ) -> Result<Endpoint, AppError> {
+    ) -> Result<UpdatedEndpoint, AppError> {
         actor.require(Permission::ChannelsWrite)?;
         let current = self.find(actor, id).await?;
         if current.version() != cmd.version {
@@ -145,7 +163,10 @@ impl EndpointService {
         }
         let now = self.clock.now();
         let Some(next) = current.apply(cmd.changes, now) else {
-            return Ok(current);
+            return Ok(UpdatedEndpoint {
+                endpoint: current,
+                memory_reset: None,
+            });
         };
         let mut change = details::change(details::endpoint(&current), details::endpoint(&next));
         if let Value::Object(fields) = &mut change {
@@ -163,9 +184,25 @@ impl EndpointService {
             id.as_uuid(),
             change,
         );
-        let outcome = self.endpoints.update(&next, cmd.version, &audit).await?;
-        written("endpoint", next.name().as_str(), outcome, Fields::Endpoint)?;
-        Ok(next)
+        // The version the caller read is the one stored (checked again under the row lock),
+        // so comparing with what it read judges what the stored configuration becomes.
+        let restart = current.probes_differently(&next).then_some(ProbeRestart {
+            ids: self.ids.as_ref(),
+        });
+        let updated = self
+            .endpoints
+            .update(&next, cmd.version, &audit, restart)
+            .await?;
+        written(
+            "endpoint",
+            next.name().as_str(),
+            updated.outcome,
+            Fields::Endpoint,
+        )?;
+        Ok(UpdatedEndpoint {
+            endpoint: next,
+            memory_reset: updated.memory_reset,
+        })
     }
 
     pub async fn delete(

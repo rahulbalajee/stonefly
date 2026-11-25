@@ -2,7 +2,7 @@
 //! tenant scoping, case-insensitive unique names among live rows, references checked on every
 //! write, soft deletes, versions, id-ordered pages and audit entries written with the change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -11,14 +11,15 @@ use jiff::Timestamp;
 use stonefly_application::audit::AuditEntry;
 use stonefly_application::ports::{
     AuthProfileRepository, ChannelRepository, EndpointAudit, EndpointFilter, EndpointRepository,
-    Page, PageRequest, ProbeProfileRepository, Reference, RepoError, SealedSecret, StoredSecret,
-    WriteOutcome,
+    EndpointUpdate, MemoryReset, MemoryResetCause, Page, PageRequest, ProbeProfileRepository,
+    ProbeRestart, Reference, RepoError, SealedSecret, StoredSecret, WriteOutcome,
 };
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{
     AuthProfile, AuthProfileId, Channel, ChannelId, Endpoint, EndpointId, LabelSelector,
     NamedProbeProfile, ProbeProfileId,
 };
+use stonefly_domain::probe::EndpointState;
 use uuid::Uuid;
 
 use crate::{lock, unavailable};
@@ -45,6 +46,10 @@ struct State {
     endpoints: BTreeMap<Uuid, Row<Endpoint>>,
     profiles: BTreeMap<Uuid, ProfileRow>,
     audit: Vec<AuditEntry>,
+    /// The endpoints whose probing an update asked to start afresh, in order.
+    restarted: Vec<EndpointId>,
+    /// The endpoints a test says have a stored probe memory (`mark_measured`).
+    measured: BTreeSet<Uuid>,
 }
 
 /// See the module documentation. `set_available(false)` makes every call fail as an outage
@@ -71,6 +76,19 @@ impl InMemoryMonitoringStore {
 
     pub fn audit_entries(&self) -> Vec<AuditEntry> {
         lock(&self.state).audit.clone()
+    }
+
+    /// The endpoints whose probing a stored update asked to start afresh
+    /// ([`EndpointRepository::update`] with a [`ProbeRestart`]), in order.
+    pub fn restarted(&self) -> Vec<EndpointId> {
+        lock(&self.state).restarted.clone()
+    }
+
+    /// Gives `endpoint` a stored probe memory, as its first report would. This store keeps no
+    /// probe state, so a restart sets aside only the memory a test gave it here, and reports
+    /// it as the database does (cause `ConfigChanged`, this build's format).
+    pub fn mark_measured(&self, endpoint: EndpointId) {
+        lock(&self.state).measured.insert(endpoint.as_uuid());
     }
 
     fn ensure_available(&self) -> Result<(), RepoError> {
@@ -383,23 +401,24 @@ impl EndpointRepository for InMemoryMonitoringStore {
         endpoint: &Endpoint,
         expected_version: i64,
         audit: &AuditEntry,
-    ) -> Result<WriteOutcome, RepoError> {
+        restart: Option<ProbeRestart<'_>>,
+    ) -> Result<EndpointUpdate, RepoError> {
         self.ensure_available()?;
         let mut state = lock(&self.state);
         let Some(current) = state.live_endpoint(endpoint.tenant_id(), endpoint.id().as_uuid())
         else {
-            return Ok(WriteOutcome::NotFound);
+            return Ok(EndpointUpdate::plain(WriteOutcome::NotFound));
         };
         if current.version() != expected_version {
-            return Ok(WriteOutcome::VersionConflict {
+            return Ok(EndpointUpdate::plain(WriteOutcome::VersionConflict {
                 current: current.version(),
-            });
+            }));
         }
         if let Some(refusal) = state.refusal(endpoint) {
-            return Ok(refusal);
+            return Ok(EndpointUpdate::plain(refusal));
         }
         if state.endpoint_name_taken(endpoint) {
-            return Ok(WriteOutcome::NameTaken);
+            return Ok(EndpointUpdate::plain(WriteOutcome::NameTaken));
         }
         state.endpoints.insert(
             endpoint.id().as_uuid(),
@@ -409,7 +428,23 @@ impl EndpointRepository for InMemoryMonitoringStore {
             },
         );
         state.audit.push(audit.clone());
-        Ok(WriteOutcome::Written)
+        if restart.is_none() {
+            return Ok(EndpointUpdate::plain(WriteOutcome::Written));
+        }
+        state.restarted.push(endpoint.id());
+        // Set aside once: the fresh memory starts empty, as after the database's restart.
+        let memory_reset = state
+            .measured
+            .remove(&endpoint.id().as_uuid())
+            .then(|| MemoryReset {
+                endpoint: endpoint.id(),
+                stored_format: i64::from(EndpointState::MEMORY_FORMAT),
+                cause: MemoryResetCause::ConfigChanged,
+            });
+        Ok(EndpointUpdate {
+            outcome: WriteOutcome::Written,
+            memory_reset,
+        })
     }
 
     async fn delete(
