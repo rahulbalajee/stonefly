@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "with polls as (\n            insert into probe_polls\n                (tenant_id, endpoint_id, observed_at, agent_id, generation, status, max_lag_ms,\n                 failed_reads, bytes, ladder, renditions, received_at)\n            select $1, $2, observed_at, $3, $4, status, max_lag_ms, failed_reads, bytes, ladder,\n                   renditions, $5\n              from unnest($6::timestamptz[], $7::text[], $8::bigint[], $9::int[], $10::bigint[],\n                          $11::jsonb[], $12::jsonb[])\n                   as p (observed_at, status, max_lag_ms, failed_reads, bytes, ladder,\n                         renditions)\n         ), samples as (\n            insert into segment_samples\n                (tenant_id, endpoint_id, observed_at, agent_id, generation, rendition, sequence,\n                 segment_duration_ms, outcome, failure, time_to_first_byte_ms, total_ms, bytes,\n                 speed_ratio, request, received_at)\n            select $1, $2, observed_at, $3, $4, rendition, sequence, segment_duration_ms,\n                   outcome, failure, time_to_first_byte_ms, total_ms, bytes, speed_ratio, request,\n                   $5\n              from unnest($13::timestamptz[], $14::text[], $15::bigint[], $16::float8[],\n                          $17::text[], $18::jsonb[], $19::float8[], $20::float8[], $21::bigint[],\n                          $22::float8[], $23::jsonb[])\n                   as s (observed_at, rendition, sequence, segment_duration_ms, outcome, failure,\n                         time_to_first_byte_ms, total_ms, bytes, speed_ratio, request)\n         )\n         update endpoint_state\n            set status = $24, status_since = $25, reason = $26, checks = $27,\n                last_observation_at = $28, stale_after = $29, memory = $30::text::json,\n                memory_format = $31, recent_batches = $32, updated_at = $5, last_heard_at = $33\n          where tenant_id = $1 and endpoint_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Timestamptz",
+        "TimestamptzArray",
+        "TextArray",
+        "Int8Array",
+        "Int4Array",
+        "Int8Array",
+        "JsonbArray",
+        "JsonbArray",
+        "TimestamptzArray",
+        "TextArray",
+        "Int8Array",
+        "Float8Array",
+        "TextArray",
+        "JsonbArray",
+        "Float8Array",
+        "Float8Array",
+        "Int8Array",
+        "Float8Array",
+        "JsonbArray",
+        "Text",
+        "Timestamptz",
+        "Text",
+        "Jsonb",
+        "Timestamptz",
+        "Timestamptz",
+        "Text",
+        "Int4",
+        "UuidArray",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d33541662b08b3cac7294ec70ccfdbe6efcb0dc9b3944e368cc42f940eee07fc"
+}

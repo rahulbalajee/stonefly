@@ -355,8 +355,8 @@ async fn write_report(
          )
          update endpoint_state
             set status = $24, status_since = $25, reason = $26, checks = $27,
-                last_observation_at = $28, stale_after = $29, memory = $30, memory_format = $31,
-                recent_batches = $32, updated_at = $5, last_heard_at = $33
+                last_observation_at = $28, stale_after = $29, memory = $30::text::json,
+                memory_format = $31, recent_batches = $32, updated_at = $5, last_heard_at = $33
           where tenant_id = $1 and endpoint_id = $2",
         unit.tenant.as_uuid(),
         unit.report.endpoint_id.as_uuid(),

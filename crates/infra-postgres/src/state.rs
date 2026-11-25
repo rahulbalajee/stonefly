@@ -106,9 +106,10 @@ impl LockedState {
     }
 }
 
-/// The memory of a new state, serialised.
-fn fresh_memory() -> Result<Value, RepoError> {
-    serde_json::to_value(EndpointState::new()).map_err(|err| RepoError::Other(Box::new(err)))
+/// A state's memory as the text the row stores. Written straight from the state, with no
+/// `serde_json::Value` between: the memory is the largest thing a report writes.
+fn memory_text(state: &EndpointState) -> Result<String, RepoError> {
+    serde_json::to_string(state).map_err(|err| RepoError::Other(Box::new(err)))
 }
 
 pub(crate) fn status_from(raw: &str) -> Result<Status, RepoError> {
@@ -145,13 +146,14 @@ pub(crate) async fn lock_or_create(
     sqlx::query!(
         "insert into endpoint_state
             (endpoint_id, tenant_id, channel_id, status, reason, memory, memory_format, updated_at)
-         select id, tenant_id, channel_id, 'unknown', 'no successful read yet', $3, $4, $5
+         select id, tenant_id, channel_id, 'unknown', 'no successful read yet', $3::text::json,
+                $4, $5
            from endpoints
           where tenant_id = $1 and id = $2
          on conflict (endpoint_id) do nothing",
         tenant.as_uuid(),
         endpoint.as_uuid(),
-        fresh_memory()?,
+        memory_text(&EndpointState::new())?,
         i32::try_from(EndpointState::MEMORY_FORMAT).unwrap_or(i32::MAX),
         now.to_sqlx() as _,
     )
@@ -193,7 +195,8 @@ pub(crate) async fn lock(
                 s.reason, s.last_observation_at as \"last_observation_at: Timestamp\",
                 s.last_heard_at as \"last_heard_at: Timestamp\",
                 s.updated_at as \"updated_at: Timestamp\",
-                s.memory, s.memory_format, s.recent_batches, p.kind as profile
+                s.memory::text as \"memory!\", s.memory_format, s.recent_batches,
+                p.kind as profile
            from endpoint_state s
            join endpoints e on e.id = s.endpoint_id
            join probe_profiles p on p.id = e.probe_profile_id
@@ -219,7 +222,8 @@ pub(crate) async fn lock(
     // working, and only the measurements behind the status are lost.
     let cause = MemoryResetCause::of_format(stored_format, EndpointState::MEMORY_FORMAT);
     let decoded = match cause {
-        None => serde_json::from_value::<EndpointState>(row.memory)
+        // Straight from the stored text, with no `serde_json::Value` between.
+        None => serde_json::from_str::<EndpointState>(&row.memory)
             .map_err(|_| MemoryResetCause::Undecodable),
         Some(cause) => Err(cause),
     };
@@ -278,7 +282,8 @@ pub(crate) struct StateColumns {
     pub(crate) checks: Value,
     pub(crate) last_observation_at: Option<Timestamp>,
     pub(crate) stale_after: Option<Timestamp>,
-    pub(crate) memory: Value,
+    /// The memory as the text the row stores, bound as text and cast to json in the statement.
+    pub(crate) memory: String,
     pub(crate) memory_format: i32,
     pub(crate) last_heard_at: Option<Timestamp>,
 }
@@ -290,8 +295,7 @@ impl StateColumns {
         locked: &LockedState,
         stale_after: Option<jiff::Timestamp>,
     ) -> Result<Self, RepoError> {
-        let memory =
-            serde_json::to_value(&locked.state).map_err(|err| RepoError::Other(Box::new(err)))?;
+        let memory = memory_text(&locked.state)?;
         let checks = serde_json::to_value(locked.state.results().collect::<Vec<_>>())
             .map_err(|err| RepoError::Other(Box::new(err)))?;
         Ok(Self {
@@ -319,8 +323,8 @@ pub(crate) async fn write(
     sqlx::query!(
         "update endpoint_state
             set status = $3, status_since = $4, reason = $5, checks = $6,
-                last_observation_at = $7, stale_after = $8, memory = $9, memory_format = $10,
-                recent_batches = $11, updated_at = $12, last_heard_at = $13
+                last_observation_at = $7, stale_after = $8, memory = $9::text::json,
+                memory_format = $10, recent_batches = $11, updated_at = $12, last_heard_at = $13
           where tenant_id = $1 and endpoint_id = $2",
         locked.tenant.as_uuid(),
         locked.endpoint.as_uuid(),

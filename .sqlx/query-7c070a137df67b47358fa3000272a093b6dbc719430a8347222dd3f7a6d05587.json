@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select s.channel_id, s.status, s.status_since as \"status_since: Timestamp\",\n                s.reason, s.last_observation_at as \"last_observation_at: Timestamp\",\n                s.last_heard_at as \"last_heard_at: Timestamp\",\n                s.updated_at as \"updated_at: Timestamp\",\n                s.memory, s.memory_format, s.recent_batches, p.kind as profile\n           from endpoint_state s\n           join endpoints e on e.id = s.endpoint_id\n           join probe_profiles p on p.id = e.probe_profile_id\n          where s.tenant_id = $1 and s.endpoint_id = $2\n          for update of s",
+  "query": "select s.channel_id, s.status, s.status_since as \"status_since: Timestamp\",\n                s.reason, s.last_observation_at as \"last_observation_at: Timestamp\",\n                s.last_heard_at as \"last_heard_at: Timestamp\",\n                s.updated_at as \"updated_at: Timestamp\",\n                s.memory::text as \"memory!\", s.memory_format, s.recent_batches,\n                p.kind as profile\n           from endpoint_state s\n           join endpoints e on e.id = s.endpoint_id\n           join probe_profiles p on p.id = e.probe_profile_id\n          where s.tenant_id = $1 and s.endpoint_id = $2\n          for update of s",
   "describe": {
     "columns": [
       {
@@ -82,14 +82,9 @@
       },
       {
         "ordinal": 7,
-        "name": "memory",
-        "type_info": "Jsonb",
-        "origin": {
-          "Table": {
-            "table": "endpoint_state",
-            "name": "memory"
-          }
-        }
+        "name": "memory!",
+        "type_info": "Text",
+        "origin": "Expression"
       },
       {
         "ordinal": 8,
@@ -139,11 +134,11 @@
       true,
       true,
       false,
-      false,
+      null,
       false,
       false,
       false
     ]
   },
-  "hash": "4e16a7af4af57b04fcf22eedca61af2da11d9275e297132a7e1f7c4dd7630bcf"
+  "hash": "7c070a137df67b47358fa3000272a093b6dbc719430a8347222dd3f7a6d05587"
 }

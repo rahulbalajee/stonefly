@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "insert into endpoint_state\n            (endpoint_id, tenant_id, channel_id, status, reason, memory, memory_format, updated_at)\n         select id, tenant_id, channel_id, 'unknown', 'no successful read yet', $3::text::json,\n                $4, $5\n           from endpoints\n          where tenant_id = $1 and id = $2\n         on conflict (endpoint_id) do nothing",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int4",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "04193289bd22ab8868b2031b2a9b12085f9a822d221e2f3ae214e64cf1f2c173"
+}

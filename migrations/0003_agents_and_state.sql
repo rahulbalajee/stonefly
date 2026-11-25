@@ -109,8 +109,12 @@ create table endpoint_state (
     -- turned them.
     stale_after         timestamptz,
     -- The state machine's memory (stonefly_domain::probe::EndpointState), in the format
-    -- memory_format names.
-    memory              jsonb       not null,
+    -- memory_format names. Every report reads it whole and writes it whole, and nothing
+    -- queries into it, so it is json, stored as the text it arrives as, rather than jsonb,
+    -- which would parse it on every write and print it on every read; and it is compressed with
+    -- lz4, several times cheaper than the default pglz for this rewrite-every-report column
+    -- (ADR 0015).
+    memory              json        compression lz4 not null,
     memory_format       integer     not null,
     -- The latest batch ids stored for this endpoint, newest last, so a batch an agent sends
     -- again after a lost answer is recognised and not stored twice.
