@@ -192,21 +192,26 @@ struct Follower {
     closed: Option<oneshot::Sender<Closed>>,
 }
 
-/// The followers of one process, with how many each tenant and each user has: the caps are
-/// checked on every subscription and the fan-out asks for a tenant on every change, so
-/// neither counts the whole list.
+/// The followers of one process, found by tenant, with how many each user has: the caps are
+/// checked on every subscription, and the fan-out hands every change to its tenant's
+/// followers, so neither walks the whole list (a process holds up to 2,000 followers, and an
+/// incident hands out thousands of changes, each under this lock).
 #[derive(Default)]
 struct Followers {
     next: u64,
     by_id: HashMap<u64, Follower>,
-    per_tenant: HashMap<TenantId, usize>,
+    /// Only tenants with a follower: one whose last follower leaves is removed.
+    by_tenant: HashMap<TenantId, HashSet<u64>>,
     per_user: HashMap<(TenantId, UserId), usize>,
 }
 
 impl Followers {
     fn insert(&mut self, follower: Follower) -> u64 {
         self.next += 1;
-        *self.per_tenant.entry(follower.tenant).or_default() += 1;
+        self.by_tenant
+            .entry(follower.tenant)
+            .or_default()
+            .insert(self.next);
         *self
             .per_user
             .entry((follower.tenant, follower.user))
@@ -218,22 +223,28 @@ impl Followers {
 
     fn remove(&mut self, id: u64) -> Option<Follower> {
         let follower = self.by_id.remove(&id)?;
-        fn release<K: std::hash::Hash + Eq>(counts: &mut HashMap<K, usize>, key: K) {
-            if let std::collections::hash_map::Entry::Occupied(mut count) = counts.entry(key) {
-                *count.get_mut() -= 1;
-                if *count.get() == 0 {
-                    count.remove();
-                }
+        if let std::collections::hash_map::Entry::Occupied(mut ids) =
+            self.by_tenant.entry(follower.tenant)
+        {
+            ids.get_mut().remove(&id);
+            if ids.get().is_empty() {
+                ids.remove();
             }
         }
-        release(&mut self.per_tenant, follower.tenant);
-        release(&mut self.per_user, (follower.tenant, follower.user));
+        if let std::collections::hash_map::Entry::Occupied(mut count) =
+            self.per_user.entry((follower.tenant, follower.user))
+        {
+            *count.get_mut() -= 1;
+            if *count.get() == 0 {
+                count.remove();
+            }
+        }
         metrics::gauge!("stonefly_event_followers").decrement(1.0);
         Some(follower)
     }
 
     fn of_tenant(&self, tenant: TenantId) -> usize {
-        self.per_tenant.get(&tenant).copied().unwrap_or(0)
+        self.by_tenant.get(&tenant).map_or(0, HashSet::len)
     }
 
     fn of_user(&self, tenant: TenantId, user: UserId) -> usize {
@@ -282,6 +293,15 @@ impl std::fmt::Debug for EventHub {
             .field("settings", &self.hub.settings)
             .finish_non_exhaustive()
     }
+}
+
+/// Whom a delivery is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Audience {
+    /// The followers of one tenant: its changes.
+    Tenant(TenantId),
+    /// Every follower: a `resync` after the hub lost changes of any tenant.
+    Everyone,
 }
 
 /// Why a follower could not subscribe.
@@ -490,21 +510,36 @@ impl EventHub {
         }
     }
 
-    /// Hands `delivery` to every follower `to` selects, in place of an older one of the same
+    /// Hands `delivery` to the followers `to` names, in place of an older one of the same
     /// endpoint or channel. A follower with changes of more endpoints and channels pending than
     /// it has room for is dropped as a slow consumer.
-    fn deliver(&self, delivery: &Delivery, to: impl Fn(TenantId) -> bool) {
+    fn deliver(&self, delivery: &Delivery, to: Audience) {
         let room = self.hub.settings.buffer.max(1);
         let mut followers = lock(&self.hub.followers);
         let mut slow = Vec::new();
-        for (id, follower) in &followers.by_id {
-            if !to(follower.tenant) {
-                continue;
-            }
-            if lock(&follower.queue.pending).hold(delivery.clone(), room) {
-                follower.queue.held.notify_one();
-            } else {
-                slow.push(*id);
+        {
+            let Followers {
+                by_id, by_tenant, ..
+            } = &*followers;
+            let mut hand = |id: u64| {
+                let Some(follower) = by_id.get(&id) else {
+                    return;
+                };
+                if lock(&follower.queue.pending).hold(delivery.clone(), room) {
+                    follower.queue.held.notify_one();
+                } else {
+                    slow.push(id);
+                }
+            };
+            match to {
+                Audience::Tenant(tenant) => {
+                    by_tenant
+                        .get(&tenant)
+                        .into_iter()
+                        .flatten()
+                        .for_each(|id| hand(*id));
+                }
+                Audience::Everyone => by_id.keys().for_each(|id| hand(*id)),
             }
         }
         for id in slow {
@@ -518,7 +553,7 @@ impl EventHub {
     fn deliver_events(&self, events: Vec<FeedEvent>) {
         for event in events {
             let tenant = event.tenant();
-            self.deliver(&Delivery::Event(Arc::new(event)), |of| of == tenant);
+            self.deliver(&Delivery::Event(Arc::new(event)), Audience::Tenant(tenant));
         }
     }
 
@@ -626,7 +661,10 @@ impl EventHub {
     fn resync_all(&self) {
         metrics::counter!("stonefly_event_resyncs_total", "reason" => ResyncReason::ServerGap.as_str())
             .increment(1);
-        self.deliver(&Delivery::Resync(ResyncReason::ServerGap), |_| true);
+        self.deliver(
+            &Delivery::Resync(ResyncReason::ServerGap),
+            Audience::Everyone,
+        );
     }
 }
 
@@ -1145,5 +1183,57 @@ mod tests {
         drop(held);
         assert_eq!(racing.join().unwrap(), Some(Refused::ShuttingDown));
         assert_eq!(hub.followers(), 0);
+    }
+
+    fn pending(subscription: &Subscription) -> usize {
+        lock(&subscription.queue.pending).order.len()
+    }
+
+    /// The fan-out finds a tenant's followers through an index kept as they come and go,
+    /// instead of walking every follower of the process for every change.
+    #[test]
+    fn followers_are_found_by_tenant_as_they_come_and_go() {
+        let hub = hub();
+        let other = TenantId::from_uuid(Uuid::from_u128(0xcccc));
+        let first = hub.subscribe(tenant(), user()).unwrap();
+        let second = hub
+            .subscribe(tenant(), UserId::from_uuid(Uuid::from_u128(2)))
+            .unwrap();
+        let elsewhere = hub.subscribe(other, user()).unwrap();
+        let ids = |of: TenantId| -> Vec<u64> {
+            let followers = lock(&hub.hub.followers);
+            let mut ids: Vec<u64> = followers
+                .by_tenant
+                .get(&of)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(ids(tenant()), [first.id, second.id]);
+        assert_eq!(ids(other), [elsewhere.id]);
+
+        hub.deliver(
+            &Delivery::Resync(ResyncReason::TooMany),
+            Audience::Tenant(other),
+        );
+        assert_eq!(
+            [pending(&first), pending(&second), pending(&elsewhere)],
+            [0, 0, 1]
+        );
+
+        drop(first);
+        assert_eq!(ids(tenant()), [second.id]);
+        drop(second);
+        assert!(ids(tenant()).is_empty());
+        let followers = lock(&hub.hub.followers);
+        assert_eq!(followers.of_tenant(tenant()), 0);
+        // A tenant nobody follows any more is forgotten, not kept with an empty list.
+        assert_eq!(
+            followers.by_tenant.keys().copied().collect::<Vec<_>>(),
+            [other]
+        );
     }
 }
