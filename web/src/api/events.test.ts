@@ -199,6 +199,82 @@ describe("the live event stream", () => {
     expect(items?.[0]?.id).toMatch(/^new-/);
   });
 
+  it("reads an overview again soon when an event names an endpoint its row does not hold", async () => {
+    // Read before the endpoint was added: the row holds another endpoint only.
+    const before = row("up", 5, 7);
+    const read = overview([
+      { ...before, endpoints: before.endpoints.map((e) => ({ ...e, id: "other" })) },
+    ]);
+    const queryFn = vi.fn(async () => read);
+    const observer = new QueryObserver(client, { queryKey: OVERVIEW_KEY, queryFn });
+    const unsubscribe = observer.subscribe(() => {});
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    await vi.advanceTimersByTimeAsync(10);
+    queryFn.mockClear();
+    fake.latest().emit("status", change("c2", "down", 9, 6), "c2");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(queryFn).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+
+  it("reads a stream's page again when an event names an endpoint it does not show", async () => {
+    const key = monitoringKeys.channelStatus(CHANNEL);
+    const queryFn = vi.fn(async () => ({
+      id: CHANNEL,
+      name: "Example Sports 1",
+      labels: {},
+      status: "up",
+      since: null,
+      version: 6,
+      reason: "other: up",
+      endpoints: [],
+    }));
+    const observer = new QueryObserver(client, { queryKey: key, queryFn });
+    const unsubscribe = observer.subscribe(() => {});
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    await vi.advanceTimersByTimeAsync(10);
+    queryFn.mockClear();
+    // The channel's view is not newer, so nothing shown moves: only the endpoint is missing.
+    fake.latest().emit("status", change("c2", "down", 9, 6), "c2");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(queryFn).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+
+  it("reads an overview filtered by status again soon when a row moves out of the filter", async () => {
+    const key = monitoringKeys.statusOverview("", "down");
+    const queryFn = vi.fn(async () => overview([row("down", 6, 9)]));
+    const observer = new QueryObserver(client, { queryKey: key, queryFn });
+    const unsubscribe = observer.subscribe(() => {});
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    await vi.advanceTimersByTimeAsync(10);
+    queryFn.mockClear();
+    fake.latest().emit("status", change("c3", "up", 10, 7), "c3");
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(queryFn).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(queryFn).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+
+  it("costs no read when an unfiltered overview holds the row that moves", async () => {
+    const queryFn = vi.fn(async () => overview([row("up", 5, 7)]));
+    const observer = new QueryObserver(client, { queryKey: OVERVIEW_KEY, queryFn });
+    const unsubscribe = observer.subscribe(() => {});
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    await vi.advanceTimersByTimeAsync(10);
+    queryFn.mockClear();
+    fake.latest().emit("status", change("c2", "down", 9, 6), "c2");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(shownRow(client)?.status).toBe("down");
+    expect(queryFn).not.toHaveBeenCalled();
+    unsubscribe();
+  });
+
   it("tells listeners when a shown stream's status moves", () => {
     client.setQueryData(OVERVIEW_KEY, overview([row("up", 5, 7)]));
     const moves: unknown[] = [];

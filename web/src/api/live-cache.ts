@@ -145,11 +145,15 @@ function moveCounts(counts: StatusCounts, from: Status, to: Status): StatusCount
 /**
  * Applies a channel's views across an overview's pages. The counts shown are the first
  * page's; a row that moves moves them too, which keeps them exact for every shown row.
+ * `holds` says whether a row has what the event is about: a row read before an endpoint was
+ * added lacks it, and its reason, strip and lag would stay the old endpoints' with no read
+ * to follow, so such a row is not found.
  */
 function applyToOverview(
   overview: Paged<StatusOverview>,
   channelId: string,
   update: (row: ChannelOverview) => ChannelOverview,
+  holds: (row: ChannelOverview) => boolean = () => true,
 ): Applied<Paged<StatusOverview>> {
   let found = false;
   const moves: ChannelMove[] = [];
@@ -158,7 +162,7 @@ function applyToOverview(
     let pageChanged = false;
     const items = page.items.map((row) => {
       if (row.id !== channelId) return row;
-      found = true;
+      if (holds(row)) found = true;
       const next = update(row);
       if (next === row) return row;
       pageChanged = true;
@@ -183,8 +187,11 @@ export function applyStatusEvent(
   overview: Paged<StatusOverview>,
   event: StatusChangeEvent,
 ): Applied<Paged<StatusOverview>> {
-  return applyToOverview(overview, event.channel_id, (row) =>
-    applyViews(row, event.endpoint_id, event.endpoint, event.channel),
+  return applyToOverview(
+    overview,
+    event.channel_id,
+    (row) => applyViews(row, event.endpoint_id, event.endpoint, event.channel),
+    (row) => row.endpoints.some((e) => e.id === event.endpoint_id),
   );
 }
 
@@ -197,7 +204,10 @@ export function applyChannelEvent(
   );
 }
 
-/** A stream's own status (its detail page). */
+/**
+ * A stream's own status (its detail page). Not found, like an overview row, when it lacks the
+ * event's endpoint: it was read before the endpoint was added.
+ */
 export function applyToChannelStatus(
   channel: ChannelStatus,
   event: StatusChangeEvent | ChannelChangeEvent,
@@ -211,7 +221,8 @@ export function applyToChannelStatus(
     next.status === channel.status
       ? []
       : [{ channelId: channel.id, name: channel.name, from: channel.status, to: next.status }];
-  return { data: next, found: true, moves };
+  const found = !("endpoint" in event) || channel.endpoints.some((e) => e.id === event.endpoint_id);
+  return { data: next, found, moves };
 }
 
 /** One endpoint's status. */

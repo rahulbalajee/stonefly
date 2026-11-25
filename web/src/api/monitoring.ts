@@ -6,7 +6,7 @@
  * event stream of PR 1.6b) invalidates or updates exactly the entries that hold it.
  */
 
-import { infiniteQueryOptions, queryOptions, useQuery } from "@tanstack/react-query";
+import { infiniteQueryOptions, type QueryKey, queryOptions, useQuery } from "@tanstack/react-query";
 import type { ApiClient, AuthProfile, Endpoint, Permission } from "./client";
 import { unwrap } from "./client";
 import { useApiClient } from "./context";
@@ -58,6 +58,17 @@ export const monitoringKeys = {
   agentList: (live: string) => ["agents", "list", { live }] as const,
   probeTest: (id: string) => ["probe-tests", id] as const,
 };
+
+/**
+ * The statuses an overview's key filters on (`statusOverview`, `attentionOverview`), or
+ * undefined when it shows every status: a row that moves to another status leaves it.
+ */
+export function statusFilterOf(key: QueryKey): string[] | undefined {
+  const params = key[2];
+  if (typeof params !== "object" || params === null || !("statuses" in params)) return undefined;
+  const { statuses } = params;
+  return typeof statuses === "string" && statuses !== "" ? statuses.split(",") : undefined;
+}
 
 /** Follows `next_cursor` until the last page. */
 async function allPages<T>(

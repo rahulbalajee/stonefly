@@ -146,6 +146,26 @@ describe("a status event in the overview", () => {
     );
     expect(applied.found).toBe(false);
   });
+
+  it("takes a row without the event's endpoint as not found: it was read before the endpoint was added", () => {
+    const withoutPrimary = channelRow({
+      endpoints: channelRow().endpoints.filter((e) => e.id !== PRIMARY),
+    });
+    const applied = applyStatusEvent(
+      overview([withoutPrimary]),
+      statusEvent({ status: "down", version: 8, reason: "x" }, { status: "down", version: 6 }),
+    );
+    expect(applied.found).toBe(false);
+    // The channel's own view still applies: it is newer, whatever the endpoints say.
+    expect(applied.data.pages[0]?.items[0]).toMatchObject({ status: "down", version: 6 });
+
+    const status = channelStatus();
+    const detail = applyToChannelStatus(
+      { ...status, endpoints: status.endpoints.filter((e) => e.id !== PRIMARY) },
+      statusEvent({ status: "down", version: 8, reason: "x" }, { status: "down", version: 6 }),
+    );
+    expect(detail.found).toBe(false);
+  });
 });
 
 describe("a channel event in the overview", () => {

@@ -58,7 +58,7 @@ import {
   changeOf,
   prependChange,
 } from "./live-cache";
-import { monitoringKeys } from "./monitoring";
+import { monitoringKeys, statusFilterOf } from "./monitoring";
 import { HISTORY_PAGE_SIZE } from "./status";
 
 export const EVENTS_PATH = "/api/v1/events";
@@ -481,35 +481,49 @@ export class LiveEvents {
 
   /**
    * Applies an event to every overview and to the stream's own status. Returns whether any
-   * view moved. Overviews that do not hold the stream are read again shortly, for their counts.
+   * view moved. Overviews that do not hold the stream (or not the endpoint the event is
+   * about), and overviews filtered by status that a row moves out of, are read again
+   * shortly: the first for their counts and rows, the second so the row leaves the list.
+   * A stream page that lacks the endpoint is read again at once.
    */
   private applyEverywhere(
     event: StatusChangeEvent | ChannelChangeEvent,
     toOverview: (overview: Overview) => Applied<Overview>,
   ): boolean {
     const moves = new Map<string, ChannelMove>();
-    let missing = false;
+    let reread = false;
     let moved = false;
     for (const [key, data] of this.client.getQueriesData<Overview>({
       queryKey: monitoringKeys.statusOverviews,
     })) {
       if (data === undefined) continue;
       const applied = toOverview(data);
-      if (!applied.found) missing = true;
+      if (!applied.found) reread = true;
       if (applied.data !== data) {
         moved = true;
         this.write<Overview>(key, () => applied.data);
       }
-      for (const move of applied.moves) moves.set(move.channelId, move);
+      const filter = statusFilterOf(key);
+      for (const move of applied.moves) {
+        moves.set(move.channelId, move);
+        if (filter !== undefined && !filter.includes(move.to)) reread = true;
+      }
     }
+    let channelMissing = false;
     this.write<ChannelStatus>(monitoringKeys.channelStatus(event.channel_id), (shown) => {
       if (shown === undefined) return shown;
       const applied = applyToChannelStatus(shown, event);
       if (applied.data !== shown) moved = true;
+      if (!applied.found) channelMissing = true;
       for (const move of applied.moves) moves.set(move.channelId, move);
       return applied.data;
     });
-    if (missing) this.refreshOverviewSoon();
+    if (reread) this.refreshOverviewSoon();
+    if (channelMissing) {
+      void this.client.invalidateQueries({
+        queryKey: monitoringKeys.channelStatus(event.channel_id),
+      });
+    }
     for (const move of moves.values()) {
       for (const listener of this.moveListeners) listener(move);
     }
