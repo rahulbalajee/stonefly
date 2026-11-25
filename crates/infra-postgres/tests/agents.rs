@@ -45,9 +45,9 @@ use stonefly_domain::probe::{
     RenditionRead, RenditionSnapshot, SampleOutcome, SegmentSample, Status,
 };
 use stonefly_infra_postgres::{
-    PARTITION_LOCK_TIMEOUT, PgAgentRepository, PgAgentTokenRepository, PgAuthProfileRepository,
-    PgChannelRepository, PgEndpointRepository, PgEngineStore, PgIngestStore, PgProbeTestRepository,
-    PgTenantRepository,
+    MAX_PASS_ADVANCE, PARTITION_LOCK_TIMEOUT, PgAgentRepository, PgAgentTokenRepository,
+    PgAuthProfileRepository, PgChannelRepository, PgEndpointRepository, PgEngineStore,
+    PgIngestStore, PgProbeTestRepository, PgTenantRepository,
 };
 use stonefly_testkit::{FakeCipher, FixedClock, SequentialIds};
 use uuid::Uuid;
@@ -2767,8 +2767,9 @@ async fn rollups_are_exact_and_idempotent_from_either_engine(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(hours, []);
-    // An hour later: the first pass catches up an hour of minutes, the next closes the hour.
-    for _ in 0..2 {
+    // An hour later: the passes catch up a quarter hour of minutes each, the last closes the
+    // hour.
+    for _ in 0..5 {
         PgEngineStore::new(pool.clone())
             .roll_up(plus(3600.0 + 180.0), settle, recompute)
             .await
@@ -2782,6 +2783,71 @@ async fn rollups_are_exact_and_idempotent_from_either_engine(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(hours, [("down".to_owned(), 1, rows[0].5 + rows[1].5)]);
+}
+
+/// After an outage each pass rolls up a bounded span of minutes, the recompute window and a
+/// quarter hour more at most, so its statement stays well inside the statement timeout however
+/// long the outage was, and each pass moves the rollup on, until it has caught up.
+#[sqlx::test(migrations = "../../migrations")]
+async fn after_an_outage_each_pass_rolls_up_a_bounded_span_and_moves_on(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let ids = SequentialIds::default();
+    ingest(
+        &pool,
+        AGENT_A,
+        1,
+        &report(ENDPOINT, 1, vec![ok(0.0, 1)]),
+        &ids,
+    )
+    .await;
+    let settle = SignedDuration::from_mins(2);
+    let recompute = SignedDuration::from_mins(5);
+    let engine = PgEngineStore::new(pool.clone());
+    engine
+        .roll_up(plus(300.0), settle, recompute)
+        .await
+        .unwrap()
+        .unwrap();
+    let progress = || async {
+        let second: i64 = sqlx::query_scalar(
+            "select extract(epoch from done_through)::bigint
+               from rollup_progress where rollup = 'minute'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        Timestamp::from_second(second).unwrap()
+    };
+    // Two hours down, then a pass every 30 s.
+    let mut at = plus(2.0 * 3600.0 + 300.0);
+    let closed = plus(2.0 * 3600.0 + 180.0);
+    let mut passes = 0;
+    let mut done = progress().await;
+    while done < closed {
+        let summary = engine
+            .roll_up(at, settle, recompute)
+            .await
+            .unwrap()
+            .unwrap();
+        let moved = progress().await;
+        assert!(moved > done, "pass {passes} did not move on from {done}");
+        assert!(
+            moved.duration_since(done) <= MAX_PASS_ADVANCE,
+            "pass {passes} moved {:?}",
+            moved.duration_since(done)
+        );
+        assert!(
+            i64::from(summary.minutes) * 60 <= (recompute + MAX_PASS_ADVANCE).as_secs() + 60,
+            "pass {passes} rolled up {} minutes",
+            summary.minutes
+        );
+        done = moved;
+        passes += 1;
+        at = at.checked_add(SignedDuration::from_secs(30)).unwrap();
+        assert!(passes < 20, "the passes never caught up");
+    }
+    // Two hours in quarter hours, the last one short.
+    assert_eq!(passes, 8);
 }
 
 // --- partitions -------------------------------------------------------------------------------

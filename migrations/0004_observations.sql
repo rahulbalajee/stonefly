@@ -32,6 +32,12 @@ create table probe_polls (
 ) partition by range (observed_at);
 
 create index probe_polls_endpoint on probe_polls (endpoint_id, observed_at);
+-- The rollups read every endpoint's rows of a few minutes. Rows arrive close to time order, so a
+-- BRIN index, a few kilobytes a day, lets that read only those minutes' pages instead of the
+-- whole day's partition, which by the evening holds tens of gigabytes (ADR 0015). A block range
+-- not yet summarised matches every query, so each is summarised as soon as it fills.
+create index probe_polls_observed on probe_polls using brin (observed_at)
+    with (autosummarize = on);
 
 -- One row per sampled segment download.
 create table segment_samples (
@@ -59,6 +65,9 @@ create table segment_samples (
 ) partition by range (observed_at);
 
 create index segment_samples_endpoint on segment_samples (endpoint_id, observed_at);
+-- For the rollups, as on probe_polls.
+create index segment_samples_observed on segment_samples using brin (observed_at)
+    with (autosummarize = on);
 
 -- Per endpoint and minute: the worst status judged, the polls at each status, the largest lag
 -- and speed ratio, and the bytes downloaded (the probe's egress). Kept 90 days.

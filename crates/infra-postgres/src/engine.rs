@@ -367,9 +367,14 @@ async fn set_progress(
     Ok(())
 }
 
-/// The most minutes one pass recomputes. After an outage the rollups catch up an hour per
-/// pass (every 30 s) instead of in one statement over everything since.
-const MAX_PASS: SignedDuration = SignedDuration::from_hours(1);
+/// The most minutes one pass moves the minute rollup on, after the recompute window behind
+/// them. A pass reads every endpoint's raw rows of its minutes in one statement, under the
+/// statement timeout (10 s by default): at the plan's scale, 2,000 endpoints, an hour of
+/// minutes took 5 to 9 s on a laptop, too close to it, while this quarter hour and the
+/// 5-minute recompute window take under 2 s. After an outage the passes (every 30 s) catch up
+/// 15 minutes each, 30 times real time, and every pass moves on, whatever the recompute
+/// window (ADR 0015).
+pub const MAX_PASS_ADVANCE: SignedDuration = SignedDuration::from_mins(15);
 
 #[async_trait]
 impl RollupStore for PgEngineStore {
@@ -391,9 +396,10 @@ impl RollupStore for PgEngineStore {
         let Some(hours_done) = claim_progress(&mut tx, "hour", floor_hour(start)).await? else {
             return Ok(None);
         };
-        // Late observations land up to the ingestion window back: recompute that far.
+        // Late observations land up to the ingestion window back: recompute that far, and move
+        // on by a bounded number of minutes.
         let from = floor_minute(minutes_done.checked_sub(recompute).unwrap_or(minutes_done));
-        let to = closed.min(from.checked_add(MAX_PASS).unwrap_or(closed));
+        let to = closed.min(minutes_done.checked_add(MAX_PASS_ADVANCE).unwrap_or(closed));
         let mut summary = RollupSummary::default();
         let mut done = minutes_done;
         if to > from {
