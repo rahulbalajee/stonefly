@@ -354,9 +354,11 @@ impl EventHub {
 
     /// Ends every stream with `shutting_down` and refuses new ones.
     pub fn close(&self) {
-        self.hub.shut.store(true, Ordering::SeqCst);
         let followers = {
             let mut followers = lock(&self.hub.followers);
+            // Marked under the lock a subscription checks it under, so a subscription either
+            // is in the list ended below or sees the mark and is refused: none slips between.
+            self.hub.shut.store(true, Ordering::SeqCst);
             let ids: Vec<u64> = followers.by_id.keys().copied().collect();
             ids.into_iter()
                 .filter_map(|id| followers.remove(id))
@@ -377,9 +379,6 @@ impl EventHub {
     }
 
     fn subscribe(&self, tenant: TenantId, user: UserId) -> Result<Subscription, Refused> {
-        if self.hub.shut.load(Ordering::SeqCst) {
-            return Err(Refused::ShuttingDown);
-        }
         // A stream from a hub that cannot hear the changes would show a frozen view as live;
         // the client is better served by another replica.
         if self.is_stale() {
@@ -387,6 +386,12 @@ impl EventHub {
         }
         let settings = self.hub.settings;
         let mut followers = lock(&self.hub.followers);
+        // Checked under the followers' lock, which `close` marks the hub shut under: checked
+        // before it, a subscription could pass, wait for the lock while `close` ends every
+        // stream, and then join a hub that will never end it.
+        if self.hub.shut.load(Ordering::SeqCst) {
+            return Err(Refused::ShuttingDown);
+        }
         if followers.by_id.len() >= settings.max_followers {
             return Err(Refused::Full);
         }
@@ -1092,4 +1097,53 @@ fn events_of(following: Following) -> impl Stream<Item = Result<Event, std::conv
         let event = following.next().await?;
         Some((Ok(event), following))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests")]
+
+    use stonefly_application::status::EventSettings;
+    use stonefly_testkit::{FakeStatusFeed, FixedClock};
+
+    use super::*;
+
+    fn hub() -> EventHub {
+        EventHub::new(
+            Arc::new(StatusEvents::new(
+                Arc::new(FakeStatusFeed::default()),
+                Arc::new(FixedClock::default_start()),
+                EventSettings::default(),
+            )),
+            EventStreamSettings::default(),
+        )
+    }
+
+    fn tenant() -> TenantId {
+        TenantId::from_uuid(Uuid::from_u128(0xaaaa))
+    }
+
+    fn user() -> UserId {
+        UserId::from_uuid(Uuid::from_u128(1))
+    }
+
+    /// A subscription that passed its checks and waits for the followers' lock while
+    /// shutdown begins (`close` marks the hub shut, then takes the lock to end every stream):
+    /// it must be refused, or `close` would miss it and the stream would hold the graceful
+    /// shutdown for its whole grace period.
+    #[test]
+    fn a_subscription_racing_shutdown_is_refused() {
+        let hub = hub();
+        let held = lock(&hub.hub.followers);
+        let racing = std::thread::spawn({
+            let hub = hub.clone();
+            move || hub.subscribe(tenant(), user()).err()
+        });
+        // Long enough for the subscription to be past any check made before the lock.
+        std::thread::sleep(Duration::from_millis(200));
+        hub.hub.shut.store(true, Ordering::SeqCst);
+        drop(held);
+        assert_eq!(racing.join().unwrap(), Some(Refused::ShuttingDown));
+        assert_eq!(hub.followers(), 0);
+    }
 }
