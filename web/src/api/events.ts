@@ -10,10 +10,11 @@
  *   `EventSource` for good, and so does the server's `closed`. So every drop is handled here
  *   the same way: close, wait a backoff, open a new stream with `?last_event_id=`.
  * - A `resync` means changes were lost: reload every status read, and keep the resync pending
- *   until a reload has succeeded. Its id moves the cursor past the loss, so a later event id
- *   proves nothing about the reload. Reads no page shows are dropped instead of reloaded, so
- *   none is shown later from before the loss. A resync whose reload failed, or has not landed
- *   within 10 seconds, is shown as out of date rather than as reloading.
+ *   until each one a page shows has been read again, or refused for good (a 4xx such as a
+ *   label selector the API will not take). Its id moves the cursor past the loss, so a later
+ *   event id proves nothing about the reload. Reads no page shows are dropped instead of
+ *   reloaded, so none is shown later from before the loss. A resync whose reload failed, or
+ *   has not landed within 10 seconds, is shown as out of date rather than as reloading.
  * - The stream is stale when nothing has shown it live for 30 seconds: no event at all (the
  *   server sends a heartbeat after every 15 quiet seconds), or heartbeats whose `live_as_of`
  *   stands still (the server has stopped hearing changes). Comparing `live_as_of` with the
@@ -25,7 +26,7 @@
  *   or the network comes back, so time a machine spent asleep counts.
  */
 
-import type { InfiniteData, QueryClient } from "@tanstack/react-query";
+import type { InfiniteData, Query, QueryClient, QueryKey } from "@tanstack/react-query";
 import {
   createContext,
   createElement,
@@ -34,17 +35,18 @@ import {
   useEffect,
   useSyncExternalStore,
 } from "react";
-import type {
-  ChannelChangeEvent,
-  ChannelStatus,
-  EndpointStatus,
-  StatusChangeEvent,
-  StatusChangePage,
-  StatusOverview,
-  StreamClosedEvent,
-  StreamClosedReason,
-  StreamHeartbeatEvent,
-  StreamReadyEvent,
+import {
+  ApiError,
+  type ChannelChangeEvent,
+  type ChannelStatus,
+  type EndpointStatus,
+  type StatusChangeEvent,
+  type StatusChangePage,
+  type StatusOverview,
+  type StreamClosedEvent,
+  type StreamClosedReason,
+  type StreamHeartbeatEvent,
+  type StreamReadyEvent,
 } from "./client";
 import {
   type Applied,
@@ -174,6 +176,22 @@ function parse<T>(event: MessageEvent<string>): T | undefined {
     // A malformed event cannot be applied; the next read or resync makes up for it.
     return undefined;
   }
+}
+
+/**
+ * A refusal for good: a 4xx other than 408 and 429, such as a label selector the API will not
+ * take or a stream deleted since. Reading it again changes nothing, and it shows no status
+ * from before a loss, so a resync's reload takes it as that read's answer. A server error,
+ * a timeout or a rate limit may work next time, and is no answer.
+ */
+function isRefusal(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status >= 400 &&
+    error.status !== 408 &&
+    // 429 and every 5xx.
+    !error.isTransient
+  );
 }
 
 type Timer = ReturnType<typeof setTimeout>;
@@ -427,16 +445,13 @@ export class LiveEvents {
   private status(event: StatusChangeEvent): void {
     this.proof();
     let moved = this.applyEverywhere(event, (overview) => applyStatusEvent(overview, event));
-    this.client.setQueryData<EndpointStatus>(
-      monitoringKeys.endpointStatus(event.endpoint_id),
-      (shown) => {
-        if (shown === undefined) return shown;
-        const next = applyToEndpointStatus(shown, event);
-        if (next !== shown) moved = true;
-        return next;
-      },
-    );
-    this.client.setQueryData<InfiniteData<StatusChangePage, string | undefined>>(
+    this.write<EndpointStatus>(monitoringKeys.endpointStatus(event.endpoint_id), (shown) => {
+      if (shown === undefined) return shown;
+      const next = applyToEndpointStatus(shown, event);
+      if (next !== shown) moved = true;
+      return next;
+    });
+    this.write<InfiniteData<StatusChangePage, string | undefined>>(
       monitoringKeys.statusChanges(event.endpoint_id),
       (shown) =>
         shown === undefined ? shown : prependChange(shown, changeOf(event), HISTORY_PAGE_SIZE),
@@ -483,20 +498,17 @@ export class LiveEvents {
       if (!applied.found) missing = true;
       if (applied.data !== data) {
         moved = true;
-        this.client.setQueryData(key, applied.data);
+        this.write<Overview>(key, () => applied.data);
       }
       for (const move of applied.moves) moves.set(move.channelId, move);
     }
-    this.client.setQueryData<ChannelStatus>(
-      monitoringKeys.channelStatus(event.channel_id),
-      (shown) => {
-        if (shown === undefined) return shown;
-        const applied = applyToChannelStatus(shown, event);
-        if (applied.data !== shown) moved = true;
-        for (const move of applied.moves) moves.set(move.channelId, move);
-        return applied.data;
-      },
-    );
+    this.write<ChannelStatus>(monitoringKeys.channelStatus(event.channel_id), (shown) => {
+      if (shown === undefined) return shown;
+      const applied = applyToChannelStatus(shown, event);
+      if (applied.data !== shown) moved = true;
+      for (const move of applied.moves) moves.set(move.channelId, move);
+      return applied.data;
+    });
     if (missing) this.refreshOverviewSoon();
     for (const move of moves.values()) {
       for (const listener of this.moveListeners) listener(move);
@@ -510,6 +522,21 @@ export class LiveEvents {
       this.overviewTimer = undefined;
       void this.client.invalidateQueries({ queryKey: monitoringKeys.statusOverviews });
     }, OVERVIEW_REFRESH_MS);
+  }
+
+  /**
+   * Writes what an event changed into a cached read, keeping the read's own time: a query's
+   * `dataUpdatedAt` says when the server was last read, and both a resync's end and the
+   * "as of" a page shows while not live rely on it. An event is not a read: during a resync
+   * it carries one change while the ones lost are still missing.
+   */
+  private write<T>(key: QueryKey, update: (shown: T | undefined) => T | undefined): void {
+    const readAt = this.client.getQueryState(key)?.dataUpdatedAt;
+    this.client.setQueryData<T>(
+      key,
+      update,
+      readAt === undefined ? undefined : { updatedAt: readAt },
+    );
   }
 
   private resync(): void {
@@ -542,15 +569,34 @@ export class LiveEvents {
   /** Reloads every status read; only a success of the newest generation ends the resync. */
   private async reload(generation: number): Promise<void> {
     const started = Date.now();
+    // The reads that answer from here on. Taken from the fetches themselves, not from times
+    // or from the refetch's promise: that settles at once for a read paused offline, an
+    // event's write is no read (`write`), and one read that keeps failing must not hold
+    // every other page's resync.
+    const answers = new Set<Query>();
+    const stopWatching = this.client.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated") return;
+      const { action } = event;
+      if (
+        (action.type === "success" && action.manual !== true) ||
+        (action.type === "error" && isRefusal(action.error))
+      ) {
+        answers.add(event.query);
+      }
+    });
     try {
       // A read no page shows now would be shown from before the loss when a page opens it
       // later, with no reload pending for it. Dropping it makes that page read afresh.
       this.client.removeQueries({ queryKey: monitoringKeys.status, type: "inactive" });
       await this.client.invalidateQueries({ queryKey: monitoringKeys.status, refetchType: "none" });
-      await this.client.refetchQueries(
-        { queryKey: monitoringKeys.status, type: "active" },
-        { throwOnError: true },
-      );
+      await this.client.refetchQueries({ queryKey: monitoringKeys.status, type: "active" });
+      const unread = this.client
+        .getQueryCache()
+        .findAll({ queryKey: monitoringKeys.status, type: "active" })
+        .filter((query) => !answers.has(query));
+      if (unread.length > 0) {
+        throw new Error(`${unread.length} status reads have not been read again yet`);
+      }
       if (generation !== this.resyncGeneration) return;
       this.resyncFailures = 0;
       this.resyncSince = undefined;
@@ -565,6 +611,8 @@ export class LiveEvents {
       const delay = this.backoff(this.resyncFailures);
       this.resyncFailures += 1;
       this.resyncTimer = setTimeout(() => void this.reload(generation), delay);
+    } finally {
+      stopWatching();
     }
   }
 }

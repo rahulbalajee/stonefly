@@ -1,7 +1,18 @@
-import { type InfiniteData, QueryClient, QueryObserver } from "@tanstack/react-query";
+import {
+  type InfiniteData,
+  onlineManager,
+  QueryClient,
+  QueryObserver,
+} from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fakeSources } from "@/test/fake-event-source";
-import type { ChannelOverview, StatusChange, StatusChangePage, StatusOverview } from "./client";
+import {
+  ApiError,
+  type ChannelOverview,
+  type StatusChange,
+  type StatusChangePage,
+  type StatusOverview,
+} from "./client";
 import { LiveEvents, RESYNC_OVERDUE_MS, SILENT_RECONNECT_MS, STALE_AFTER_MS } from "./events";
 import { monitoringKeys } from "./monitoring";
 import { HISTORY_PAGE_SIZE } from "./status";
@@ -421,6 +432,129 @@ describe("the live event stream", () => {
     await vi.advanceTimersByTimeAsync(10);
     expect(live.getSnapshot()).toMatchObject({ resyncPending: true, resyncOverdue: false });
     unsubscribe();
+  });
+
+  it("ends a resync once every shown status has been read again, taking a refusal as an answer", async () => {
+    const queryFn = vi.fn(async () => overview([row("up", 5, 7)]));
+    client.setQueryData(OVERVIEW_KEY, overview([row("up", 5, 7)]));
+    const observer = new QueryObserver(client, {
+      queryKey: OVERVIEW_KEY,
+      queryFn,
+      staleTime: Infinity,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    // A label selector the API refuses (422): reading it again can never succeed, and it
+    // shows no status from before the loss.
+    const refused = new QueryObserver(client, {
+      queryKey: monitoringKeys.statusOverview("tier", ""),
+      queryFn: async (): Promise<InfiniteData<StatusOverview>> => {
+        throw new ApiError(new Response(null, { status: 422 }), {
+          type: "about:blank",
+          title: "Unprocessable",
+          status: 422,
+          code: "validation_failed",
+          detail: "every selector term must be key=value",
+        });
+      },
+      staleTime: Infinity,
+    });
+    const stopRefused = refused.subscribe(() => {});
+
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    await vi.advanceTimersByTimeAsync(10);
+    fake.latest().emit("resync", { reason: "server_gap" }, "r1");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(live.getSnapshot().resyncPending).toBe(false);
+    stopRefused();
+    unsubscribe();
+  });
+
+  it.each([408, 429, 503])(
+    "does not take a read answered %i, which may work next time, for a reload",
+    async (status) => {
+      client.setQueryData(OVERVIEW_KEY, overview([row("up", 5, 7)]));
+      const observer = new QueryObserver(client, {
+        queryKey: OVERVIEW_KEY,
+        queryFn: async (): Promise<InfiniteData<StatusOverview>> => {
+          throw new ApiError(new Response(null, { status }), undefined);
+        },
+        staleTime: Infinity,
+      });
+      const unsubscribe = observer.subscribe(() => {});
+      live.acquire();
+      fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+      fake.latest().emit("resync", { reason: "server_gap" }, "r1");
+      await vi.advanceTimersByTimeAsync(10);
+      expect(live.getSnapshot().resyncPending).toBe(true);
+      unsubscribe();
+    },
+  );
+
+  it("does not take an event that lands during the reload for the reload", async () => {
+    let fail: (() => void) | undefined;
+    client.setQueryData(OVERVIEW_KEY, overview([row("up", 5, 7)]));
+    const observer = new QueryObserver(client, {
+      queryKey: OVERVIEW_KEY,
+      queryFn: () =>
+        new Promise<InfiniteData<StatusOverview>>((_, reject) => {
+          fail = () => reject(new ApiError(new Response(null, { status: 503 }), undefined));
+        }),
+      staleTime: Infinity,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    fake.latest().emit("resync", { reason: "server_gap" }, "r1");
+    await vi.advanceTimersByTimeAsync(10);
+    // A change arrives while the reload is on its way: written into the read, it is no read.
+    fake.latest().emit("status", change("c2", "down", 9, 6), "c2");
+    expect(shownRow(client)?.status).toBe("down");
+    fail?.();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(live.getSnapshot().resyncPending).toBe(true);
+    unsubscribe();
+  });
+
+  it("does not take a read that never left (offline) for a reload", async () => {
+    const queryFn = vi.fn(async () => overview([row("up", 5, 7)]));
+    client.setQueryData(OVERVIEW_KEY, overview([row("up", 5, 7)]));
+    const observer = new QueryObserver(client, {
+      queryKey: OVERVIEW_KEY,
+      queryFn,
+      staleTime: Infinity,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    await vi.advanceTimersByTimeAsync(10);
+    const calls = queryFn.mock.calls.length;
+
+    // The browser says it is offline: the reload is paused, and its promise settles at once.
+    onlineManager.setOnline(false);
+    try {
+      fake.latest().emit("resync", { reason: "server_gap" }, "r1");
+      await vi.advanceTimersByTimeAsync(10);
+      expect(queryFn.mock.calls.length).toBe(calls);
+      expect(live.getSnapshot()).toMatchObject({ resyncPending: true, resyncOverdue: true });
+    } finally {
+      onlineManager.setOnline(true);
+    }
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(queryFn.mock.calls.length).toBeGreaterThan(calls);
+    expect(live.getSnapshot().resyncPending).toBe(false);
+    unsubscribe();
+  });
+
+  it("keeps an event from passing for a read: the read time stays the read's", () => {
+    client.setQueryData(OVERVIEW_KEY, overview([row("up", 5, 7)]));
+    const readAt = client.getQueryState(OVERVIEW_KEY)?.dataUpdatedAt;
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    vi.advanceTimersByTime(5_000);
+    fake.latest().emit("status", change("c2", "down", 9, 6), "c2");
+    expect(shownRow(client)?.status).toBe("down");
+    expect(client.getQueryState(OVERVIEW_KEY)?.dataUpdatedAt).toBe(readAt);
   });
 
   it("drops the status reads no page shows on a resync, so none is shown later from before it", async () => {
