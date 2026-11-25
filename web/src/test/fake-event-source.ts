@@ -47,11 +47,16 @@ export class FakeEventSource implements EventSourceLike {
 
   /** The server sends an event; `id` moves the connection's last event id. */
   emit(type: string, data: unknown, id?: string): void {
+    this.emitRaw(type, JSON.stringify(data), id);
+  }
+
+  /** The server sends an event whose data is `text` as is, JSON or not. */
+  emitRaw(type: string, text: string, id?: string): void {
     if (this.closed) throw new Error(`emit(${type}) on a closed event source`);
     this.readyState = 1;
     if (id !== undefined) this.lastId = id;
     const event = new MessageEvent<string>(type, {
-      data: JSON.stringify(data),
+      data: text,
       lastEventId: this.lastId,
     });
     for (const listener of this.listeners.get(type) ?? []) listener(event);

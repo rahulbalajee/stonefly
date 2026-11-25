@@ -15,6 +15,8 @@
  *   event id proves nothing about the reload. Reads no page shows are dropped instead of
  *   reloaded, so none is shown later from before the loss. A resync whose reload failed, or
  *   has not landed within 10 seconds, is shown as out of date rather than as reloading.
+ * - A `status` or `channel` event the console cannot read or apply is treated the same way:
+ *   its id has moved the cursor past it, so only a reload brings its change back.
  * - The stream is stale when nothing has shown it live for 30 seconds: no event at all (the
  *   server sends a heartbeat after every 15 quiet seconds), or heartbeats whose `live_as_of`
  *   stands still (the server has stopped hearing changes). Comparing `live_as_of` with the
@@ -57,6 +59,7 @@ import {
   type ChannelMove,
   changeOf,
   prependChange,
+  STATUS_RANK,
 } from "./live-cache";
 import { monitoringKeys, statusFilterOf } from "./monitoring";
 import { HISTORY_PAGE_SIZE } from "./status";
@@ -191,6 +194,52 @@ function isRefusal(error: unknown): boolean {
     error.status !== 408 &&
     // 429 and every 5xx.
     !error.isTransient
+  );
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  // An array passes too, and then fails on its missing fields.
+  return typeof value === "object" && value !== null;
+}
+
+function isStatus(value: unknown): boolean {
+  return typeof value === "string" && Object.hasOwn(STATUS_RANK, value);
+}
+
+/** A view the cache can apply: a known status and its version (and an endpoint's reason). */
+function isView(value: unknown, withReason: boolean): boolean {
+  return (
+    isRecord(value) &&
+    isStatus(value["status"]) &&
+    typeof value["version"] === "number" &&
+    (!withReason || typeof value["reason"] === "string")
+  );
+}
+
+/**
+ * The fields of a `status` event the console relies on, checked rather than assumed: a
+ * schema drift would otherwise be applied as `undefined` and silently compare as older.
+ */
+function isStatusEvent(data: unknown): boolean {
+  return (
+    isRecord(data) &&
+    typeof data["id"] === "string" &&
+    typeof data["channel_id"] === "string" &&
+    typeof data["endpoint_id"] === "string" &&
+    typeof data["at"] === "string" &&
+    isStatus(data["from"]) &&
+    isStatus(data["to"]) &&
+    isView(data["endpoint"], true) &&
+    isView(data["channel"], false)
+  );
+}
+
+function isChannelEvent(data: unknown): boolean {
+  return (
+    isRecord(data) &&
+    typeof data["id"] === "string" &&
+    typeof data["channel_id"] === "string" &&
+    isView(data["channel"], false)
   );
 }
 
@@ -333,7 +382,7 @@ export class LiveEvents {
     // A resync left pending when the stream was last stopped still has to come due.
     this.watchResync();
 
-    const on = <T>(type: string, handle: (data: T) => void) =>
+    const on = <T>(type: string, handle: (data: T) => void, valid?: (data: unknown) => boolean) =>
       source.addEventListener(type, (event) => {
         if (this.source !== source) return;
         // Anything at all, a heartbeat whose view stands still included, shows the
@@ -343,12 +392,24 @@ export class LiveEvents {
         // connection that is none, and the cursor stays where it was.
         if (event.lastEventId !== "") this.cursor = event.lastEventId;
         const data = parse<T>(event);
-        if (data !== undefined) handle(data);
+        if (valid === undefined) {
+          if (data !== undefined) handle(data);
+        } else if (data !== undefined && valid(data)) {
+          try {
+            handle(data);
+          } catch {
+            this.lost();
+          }
+        } else {
+          this.lost();
+        }
         this.check();
       });
     on<StreamReadyEvent>("ready", (data) => this.ready(data, resuming));
-    on<StatusChangeEvent>("status", (data) => this.status(data));
-    on<ChannelChangeEvent>("channel", (data) => this.channel(data));
+    // A change event the console cannot read or apply is lost, and the cursor has already
+    // moved past it: see `lost`. Other events carry no change to lose.
+    on<StatusChangeEvent>("status", (data) => this.status(data), isStatusEvent);
+    on<ChannelChangeEvent>("channel", (data) => this.channel(data), isChannelEvent);
     on<StreamHeartbeatEvent>("heartbeat", (data) => this.heartbeat(data.live_as_of));
     on<{ reason: string }>("resync", () => this.resync());
     on<StreamClosedEvent>("closed", (data) => this.dropped(data.reason));
@@ -553,10 +614,26 @@ export class LiveEvents {
     );
   }
 
+  /** The server's `resync`: changes were lost on its side. */
   private resync(): void {
     // Pending first, so the proof this event is does not move `asOf` past the loss.
     this.set({ resyncPending: true });
     this.proof();
+    this.startResync();
+  }
+
+  /**
+   * A change event this console could not read or apply (malformed, or of a shape it does not
+   * know). Its id has already moved the cursor past it, so no resume brings it back: reload
+   * what is shown, exactly as for the server's own `resync`. It proves nothing about the
+   * server's view, so it is no proof of life.
+   */
+  private lost(): void {
+    this.set({ resyncPending: true });
+    this.startResync();
+  }
+
+  private startResync(): void {
     this.resyncGeneration += 1;
     this.resyncFailures = 0;
     clearTimeout(this.resyncTimer);

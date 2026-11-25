@@ -275,6 +275,70 @@ describe("the live event stream", () => {
     unsubscribe();
   });
 
+  it.each([
+    ["status", "that is not JSON", "{not json"],
+    // Schema drift: a change whose views are missing or of another shape.
+    [
+      "status",
+      "without its endpoint's view",
+      JSON.stringify({ ...change("c5", "down", 9, 6), endpoint: undefined }),
+    ],
+    [
+      "status",
+      "whose channel view has no version",
+      JSON.stringify({ ...change("c5", "down", 9, 6), channel: { status: "down" } }),
+    ],
+    [
+      "status",
+      "naming a status the console does not know",
+      JSON.stringify({ ...change("c5", "down", 9, 6), to: "sideways" }),
+    ],
+    [
+      "status",
+      "whose endpoint view names a status the console does not know",
+      JSON.stringify({
+        ...change("c5", "down", 9, 6),
+        endpoint: { status: "sideways", reason: "r", since: null, version: 9 },
+      }),
+    ],
+    ["channel", "that is not an object", "[]"],
+    ["channel", "without the channel's view", JSON.stringify({ id: "c5", channel_id: CHANNEL })],
+  ])("reloads what is shown on a %s event %s", async (type, _what, text) => {
+    const queryFn = vi.fn(async () => overview([row("up", 5, 7)]));
+    const observer = new QueryObserver(client, { queryKey: OVERVIEW_KEY, queryFn });
+    const unsubscribe = observer.subscribe(() => {});
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    await vi.advanceTimersByTimeAsync(10);
+    queryFn.mockClear();
+    const proven = live.getSnapshot().lastLiveAt;
+    vi.advanceTimersByTime(5_000);
+
+    // Its id moved the cursor past it, so a resume would not bring it back: only a reload can.
+    fake.latest().emitRaw(type, text, "c5");
+    expect(live.getSnapshot().resyncPending).toBe(true);
+    // A change nobody could read proves nothing about the server's view.
+    expect(live.getSnapshot().lastLiveAt).toBe(proven);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(queryFn).toHaveBeenCalledTimes(1);
+    expect(live.getSnapshot().resyncPending).toBe(false);
+    unsubscribe();
+  });
+
+  it("reloads what is shown when an event cannot be applied to what the cache holds", async () => {
+    const queryFn = vi.fn(async () => overview([row("up", 5, 7)]));
+    const observer = new QueryObserver(client, { queryKey: OVERVIEW_KEY, queryFn });
+    const unsubscribe = observer.subscribe(() => {});
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    await vi.advanceTimersByTimeAsync(10);
+    // An entry under the overview keys in a shape the event cannot be applied to.
+    client.setQueryData(monitoringKeys.statusOverview("tier=x", ""), { broken: true });
+    fake.latest().emit("status", change("c5", "down", 9, 6), "c5");
+    expect(live.getSnapshot().resyncPending).toBe(true);
+    unsubscribe();
+  });
+
   it("tells listeners when a shown stream's status moves", () => {
     client.setQueryData(OVERVIEW_KEY, overview([row("up", 5, 7)]));
     const moves: unknown[] = [];
