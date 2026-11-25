@@ -4,7 +4,7 @@
 
 use stonefly_domain::probe::{FailureKind, FetchFailure};
 use stonefly_infra_media::{
-    HlsReader, Manifest, ManifestFormat, ManifestReader, Unreadable, reader_for,
+    HlsReader, Manifest, ManifestFormat, ManifestReader, ManifestView, Unreadable, reader_for,
 };
 
 #[test]
@@ -62,4 +62,35 @@ fn an_unusable_body_becomes_an_invalid_read_with_its_line() {
     let failure = FetchFailure::from(unreadable);
     assert_eq!(failure.kind, FailureKind::Invalid);
     assert!(failure.detail.contains("line 1"));
+}
+
+#[test]
+fn a_ladder_of_a_hundred_thousand_entries_reads_in_linear_time() {
+    // A 5 MiB body (the fetcher's playlist cap) holds about this many variants. Keys are
+    // de-duplicated as the ladder is read; comparing each with every earlier one took minutes
+    // of a worker thread on such a ladder, before any limit of the agent could apply.
+    let mut body = String::from("#EXTM3U\n");
+    for index in 0..100_000 {
+        body.push_str(&format!(
+            "#EXT-X-STREAM-INF:BANDWIDTH={index}\nv{index}.m3u8\n"
+        ));
+    }
+    body.push_str("#EXT-X-STREAM-INF:BANDWIDTH=1\nv7.m3u8?again=1\n");
+    let started = std::time::Instant::now();
+    let view = HlsReader.view(body.as_bytes()).unwrap();
+    let elapsed = started.elapsed();
+    let ManifestView::Ladder(ladder) = view else {
+        panic!("not a ladder");
+    };
+    assert_eq!(
+        ladder.renditions.len(),
+        100_000,
+        "the repeat of v7 is dropped"
+    );
+    assert_eq!(ladder.snapshot.renditions.len(), 100_000);
+    assert_eq!(ladder.renditions[7].uri, "v7.m3u8");
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "took {elapsed:?}"
+    );
 }

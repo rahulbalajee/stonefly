@@ -1,5 +1,7 @@
 //! From a parsed playlist to what the probe checks judge.
 
+use std::collections::HashSet;
+
 use jiff::{SignedDuration, Timestamp};
 use stonefly_domain::probe::{
     RenditionKey, RenditionSnapshot, SegmentGaps, SpecWarning, TimelineBreak,
@@ -200,10 +202,13 @@ pub fn ladder_entries(playlist: &MultivariantPlaylist) -> Vec<LadderEntry> {
         .iter()
         .filter_map(|rendition| Some((rendition.uri.as_deref()?, false, None, None, None)));
     let mut entries: Vec<LadderEntry> = Vec::new();
+    // A set, not a search of `entries`: a 5 MiB ladder lists about 100,000 entries, and
+    // comparing each with every earlier one held a worker thread for minutes.
+    let mut seen: HashSet<RenditionKey> = HashSet::new();
     for (uri, variant, bandwidth, resolution, codecs) in variants.chain(alternatives) {
         let bare = uri.split(['?', '#']).next().unwrap_or(uri);
         if let Ok(key) = RenditionKey::parse(bare)
-            && !entries.iter().any(|seen| seen.key == key)
+            && seen.insert(key.clone())
         {
             entries.push(LadderEntry {
                 key,
