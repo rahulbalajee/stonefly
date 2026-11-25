@@ -5,7 +5,14 @@
  */
 
 import { type InfiniteData, infiniteQueryOptions, queryOptions } from "@tanstack/react-query";
-import type { ApiClient, ChannelStatus, EndpointStatus, Status, StatusOverview } from "./client";
+import type {
+  ApiClient,
+  ChannelStatus,
+  EndpointStatus,
+  Status,
+  StatusOverview,
+  TimelineResolution,
+} from "./client";
 import { unwrap } from "./client";
 import { mergeChannelStatus, mergeEndpointStatus, mergeOverview } from "./live-cache";
 import { LIST_PAGE_SIZE, monitoringKeys } from "./monitoring";
@@ -70,4 +77,83 @@ export const endpointStatusQuery = (api: ApiClient, id: string) =>
     structuralSharing: (shown: unknown, fresh: unknown) =>
       mergeEndpointStatus(shown as EndpointStatus | undefined, fresh as EndpointStatus),
     refetchInterval: DETAIL_REFRESH_MS,
+  });
+
+/** What each timeline resolution covers (the API's default span) and how often it moves. */
+export const RESOLUTIONS: Readonly<
+  Record<
+    TimelineResolution,
+    { label: string; span: string; cellMs: number | null; refetchMs: number }
+  >
+> = {
+  poll: { label: "Rounds", span: "last 30 minutes", cellMs: null, refetchMs: 15_000 },
+  minute: { label: "Minutes", span: "last 24 hours", cellMs: 60_000, refetchMs: 60_000 },
+  hour: { label: "Hours", span: "last 7 days", cellMs: 3_600_000, refetchMs: 300_000 },
+};
+
+export const timelineQuery = (api: ApiClient, endpointId: string, resolution: TimelineResolution) =>
+  queryOptions({
+    queryKey: monitoringKeys.timeline(endpointId, resolution),
+    queryFn: async ({ signal }) =>
+      unwrap(
+        await api.GET("/api/v1/endpoints/{id}/timeline", {
+          params: { path: { id: endpointId }, query: { resolution } },
+          signal,
+        }),
+      ),
+    refetchInterval: RESOLUTIONS[resolution].refetchMs,
+  });
+
+/** Pages of history an operator reads a screen at a time. */
+const HISTORY_PAGE_SIZE = 20;
+
+function historyParams(endpointId: string, cursor: string | undefined) {
+  return {
+    path: { id: endpointId },
+    query: { limit: HISTORY_PAGE_SIZE, ...(cursor === undefined ? {} : { cursor }) },
+  };
+}
+
+export const statusChangesQuery = (api: ApiClient, endpointId: string) =>
+  infiniteQueryOptions({
+    queryKey: monitoringKeys.statusChanges(endpointId),
+    queryFn: async ({ pageParam, signal }) =>
+      unwrap(
+        await api.GET("/api/v1/endpoints/{id}/status-changes", {
+          params: historyParams(endpointId, pageParam),
+          signal,
+        }),
+      ),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (page) => page.next_cursor ?? undefined,
+  });
+
+/** The request log's reload rounds, newest first. */
+export const pollsQuery = (api: ApiClient, endpointId: string) =>
+  infiniteQueryOptions({
+    queryKey: monitoringKeys.polls(endpointId),
+    queryFn: async ({ pageParam, signal }) =>
+      unwrap(
+        await api.GET("/api/v1/endpoints/{id}/polls", {
+          params: historyParams(endpointId, pageParam),
+          signal,
+        }),
+      ),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (page) => page.next_cursor ?? undefined,
+  });
+
+/** The request log's timed segment downloads, newest first. */
+export const samplesQuery = (api: ApiClient, endpointId: string) =>
+  infiniteQueryOptions({
+    queryKey: monitoringKeys.samples(endpointId),
+    queryFn: async ({ pageParam, signal }) =>
+      unwrap(
+        await api.GET("/api/v1/endpoints/{id}/samples", {
+          params: historyParams(endpointId, pageParam),
+          signal,
+        }),
+      ),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (page) => page.next_cursor ?? undefined,
   });
