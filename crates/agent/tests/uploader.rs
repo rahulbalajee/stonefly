@@ -254,14 +254,17 @@ impl Cost {
     }
 }
 
-/// What a batch cost the real ingestion over PostgreSQL 18 in Docker on a laptop, debug build,
-/// as `what_a_batch_costs_ingestion` (the agent binary's end-to-end tests) measured it: 200
-/// observations over 50 endpoints took 275 to 281 ms, 500 over 50 took 305 to 318 ms, 200
-/// over one took 26 ms and 500 over one 69 ms.
+/// What a batch costs the real ingestion in a release build at the server's 6 connections, as
+/// the ingestion benchmark (`crates/infra-postgres/tests/ingestion_load.rs`, ADR 0015) measured
+/// it with the agent's own batches, on PostgreSQL 18 in Docker on a laptop: about 1.3 ms a
+/// report whatever it carries, 20 microseconds an observation, and 4 ms for the round trip and
+/// decoding the batch. It fits every cut the benchmark priced within 8 %: a live batch of 60
+/// of 8 observations (89 ms measured with decoding), a backlog batch of 30 reports of 16 (51
+/// ms), one of 126 reports of 4 before option 1 (194 ms).
 const INGESTION: Cost = Cost {
-    base: Duration::from_millis(2),
-    per_report: Duration::from_micros(5_300),
-    per_observation: Duration::from_micros(140),
+    base: Duration::from_millis(4),
+    per_report: Duration::from_micros(1_300),
+    per_observation: Duration::from_micros(20),
 };
 
 fn sample(sequence: u64, at: Timestamp) -> Sample {
@@ -1138,77 +1141,97 @@ async fn an_endpoint_has_one_report_in_a_batch_whatever_its_generations() {
     assert_eq!(uploader.stats().delivered, 4);
 }
 
-/// How long after a 5-minute outage of the control plane the agent's fresh observations are
-/// stored again: `endpoints` endpoints making `per_second` observations a second between
-/// them, against a plane that costs what the real ingestion costs. One batch is in flight at
-/// a time, so the first observation made after the outage waits for the backlog before it.
-async fn drain_after_an_outage(
-    settings: UploaderSettings,
-    endpoints: u64,
-    per_second: u64,
-) -> (Duration, UploadStats) {
+/// A 5-minute outage of the control plane under the busy load of `endpoints` endpoints, against
+/// a plane that costs what the real ingestion costs. One batch is in flight at a time, so what
+/// each endpoint observed after the outage waits for its backlog before it.
+async fn drain_after_an_outage(settings: UploaderSettings, endpoints: u64) -> Drained {
     let running = start(settings);
     *running.plane.cost.lock().unwrap() = Some(INGESTION);
-    let tick = Duration::from_millis(100);
-    let per_tick = per_second / 10;
-    let mut sequence: u64 = 0;
-    let produce = async |sequence: &mut u64, for_how_long: Duration| {
-        let until = tokio::time::Instant::now() + for_how_long;
-        while tokio::time::Instant::now() < until {
-            for _ in 0..per_tick {
-                let endpoint = u128::from(*sequence % endpoints) + 1;
-                running
-                    .sink
-                    .emit(observed(endpoint, 1, *sequence, running.clock.now()));
-                *sequence += 1;
-            }
-            tokio::time::sleep(tick).await;
-        }
-    };
-    produce(&mut sequence, Duration::from_secs(10)).await;
+    let mut sequence = 0;
+    emit_busy(&running, endpoints, 0.0, 10.0, &mut sequence).await;
     running.plane.down.store(true, Ordering::SeqCst);
-    produce(&mut sequence, Duration::from_secs(300)).await;
+    let backlog = emit_busy(&running, endpoints, 10.0, 310.0, &mut sequence).await;
     running.plane.down.store(false, Ordering::SeqCst);
     let recovered = running.plane.start.elapsed();
-    let first_fresh = sequence;
-    let mut stored_at = None;
-    for _ in 0..60 {
-        produce(&mut sequence, Duration::from_secs(10)).await;
-        stored_at = running.plane.received().iter().find_map(|received| {
-            (received.answered
-                && received.batch.reports.iter().any(|report| {
-                    report
-                        .samples
-                        .iter()
-                        .any(|sample| sample.sequence == first_fresh)
-                }))
-            .then_some(received.at)
-        });
-        if stored_at.is_some() {
-            break;
+    let fresh_from = running.clock.now();
+    emit_busy(&running, endpoints, 310.0, 400.0, &mut sequence).await;
+    let (plane, uploader) = running.finish().await;
+    let mut caught_up: HashSet<Uuid> = HashSet::new();
+    let mut first_delivery = None;
+    let mut first = None;
+    let mut all = None;
+    for received in plane
+        .received()
+        .iter()
+        .filter(|received| received.answered && received.at >= recovered)
+    {
+        first_delivery.get_or_insert(received.at);
+        for report in &received.batch.reports {
+            let fresh = report
+                .polls
+                .iter()
+                .flat_map(|poll| poll.renditions.iter().map(|read| read.started_at))
+                .chain(report.samples.iter().map(|sample| sample.started_at))
+                .any(|at| at >= fresh_from);
+            if fresh {
+                first.get_or_insert(received.at);
+                caught_up.insert(report.endpoint_id);
+            }
+        }
+        if all.is_none() && caught_up.len() == usize::try_from(endpoints).unwrap() {
+            all = Some(received.at);
         }
     }
-    let (_, uploader) = running.finish().await;
-    (
-        stored_at.map_or(Duration::MAX, |at| at - recovered),
-        uploader.stats(),
-    )
+    let since = |at: Option<Duration>| at.map_or(Duration::MAX, |at| at - recovered);
+    Drained {
+        backlog,
+        first_delivery: since(first_delivery),
+        first: since(first),
+        all: since(all),
+        stats: uploader.stats(),
+    }
+}
+
+/// How a backlog drained, from the moment the plane came back.
+#[derive(Debug)]
+struct Drained {
+    /// Observations made during the outage.
+    backlog: usize,
+    /// Until the first batch was taken: the retry wait then running.
+    first_delivery: Duration,
+    /// Until the first endpoint had an observation made after the outage stored.
+    first: Duration,
+    /// Until every endpoint had: the backlog drained.
+    all: Duration,
+    stats: UploadStats,
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_backlog_after_a_5_minute_outage_drains_in_about_a_minute() {
-    // About 100,000 observations wait when the plane comes back: 50 endpoints making 330 a
-    // second between them. Each endpoint's report is most of what a batch costs, so reports
-    // of 20 of each endpoint's oldest drain it in fewer reports than its windows would.
-    let (took, stats) = drain_after_an_outage(UploaderSettings::default(), 50, 330).await;
+async fn a_5_minute_backlog_of_300_busy_endpoints_drains_within_a_minute() {
+    // An agent's worst case (ADR 0015): 300 busy endpoints, 1,250 observations a second, each
+    // read and each sample one, so about 375,000 wait when the plane comes back. The buffer
+    // here holds all of them; the default one holds 100,000. Reports of about 16 of each
+    // endpoint's oldest, 30 reports a batch, go at about 9,000 observations a second against
+    // the plane's cost, so the backlog goes in well under a minute; observations that reach
+    // the 5-minute age limit meanwhile are dropped, as ingestion would refuse them.
+    let settings = UploaderSettings {
+        max_buffered: 500_000,
+        max_buffered_bytes: 1 << 30,
+        ..UploaderSettings::default()
+    };
+    let drained = drain_after_an_outage(settings, 300).await;
     eprintln!(
-        "the first observation after the outage stored {:.1} s after it ({} delivered; {} \
-         dropped, the fresh ones still held when the test stopped)",
-        took.as_secs_f64(),
-        stats.delivered,
-        stats.dropped,
+        "a 5-minute outage of 300 busy endpoints ({} observations made during it): the first \
+         batch taken {:.1} s after the plane came back, the first endpoint caught up after \
+         {:.1} s, every endpoint after {:.1} s ({} delivered, {} dropped)",
+        drained.backlog,
+        drained.first_delivery.as_secs_f64(),
+        drained.first.as_secs_f64(),
+        drained.all.as_secs_f64(),
+        drained.stats.delivered,
+        drained.stats.dropped,
     );
-    assert!(took < Duration::from_secs(75), "{took:?}");
+    assert!(drained.all < Duration::from_secs(60), "{drained:?}");
 }
 
 #[tokio::test(start_paused = true)]
