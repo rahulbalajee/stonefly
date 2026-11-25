@@ -105,7 +105,13 @@ export const timelineQuery = (api: ApiClient, endpointId: string, resolution: Ti
   });
 
 /** Pages of history an operator reads a screen at a time. */
-const HISTORY_PAGE_SIZE = 20;
+export const HISTORY_PAGE_SIZE = 20;
+/**
+ * The status changes are read again on this beat. Live changes go to the top of the first
+ * page, which is kept to a page's size; the read puts back what that trimmed and anything
+ * the paging moved, so a page left open for days stays both bounded and right.
+ */
+export const HISTORY_REFRESH_MS = 60_000;
 
 function historyParams(endpointId: string, cursor: string | undefined) {
   return {
@@ -126,6 +132,7 @@ export const statusChangesQuery = (api: ApiClient, endpointId: string) =>
       ),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (page) => page.next_cursor ?? undefined,
+    refetchInterval: HISTORY_REFRESH_MS,
   });
 
 /** The request log's reload rounds, newest first. */

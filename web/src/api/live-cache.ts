@@ -296,15 +296,24 @@ export function mergeEndpointStatus(
 /**
  * Adds a change to an endpoint's history (newest first) unless it is there already. History
  * always applies: a replayed change older than the view shown still happened.
+ *
+ * The first page keeps `pageSize` items: a page left open on a wall, with a flapping endpoint,
+ * would otherwise grow by one item per change for days. What falls off is older than the rest
+ * of the page, and the query's own refetch brings the paging back in line with the server.
  */
 export function prependChange(
   history: Paged<StatusChangePage>,
   change: StatusChange,
+  pageSize: number,
 ): Paged<StatusChangePage> {
   if (history.pages.some((page) => page.items.some((c) => c.id === change.id))) return history;
   const [first, ...rest] = history.pages;
   if (first === undefined) return history;
-  const items = [change, ...first.items].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  const items = [change, ...first.items]
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+    .slice(0, pageSize);
+  // Older than the whole of a full page: it belongs further down, where reads bring it.
+  if (!items.includes(change)) return history;
   return { ...history, pages: [{ ...first, items }, ...rest] };
 }
 

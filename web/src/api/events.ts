@@ -57,6 +57,7 @@ import {
   prependChange,
 } from "./live-cache";
 import { monitoringKeys } from "./monitoring";
+import { HISTORY_PAGE_SIZE } from "./status";
 
 export const EVENTS_PATH = "/api/v1/events";
 /** Nothing has shown the stream live for this long: what is shown may be out of date. */
@@ -437,7 +438,8 @@ export class LiveEvents {
     );
     this.client.setQueryData<InfiniteData<StatusChangePage, string | undefined>>(
       monitoringKeys.statusChanges(event.endpoint_id),
-      (shown) => (shown === undefined ? shown : prependChange(shown, changeOf(event))),
+      (shown) =>
+        shown === undefined ? shown : prependChange(shown, changeOf(event), HISTORY_PAGE_SIZE),
     );
     // The checks and the evidence behind a new status come with reads only. A replayed event
     // that moves nothing costs no read.

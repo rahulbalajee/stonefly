@@ -283,10 +283,30 @@ describe("the status change history", () => {
   };
 
   it("takes every change it has not got, newest first, even one older than a shown view", () => {
-    const next = prependChange(history, change("c", "2027-01-15T08:05:00Z"));
+    const next = prependChange(history, change("c", "2027-01-15T08:05:00Z"), 20);
     expect(next.pages[0]?.items.map((c) => c.id)).toEqual(["c", "b"]);
-    const replayed = prependChange(next, change("a", "2027-01-15T07:55:00Z"));
+    const replayed = prependChange(next, change("a", "2027-01-15T07:55:00Z"), 20);
     expect(replayed.pages[0]?.items.map((c) => c.id)).toEqual(["c", "b", "a"]);
-    expect(prependChange(replayed, change("b", "2027-01-15T08:00:00Z"))).toBe(replayed);
+    expect(prependChange(replayed, change("b", "2027-01-15T08:00:00Z"), 20)).toBe(replayed);
+  });
+
+  it("keeps the first page to a page's size, so a page left open does not grow", () => {
+    const full: InfiniteData<StatusChangePage, string | undefined> = {
+      pages: [
+        {
+          items: [
+            change("c", "2027-01-15T08:02:00Z"),
+            change("b", "2027-01-15T08:01:00Z"),
+            change("a", "2027-01-15T08:00:00Z"),
+          ],
+          next_cursor: "a",
+        },
+      ],
+      pageParams: [undefined],
+    };
+    const next = prependChange(full, change("d", "2027-01-15T08:03:00Z"), 3);
+    expect(next.pages[0]?.items.map((c) => c.id)).toEqual(["d", "c", "b"]);
+    // Older than the whole page: it belongs further down, read with the next page.
+    expect(prependChange(full, change("z", "2027-01-15T07:00:00Z"), 3)).toBe(full);
   });
 });

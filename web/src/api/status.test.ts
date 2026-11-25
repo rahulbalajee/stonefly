@@ -1,8 +1,8 @@
-import { type InfiniteData, QueryClient } from "@tanstack/react-query";
-import { describe, expect, it } from "vitest";
+import { type InfiniteData, InfiniteQueryObserver, QueryClient } from "@tanstack/react-query";
+import { describe, expect, it, vi } from "vitest";
 import { json } from "@/test/render";
 import { type ChannelOverview, createApiClient, type StatusOverview } from "./client";
-import { statusOverviewQuery } from "./status";
+import { HISTORY_REFRESH_MS, statusChangesQuery, statusOverviewQuery } from "./status";
 
 function page(status: ChannelOverview["status"], version: number): StatusOverview {
   return {
@@ -29,6 +29,33 @@ function page(status: ChannelOverview["status"], version: number): StatusOvervie
     next_cursor: null,
   };
 }
+
+describe("the status change history", () => {
+  it("is read again on a beat, so a page left open for days stays bounded and right", async () => {
+    vi.useFakeTimers();
+    try {
+      let reads = 0;
+      const api = createApiClient({
+        baseUrl: "http://stonefly.test",
+        fetch: async () => {
+          reads += 1;
+          return json({ items: [], next_cursor: null });
+        },
+      });
+      const client = new QueryClient();
+      const observer = new InfiniteQueryObserver(client, statusChangesQuery(api, "e1"));
+      const unsubscribe = observer.subscribe(() => {});
+      await vi.advanceTimersByTimeAsync(10);
+      expect(reads).toBe(1);
+      await vi.advanceTimersByTimeAsync(HISTORY_REFRESH_MS);
+      expect(reads).toBe(2);
+      unsubscribe();
+      client.clear();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("the overview query", () => {
   it("never lets a read take back a newer view the stream applied", async () => {

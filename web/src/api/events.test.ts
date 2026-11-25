@@ -1,9 +1,10 @@
 import { type InfiniteData, QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fakeSources } from "@/test/fake-event-source";
-import type { ChannelOverview, StatusChangePage, StatusOverview } from "./client";
+import type { ChannelOverview, StatusChange, StatusChangePage, StatusOverview } from "./client";
 import { LiveEvents, RESYNC_OVERDUE_MS, SILENT_RECONNECT_MS, STALE_AFTER_MS } from "./events";
 import { monitoringKeys } from "./monitoring";
+import { HISTORY_PAGE_SIZE } from "./status";
 
 const CHANNEL = "0000000c-0000-4000-8000-000000000001";
 const ENDPOINT = "0000000e-0000-4000-8000-000000000002";
@@ -153,6 +154,38 @@ describe("the live event stream", () => {
     source.emit("status", change("c1", "degraded", 8, 5), "c1");
     const history = client.getQueryData<InfiniteData<StatusChangePage>>(historyKey);
     expect(history?.pages[0]?.items.map((c) => c.id).sort()).toEqual(["c1", "c2"]);
+  });
+
+  it("keeps the history's first page to a page's size however many changes arrive", () => {
+    const historyKey = monitoringKeys.statusChanges(ENDPOINT);
+    const at = (minute: number) => new Date(Date.parse("2027-01-15T07:00:00Z") + minute * 60_000);
+    const older: StatusChange[] = Array.from({ length: HISTORY_PAGE_SIZE }, (_, i) => {
+      const when = at(HISTORY_PAGE_SIZE - i).toISOString();
+      return {
+        id: `old-${i}`,
+        endpoint_id: ENDPOINT,
+        channel_id: CHANNEL,
+        from: "up",
+        to: "down",
+        at: when,
+        reason: "r",
+        source: "ingest",
+        recorded_at: when,
+      };
+    });
+    client.setQueryData<InfiniteData<StatusChangePage, string | undefined>>(historyKey, {
+      pages: [{ items: older, next_cursor: "more" }],
+      pageParams: [undefined],
+    });
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    // A flapping endpoint on a wall left open for days.
+    for (let i = 0; i < 50; i += 1) {
+      fake.latest().emit("status", change(`new-${i}`, "down", 10 + i, 10 + i), `new-${i}`);
+    }
+    const items = client.getQueryData<InfiniteData<StatusChangePage>>(historyKey)?.pages[0]?.items;
+    expect(items).toHaveLength(HISTORY_PAGE_SIZE);
+    expect(items?.[0]?.id).toMatch(/^new-/);
   });
 
   it("tells listeners when a shown stream's status moves", () => {
