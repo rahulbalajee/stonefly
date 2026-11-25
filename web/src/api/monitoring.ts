@@ -195,6 +195,29 @@ export function useProbeProfiles() {
   return useQuery(probeProfilesQuery(useApiClient()));
 }
 
+/** `live`: "true" only agents seen within the liveness timeout, "false" only the others, "" all. */
+export const agentListQuery = (api: ApiClient, live: "" | "true" | "false") =>
+  infiniteQueryOptions({
+    queryKey: monitoringKeys.agentList(live),
+    queryFn: async ({ pageParam, signal }) =>
+      unwrap(
+        await api.GET("/api/v1/agents", {
+          params: {
+            query: {
+              limit: LIST_PAGE_SIZE,
+              ...(live === "" ? {} : { live: live === "true" }),
+              ...(pageParam === undefined ? {} : { cursor: pageParam }),
+            },
+          },
+          signal,
+        }),
+      ),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (page) => page.next_cursor ?? undefined,
+    // Liveness and last-seen move with every agent poll.
+    refetchInterval: 15_000,
+  });
+
 export function useAuthProfilesAll(enabled = true) {
   return useQuery({ ...authProfilesAllQuery(useApiClient()), enabled });
 }

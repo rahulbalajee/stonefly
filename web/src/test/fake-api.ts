@@ -14,6 +14,7 @@
  */
 
 import type {
+  Agent,
   AuthProfile,
   Channel,
   ChannelOverview,
@@ -223,6 +224,8 @@ export class FakeApi {
   readonly samples = new Map<string, Sample[]>();
   /** Timeline cells a test sets, by endpoint and resolution; minutes default to the strip. */
   readonly timelines = new Map<string, Partial<Record<TimelineResolution, TimelineCell[]>>>();
+  /** Registered agents, in registration order. */
+  readonly agents: Agent[] = [];
   /** Probe tests by id; each read moves one along: pending, running, completed. */
   readonly probeTests = new Map<string, ProbeTest>();
   /** Tests a tenant may have waiting or running at once, as on the server. */
@@ -511,6 +514,7 @@ export class FakeApi {
       return this.endpointHistory(history[1], history[2] ?? "", query);
     }
 
+    if (method === "GET" && path === `${API}/agents`) return this.listAgents(query);
     if (method === "POST" && path === `${API}/probe-tests`)
       return this.startProbeTest(asRecord(body));
     const probeTest = new RegExp(`^${API}/probe-tests/([^/]+)$`).exec(path)?.[1];
@@ -799,6 +803,53 @@ export class FakeApi {
       status: 200,
       body: { resolution, from: this.stamp(from), to: this.stamp(to), cells, truncated: false },
     };
+  }
+
+  /** An agent registers: live, seen `secondsAgo` before now. */
+  addAgent(
+    name: string,
+    region: string,
+    options: {
+      live?: boolean;
+      secondsAgo?: number;
+      assigned?: number;
+      clockOffsetMs?: number | null;
+    } = {},
+  ): Agent {
+    const agent: Agent = {
+      id: `agent-${region}-${String(this.agents.length + 1).padStart(2, "0")}`,
+      name,
+      region,
+      version: "0.1.0+1c62f5e",
+      protocol_version: 1,
+      capabilities: { source_kinds: ["static"], credential_kinds: ["static"], formats: ["hls"] },
+      registered_at: this.stamp(this.now - 86_400_000),
+      last_seen_at: this.stamp(this.now - (options.secondsAgo ?? 2) * 1_000),
+      live: options.live ?? true,
+      assigned_endpoints: options.assigned ?? 0,
+      clock_offset_ms: options.clockOffsetMs === undefined ? 12 : options.clockOffsetMs,
+    };
+    this.agents.push(agent);
+    return agent;
+  }
+
+  private listAgents(query: URLSearchParams): FakeResponse {
+    if (!this.me.permissions.includes("agents:read")) {
+      return {
+        status: 403,
+        body: {
+          type: "about:blank",
+          title: "Forbidden",
+          status: 403,
+          code: "forbidden",
+          detail: "this needs the agents:read permission",
+        },
+      };
+    }
+    const live = query.get("live");
+    const items = this.agents.filter((a) => live === null || String(a.live) === live);
+    const page = this.page(items, query);
+    return { ...page, body: { as_of: this.stamp(), ...(page.body as object) } };
   }
 
   private startProbeTest(body: Record<string, unknown>): FakeResponse {

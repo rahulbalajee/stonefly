@@ -1,0 +1,213 @@
+import { useInfiniteQuery } from "@tanstack/react-query";
+import { createFileRoute } from "@tanstack/react-router";
+import { CircleCheck, CircleMinus, Server, TriangleAlert } from "lucide-react";
+import { type Agent, ApiError } from "@/api/client";
+import { useApiClient } from "@/api/context";
+import { agentListQuery } from "@/api/monitoring";
+import { ErrorPanel } from "@/components/error-panel";
+import { PageHeader } from "@/components/page-header";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
+import { formatDateTime, formatMs, formatTime } from "@/lib/format";
+import { cn } from "@/lib/utils";
+
+type LiveFilter = "" | "true" | "false";
+
+interface AgentsSearch {
+  /** `true`: live agents only; `false`: only those no longer seen. A boolean, so `?live=true`. */
+  live?: boolean;
+}
+
+export const Route = createFileRoute("/settings/agents")({
+  validateSearch: (search: Record<string, unknown>): AgentsSearch => {
+    const live = String(search["live"]);
+    return live === "true" || live === "false" ? { live: live === "true" } : {};
+  },
+  component: Agents,
+});
+
+const FILTERS: readonly { value: LiveFilter; label: string }[] = [
+  { value: "", label: "All" },
+  { value: "true", label: "Live" },
+  { value: "false", label: "Not live" },
+];
+
+/** A clock this far off the server's makes timestamps from the agent worth a second look. */
+const LARGE_OFFSET_MS = 1_000;
+
+function Agents() {
+  const search = Route.useSearch();
+  const live: LiveFilter = search.live === undefined ? "" : search.live ? "true" : "false";
+  const navigate = Route.useNavigate();
+  const api = useApiClient();
+  const list = useInfiniteQuery(agentListQuery(api, live));
+  const agents = list.data?.pages.flatMap((page) => page.items) ?? [];
+  const asOf = list.data?.pages[0]?.as_of;
+  const forbidden = list.error instanceof ApiError && list.error.status === 403;
+
+  return (
+    <div className="flex flex-col gap-4">
+      <PageHeader
+        level="h2"
+        title="Agents"
+        description="The probe processes that read the streams: where they run, when each was last heard from, and how much each carries. A restarted agent registers as a new one."
+      />
+      <fieldset className="flex min-w-0 flex-wrap gap-1">
+        <legend className="sr-only">Show agents</legend>
+        {FILTERS.map((filter) => (
+          <Button
+            key={filter.value}
+            size="sm"
+            variant={filter.value === live ? "primary" : "outline"}
+            aria-pressed={filter.value === live}
+            onClick={() =>
+              void navigate({
+                search: filter.value === "" ? {} : { live: filter.value === "true" },
+              })
+            }
+          >
+            {filter.label}
+          </Button>
+        ))}
+      </fieldset>
+      <Card>
+        {list.isPending ? (
+          <div className="flex flex-col gap-2 p-5">
+            <Skeleton className="h-8 w-full" />
+            <Skeleton className="h-8 w-full" />
+          </div>
+        ) : forbidden ? (
+          <p className="p-5 text-sm text-muted">
+            Viewing agents needs the agents:read permission. Ask an administrator for it.
+          </p>
+        ) : list.isError && list.data === undefined ? (
+          <div className="p-5">
+            <ErrorPanel
+              title="Could not load the agents"
+              error={list.error}
+              onRetry={() => void list.refetch()}
+            />
+          </div>
+        ) : agents.length === 0 ? (
+          <div className="flex flex-col items-center gap-3 px-5 py-12 text-center">
+            <Server className="size-8 text-muted" aria-hidden="true" />
+            <p className="font-medium">
+              {live === ""
+                ? "No agents have registered"
+                : live === "true"
+                  ? "No agent is live"
+                  : "Every agent is live"}
+            </p>
+            <p className="max-w-md text-sm text-muted">
+              {live === "true"
+                ? "Without a live agent no stream is probed, and every status turns unknown."
+                : "Agents register when they start, with an agent token."}
+            </p>
+          </div>
+        ) : (
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-left text-sm">
+                <caption className="sr-only">Agents</caption>
+                <thead>
+                  <tr className="border-b border-line text-xs text-muted">
+                    {[
+                      "Agent",
+                      "Region",
+                      "Live",
+                      "Last seen",
+                      "Endpoints assigned",
+                      "Clock offset",
+                      "Version",
+                    ].map((header) => (
+                      <th
+                        key={header}
+                        scope="col"
+                        className="px-5 py-2.5 font-medium whitespace-nowrap"
+                      >
+                        {header}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {agents.map((agent) => (
+                    <AgentRow key={agent.id} agent={agent} asOf={asOf} />
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-5 py-3">
+              <p className="text-sm text-muted">
+                Showing {agents.length} {agents.length === 1 ? "agent" : "agents"}
+                {list.hasNextPage ? ", more to load" : ""}
+              </p>
+              {list.hasNextPage && (
+                <Button
+                  size="sm"
+                  disabled={list.isFetchingNextPage}
+                  onClick={() => void list.fetchNextPage()}
+                >
+                  {list.isFetchingNextPage ? "Loading" : "Show more"}
+                </Button>
+              )}
+            </div>
+          </>
+        )}
+      </Card>
+    </div>
+  );
+}
+
+/** How long before the list was read, on the server's clock: no skew from this machine. */
+function seenAgo(lastSeen: string, asOf: string | undefined): string {
+  if (asOf === undefined) return "";
+  const ms = Date.parse(asOf) - Date.parse(lastSeen);
+  return Number.isFinite(ms) && ms >= 0 ? `${formatMs(ms)} ago` : "";
+}
+
+function AgentRow({ agent, asOf }: { agent: Agent; asOf: string | undefined }) {
+  const offset = agent.clock_offset_ms;
+  const large = offset !== null && offset !== undefined && Math.abs(offset) > LARGE_OFFSET_MS;
+  return (
+    <tr className="border-b border-line align-top last:border-b-0">
+      <th scope="row" className="px-5 py-3 font-medium">
+        {agent.name}
+        <span className="block font-mono text-xs font-normal text-muted break-all">{agent.id}</span>
+      </th>
+      <td className="px-5 py-3 font-mono text-xs">{agent.region}</td>
+      <td className="px-5 py-3">
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+          {agent.live ? (
+            <CircleCheck aria-hidden="true" className="size-4 text-status-up" />
+          ) : (
+            <CircleMinus aria-hidden="true" className="size-4 text-status-unknown" />
+          )}
+          {agent.live ? "Live" : "Not seen lately"}
+        </span>
+      </td>
+      <td className="px-5 py-3 whitespace-nowrap">
+        <time dateTime={agent.last_seen_at} title={formatDateTime(agent.last_seen_at)}>
+          {formatTime(agent.last_seen_at)}
+        </time>
+        <span className="block text-xs text-muted">{seenAgo(agent.last_seen_at, asOf)}</span>
+      </td>
+      <td className="px-5 py-3 tabular-nums">{agent.assigned_endpoints}</td>
+      <td className={cn("px-5 py-3 whitespace-nowrap tabular-nums", large && "font-medium")}>
+        {offset === null || offset === undefined ? (
+          <span className="text-muted">Not measured</span>
+        ) : (
+          <span className="inline-flex items-center gap-1.5">
+            {large && <TriangleAlert aria-hidden="true" className="size-4 text-status-degraded" />}
+            {offset === 0
+              ? "In step"
+              : `${formatMs(Math.abs(offset))} ${offset > 0 ? "ahead" : "behind"}`}
+            {large && <span className="sr-only">, large</span>}
+          </span>
+        )}
+      </td>
+      <td className="px-5 py-3 font-mono text-xs">{agent.version}</td>
+    </tr>
+  );
+}
