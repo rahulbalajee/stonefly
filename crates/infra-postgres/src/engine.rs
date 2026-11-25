@@ -34,11 +34,23 @@ const PARTITIONS_LOCK: i64 = 0x5f0f_1a02;
 #[derive(Debug, Clone)]
 pub struct PgEngineStore {
     pool: PgPool,
+    transaction_timeout: std::time::Duration,
 }
 
 impl PgEngineStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            transaction_timeout: state::STATUS_TRANSACTION_TIMEOUT,
+        }
+    }
+
+    /// Bounds each staleness transaction by `timeout` instead of
+    /// [`STATUS_TRANSACTION_TIMEOUT`](crate::STATUS_TRANSACTION_TIMEOUT): for tests, which
+    /// cannot wait out the real bound.
+    pub fn with_transaction_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.transaction_timeout = timeout;
+        self
     }
 }
 
@@ -218,8 +230,9 @@ impl StalenessStore for PgEngineStore {
         let mut summary = StalenessSummary::default();
         for _ in 0..limit {
             // One row per transaction, so the channel lock a status change takes is held for
-            // one endpoint only, never for a whole batch of them.
-            let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+            // one endpoint only, never for a whole batch of them. Bounded like ingestion's, as
+            // it may record a change (ADR 0015).
+            let mut tx = state::begin_bounded(&self.pool, self.transaction_timeout).await?;
             // SKIP LOCKED: a row the other engine or an ingestion holds is left to it. A row an
             // ingestion refreshed no longer matches once its lock is released. Strictly before
             // now, as the domain expires strictly after the window.
@@ -271,7 +284,10 @@ impl StalenessStore for PgEngineStore {
                     }
                 };
             state::write(&mut tx, &locked, stale_after, now).await?;
-            if !changes.is_empty() {
+            let minted = if changes.is_empty() {
+                state::Minted::default()
+            } else {
+                summary.changed += 1;
                 state::record_changes(
                     &mut tx,
                     &locked,
@@ -280,10 +296,10 @@ impl StalenessStore for PgEngineStore {
                     ids,
                     now,
                 )
-                .await?;
-                summary.changed += 1;
-            }
+                .await?
+            };
             tx.commit().await.map_err(map_sqlx)?;
+            minted.committed();
         }
         Ok(summary)
     }

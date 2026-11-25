@@ -25,11 +25,23 @@ const LIVE_NAME: &str = "endpoints_live_name";
 #[derive(Debug, Clone)]
 pub struct PgEndpointRepository {
     pool: PgPool,
+    transaction_timeout: std::time::Duration,
 }
 
 impl PgEndpointRepository {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            transaction_timeout: state::STATUS_TRANSACTION_TIMEOUT,
+        }
+    }
+
+    /// Bounds each write that touches the endpoint's state by `timeout` instead of
+    /// [`STATUS_TRANSACTION_TIMEOUT`](crate::STATUS_TRANSACTION_TIMEOUT): for tests, which
+    /// cannot wait out the real bound.
+    pub fn with_transaction_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.transaction_timeout = timeout;
+        self
     }
 }
 
@@ -275,7 +287,9 @@ impl EndpointRepository for PgEndpointRepository {
         at: jiff::Timestamp,
         audit: &AuditEntry,
     ) -> Result<WriteOutcome, RepoError> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // Bounded as a status change's transaction is: it moves the channel's status, which
+        // the event stream announces with the endpoints' changes (ADR 0015).
+        let mut tx = state::begin_bounded(&self.pool, self.transaction_timeout).await?;
         if let Some(outcome) = lock_for_write(&mut tx, tenant, id, expected_version).await? {
             return Ok(outcome);
         }

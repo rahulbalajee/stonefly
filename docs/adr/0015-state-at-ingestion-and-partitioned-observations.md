@@ -94,6 +94,29 @@ caused it, but never before the status it leaves began: a batch delayed past a c
 unknown records its change at that change, so the history ordered by time ends on the status
 in force and `status_since` never moves backwards.
 
+**Change ids are not a commit-order cursor.** A `status_changes` id is a UUIDv7 minted inside
+the transaction that records the change, and it is the live event stream's event id. Two such
+transactions commit in either order, so a change can become visible after one with a later id
+was already read: "every change with `id > X`" misses it. A reader resuming after event X
+therefore reads from X's time less a lookback window (60 s) and drops the changes it already
+has (ADR 0017, on the event stream's branch). That holds only while every change commits within
+the window after its id's time, so the window rests on a bound, not on luck: every transaction
+that may record a change (ingestion, the staleness pass, an endpoint update or delete) runs
+under `SET LOCAL transaction_timeout` at `STATUS_TRANSACTION_TIMEOUT`, 15 s
+(`crates/infra-postgres/src/state.rs`), set as its first statement, before any id is minted.
+PostgreSQL (17 and later; we run 18) ends a transaction that runs past it by closing its
+session, so it rolls back and nothing of it is announced; the caller retries as after any
+outage: the agent sends the batch again (503), the engine's next pass takes the endpoint
+again, an operator's write answers 503. Lock queues, a stalled connection or a slow failover
+then cost a retry, never a change committed late enough to fall outside a resume. The window
+also covers the clock skew between the replicas that mint ids (45 s of room; NTP keeps it to
+milliseconds). The real lag is measured: `stonefly_status_change_commit_lag_seconds`, a
+histogram of the time from each change's id to its transaction's commit, on the minting
+process's monotonic clock. A lag nearing the bound means transactions are close to being cut
+(each cut costs a retry): revisit the bound and the lookback together then. The exact fix,
+should a bound stop being enough, is to store `pg_current_xact_id()` with each change and
+resume from a `pg_snapshot_xmin` watermark.
+
 **Observations.** `probe_polls` has one row per endpoint and reload round: the ladder read (when
 the round had one) and the round's rendition reads as a JSON array, as the agent sent them
 (already redacted), with the status judged after the round, the largest live-edge lag, failed

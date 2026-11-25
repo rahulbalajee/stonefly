@@ -2894,6 +2894,8 @@ dependencies = [
  "async-trait",
  "jiff",
  "jiff-sqlx",
+ "metrics",
+ "metrics-exporter-prometheus",
  "secrecy",
  "serde",
  "serde_json",

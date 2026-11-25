@@ -25,7 +25,7 @@ use stonefly_application::ports::{
     AgentCap, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository,
     AssignmentStore, CompleteOutcome, Expiry, IngestOutcome, IngestStore, IngestUnit, Judgement,
     MemoryReset, MemoryResetCause, PartitionStore, PollInput, ProbeTest, ProbeTestRepository,
-    ProbeTestStatus, ReadInput, RegisterOutcome, ReportInput, ReportJudge, RollupStore,
+    ProbeTestStatus, ReadInput, RegisterOutcome, RepoError, ReportInput, ReportJudge, RollupStore,
     SampleInput, StaleJudge, StalenessStore, Standing, TokenHash, WriteOutcome,
 };
 use stonefly_application::ports::{
@@ -1545,6 +1545,213 @@ async fn deleting_an_endpoint_brings_its_channel_status_in_step(pool: PgPool) {
         channel_state(&pool).await,
         Some(("up".to_owned(), plus(90.0)))
     );
+}
+
+// --- the time bound of a transaction that records status changes (ADR 0015) ------------------
+
+/// Holds the channel's state row, as another endpoint's slow writer of the same channel would:
+/// every status change of the channel queues behind it, after its id is minted.
+async fn hold_channel(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("select 1 from channel_state where channel_id = $1 for update")
+        .bind(Uuid::from_u128(CHANNEL))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx
+}
+
+/// Short enough for a test, long enough that the work itself never reaches it.
+const TEST_BOUND: Duration = Duration::from_secs(1);
+
+/// How long a test waits for a bounded transaction to be cut before calling the bound broken.
+const CUT_WITHIN: Duration = Duration::from_secs(6);
+
+fn unit(batch: u128, report: &ReportInput) -> IngestUnit<'_> {
+    IngestUnit {
+        tenant: tenant(HOME),
+        agent: agent_id(AGENT_A),
+        batch_id: Uuid::from_u128(batch),
+        report,
+        received_at: plus(30.0),
+        heard_at: heard_at(report, plus(30.0)).unwrap(),
+    }
+}
+
+/// A change minted in a transaction that is then held up (here behind the channel's lock) must
+/// commit within the bound or not at all: the resume of the event stream looks back a fixed
+/// window from an event's id, and a change committed later than that after its id would be
+/// missed. Cut at the bound, the transaction stores nothing, its error says to retry, and the
+/// batch the agent then sends again is stored once, with its change.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ingestion_held_past_its_time_bound_is_cut_and_its_retry_stored_once(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let ids = SequentialIds::default();
+    ingest(
+        &pool,
+        AGENT_A,
+        1,
+        &report(ENDPOINT, 1, vec![ok(0.0, 100)]),
+        &ids,
+    )
+    .await;
+    let before = changes(&pool).await;
+    assert_eq!(before.len(), 1);
+    let store = PgIngestStore::new(pool.clone()).with_transaction_timeout(TEST_BOUND);
+    let down = report(
+        ENDPOINT,
+        1,
+        (1..=10).map(|i| failed(f64::from(i) * 2.0)).collect(),
+    );
+
+    let gate = hold_channel(&pool).await;
+    let cut = tokio::time::timeout(
+        CUT_WITHIN,
+        store.ingest(unit(2, &down), &Judge(&down), &ids),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the transaction was not cut at its bound"));
+    assert!(matches!(cut, Err(RepoError::Unavailable(_))), "{cut:?}");
+    gate.commit().await.unwrap();
+    // Nothing of it was stored: no change, no poll, and the batch is not taken as seen.
+    assert_eq!(changes(&pool).await, before);
+    assert_eq!(count(&pool, "probe_polls").await, 1);
+    assert_eq!(state_row(&pool, ENDPOINT).await.0, "up");
+
+    let retried = store
+        .ingest(unit(2, &down), &Judge(&down), &ids)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&retried, IngestOutcome::Stored { changes, .. } if !changes.is_empty()),
+        "{retried:?}"
+    );
+    let after = changes(&pool).await;
+    assert_eq!(after.len(), before.len() + 2, "{after:?}");
+    assert_eq!(state_row(&pool, ENDPOINT).await.0, "down");
+    assert_eq!(
+        store
+            .ingest(unit(2, &down), &Judge(&down), &ids)
+            .await
+            .unwrap(),
+        IngestOutcome::Duplicate
+    );
+}
+
+/// The staleness pass mints its change to unknown the same way: held up past the bound, its
+/// transaction is cut and the endpoint is expired by the next pass, once.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_staleness_pass_held_past_its_time_bound_is_cut_and_the_next_one_expires(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let ids = SequentialIds::default();
+    ingest(
+        &pool,
+        AGENT_A,
+        1,
+        &report(ENDPOINT, 1, vec![ok(0.0, 100)]),
+        &ids,
+    )
+    .await;
+    let store = PgEngineStore::new(pool.clone()).with_transaction_timeout(TEST_BOUND);
+    let later = plus(120.0);
+
+    let gate = hold_channel(&pool).await;
+    let cut = tokio::time::timeout(
+        CUT_WITHIN,
+        store.expire_stale(later, 10, &EngineExpire, &ids),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the transaction was not cut at its bound"));
+    assert!(matches!(cut, Err(RepoError::Unavailable(_))), "{cut:?}");
+    gate.commit().await.unwrap();
+    assert_eq!(state_row(&pool, ENDPOINT).await.0, "up");
+    assert_eq!(changes(&pool).await.len(), 1);
+
+    let pass = store
+        .expire_stale(later, 10, &EngineExpire, &ids)
+        .await
+        .unwrap();
+    assert_eq!((pass.examined, pass.changed), (1, 1));
+    assert_eq!(state_row(&pool, ENDPOINT).await.0, "unknown");
+    assert_eq!(changes(&pool).await.len(), 2);
+}
+
+/// Deleting an endpoint moves its channel's status, so its transaction is bounded too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_endpoint_delete_held_past_its_time_bound_is_cut_and_can_be_sent_again(pool: PgPool) {
+    seed_assigned(&pool, 2).await;
+    let ids = SequentialIds::default();
+    ingest(&pool, AGENT_A, 1, &up_then_down(ENDPOINT + 1), &ids).await;
+    let repo = PgEndpointRepository::new(pool.clone()).with_transaction_timeout(TEST_BOUND);
+    let entry = audit(300, tenant(HOME), "endpoint.deleted");
+    let delete = || {
+        repo.delete(
+            tenant(HOME),
+            endpoint_id(ENDPOINT + 1),
+            1,
+            plus(90.0),
+            &entry,
+        )
+    };
+
+    let gate = hold_channel(&pool).await;
+    let cut = tokio::time::timeout(CUT_WITHIN, delete())
+        .await
+        .unwrap_or_else(|_| panic!("the transaction was not cut at its bound"));
+    assert!(matches!(cut, Err(RepoError::Unavailable(_))), "{cut:?}");
+    gate.commit().await.unwrap();
+    let live: bool = sqlx::query_scalar("select deleted_at is null from endpoints where id = $1")
+        .bind(Uuid::from_u128(ENDPOINT + 1))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(live, "the cut delete left the endpoint as it was");
+
+    assert_eq!(delete().await.unwrap(), WriteOutcome::Written);
+}
+
+/// Each committed change's lag from its id to its commit is measured, for the lookback to be
+/// checked against; a transaction that never commits, or stores no change, adds nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_commit_lag_of_every_committed_status_change_is_measured(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let lag_count = || {
+        handle
+            .render()
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("stonefly_status_change_commit_lag_seconds_count ")
+                    .map(|n| n.parse::<u64>().unwrap())
+            })
+            .unwrap_or(0)
+    };
+    let ids = SequentialIds::default();
+    // A failed first read changes nothing (unknown stays unknown).
+    ingest(
+        &pool,
+        AGENT_A,
+        1,
+        &report(ENDPOINT, 1, vec![failed(0.0)]),
+        &ids,
+    )
+    .await;
+    assert_eq!(lag_count(), 0);
+    // Up, degraded, then down: three changes, three measurements.
+    ingest(&pool, AGENT_A, 2, &up_then_down(ENDPOINT), &ids).await;
+    assert_eq!(lag_count(), 3);
+    // Cut before its commit: nothing measured.
+    let store = PgIngestStore::new(pool.clone()).with_transaction_timeout(TEST_BOUND);
+    let up = report(ENDPOINT, 1, vec![ok(25.0, 107)]);
+    let gate = hold_channel(&pool).await;
+    let cut = tokio::time::timeout(CUT_WITHIN, store.ingest(unit(3, &up), &Judge(&up), &ids))
+        .await
+        .unwrap_or_else(|_| panic!("the transaction was not cut at its bound"));
+    assert!(cut.is_err());
+    gate.commit().await.unwrap();
+    assert_eq!(lag_count(), 3);
 }
 
 // --- the stored memory's format ---------------------------------------------------------------

@@ -6,6 +6,10 @@ use stonefly_domain::ValidationError;
 /// (shutdown, statement timeout, cancel).
 const UNAVAILABLE_CLASSES: [&str; 3] = ["08", "53", "57"];
 
+/// `transaction_timeout`: the server ended a transaction that ran past its bound (and closed
+/// its session). Nothing of it was written, so the caller retries, as after any outage.
+const TRANSACTION_TIMEOUT: &str = "25P04";
+
 pub(crate) fn map_sqlx(err: sqlx::Error) -> RepoError {
     #[allow(
         clippy::wildcard_enum_match_arm,
@@ -21,9 +25,10 @@ pub(crate) fn map_sqlx(err: sqlx::Error) -> RepoError {
             RepoError::Conflict(db.message().to_owned())
         }
         sqlx::Error::Database(db)
-            if db
-                .code()
-                .is_some_and(|code| UNAVAILABLE_CLASSES.iter().any(|c| code.starts_with(c))) =>
+            if db.code().is_some_and(|code| {
+                code == TRANSACTION_TIMEOUT
+                    || UNAVAILABLE_CLASSES.iter().any(|c| code.starts_with(c))
+            }) =>
         {
             RepoError::Unavailable(Box::new(err))
         }

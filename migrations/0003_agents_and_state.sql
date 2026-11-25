@@ -127,8 +127,15 @@ create table channel_state (
     foreign key (tenant_id, channel_id) references channels (tenant_id, id)
 );
 
--- Every transition of an endpoint's status. The id is a UUIDv7 and doubles as the event id of
--- the live event stream, so "everything after event X" is `id > X`.
+-- Every transition of an endpoint's status. The id is a UUIDv7 minted inside the transaction
+-- that records the change, and doubles as the event id of the live event stream. Ids are not
+-- committed in id order (two transactions commit in either order), so `id > X` misses a change
+-- minted before X that committed after X was read, and is no cursor. A reader resuming after
+-- event X reads from X's time less a lookback window and drops the changes it already has
+-- (ADR 0015, ADR 0017). That is safe because every transaction that records a change ends
+-- within STATUS_TRANSACTION_TIMEOUT (15 s, crates/infra-postgres/src/state.rs) of its first
+-- statement, or rolls back: the 60 s lookback covers that bound and the clock skew between the
+-- replicas that mint ids. stonefly_status_change_commit_lag_seconds measures the real lag.
 create table status_changes (
     id          uuid        primary key,
     tenant_id   uuid        not null references tenants (id),

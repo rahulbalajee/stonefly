@@ -32,7 +32,7 @@ pub use probe_profiles::PgProbeProfileRepository;
 pub use probe_tests::PgProbeTestRepository;
 pub use sqlx::PgPool;
 pub use sqlx::migrate::MigrateError;
-pub use state::STATUS_CHANNEL;
+pub use state::{STATUS_CHANNEL, STATUS_TRANSACTION_TIMEOUT};
 pub use tenants::PgTenantRepository;
 pub use users::PgUserRepository;
 

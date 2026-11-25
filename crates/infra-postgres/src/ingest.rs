@@ -17,11 +17,23 @@ use crate::state::{self, ChangeSource, Lock};
 #[derive(Debug, Clone)]
 pub struct PgIngestStore {
     pool: PgPool,
+    transaction_timeout: std::time::Duration,
 }
 
 impl PgIngestStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            transaction_timeout: state::STATUS_TRANSACTION_TIMEOUT,
+        }
+    }
+
+    /// Bounds each ingestion transaction by `timeout` instead of
+    /// [`STATUS_TRANSACTION_TIMEOUT`](crate::STATUS_TRANSACTION_TIMEOUT): for tests, which
+    /// cannot wait out the real bound.
+    pub fn with_transaction_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.transaction_timeout = timeout;
+        self
     }
 }
 
@@ -66,7 +78,9 @@ impl IngestStore for PgIngestStore {
         ids: &dyn IdGenerator,
     ) -> Result<IngestOutcome, RepoError> {
         let report = unit.report;
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // Bounded: a change minted here must commit within the bound or not at all, which the
+        // event stream's resume relies on (ADR 0015).
+        let mut tx = state::begin_bounded(&self.pool, self.transaction_timeout).await?;
         if let Some(fenced) = fence(
             &mut tx,
             unit.tenant,
@@ -116,7 +130,7 @@ impl IngestStore for PgIngestStore {
         insert_samples(&mut tx, &unit, &judgement.samples).await?;
         let stale_after = stale_after(&locked);
         state::write(&mut tx, &locked, stale_after, unit.received_at).await?;
-        state::record_changes(
+        let minted = state::record_changes(
             &mut tx,
             &locked,
             &changes,
@@ -126,6 +140,7 @@ impl IngestStore for PgIngestStore {
         )
         .await?;
         tx.commit().await.map_err(map_sqlx)?;
+        minted.committed();
         Ok(IngestOutcome::Stored {
             changes,
             memory_reset,

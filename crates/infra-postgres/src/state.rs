@@ -2,9 +2,11 @@
 //! row with the state machine's memory, writing it back, recording status changes with their
 //! notification, and keeping the channel's status in step.
 
+use std::time::{Duration, Instant};
+
 use jiff_sqlx::{Timestamp, ToSqlx};
 use serde_json::Value;
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use stonefly_application::ports::{IdGenerator, MemoryReset, MemoryResetCause, RepoError};
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{ChannelId, EndpointId};
@@ -16,6 +18,60 @@ use crate::error::{corrupt, map_sqlx};
 /// The channel every status change is announced on. The payload is a small JSON object with
 /// the change's id and tenant; listeners read the row itself.
 pub const STATUS_CHANNEL: &str = "stonefly_status";
+
+/// The longest a transaction that may record status changes runs, from its first statement to
+/// its commit: ingestion, the staleness pass, an endpoint update or delete (ADR 0015).
+///
+/// A change's id is a UUIDv7 minted inside the transaction, so the change commits at most this
+/// long after its id's time. Ids are not committed in id order, so `id > X` is no cursor: a
+/// reader resuming after event X reads from X's time less a lookback window (60 s, ADR 0017)
+/// and drops what it already has, and that is safe only while no change commits later than
+/// the window after its id's time. This bound, plus the clock skew between the replicas that
+/// mint ids, must stay well inside the window.
+///
+/// PostgreSQL (17 and later) ends a transaction that runs past it (`transaction_timeout`,
+/// set per transaction) by closing its session: nothing of it is stored, and the caller
+/// retries (an agent sends its batch again, the engine's next pass takes the endpoint again,
+/// an operator's write answers 503). How long commits really take after their ids is
+/// `stonefly_status_change_commit_lag_seconds`.
+pub const STATUS_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Begins a transaction that may record status changes, bounded by `timeout` (in production
+/// [`STATUS_TRANSACTION_TIMEOUT`]) from now: anything that holds it up (a queue of lock
+/// waits, a stalled connection) ends it instead of letting it commit a change late.
+pub(crate) async fn begin_bounded(
+    pool: &PgPool,
+    timeout: Duration,
+) -> Result<Transaction<'static, Postgres>, RepoError> {
+    let mut tx = pool.begin().await.map_err(map_sqlx)?;
+    // Whole milliseconds, never 0: PostgreSQL reads 0 as no limit.
+    let millis = timeout.as_nanos().div_ceil(1_000_000).max(1);
+    sqlx::query!(
+        "select set_config('transaction_timeout', $1, true)",
+        format!("{millis}ms"),
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(tx)
+}
+
+/// When each status change of a transaction got its id. Once the transaction commits, each
+/// one's commit lag (commit minus id time, measured on this process's monotonic clock) goes to
+/// `stonefly_status_change_commit_lag_seconds`: what the resume lookback must cover
+/// ([`STATUS_TRANSACTION_TIMEOUT`]).
+#[derive(Debug, Default)]
+#[must_use = "call committed() once the transaction commits"]
+pub(crate) struct Minted(Vec<Instant>);
+
+impl Minted {
+    pub(crate) fn committed(self) {
+        for minted in self.0 {
+            metrics::histogram!("stonefly_status_change_commit_lag_seconds")
+                .record(minted.elapsed().as_secs_f64());
+        }
+    }
+}
 
 /// How many batch ids a state row remembers for recognising a retried batch.
 const RECENT_BATCHES: usize = 32;
@@ -261,7 +317,9 @@ impl ChangeSource {
     }
 }
 
-/// Records each change, announces it on commit, and brings the channel's status in step.
+/// Records each change, announces it on commit, and brings the channel's status in step. Run
+/// it inside a transaction [`begin_bounded`] began, and call [`Minted::committed`] once that
+/// commits.
 pub(crate) async fn record_changes(
     conn: &mut PgConnection,
     locked: &LockedState,
@@ -269,9 +327,11 @@ pub(crate) async fn record_changes(
     source: ChangeSource,
     ids: &dyn IdGenerator,
     now: jiff::Timestamp,
-) -> Result<(), RepoError> {
+) -> Result<Minted, RepoError> {
+    let mut minted = Minted::default();
     for change in changes {
         let id = ids.new_id();
+        minted.0.push(Instant::now());
         sqlx::query!(
             "insert into status_changes
                 (id, tenant_id, endpoint_id, channel_id, from_status, to_status, at, reason,
@@ -306,7 +366,7 @@ pub(crate) async fn record_changes(
     if let Some(last) = changes.last() {
         update_channel(conn, locked.tenant, locked.channel, last.at, now).await?;
     }
-    Ok(())
+    Ok(minted)
 }
 
 /// Brings a channel's status in step with its live endpoints after one of them left it (an
