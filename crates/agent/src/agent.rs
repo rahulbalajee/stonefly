@@ -61,6 +61,9 @@ pub struct AgentSettings {
     /// they come; this only absorbs a burst while it is busy, and past it they are dropped and
     /// counted.
     pub queue: usize,
+    /// How long an assignments poll may take; `None` derives it from the liveness timeout the
+    /// server states at registration ([`crate::link::poll_timeout_for`]).
+    pub poll_timeout: Option<Duration>,
 }
 
 impl Default for AgentSettings {
@@ -71,6 +74,7 @@ impl Default for AgentSettings {
             probe_tests_at_once: 4,
             playlist_fetches_at_once: PLAYLIST_FETCHES_PER_AGENT,
             queue: 10_000,
+            poll_timeout: None,
         }
     }
 }
@@ -93,17 +97,20 @@ impl Agent {
     pub fn start(parts: AgentParts) -> Self {
         let health = Health::default();
         let offset = ClockOffset::default();
-        let link = Arc::new(Link::new(
-            parts.plane,
-            parts.clock.clone(),
-            RegisterRequest {
-                name: parts.name,
-                agent_version: env!("CARGO_PKG_VERSION").to_owned(),
-                protocol_version: PROTOCOL_VERSION,
-                capabilities: parts.registries.capabilities(),
-            },
-            offset.clone(),
-        ));
+        let link = Arc::new(
+            Link::new(
+                parts.plane,
+                parts.clock.clone(),
+                RegisterRequest {
+                    name: parts.name,
+                    agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    protocol_version: PROTOCOL_VERSION,
+                    capabilities: parts.registries.capabilities(),
+                },
+                offset.clone(),
+            )
+            .with_poll_timeout(parts.settings.poll_timeout),
+        );
         let link_for_agent = link.clone();
         let settings = parts.settings;
         let (sink, observations) = ObservationSink::channel(settings.queue);

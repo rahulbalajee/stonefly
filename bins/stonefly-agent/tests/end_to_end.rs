@@ -285,7 +285,6 @@ async fn an_endpoint_goes_up_down_up_and_unknown_end_to_end(pool: PgPool) {
         listener,
         AgentToken::parse(&token.into()).unwrap(),
         Duration::from_secs(10),
-        Duration::from_secs(40),
     )
     .unwrap();
     let started = Instant::now();
@@ -412,7 +411,6 @@ async fn what_a_batch_costs_ingestion(pool: PgPool) {
         listener,
         AgentToken::parse(&token.into()).unwrap(),
         Duration::from_secs(10),
-        Duration::from_secs(40),
     )
     .unwrap();
     let agent_id = plane
@@ -432,6 +430,7 @@ async fn what_a_batch_costs_ingestion(pool: PgPool) {
                 agent_id,
                 version: None,
                 clock_offset_ms: Some(0),
+                timeout: Duration::from_secs(20),
             })
             .await
             .unwrap();

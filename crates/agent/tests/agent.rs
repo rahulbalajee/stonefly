@@ -29,8 +29,8 @@ const MASTER: &str = "http://origin.example/live/demo/master.m3u8";
 /// The id the fake control planes mint.
 const AGENT: Uuid = Uuid::from_u128(0xa1);
 
-/// Assigns one endpoint on the first poll, then holds each poll 25 s as the server does.
-/// Its clock runs 3 s behind the agent's.
+/// Assigns one endpoint on the first poll, then holds each poll 10 s as the server does by
+/// default (its liveness timeout of 15 s less 5 s). Its clock runs 3 s behind the agent's.
 struct Plane {
     clock: PausedClock,
     registered: Mutex<Vec<RegisterRequest>>,
@@ -67,7 +67,7 @@ impl ControlPlane for Plane {
             polls.len() == 1
         };
         if !first {
-            tokio::time::sleep(Duration::from_secs(25)).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
         }
         Ok(AssignmentsResponse {
             version: "v1".to_owned(),
@@ -166,9 +166,9 @@ async fn the_agent_registers_polls_probes_uploads_and_stops_in_order() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_poll_the_server_holds_longer_than_the_liveness_timeout_keeps_the_agent_ready() {
-    // The plane holds each poll 25 s, its liveness timeout is 15 s: readiness keyed on the
-    // last answer alone would fail for 10 s of every quiet hold.
+async fn a_poll_the_server_holds_keeps_the_agent_ready() {
+    // The plane holds each poll 10 s and the agent polls again at once: readiness never lapses
+    // through quiet holds (a hold longer than the liveness timeout is the health unit tests').
     let clock = PausedClock::new();
     let origin = origin(4, &clock);
     let plane = Arc::new(Plane {

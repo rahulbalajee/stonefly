@@ -1,10 +1,13 @@
 //! The assignments long poll: the agent's heartbeat and its source of work.
 //!
-//! The server holds a poll up to 25 s and answers early when the set changes or a probe test
-//! waits; every look at it counts as a heartbeat (ADR 0013). This loop polls again as soon as
-//! an answer arrives, sends back the version of the set it holds, and hands the supervisor
-//! each new set and each probe test. A failed poll is retried within a few seconds, well
-//! inside the 15 s liveness timeout, so a short outage of the control plane moves nothing.
+//! The server holds a poll up to its liveness timeout less 5 s (10 s by default) and answers
+//! early when the set changes or a probe test waits. Only a request's arrival is a heartbeat,
+//! not the time it is held (ADR 0013), so this loop polls again as soon as an answer arrives,
+//! with nothing in between: the gap between two arrivals is the hold plus a round trip, well
+//! inside the liveness timeout. It sends back the version of the set it holds, and hands the
+//! supervisor each new set and each probe test. A failed poll is retried within a few
+//! seconds, so a short outage of the control plane moves nothing; the agent's batches, which
+//! are heartbeats too, keep coming meanwhile.
 
 use std::sync::Arc;
 use std::time::Duration;

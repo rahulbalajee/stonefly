@@ -79,6 +79,10 @@ struct Plane {
     /// script, a poll is held until the test ends.
     polls: Mutex<VecDeque<(Duration, Result<(), ControlError>)>>,
     owner: Mutex<Option<(Uuid, i64)>>,
+    /// The liveness timeout each registration states.
+    liveness: Mutex<SignedDuration>,
+    /// Each poll's timeout, as the agent set it.
+    timeouts: Mutex<Vec<Duration>>,
 }
 
 impl Plane {
@@ -92,6 +96,8 @@ impl Plane {
             at_capacity: Mutex::new(0),
             polls: Mutex::new(VecDeque::new()),
             owner: Mutex::new(None),
+            liveness: Mutex::new(SignedDuration::from_secs(15)),
+            timeouts: Mutex::new(Vec::new()),
         })
     }
 
@@ -171,11 +177,12 @@ impl ControlPlane for Plane {
             region: "home".to_owned(),
             protocol_version: 1,
             server_time: self.clock.now(),
-            liveness_timeout: SignedDuration::from_secs(15),
+            liveness_timeout: *self.liveness.lock().unwrap(),
         })
     }
 
     async fn assignments(&self, query: &PollQuery) -> Result<AssignmentsResponse, ControlError> {
+        self.timeouts.lock().unwrap().push(query.timeout);
         self.record(Call::Poll {
             agent: query.agent_id,
             version: query.version.clone(),
@@ -693,4 +700,74 @@ async fn a_batch_whose_registration_is_refused_for_the_cap_waits_and_keeps_its_b
         [A1, A1, A1, A2]
     );
     assert!(batches.iter().all(|(_, batch)| *batch == batches[0].1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn polls_go_out_again_at_once_with_a_timeout_past_the_servers_hold() {
+    // A liveness timeout of 30 s: the server may hold a poll up to 25 s.
+    let plane = Plane::new(Duration::ZERO);
+    *plane.liveness.lock().unwrap() = SignedDuration::from_secs(30);
+    plane.script_polls(vec![
+        (Duration::from_secs(25), Ok(())),
+        (Duration::from_secs(25), Ok(())),
+        (Duration::ZERO, Ok(())),
+    ]);
+    let link = link(&plane);
+    let health = Health::default();
+    let stop = CancellationToken::new();
+    assert!(register(&link, &health, &stop).await);
+    let (events, _received) = mpsc::unbounded_channel();
+    let polling = tokio::spawn(poll_assignments(
+        link.clone(),
+        events,
+        health.clone(),
+        stop.clone(),
+    ));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    // Held polls are no heartbeat: each answer is followed by the next poll at once.
+    let polls = plane.times_of(|call| matches!(call, Call::Poll { .. }));
+    assert_eq!(
+        polls,
+        [0, 25, 50, 50].map(Duration::from_secs),
+        "{:?}",
+        plane.calls()
+    );
+    // Each may wait 10 s past the longest hold the stated liveness timeout allows.
+    assert!(
+        plane
+            .timeouts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|timeout| *timeout == Duration::from_secs(35))
+    );
+    stop.cancel();
+    polling.await.unwrap();
+
+    // A configured timeout is used when it is long enough for the stated liveness timeout.
+    for (configured, used) in [(40, 40), (27, 27), (26, 35)] {
+        let plane = Plane::new(Duration::ZERO);
+        *plane.liveness.lock().unwrap() = SignedDuration::from_secs(30);
+        plane.script_polls(vec![(Duration::ZERO, Ok(()))]);
+        let link = Link::new(
+            plane.clone(),
+            Arc::new(plane.clock.clone()),
+            RegisterRequest {
+                name: "agent-1".to_owned(),
+                agent_version: "0.1.0".to_owned(),
+                protocol_version: 1,
+                capabilities: Capabilities::default(),
+            },
+            ClockOffset::default(),
+        )
+        .with_poll_timeout(Some(Duration::from_secs(configured)));
+        // Before registering, the default liveness timeout (15 s) is all the agent knows.
+        link.register().await.unwrap();
+        link.poll(None).await.unwrap();
+        assert_eq!(
+            *plane.timeouts.lock().unwrap(),
+            [Duration::from_secs(used)],
+            "configured {configured} s"
+        );
+    }
 }

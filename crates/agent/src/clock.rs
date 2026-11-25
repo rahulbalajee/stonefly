@@ -7,7 +7,7 @@
 //! Every answer of the agent listener carries `server_time`, stamped as the server answers. For
 //! an answer given at once the classic midpoint rule holds (NTP's: the agent's clock halfway
 //! through the exchange, minus the server's). The assignments long poll is different: the
-//! server holds it up to 25 s and stamps `server_time` when it lets go, so the midpoint of a
+//! server holds it up to 10 s and stamps `server_time` when it lets go, so the midpoint of a
 //! held poll is off by half the hold. What follows the stamp is only the answer's trip back, so
 //! the estimate is the receipt time less half the shortest round trip seen, the trip back of an
 //! exchange that waited for nothing. For an answer given at once that is the midpoint rule
@@ -126,14 +126,14 @@ mod tests {
             }),
             ms(0)
         );
-        // A poll held 25 s: the server stamps its answer as it lets go, 10 ms before it arrives.
+        // A poll held 10 s: the server stamps its answer as it lets go, 10 ms before it arrives.
         let offset = estimator.observe(Exchange {
             sent: at(1.0),
-            received: at(26.010),
-            server_time: at(26.0),
+            received: at(11.010),
+            server_time: at(11.0),
         });
         assert_eq!(offset, ms(0));
-        // The midpoint rule would have read the hold as a 12.5 s offset.
+        // The midpoint rule would have read the hold as a 5 s offset.
         assert_eq!(estimator.shortest_round_trip(), Some(ms(20)));
     }
 
@@ -148,8 +148,8 @@ mod tests {
         // The agent's clock has since drifted to 12 s behind: it reads 12 s less than it should.
         let offset = estimator.observe(Exchange {
             sent: at(8.0),
-            received: at(33.015),
-            server_time: at(45.0),
+            received: at(18.015),
+            server_time: at(30.0),
         });
         assert_eq!(offset, ms(-12_000));
     }

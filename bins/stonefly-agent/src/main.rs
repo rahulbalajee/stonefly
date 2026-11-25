@@ -93,13 +93,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         .clock(clock.clone())
         .build()
         .context("cannot build the stream fetcher")?;
-    let plane = HttpControlPlane::new(
-        cli.control_plane_url.clone(),
-        token,
-        cli.request_timeout,
-        cli.poll_timeout,
-    )
-    .context("cannot build the control-plane client")?;
+    let plane = HttpControlPlane::new(cli.control_plane_url.clone(), token, cli.request_timeout)
+        .context("cannot build the control-plane client")?;
     let settings = AgentSettings {
         sessions: SessionSettings {
             max_renditions: usize::try_from(cli.max_renditions)
@@ -116,6 +111,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             .context("probe tests at once too large")?,
         playlist_fetches_at_once: usize::try_from(cli.playlist_fetches_at_once)
             .context("playlist fetches at once too large")?,
+        poll_timeout: cli.poll_timeout,
         ..AgentSettings::default()
     };
 

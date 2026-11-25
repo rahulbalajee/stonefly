@@ -65,10 +65,12 @@ pub(crate) struct Cli {
     #[arg(long, env = "STONEFLY_AGENT_REQUEST_TIMEOUT", default_value = "10s", value_parser = parse_duration)]
     pub(crate) request_timeout: Duration,
 
-    /// Longest an assignments poll may take. It must exceed the server's hold
-    /// (`STONEFLY_AGENT_LONG_POLL` on the server, 25 s by default).
-    #[arg(long, env = "STONEFLY_AGENT_POLL_TIMEOUT", default_value = "40s", value_parser = parse_duration)]
-    pub(crate) poll_timeout: Duration,
+    /// Longest an assignments poll may take. Unset, the agent derives it from the liveness
+    /// timeout the control plane states at registration: the server holds a poll at most that
+    /// less 5 s, and the agent allows 10 s more (20 s for the default 15 s). A value leaving
+    /// under 2 s past the server's longest hold is replaced by the derived one, with a warning.
+    #[arg(long, env = "STONEFLY_AGENT_POLL_TIMEOUT", value_parser = parse_duration)]
+    pub(crate) poll_timeout: Option<Duration>,
 
     /// Networks the fetch policy admits although its rules refuse them, comma-separated CIDRs.
     /// Only for a fake origin in kind or CI, as a /32 of its own address; empty in production.
@@ -136,13 +138,6 @@ impl Cli {
                 "the agent token is missing: set STONEFLY_AGENT_TOKEN_FILE (or STONEFLY_AGENT_TOKEN)"
                     .to_owned(),
             );
-        }
-        if self.poll_timeout <= Duration::from_secs(25) {
-            problems.push(format!(
-                "STONEFLY_AGENT_POLL_TIMEOUT ({} s) must exceed the server's 25 s hold, or every \
-                 quiet poll fails",
-                self.poll_timeout.as_secs()
-            ));
         }
         if let Err(error) = self.address_policy() {
             problems.push(format!("{error:#}"));
@@ -331,7 +326,7 @@ mod tests {
         let cli = parse(&["--token", TOKEN]).unwrap();
         assert_eq!(cli.ops_listen, "0.0.0.0:9090".parse().unwrap());
         assert_eq!(cli.request_timeout, Duration::from_secs(10));
-        assert_eq!(cli.poll_timeout, Duration::from_secs(40));
+        assert_eq!(cli.poll_timeout, None, "derived from the registration");
         assert_eq!(cli.upload_buffer, 100_000);
         assert_eq!(cli.upload_buffer_bytes, 128 * 1024 * 1024);
         assert_eq!(cli.probe_tests_at_once, 4);
@@ -404,8 +399,12 @@ mod tests {
 
     #[test]
     fn settings_that_cannot_work_are_refused() {
-        let cli = parse(&["--token", TOKEN, "--poll-timeout", "20s"]).unwrap();
-        assert!(cli.validate().unwrap_err().contains("25 s hold"));
+        // Any positive poll timeout parses: whether it is long enough depends on the liveness
+        // timeout the server states, checked at registration.
+        let cli = parse(&["--token", TOKEN, "--poll-timeout", "12s"]).unwrap();
+        assert_eq!(cli.poll_timeout, Some(Duration::from_secs(12)));
+        assert_eq!(cli.validate(), Ok(()));
+        assert!(parse(&["--poll-timeout", "0s"]).is_err());
         assert!(parse(&["--request-timeout", "0s"]).is_err());
         assert!(parse(&["--request-timeout", "-5s"]).is_err());
         assert!(parse(&["--request-timeout", "soon"]).is_err());

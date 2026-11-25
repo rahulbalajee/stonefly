@@ -29,6 +29,31 @@ use crate::control::{ControlError, ControlPlane, PollQuery};
 /// The liveness timeout until the server has said its own (ADR 0013's default).
 const DEFAULT_LIVENESS: Duration = Duration::from_secs(15);
 
+/// How much shorter than its liveness timeout the server holds a poll at most: its
+/// configuration refuses a longer hold (ADR 0013), so the agent's next poll arrives before it
+/// is counted dead. The longest hold is the liveness timeout less this (10 s for 15 s).
+pub const HOLD_MARGIN: Duration = Duration::from_secs(5);
+
+/// How long a poll may take past the server's longest hold before the agent gives up on it:
+/// the answer's way back, and a recheck the server began just before its hold ended. With the
+/// default liveness timeout of 15 s a poll times out after 20 s.
+pub const POLL_SLACK: Duration = Duration::from_secs(10);
+
+/// The least a configured poll timeout must leave past the server's longest hold; a shorter
+/// one would fail quiet polls the server answers in time.
+pub const MIN_POLL_SLACK: Duration = Duration::from_secs(2);
+
+/// The timeout of an assignments poll, for the liveness timeout the server stated: the one
+/// configured (`STONEFLY_AGENT_POLL_TIMEOUT`) when it leaves [`MIN_POLL_SLACK`] past the
+/// longest hold, else the longest hold plus [`POLL_SLACK`].
+pub fn poll_timeout_for(liveness: Duration, configured: Option<Duration>) -> Duration {
+    let longest_hold = liveness.saturating_sub(HOLD_MARGIN);
+    match configured {
+        Some(configured) if configured >= longest_hold.saturating_add(MIN_POLL_SLACK) => configured,
+        Some(_) | None => longest_hold.saturating_add(POLL_SLACK),
+    }
+}
+
 /// One registration: the id the server minted for it, and its place among this process's
 /// registrations (1 for the first).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +69,8 @@ pub struct Link {
     offset: ClockOffset,
     estimator: Mutex<OffsetEstimator>,
     liveness: Mutex<Duration>,
+    /// The poll timeout configured, if any; checked against each liveness timeout stated.
+    configured_poll_timeout: Option<Duration>,
     /// The latest registration; `None` before the first.
     current: Mutex<Option<Registered>>,
     /// One registration at a time, so a second caller sees the first's result before it
@@ -74,9 +101,23 @@ impl Link {
             offset,
             estimator: Mutex::new(OffsetEstimator::default()),
             liveness: Mutex::new(DEFAULT_LIVENESS),
+            configured_poll_timeout: None,
             current: Mutex::new(None),
             registering: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Polls time out after `timeout` instead of the one derived from the liveness timeout,
+    /// when it is long enough for the liveness timeout the server states.
+    #[must_use]
+    pub fn with_poll_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.configured_poll_timeout = timeout;
+        self
+    }
+
+    /// The timeout of the next assignments poll ([`poll_timeout_for`]).
+    pub fn poll_timeout(&self) -> Duration {
+        poll_timeout_for(self.liveness_timeout(), self.configured_poll_timeout)
     }
 
     /// The latest registration, `None` before the first.
@@ -122,6 +163,18 @@ impl Link {
             && !liveness.is_zero()
         {
             *lock(&self.liveness) = liveness;
+            if let Some(configured) = self.configured_poll_timeout
+                && poll_timeout_for(liveness, Some(configured)) != configured
+            {
+                tracing::warn!(
+                    configured = ?configured,
+                    liveness_timeout = ?liveness,
+                    using = ?self.poll_timeout(),
+                    "STONEFLY_AGENT_POLL_TIMEOUT is too short for the server's liveness timeout: \
+                     it holds a poll up to that less 5 s, so quiet polls would fail; using the \
+                     derived timeout instead"
+                );
+            }
         }
         let registered = Registered {
             agent_id: answer.agent_id,
@@ -156,6 +209,7 @@ impl Link {
             agent_id: current.agent_id,
             version: version.map(str::to_owned),
             clock_offset_ms: self.offset.millis(),
+            timeout: self.poll_timeout(),
         };
         match self.timed_poll(&query).await {
             Err(ControlError::UnknownAgent) => {
@@ -164,6 +218,7 @@ impl Link {
                     agent_id: renewed.agent_id,
                     version: None,
                     clock_offset_ms: self.offset.millis(),
+                    timeout: self.poll_timeout(),
                 };
                 self.timed_poll(&query).await
             }
@@ -239,4 +294,29 @@ impl Link {
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // Each guarded value is replaced whole, so a panic cannot leave it half written.
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn secs(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn a_poll_outlasts_the_servers_longest_hold() {
+        // The server holds a poll at most its liveness timeout less 5 s; the agent waits 10 s
+        // more for the answer: 20 s for the default 15 s.
+        assert_eq!(poll_timeout_for(secs(15), None), secs(20));
+        assert_eq!(poll_timeout_for(secs(30), None), secs(35));
+        assert_eq!(poll_timeout_for(secs(6), None), secs(11));
+        // Configured: kept when it leaves 2 s past the longest hold, else the derived one.
+        assert_eq!(poll_timeout_for(secs(15), Some(secs(12))), secs(12));
+        assert_eq!(poll_timeout_for(secs(15), Some(secs(60))), secs(60));
+        assert_eq!(poll_timeout_for(secs(15), Some(secs(11))), secs(20));
+        assert_eq!(poll_timeout_for(secs(30), Some(secs(20))), secs(35));
+        // A liveness timeout shorter than the margin cannot come from a server that starts.
+        assert_eq!(poll_timeout_for(secs(3), None), secs(10));
+    }
 }

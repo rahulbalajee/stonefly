@@ -46,10 +46,14 @@ pub trait ControlPlane: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PollQuery {
     pub agent_id: Uuid,
-    /// The version of the set the agent holds; `None` asks for the whole set.
+    /// The version of the set the agent holds; `None` asks for the whole set. Opaque: the
+    /// server's own text, sent back as it came (it may hold `+`, encoded as `%2B`).
     pub version: Option<String>,
     /// The agent's clock minus the server's, as last measured.
     pub clock_offset_ms: Option<i64>,
+    /// How long the call may wait for its answer: past the longest the server holds a poll
+    /// ([`crate::link::poll_timeout_for`]).
+    pub timeout: Duration,
 }
 
 /// Why a call failed, by what the agent does about it.
@@ -133,7 +137,6 @@ pub struct HttpControlPlane {
     base: Url,
     token: AgentToken,
     request_timeout: Duration,
-    poll_timeout: Duration,
 }
 
 impl fmt::Debug for HttpControlPlane {
@@ -141,7 +144,6 @@ impl fmt::Debug for HttpControlPlane {
         f.debug_struct("HttpControlPlane")
             .field("base", &self.base.as_str())
             .field("request_timeout", &self.request_timeout)
-            .field("poll_timeout", &self.poll_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -157,13 +159,13 @@ pub enum ClientError {
 
 impl HttpControlPlane {
     /// `base` is the agent listener's address (`http://stonefly-agent-api:8081`). Calls other
-    /// than the long poll time out after `request_timeout`; the long poll after
-    /// `poll_timeout`, which must exceed the server's hold (`STONEFLY_AGENT_LONG_POLL`, 25 s).
+    /// than the long poll time out after `request_timeout`; the long poll after its query's
+    /// timeout, which the link derives from the liveness timeout the server stated, so that
+    /// it outlasts the server's hold (10 s by default).
     pub fn new(
         base: Url,
         token: AgentToken,
         request_timeout: Duration,
-        poll_timeout: Duration,
     ) -> Result<Self, ClientError> {
         let usable = matches!(base.scheme(), "http" | "https")
             && base.host_str().is_some()
@@ -189,7 +191,6 @@ impl HttpControlPlane {
             base,
             token,
             request_timeout,
-            poll_timeout,
         })
     }
 
@@ -350,7 +351,7 @@ impl ControlPlane for HttpControlPlane {
                 pairs.append_pair("clock_offset_ms", &offset.to_string());
             }
         }
-        let answer = self.call(Method::GET, url, None, self.poll_timeout).await?;
+        let answer = self.call(Method::GET, url, None, query.timeout).await?;
         required(answer)
     }
 
@@ -452,13 +453,7 @@ mod tests {
         for bad in ["ftp://host:8081", "http://user:pw@host:8081", "unix:/tmp/x"] {
             let url = Url::parse(bad).unwrap();
             assert!(
-                HttpControlPlane::new(
-                    url,
-                    token.clone(),
-                    Duration::from_secs(1),
-                    Duration::from_secs(1)
-                )
-                .is_err(),
+                HttpControlPlane::new(url, token.clone(), Duration::from_secs(1)).is_err(),
                 "{bad}"
             );
         }
@@ -466,7 +461,6 @@ mod tests {
             Url::parse("http://stonefly-agent-api:8081").unwrap(),
             token,
             Duration::from_secs(10),
-            Duration::from_secs(40),
         )
         .unwrap();
         let shown = format!("{client:?}");

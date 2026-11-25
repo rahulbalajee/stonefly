@@ -89,7 +89,6 @@ fn client(base: Url) -> HttpControlPlane {
         base,
         AgentToken::parse(&SecretString::from(TOKEN)).unwrap(),
         Duration::from_secs(5),
-        Duration::from_secs(5),
     )
     .unwrap()
 }
@@ -139,6 +138,7 @@ async fn each_call_sends_the_bearer_token_and_its_message() {
             agent_id: Uuid::from_u128(0xa1),
             version: Some("v 8&x".to_owned()),
             clock_offset_ms: Some(-250),
+            timeout: Duration::from_secs(5),
         })
         .await
         .unwrap();
@@ -357,8 +357,71 @@ async fn a_poll_held_then_refused_401_reads_as_any_other_401() {
             agent_id: Uuid::from_u128(0xa1),
             version: Some("v1".to_owned()),
             clock_offset_ms: None,
+            timeout: Duration::from_secs(5),
         })
         .await
         .unwrap_err();
     assert_eq!(error, ControlError::Unauthenticated);
+}
+
+#[tokio::test]
+async fn a_poll_waits_as_long_as_its_query_allows() {
+    // The link sets each poll's timeout from the liveness timeout the server stated: a poll
+    // held within it is answered, one held past it fails and is retried.
+    let app = Router::new().route(
+        "/agent/v1/assignments",
+        get(|| async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            json!({ "version": "v1", "server_time": "2027-01-15T08:00:01Z" }).to_string()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let plane = client(Url::parse(&format!("http://{address}")).unwrap());
+    let query = |timeout| PollQuery {
+        agent_id: Uuid::from_u128(0xa1),
+        version: None,
+        clock_offset_ms: None,
+        timeout,
+    };
+    let answered = plane.assignments(&query(Duration::from_secs(3))).await;
+    assert_eq!(answered.unwrap().version, "v1");
+    let started = std::time::Instant::now();
+    let error = plane
+        .assignments(&query(Duration::from_millis(100)))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ControlError::Unavailable(_)), "{error:?}");
+    assert!(started.elapsed() < Duration::from_millis(350), "{error:?}");
+}
+
+#[tokio::test]
+async fn an_opaque_version_with_a_plus_comes_back_to_the_server_as_it_was() {
+    // The server's version may carry `+` (the digest of withheld credentials). In a query a
+    // bare `+` decodes as a space, so it must go as %2B.
+    let (fake, base) = serve().await;
+    let plane = client(base);
+    *fake.answer.lock().unwrap() = Some((
+        200,
+        json!({ "version": "v13+9f3a", "server_time": "2027-01-15T08:00:01Z" }),
+    ));
+    plane
+        .assignments(&PollQuery {
+            agent_id: Uuid::from_u128(0xa1),
+            version: Some("v12+9f3a".to_owned()),
+            clock_offset_ms: None,
+            timeout: Duration::from_secs(5),
+        })
+        .await
+        .unwrap();
+    let query = fake.seen.lock().unwrap()[0].query.clone().unwrap();
+    assert!(query.contains("version=v12%2B9f3a"), "{query}");
+    let decoded: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
+        .into_owned()
+        .collect();
+    assert!(
+        decoded.contains(&("version".to_owned(), "v12+9f3a".to_owned())),
+        "{decoded:?}"
+    );
 }
