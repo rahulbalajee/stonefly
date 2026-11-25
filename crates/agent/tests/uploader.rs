@@ -1,12 +1,13 @@
 //! The uploader on paused time against a fake control plane that can go down: batches of at
 //! most 200 observations or 2 s, a 5-minute buffer through an outage (3 minutes loses nothing,
-//! 10 drops the oldest and counts them), retries that keep their batch id, and the 409
-//! `stale_generation` that stops a fenced session and is otherwise a receipt.
+//! 10 drops the oldest and counts them), retries that keep their batch id, the 409
+//! `stale_generation` that stops a fenced session and is otherwise a receipt, and a 400 or 422
+//! that loses only the observation the server cannot take.
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -62,6 +63,13 @@ struct FakePlane {
     fence: Mutex<Option<FencedEndpoint>>,
     /// Answers for the next calls, before anything is stored.
     refusals: Mutex<Vec<ControlError>>,
+    /// Samples, by sequence number, the plane cannot take, as a server refuses a value it does
+    /// not know: a batch holding one is refused whole with `invalid_status`, nothing stored.
+    /// Rendition reads of a rendition named `bad...` are refused the same way.
+    invalid: Mutex<BTreeSet<u64>>,
+    invalid_status: AtomicU16,
+    /// Every batch is refused as invalid.
+    refuse_all: AtomicBool,
     received: Mutex<Vec<Received>>,
     stored: Mutex<Vec<(Uuid, Uuid)>>,
     /// The sample sequence numbers stored, in the order stored.
@@ -80,6 +88,9 @@ impl FakePlane {
             lose_answers: AtomicBool::new(false),
             fence: Mutex::new(None),
             refusals: Mutex::new(Vec::new()),
+            invalid: Mutex::new(BTreeSet::new()),
+            invalid_status: AtomicU16::new(422),
+            refuse_all: AtomicBool::new(false),
             received: Mutex::new(Vec::new()),
             stored: Mutex::new(Vec::new()),
             stored_samples: Mutex::new(Vec::new()),
@@ -123,6 +134,28 @@ impl ControlPlane for FakePlane {
             let mut refusals = self.refusals.lock().unwrap();
             (!refusals.is_empty()).then(|| refusals.remove(0))
         };
+        let invalid = {
+            let invalid = self.invalid.lock().unwrap();
+            self.refuse_all.load(Ordering::SeqCst)
+                || batch.reports.iter().any(|report| {
+                    report
+                        .samples
+                        .iter()
+                        .any(|sample| invalid.contains(&sample.sequence))
+                        || report.polls.iter().any(|poll| {
+                            poll.renditions
+                                .iter()
+                                .any(|read| read.rendition.starts_with("bad"))
+                        })
+                })
+        };
+        let refusal = refusal.or_else(|| {
+            invalid.then(|| ControlError::Refused {
+                status: self.invalid_status.load(Ordering::SeqCst),
+                code: "invalid_report".to_owned(),
+                detail: "outcome.kind: unknown variant `tls`".to_owned(),
+            })
+        });
         if let Some(refusal) = refusal {
             self.received.lock().unwrap().push(Received {
                 at: self.start.elapsed(),
@@ -723,4 +756,108 @@ async fn a_single_round_or_observation_too_large_is_split_or_trimmed_never_lost(
     assert_eq!(plane.stored_sequences(), [7]);
     let stats = uploader.stats();
     assert_eq!((stats.delivered, stats.dropped), (6, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_refused_as_invalid_loses_only_the_observation_it_cannot_take() {
+    // A rolling deploy: the server does not know a value one observation carries, and
+    // refuses any batch holding it, storing nothing. Only that observation may be lost.
+    for status in [422, 400] {
+        let running = start(UploaderSettings::default());
+        running.plane.invalid_status.store(status, Ordering::SeqCst);
+        running.plane.invalid.lock().unwrap().insert(13);
+        for sequence in 0..40 {
+            let endpoint = u128::from(sequence % 4);
+            running
+                .sink
+                .emit(observed(endpoint, 1, sequence, running.clock.now()));
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let (plane, uploader) = running.finish().await;
+        let mut stored = plane.stored_sequences();
+        stored.sort_unstable();
+        let expected: Vec<u64> = (0..40).filter(|sequence| *sequence != 13).collect();
+        assert_eq!(stored, expected, "{status}");
+        let stats = uploader.stats();
+        assert_eq!((stats.delivered, stats.dropped), (39, 1), "{status}");
+        // Isolated by halving: a refusal per halving, each half under a new id.
+        let received = plane.received();
+        assert!(received.len() <= 2 * 6 + 1, "{} sends", received.len());
+        let ids: BTreeSet<Uuid> = received.iter().map(|r| r.batch.batch_id).collect();
+        assert_eq!(ids.len(), received.len(), "{status}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_refused_as_invalid_loses_only_the_read_it_cannot_take() {
+    let running = start(UploaderSettings::default());
+    let mut round = round(6, running.clock.now());
+    if let Item::Poll(poll) = &mut round.item {
+        poll.renditions[4].rendition = "bad/index.m3u8".to_owned();
+    }
+    running.sink.emit(round);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let (plane, uploader) = running.finish().await;
+    let polls: Vec<Poll> = plane
+        .stored_reports()
+        .into_iter()
+        .flat_map(|report| report.polls)
+        .collect();
+    let read: BTreeSet<String> = polls
+        .iter()
+        .flat_map(|poll| poll.renditions.iter().map(|read| read.rendition.clone()))
+        .collect();
+    assert_eq!(read.len(), 5, "{read:?}");
+    assert!(!read.contains("bad/index.m3u8"));
+    assert_eq!(polls.iter().filter(|poll| poll.ladder.is_some()).count(), 1);
+    let stats = uploader.stats();
+    assert_eq!((stats.delivered, stats.dropped), (6, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plane_that_refuses_everything_is_not_flooded_with_halves() {
+    // Isolating one invalid observation in a full batch takes at most 15 refusals; a plane
+    // that refuses everything would take about twice the batch size per batch. Past 32
+    // refusals without a delivery, refused batches are dropped whole until one is delivered.
+    let running = start(UploaderSettings::default());
+    running.plane.refuse_all.store(true, Ordering::SeqCst);
+    for second in 0..60 {
+        for sequence in 0..20 {
+            running
+                .sink
+                .emit(observed(1, 1, second * 100 + sequence, running.clock.now()));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let sends = running.plane.received().len();
+    // Thirty batches of 40 at a 2 s flush: 32 refusals isolating, then one send per batch.
+    assert!(sends <= 32 + 30, "{sends} sends");
+    let before = running.uploader.stats();
+    assert_eq!(before.delivered, 0);
+    // The plane takes them again: delivered, and isolation is back for the next refusal.
+    running.plane.refuse_all.store(false, Ordering::SeqCst);
+    running
+        .sink
+        .emit(observed(1, 1, 9_000, running.clock.now()));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    running.plane.invalid.lock().unwrap().insert(9_013);
+    for sequence in 9_010..9_020 {
+        running
+            .sink
+            .emit(observed(1, 1, sequence, running.clock.now()));
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (plane, uploader) = running.finish().await;
+    let stored = plane.stored_sequences();
+    assert!(stored.contains(&9_000));
+    let late: Vec<u64> = stored
+        .into_iter()
+        .filter(|sequence| *sequence > 9_000)
+        .collect();
+    assert_eq!(late.len(), 9, "{late:?}");
+    // What was refused is lost, what waited for the next flush is delivered with the rest,
+    // and of the batch after only the one observation refused is lost.
+    let stats = uploader.stats();
+    assert_eq!(stats.delivered + stats.dropped, 60 * 20 + 11);
+    assert_eq!(stats.dropped, before.dropped + 1);
 }

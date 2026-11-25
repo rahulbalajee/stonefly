@@ -16,6 +16,15 @@
 //! rounds, an observation alone without its request record; only one still too large then is
 //! dropped, counted and logged.
 //!
+//! A 400 or 422 refuses the whole batch for what may be one observation (the server validates
+//! every report before storing any, and refuses a value it does not know, as in a rolling
+//! deploy where the agent reports a new kind of failure). The batch goes again as two, each
+//! under a new id, and a round alone as two rounds, until the observation refused is alone; it
+//! alone is dropped, counted and logged. A server refusing everything would take about twice a
+//! batch's observations in requests per batch that way, so past [`MAX_ISOLATING_REFUSALS`]
+//! refusals without a delivery, refused batches are dropped whole until one is delivered.
+//! Other refusals (a 404 or 405: the wrong server or a bug) drop the batch whole.
+//!
 //! A 409 `stale_generation` lists sessions that no longer hold their assignment: the
 //! supervisor stops them, their buffered observations are dropped, and the rest of the batch,
 //! which was stored, counts as delivered.
@@ -45,6 +54,14 @@ use crate::supervisor::Event;
 /// record is about 0.9 KB of JSON, so the 100,000 observations the count allows take about
 /// 90 MB; this keeps them and bounds the buffer when observations are larger than that.
 pub const DEFAULT_BUFFER_BYTES: usize = 128 * 1024 * 1024;
+
+/// Refusals as invalid without a delivery after which a refused batch is no longer halved to
+/// find what was refused, but dropped whole. Isolating one observation in a full batch takes
+/// at most one refusal per halving: 8 halvings of 200 observations, then 7 of a round of 65
+/// reads (the ladder and 64 renditions), 15 in all; this allows two such searches back to back,
+/// as two invalid observations in one batch need. More than that means the server refuses
+/// everything this agent sends, and halving would only multiply its requests.
+pub const MAX_ISOLATING_REFUSALS: u32 = 32;
 
 /// How the uploader batches and buffers. The defaults are plan 4.2's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,6 +346,11 @@ impl Uploader {
             }
             Err(ControlError::TooLarge(detail)) => self.too_large(state, pending, &detail),
             Err(ControlError::Refused {
+                status: status @ (400 | 422),
+                code,
+                detail,
+            }) => self.invalid(state, pending, status, &code, &detail),
+            Err(ControlError::Refused {
                 status,
                 code,
                 detail,
@@ -364,11 +386,7 @@ impl Uploader {
         let mut entries = pending.entries;
         if entries.len() > 1 {
             tracing::warn!(%detail, "the batch was too large: splitting it");
-            let rest = entries.split_off(entries.len() / 2);
-            for entry in rest.into_iter().rev() {
-                state.hold_front(entry);
-            }
-            state.hold_pending(Pending::new(entries));
+            state.halve(entries);
             return;
         }
         let Some(entry) = entries.pop() else {
@@ -376,11 +394,9 @@ impl Uploader {
         };
         match shrink(entry) {
             Shrunk::Halves(halves) => {
-                let (first, second) = *halves;
                 tracing::warn!(%detail, "one round too large to send: sending it as two");
                 metrics::counter!("stonefly_agent_polls_split_total").increment(1);
-                state.hold_front(second);
-                state.hold_pending(Pending::new(vec![first]));
+                state.halves(*halves);
             }
             Shrunk::Trimmed(entry) => {
                 tracing::warn!(
@@ -393,6 +409,48 @@ impl Uploader {
             Shrunk::Unchanged(entry) => {
                 tracing::error!(%detail, "one observation too large to send: dropped");
                 self.dropped(entry.count, "too_large");
+            }
+        }
+    }
+
+    /// A 400 or 422: nothing was stored, and the server cannot take something in the batch.
+    /// The batch goes again as two, each under a new id, then a round alone as two rounds,
+    /// until what was refused is one observation, which is dropped. Past
+    /// [`MAX_ISOLATING_REFUSALS`] without a delivery the batch is dropped whole instead.
+    fn invalid(&self, state: &mut State, pending: Pending, status: u16, code: &str, detail: &str) {
+        state.refusals = state.refusals.saturating_add(1);
+        if state.refusals > MAX_ISOLATING_REFUSALS {
+            if state.refusals == MAX_ISOLATING_REFUSALS + 1 {
+                tracing::error!(
+                    status, %code, %detail,
+                    "the control plane refuses everything this agent sends: dropping refused \
+                     batches whole until one is delivered"
+                );
+            }
+            self.dropped(pending.count(), "refused");
+            return;
+        }
+        let mut entries = pending.entries;
+        if entries.len() > 1 {
+            tracing::warn!(status, %code, %detail, "the control plane refused a batch: halving it to find what it refused");
+            state.halve(entries);
+            return;
+        }
+        let Some(entry) = entries.pop() else {
+            return;
+        };
+        match halve(entry) {
+            Ok(halves) => {
+                metrics::counter!("stonefly_agent_polls_split_total").increment(1);
+                state.halves(*halves);
+            }
+            Err(entry) => {
+                tracing::error!(
+                    status, %code, %detail,
+                    endpoint_id = %entry.observed.endpoint_id,
+                    "the control plane refused an observation: dropped"
+                );
+                self.dropped(entry.count, "invalid");
             }
         }
     }
@@ -444,6 +502,7 @@ impl Uploader {
             tracing::info!("observations are delivered again");
         }
         state.failing = false;
+        state.refusals = 0;
         state.backoff.reset();
         self.counters
             .delivered
@@ -600,11 +659,45 @@ enum Shrunk {
 }
 
 fn shrink(entry: Entry) -> Shrunk {
+    match halve(entry) {
+        Ok(halves) => Shrunk::Halves(halves),
+        Err(entry) => {
+            let Entry { at, observed, .. } = entry;
+            let Observed {
+                endpoint_id,
+                generation,
+                mut item,
+            } = observed;
+            let trimmed = trim(&mut item);
+            let entry = Entry::new(
+                Observed {
+                    endpoint_id,
+                    generation,
+                    item,
+                },
+                at,
+            );
+            if trimmed {
+                Shrunk::Trimmed(entry)
+            } else {
+                Shrunk::Unchanged(entry)
+            }
+        }
+    }
+}
+
+/// A round of several observations as two rounds, the ladder read with the first; anything
+/// else back as it was.
+#[expect(
+    clippy::result_large_err,
+    reason = "the error is the entry handed back whole, not a failure"
+)]
+fn halve(entry: Entry) -> Result<Box<(Entry, Entry)>, Entry> {
     let Entry { at, observed, .. } = entry;
     let Observed {
         endpoint_id,
         generation,
-        mut item,
+        item,
     } = observed;
     let part = |item: Item| {
         Entry::new(
@@ -620,18 +713,12 @@ fn shrink(entry: Entry) -> Shrunk {
         Item::Poll(poll) if observation_count(&poll) > 1 => {
             let half = observation_count(&poll).div_ceil(2);
             let (first, second) = split_poll(poll, half);
-            Shrunk::Halves(Box::new((
+            Ok(Box::new((
                 part(Item::Poll(first)),
                 part(Item::Poll(second)),
             )))
         }
-        Item::Poll(_) | Item::Sample(_) => {
-            if trim(&mut item) {
-                Shrunk::Trimmed(part(item))
-            } else {
-                Shrunk::Unchanged(part(item))
-            }
-        }
+        Item::Poll(_) | Item::Sample(_) => Err(part(item)),
     }
 }
 
@@ -689,6 +776,8 @@ struct State {
     in_flight: bool,
     backoff: Backoff,
     failing: bool,
+    /// Refusals as invalid since the last delivery.
+    refusals: u32,
     /// Endpoints fenced, with the newest generation refused.
     fenced: HashMap<Uuid, i64>,
 }
@@ -703,6 +792,7 @@ impl State {
             in_flight: false,
             backoff: Backoff::new(settings.retry_min, settings.retry_max),
             failing: false,
+            refusals: 0,
             fenced: HashMap::new(),
         }
     }
@@ -731,6 +821,22 @@ impl State {
     fn hold_front(&mut self, entry: Entry) {
         self.hold(&entry);
         self.buffer.push_front(entry);
+    }
+
+    /// A refused batch of several entries as two: the first half goes next under a new id,
+    /// the second waits at the front of the buffer.
+    fn halve(&mut self, mut entries: Vec<Entry>) {
+        let rest = entries.split_off(entries.len() / 2);
+        for entry in rest.into_iter().rev() {
+            self.hold_front(entry);
+        }
+        self.hold_pending(Pending::new(entries));
+    }
+
+    /// One refused entry as two: the first goes next, the second waits at the front.
+    fn halves(&mut self, (first, second): (Entry, Entry)) {
+        self.hold_front(second);
+        self.hold_pending(Pending::new(vec![first]));
     }
 
     fn hold_pending(&mut self, pending: Pending) {
