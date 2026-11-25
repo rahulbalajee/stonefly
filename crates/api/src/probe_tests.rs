@@ -125,7 +125,8 @@ impl CreateProbeTestRequest {
 }
 
 /// Test a stream before saving it. An agent picks the test up within seconds; poll the
-/// test's URL until it is `completed` or `expired` (after 30 seconds).
+/// test's URL until it is `completed` or `expired` (after 30 seconds). A tenant may have 10
+/// tests waiting or running at once.
 #[utoipa::path(
     post,
     path = "/probe-tests",
@@ -157,7 +158,8 @@ pub(crate) async fn create_probe_test(
     Ok(response)
 }
 
-/// A probe test and, once an agent has run it, its result.
+/// A probe test and, once an agent has run it, its result. Only the user who started it, or an
+/// administrator, can read it; to anyone else it is not found.
 #[utoipa::path(
     get,
     path = "/probe-tests/{id}",

@@ -337,7 +337,8 @@ export interface paths {
         put?: never;
         /**
          * Test a stream before saving it. An agent picks the test up within seconds; poll the
-         *     test's URL until it is `completed` or `expired` (after 30 seconds).
+         *     test's URL until it is `completed` or `expired` (after 30 seconds). A tenant may have 10
+         *     tests waiting or running at once.
          */
         post: operations["createProbeTest"];
         delete?: never;
@@ -353,7 +354,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** A probe test and, once an agent has run it, its result. */
+        /**
+         * A probe test and, once an agent has run it, its result. Only the user who started it, or an
+         *     administrator, can read it; to anyone else it is not found.
+         */
         get: operations["getProbeTest"];
         put?: never;
         post?: never;
@@ -3616,6 +3620,15 @@ export interface operations {
             };
             /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The tenant already has 10 probe tests waiting for or running on an agent (`too_many_probe_tests`): retry when one finishes, within 30 seconds */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

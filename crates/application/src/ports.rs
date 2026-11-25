@@ -159,6 +159,11 @@ pub enum WriteOutcome {
     InUse {
         endpoints: i64,
     },
+    /// The tenant already has as many of these open as it may: probe tests pending or
+    /// running, `limit` of them.
+    LimitReached {
+        limit: u32,
+    },
 }
 
 /// Which endpoints a list returns. Every part given must match.

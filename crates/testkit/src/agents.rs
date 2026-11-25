@@ -402,9 +402,25 @@ impl ProbeTestRepository for InMemoryAgentStore {
         &self,
         test: &ProbeTest,
         audit: &AuditEntry,
+        max_open: u32,
     ) -> Result<WriteOutcome, RepoError> {
         self.check()?;
         let mut state = lock(&self.state);
+        let open = state
+            .tests
+            .values()
+            .filter(|other| {
+                other.tenant_id == test.tenant_id
+                    && matches!(
+                        other.status,
+                        ProbeTestStatus::Pending | ProbeTestStatus::Running
+                    )
+                    && other.expires_at > test.created_at
+            })
+            .count();
+        if open >= usize::try_from(max_open).unwrap_or(usize::MAX) {
+            return Ok(WriteOutcome::LimitReached { limit: max_open });
+        }
         state.tests.insert(test.id, test.clone());
         state.audit.push(audit.clone());
         Ok(WriteOutcome::Written)

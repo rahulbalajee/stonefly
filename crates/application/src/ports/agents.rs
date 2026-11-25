@@ -369,9 +369,15 @@ pub enum CompleteOutcome {
 pub trait ProbeTestRepository: Send + Sync {
     /// `MissingReference(AuthProfile)` for an auth profile that is not live in the tenant;
     /// `HostNotAllowed` when the URL's host is not one of its allowed hosts, checked under a
-    /// shared lock on the profile, as endpoint writes are.
-    async fn insert(&self, test: &ProbeTest, audit: &AuditEntry)
-    -> Result<WriteOutcome, RepoError>;
+    /// shared lock on the profile, as endpoint writes are; `LimitReached` when the tenant
+    /// already has `max_open` tests pending or running and not expired at the test's
+    /// `created_at`, counted so that concurrent requests cannot pass the limit together.
+    async fn insert(
+        &self,
+        test: &ProbeTest,
+        audit: &AuditEntry,
+        max_open: u32,
+    ) -> Result<WriteOutcome, RepoError>;
 
     async fn get(&self, tenant: TenantId, id: Uuid) -> Result<Option<ProbeTest>, RepoError>;
 

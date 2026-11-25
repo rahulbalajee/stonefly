@@ -151,6 +151,11 @@ impl IntoResponses for ProbeTestProblems {
             FORBIDDEN,
             NOT_JSON,
             INVALID,
+            (
+                429,
+                "The tenant already has 10 probe tests waiting for or running on an agent \
+                 (`too_many_probe_tests`): retry when one finishes, within 30 seconds",
+            ),
             UNAVAILABLE,
         ])
     }

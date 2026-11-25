@@ -96,6 +96,10 @@ fn written(
             if endpoints == 1 { "" } else { "s" },
             if endpoints == 1 { "s" } else { "" }
         )),
+        // No monitoring write is limited this way.
+        WriteOutcome::LimitReached { limit } => {
+            AppError::Conflict(format!("unexpected limit of {limit} reached"))
+        }
     })
 }
 

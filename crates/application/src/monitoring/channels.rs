@@ -145,7 +145,8 @@ impl ChannelService {
             | WriteOutcome::NameTaken
             | WriteOutcome::MissingReference(_)
             | WriteOutcome::InUse { .. }
-            | WriteOutcome::HostsInUse { .. } => {}
+            | WriteOutcome::HostsInUse { .. }
+            | WriteOutcome::LimitReached { .. } => {}
         }
         written(
             "channel",

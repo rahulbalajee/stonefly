@@ -2548,7 +2548,7 @@
         "tags": [
           "probe_tests"
         ],
-        "summary": "Test a stream before saving it. An agent picks the test up within seconds; poll the\ntest's URL until it is `completed` or `expired` (after 30 seconds).",
+        "summary": "Test a stream before saving it. An agent picks the test up within seconds; poll the\ntest's URL until it is `completed` or `expired` (after 30 seconds). A tenant may have 10\ntests waiting or running at once.",
         "operationId": "createProbeTest",
         "requestBody": {
           "content": {
@@ -2629,6 +2629,16 @@
               }
             }
           },
+          "429": {
+            "description": "The tenant already has 10 probe tests waiting for or running on an agent (`too_many_probe_tests`): retry when one finishes, within 30 seconds",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "503": {
             "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
             "content": {
@@ -2647,7 +2657,7 @@
         "tags": [
           "probe_tests"
         ],
-        "summary": "A probe test and, once an agent has run it, its result.",
+        "summary": "A probe test and, once an agent has run it, its result. Only the user who started it, or an\nadministrator, can read it; to anyone else it is not found.",
         "operationId": "getProbeTest",
         "parameters": [
           {

@@ -82,6 +82,13 @@ pub enum ApiError {
     /// The caller resumes event streams faster than the server allows.
     #[error("event streams are resumed faster than this server allows; try again in a few seconds")]
     TooManyResumes,
+    /// The tenant already has as many probe tests waiting for or running on an agent as it
+    /// may.
+    #[error(
+        "this tenant already has {limit} probe tests waiting or running; try again when one \
+         finishes, within 30 seconds"
+    )]
+    TooManyProbeTests { limit: u32 },
     /// The server has no key to seal or open secrets with (a local server without a key file).
     #[error("secret encryption is not configured on this server")]
     SecretsUnavailable,
@@ -110,6 +117,9 @@ impl ApiError {
             Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
             Self::TooManyStreams { .. } => (StatusCode::TOO_MANY_REQUESTS, "too_many_streams"),
             Self::TooManyResumes => (StatusCode::TOO_MANY_REQUESTS, "too_many_resumes"),
+            Self::TooManyProbeTests { .. } => {
+                (StatusCode::TOO_MANY_REQUESTS, "too_many_probe_tests")
+            }
             Self::SecretsUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "secrets_unavailable"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
@@ -146,6 +156,7 @@ impl ApiError {
                 | Self::Unavailable
                 | Self::TooManyStreams { .. }
                 | Self::TooManyResumes
+                | Self::TooManyProbeTests { .. }
                 | Self::SecretsUnavailable
                 | Self::Internal => Vec::new(),
             },
@@ -200,6 +211,7 @@ impl From<AppError> for ApiError {
                 Self::VersionConflict { entity, current }
             }
             AppError::Conflict(what) => Self::Conflict(what),
+            AppError::TooManyProbeTests { limit } => Self::TooManyProbeTests { limit },
             AppError::Secrets(CipherError::NotConfigured) => {
                 tracing::warn!("a secret was needed but no secrets key is configured");
                 Self::SecretsUnavailable

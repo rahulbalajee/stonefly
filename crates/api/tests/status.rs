@@ -1017,6 +1017,73 @@ async fn a_probe_test_result_is_typed_and_scrubbed_of_its_profiles_secret_values
 }
 
 #[tokio::test]
+async fn a_tenant_has_ten_probe_tests_open_and_each_is_read_by_its_requester_or_an_admin() {
+    let api = Api::new().await;
+    let post = || {
+        request(
+            "POST",
+            "/api/v1/probe-tests",
+            Some(test_body("https://cdn.example.com/live/master.m3u8")),
+        )
+    };
+    let mut ids = Vec::new();
+    for _ in 0..ProbeTestService::MAX_OPEN_PER_TENANT {
+        let (response, created) = api.call_as(actor(HOME, Role::Operator), post()).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED, "{created}");
+        ids.push(created["id"].as_str().unwrap().to_owned());
+    }
+    let (response, problem) = api.call_as(actor(HOME, Role::Operator), post()).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "{problem}"
+    );
+    assert_eq!(problem_code(&problem), "too_many_probe_tests");
+    // Another tenant is not held up by this one.
+    let (response, _) = api.call_as(actor(OTHER, Role::Operator), post()).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+    // The requester and an administrator read a test; another operator of the tenant does not
+    // learn that it exists.
+    let path = format!("/api/v1/probe-tests/{}", ids[0]);
+    let colleague = Actor::new(
+        tenant(HOME),
+        UserId::from_uuid(Uuid::from_u128(0xcafe)),
+        Role::Operator,
+    );
+    let admin = Actor::new(
+        tenant(HOME),
+        UserId::from_uuid(Uuid::from_u128(0xad)),
+        Role::Admin,
+    );
+    for (who, expected) in [
+        (actor(HOME, Role::Operator), StatusCode::OK),
+        (admin, StatusCode::OK),
+        (colleague, StatusCode::NOT_FOUND),
+    ] {
+        let (response, body) = api.call_as(who, request("GET", &path, None)).await;
+        assert_eq!(response.status(), expected, "{body}");
+    }
+
+    // Past their deadline the tests stop counting, expired or not yet marked.
+    api.clock.advance(SignedDuration::from_secs(31));
+    let (response, _) = api.call_as(actor(HOME, Role::Operator), post()).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    // The document states the limit the service applies.
+    let (_, spec) = api.get("/api/openapi.json").await;
+    let described = spec["paths"]["/api/v1/probe-tests"]["post"]["responses"]["429"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        described.contains(&format!(
+            "has {} probe tests",
+            ProbeTestService::MAX_OPEN_PER_TENANT
+        )),
+        "{described}"
+    );
+}
+
+#[tokio::test]
 async fn a_probe_test_needs_its_permission_before_anything_sent_is_read() {
     let api = Api::new().await;
     // A viewer gets 403, not the 422 the body would earn.

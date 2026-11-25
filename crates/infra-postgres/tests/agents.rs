@@ -3197,6 +3197,9 @@ async fn a_partition_left_detached_by_an_interrupted_pass_is_dropped(pool: PgPoo
 
 // --- probe tests ------------------------------------------------------------------------------
 
+/// A limit on open probe tests that the tests above never reach.
+const ANY_OPEN: u32 = 100;
+
 fn probe_test(n: u128, auth: Option<AuthProfileId>, url: &str) -> ProbeTest {
     ProbeTest {
         id: Uuid::from_u128(n),
@@ -3260,6 +3263,7 @@ async fn probe_tests_are_claimed_once_completed_by_their_agent_and_expire(pool: 
             .insert(
                 &probe_test(501, Some(profile), "https://elsewhere.example.net/m.m3u8"),
                 &audit(400, tenant(HOME), "probe_test.requested"),
+                ANY_OPEN,
             )
             .await
             .unwrap(),
@@ -3276,6 +3280,7 @@ async fn probe_tests_are_claimed_once_completed_by_their_agent_and_expire(pool: 
                     ok_url
                 ),
                 &audit(401, tenant(HOME), "probe_test.requested"),
+                ANY_OPEN,
             )
             .await
             .unwrap(),
@@ -3286,6 +3291,7 @@ async fn probe_tests_are_claimed_once_completed_by_their_agent_and_expire(pool: 
             .insert(
                 &probe_test(n, auth, ok_url),
                 &audit(400 + n, tenant(HOME), "x"),
+                ANY_OPEN,
             )
             .await
             .unwrap();
@@ -3384,11 +3390,16 @@ async fn an_agent_claims_only_the_tests_it_can_run(pool: PgPool) {
         .insert(
             &probe_test(503, Some(profile), url),
             &audit(400, tenant(HOME), "x"),
+            ANY_OPEN,
         )
         .await
         .unwrap();
     tests
-        .insert(&probe_test(504, None, url), &audit(401, tenant(HOME), "x"))
+        .insert(
+            &probe_test(504, None, url),
+            &audit(401, tenant(HOME), "x"),
+            ANY_OPEN,
+        )
         .await
         .unwrap();
     let claimed = tests
@@ -3419,6 +3430,7 @@ async fn a_probe_test_whose_auth_profile_was_deleted_is_failed_not_run_without_i
             .insert(
                 &probe_test(n, auth, url),
                 &audit(400 + n, tenant(HOME), "probe_test.requested"),
+                ANY_OPEN,
             )
             .await
             .unwrap();
@@ -3471,6 +3483,67 @@ async fn a_probe_test_whose_auth_profile_was_deleted_is_failed_not_run_without_i
     assert_eq!(result["outcome"]["failed"]["kind"], "blocked");
     let detail = result["outcome"]["failed"]["detail"].as_str().unwrap();
     assert!(detail.starts_with("not run:"), "{detail}");
+}
+
+/// A tenant may have only so many tests open; requests arriving together count one after the
+/// other, so they cannot pass the limit together, and a test past its deadline stops counting
+/// before the engine marks it expired.
+#[sqlx::test(migrations = "../../migrations")]
+async fn probe_tests_open_at_once_are_limited_per_tenant_even_when_requested_together(
+    pool: PgPool,
+) {
+    seed_tenants(&pool).await;
+    let tests = PgProbeTestRepository::new(pool.clone());
+    let url = "https://cdn.example.com/live/master.m3u8";
+    let limit = 3;
+    let requests = (0..8_u128).map(|n| {
+        let tests = tests.clone();
+        tokio::spawn(async move {
+            let mut test = probe_test(600 + n, None, url);
+            test.created_at = plus(1.0);
+            tests
+                .insert(&test, &audit(700 + n, tenant(HOME), "x"), limit)
+                .await
+                .unwrap()
+        })
+    });
+    let mut outcomes = Vec::new();
+    for request in requests.collect::<Vec<_>>() {
+        outcomes.push(request.await.unwrap());
+    }
+    let written = outcomes
+        .iter()
+        .filter(|outcome| **outcome == WriteOutcome::Written)
+        .count();
+    assert_eq!(written, 3, "{outcomes:?}");
+    assert!(
+        outcomes.iter().all(|outcome| matches!(
+            outcome,
+            WriteOutcome::Written | WriteOutcome::LimitReached { limit: 3 }
+        )),
+        "{outcomes:?}"
+    );
+    // Another tenant has a limit of its own.
+    let mut elsewhere = probe_test(650, None, url);
+    elsewhere.tenant_id = tenant(OTHER);
+    assert_eq!(
+        tests
+            .insert(&elsewhere, &audit(750, tenant(OTHER), "x"), limit)
+            .await
+            .unwrap(),
+        WriteOutcome::Written
+    );
+    // Once the open ones are past their deadline (30 s), a new test is taken.
+    let mut later = probe_test(660, None, url);
+    later.created_at = plus(30.0);
+    later.expires_at = plus(60.0);
+    assert_eq!(
+        tests
+            .insert(&later, &audit(760, tenant(HOME), "x"), limit)
+            .await
+            .unwrap(),
+        WriteOutcome::Written
+    );
 }
 
 // --- another tenant's ids on the agent paths --------------------------------------------------
