@@ -43,7 +43,7 @@ impl EndpointState {
     /// attribute changed, a stored value given a new meaning: each would otherwise be decoded
     /// blindly by the next build, or fail to decode and be set aside as damaged. The test in
     /// `state/memory_format.rs` pins the form of each number and fails until it is raised.
-    pub const MEMORY_FORMAT: u32 = 2;
+    pub const MEMORY_FORMAT: u32 = 3;
 
     pub fn new() -> Self {
         Self {

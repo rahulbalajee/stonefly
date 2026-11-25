@@ -41,9 +41,12 @@ JSON. The rule: any change to the stored form raises the number in the same chan
 field added, removed, renamed or retyped, an enum variant added, a serde attribute changed, or a
 stored value that keeps its shape but changes its meaning; a rule that only reads the memory
 differently does not need it. No deployed build has stored a memory yet; format 1 was the form
-this ADR first stored, timeline breaks included, and format 2 stores the live-edge history
-(progress points and lag samples) as arrays of nanoseconds ("Ingestion's throughput"). The
-rule binds every change from here on (the per-rendition high-water marks in flight among them).
+this ADR first stored, timeline breaks included, format 2 stores the live-edge history
+(progress points and lag samples) as arrays of nanoseconds ("Ingestion's throughput"), and
+format 3 adds what telling stale CDN copies from restarts remembers (ADR 0012): whether copies
+were seen out of step, the latest stale copy, where reads placed each newest segment, when the
+newest segment was last listed, and each progress point's two arrival bounds, stored as
+nanoseconds from the read's start. The rule binds every change from here on.
 
 A test enforces it (`crates/domain/src/probe/state/memory_format.rs`). It builds a
 representative state with struct literals, so a stored field added, removed or renamed stops it
@@ -194,7 +197,9 @@ arrives as: nothing queries into it, and `jsonb` would parse it on every write a
 every read) compressed with lz4, read and written as text straight to and from the state, and
 its live-edge history (progress points and lag samples, most of its bytes) is stored as arrays
 of nanoseconds. A busy eight-rendition ladder with `EXT-X-PROGRAM-DATE-TIME` keeps 74 KB of
-text (8.7 KB stored), from 150 KB of `jsonb`.
+text (8.7 KB stored), from 150 KB of `jsonb`, measured in format 2; format 3's arrival bounds
+add two numbers of about ten digits to each of its 488 progress points, roughly 11 KB more
+text (estimated, not re-measured).
 
 A batch's reports run side by side, each in its own transaction on its own endpoint, so no
 endpoint's observations change order: up to `STONEFLY_INGEST_BATCH_CONCURRENCY` at once, started

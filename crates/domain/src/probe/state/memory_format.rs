@@ -18,20 +18,24 @@
 
 use std::collections::BTreeMap;
 
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 
 use super::EndpointState;
 use crate::probe::history::representative::{at, history, key};
 use crate::probe::{
-    CheckKind, CheckResult, FailureKind, LagReading, Level, Status, TimelineReset, TimelineStep,
-    UnseenSegments, Verdict,
+    CheckKind, CheckResult, FailureKind, LagReading, Level, Progress, Status, TimelineReset,
+    TimelineStep, UnseenSegments, Verdict,
 };
 
 /// Every memory format this repository has written, with the FNV-1a digest of its pinned form
 /// (the compact JSON of [`pinned`]). Append a line when raising `MEMORY_FORMAT`; never edit
 /// one, because rows of that format may exist.
-const FORMATS: [(u32, u64); 2] = [(1, 0x85cd_9896_7340_ca12), (2, 0x52b9_59d6_24f6_a794)];
+const FORMATS: [(u32, u64); 3] = [
+    (1, 0x85cd_9896_7340_ca12),
+    (2, 0x52b9_59d6_24f6_a794),
+    (3, 0xd8d5_d161_7f18_1610),
+];
 
 fn representative() -> EndpointState {
     let results = [
@@ -244,6 +248,39 @@ fn the_representative_state_reads_back_whole() {
     let stored = serde_json::to_string(&state).expect("serialises");
     let back: EndpointState = serde_json::from_str(&stored).expect("decodes");
     assert_eq!(back, state);
+}
+
+/// A progress point keeps its arrival bounds as distances from the read's start, so they must
+/// read back to the nanosecond wherever in jiff's range the three times fall, and a distance
+/// that lands outside the range is refused rather than clamped or wrapped.
+#[test]
+fn a_progress_point_reads_back_exactly_anywhere_in_time() {
+    let points = [
+        (Timestamp::MIN, Some(Timestamp::MAX), Timestamp::MAX),
+        (Timestamp::MAX, Some(Timestamp::MIN), Timestamp::MIN),
+        (at(54), Some(at(39)), at(54)),
+        (at(59), None, at(60)),
+    ];
+    for (start, arrived_after, arrived_by) in points {
+        let point = Progress {
+            at: start,
+            sequence: u64::MAX,
+            arrived_after,
+            arrived_by,
+        };
+        let stored = serde_json::to_string(&point).expect("serialises");
+        let back: Progress = serde_json::from_str(&stored).expect("decodes");
+        assert_eq!(back, point, "{stored}");
+    }
+
+    let latest = Timestamp::MAX.as_nanosecond();
+    for outside in [format!("[{latest},1,-1,0]"), format!("[{latest},1,null,1]")] {
+        let refused = serde_json::from_str::<Progress>(&outside).expect_err(&outside);
+        assert!(
+            refused.to_string().contains("out of range"),
+            "{outside}: {refused}"
+        );
+    }
 }
 
 #[test]

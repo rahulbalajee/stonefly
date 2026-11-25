@@ -11,7 +11,8 @@ use jiff::{SignedDuration, Timestamp};
 
 use super::{
     EndpointHistory, FailureRun, LadderGap, LadderHistory, LagReading, LagSample, MissingSegment,
-    Progress, RenditionHistory, Restart, SegmentRuns, TimelineReset, TimelineStep, UnseenSegments,
+    Progress, RenditionHistory, Restart, SegmentRuns, StaleCopy, TimelineReset, TimelineStep,
+    UnseenSegments,
 };
 use crate::probe::{
     FailureKind, FetchFailure, RenditionKey, RenditionSnapshot, SegmentGaps, SpecWarning,
@@ -29,6 +30,11 @@ pub(in crate::probe) fn key(raw: &str) -> RenditionKey {
 
 fn ms(millis: i64) -> SignedDuration {
     SignedDuration::from_millis(millis)
+}
+
+/// `at(seconds)` plus `millis`: the end of a read that started then.
+fn ended(seconds: i64, millis: i64) -> Timestamp {
+    at(seconds).checked_add(ms(millis)).expect("in range")
 }
 
 fn failure(kind: FailureKind, detail: &str) -> FetchFailure {
@@ -68,13 +74,16 @@ fn snapshot(newest: u64) -> RenditionSnapshot {
 }
 
 /// Three renditions between them hold every variant of the history's own enums: a signalled
-/// clock step and unseen segments, and each kind of lag reading.
+/// clock step and unseen segments, and each kind of lag reading. The first is read through
+/// copies out of step, with a stale copy and the segment starts it was compared with.
 pub(in crate::probe) fn history() -> EndpointHistory {
     let stepped = RenditionHistory {
         last_read_at: at(60),
         latest: Some(snapshot(101)),
         last_ok_at: Some(at(60)),
+        copies_out_of_step: true,
         newest_first_seen_at: Some(at(54)),
+        newest_last_listed_at: Some(at(57)),
         advanced: true,
         failures: Some(FailureRun {
             first_at: at(40),
@@ -83,13 +92,19 @@ pub(in crate::probe) fn history() -> EndpointHistory {
             last: failure(FailureKind::HttpStatus(503), "503 from the origin"),
         }),
         progress: VecDeque::from([
+            // Before any stale copy: after the read that listed the segment before.
             Progress {
                 at: at(48),
                 sequence: 100,
+                arrived_after: Some(at(45)),
+                arrived_by: ended(48, 150),
             },
+            // After one: the oldest a copy may be before the read (2.5 target durations).
             Progress {
                 at: at(54),
                 sequence: 101,
+                arrived_after: Some(at(39)),
+                arrived_by: ended(54, 175),
             },
         ]),
         restart: Some(Restart {
@@ -97,6 +112,12 @@ pub(in crate::probe) fn history() -> EndpointHistory {
             from: 2_000,
             to: 95,
         }),
+        stale_copy: Some(StaleCopy {
+            at: at(60),
+            newest: 100,
+            behind: 1,
+        }),
+        known_starts: BTreeMap::from([(99, at(42)), (100, at(48)), (101, at(54))]),
         timeline_reset: Some(TimelineReset::Step(TimelineStep {
             at: at(54),
             sequence: 100,
@@ -126,14 +147,21 @@ pub(in crate::probe) fn history() -> EndpointHistory {
         last_read_at: at(59),
         latest: Some(snapshot(220)),
         last_ok_at: Some(at(59)),
+        copies_out_of_step: false,
         newest_first_seen_at: Some(at(59)),
+        newest_last_listed_at: Some(at(59)),
         advanced: true,
         failures: None,
+        // The first read: its copy may be any age.
         progress: VecDeque::from([Progress {
             at: at(59),
             sequence: 220,
+            arrived_after: None,
+            arrived_by: ended(59, 90),
         }]),
         restart: None,
+        stale_copy: None,
+        known_starts: BTreeMap::from([(220, at(54))]),
         timeline_reset: Some(TimelineReset::Unseen(UnseenSegments {
             at: at(59),
             first: 211,
@@ -160,11 +188,15 @@ pub(in crate::probe) fn history() -> EndpointHistory {
         last_read_at: at(58),
         latest: None,
         last_ok_at: None,
+        copies_out_of_step: false,
         newest_first_seen_at: None,
+        newest_last_listed_at: None,
         advanced: false,
         failures: None,
         progress: VecDeque::new(),
         restart: None,
+        stale_copy: None,
+        known_starts: BTreeMap::new(),
         timeline_reset: None,
         latest_lag: Some(LagReading::NoTimestamps),
         lag_samples: VecDeque::new(),

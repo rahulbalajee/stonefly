@@ -23,7 +23,9 @@ use stonefly_domain::probe::{
     Observations, ReadOutcome, RenditionRead, RenditionSnapshot, SampleOutcome, SegmentGaps,
     SegmentSample, SpecWarning, Status, StatusChange, Thresholds, TimelineBreak,
 };
-use support::sim::{ClockStep, Origin, Slow, agent_reads, batches};
+use support::sim::{
+    ClockStep, Origin, Pacing, Slow, Spread, agent_reads, agent_reads_through, batches,
+};
 use support::{key, plus, sample, sample_failed, secs, ts};
 
 fn epoch() -> Timestamp {
@@ -116,12 +118,87 @@ proptest! {
         assert_same_judgement(&batches(epoch(), reads, batch_every, SignedDuration::ZERO))?;
     }
 
+    /// Behind CDN edges out of step, so the memory of stale copies is restored too: that
+    /// copies were seen out of step, the latest stale copy, where reads placed each newest
+    /// segment, and each progress point's arrival bounds.
+    #[test]
+    fn a_restored_state_judges_a_stream_behind_edges_out_of_step_like_one_never_saved(
+        segment in 1.0..8.0_f64,
+        caches in prop::collection::vec((1.0..2.5_f64, 0.0..1.0_f64), 2..=4),
+        shuffled in prop::option::of(any::<u64>()),
+        batch_every in 0.5..20.0_f64,
+        starved in any::<bool>(),
+    ) {
+        let mut origin = origin(segment);
+        if starved {
+            origin.slow.push(Slow { from: 120.0, until: f64::INFINITY, rate: 0.9 });
+        }
+        let copies = behind_edges(&origin, &caches);
+        let spread = shuffled.map_or(Spread::Alternate, Spread::Shuffled);
+        let reads = agent_reads_through(&copies, "v.m3u8", segment * 2.0, 360.0, 0.05, Pacing::Rfc, spread);
+        assert_same_judgement(&batches(epoch(), reads, batch_every, SignedDuration::ZERO))?;
+    }
+
     #[test]
     fn a_restored_state_judges_arbitrary_reports_like_one_never_saved(
         reports in prop::collection::vec(arbitrary_report(), 1..10),
     ) {
         assert_same_judgement(&reports)?;
     }
+}
+
+/// `origin` behind one CDN edge per entry of `caches`: its TTL in segments and its refill phase
+/// as a share of the TTL.
+fn behind_edges(origin: &Origin, caches: &[(f64, f64)]) -> Vec<Origin> {
+    caches
+        .iter()
+        .map(|&(segments, phase)| {
+            let cache_ttl = origin.segment * segments;
+            Origin {
+                cache_ttl,
+                cache_phase: cache_ttl * phase,
+                ..origin.clone()
+            }
+        })
+        .collect()
+}
+
+/// The edge property above reaches the stale-copy memory: two edges whose caches refill at
+/// different times, read at random, serve a stale copy within a few reads, and the state that
+/// judged it reads back whole with that copy, the placed segment starts and the arrival bounds
+/// in it.
+#[test]
+fn a_stale_copy_and_what_it_was_compared_with_survive_the_round_trip() {
+    let origin = origin(2.0);
+    let copies = behind_edges(&origin, &[(1.3, 0.0), (2.2, 0.4)]);
+    let reads = agent_reads_through(
+        &copies,
+        "v.m3u8",
+        4.0,
+        300.0,
+        0.05,
+        Pacing::Rfc,
+        Spread::Shuffled(7),
+    );
+    let mut state = EndpointState::new();
+    let mut stale_copies = 0;
+    for report in batches(epoch(), reads, 2.0, SignedDuration::ZERO) {
+        state.apply(&report, &CheckSet::transport(), &Thresholds::default());
+        let rendition = state.history().rendition(&key("v.m3u8")).expect("read");
+        if rendition.stale_copy().is_none() {
+            continue;
+        }
+        stale_copies += 1;
+        assert!(
+            rendition
+                .progress()
+                .iter()
+                .any(|point| point.arrived_after.is_some()),
+            "no progress point has an arrival bound"
+        );
+        assert_eq!(saved_and_restored(&state), state);
+    }
+    assert!(stale_copies > 0, "no stale copy was served");
 }
 
 /// A timed-out download is recorded as an infinitely slow one. JSON has no infinity, so this

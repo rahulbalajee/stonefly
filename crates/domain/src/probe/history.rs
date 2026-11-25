@@ -704,9 +704,8 @@ impl FailureRun {
 /// listed an older newest segment. The production rate and the live edge are judged on these
 /// bounds rather than on when the reads happened to look.
 ///
-/// Stored compactly as an array whose times are nanoseconds since the Unix epoch: each
-/// rendition keeps a few minutes of these, and every report reads and writes them all (see
-/// [`StoredProgress`]).
+/// Stored compactly as an array of nanoseconds: each rendition keeps a few minutes of these,
+/// and every report reads and writes them all (see [`StoredProgress`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "StoredProgress", try_from = "StoredProgress")]
 pub struct Progress {
@@ -725,33 +724,62 @@ pub struct Progress {
     pub arrived_by: Timestamp,
 }
 
-/// [`Progress`] as stored. Ingestion rewrites an endpoint's whole memory with every report
-/// (ADR 0015), and the progress points and lag samples are most of it; as numbers in a short
-/// array they take under half the bytes of named fields with ISO 8601 strings, at the same
-/// nanosecond precision.
+/// [`Progress`] as stored: `[at, sequence, before, took]`, with `at` in nanoseconds since the
+/// Unix epoch, `before` the nanoseconds from `arrived_after` to `at` (`null` when unset) and
+/// `took` the nanoseconds from `at` to `arrived_by`. Ingestion rewrites an endpoint's whole
+/// memory with every report (ADR 0015), and the progress points and lag samples are most of
+/// it; as numbers in a short array they take under half the bytes of named fields with ISO
+/// 8601 strings, at the same nanosecond precision. The two arrival bounds lie a few target
+/// durations before the read and a fraction of a second after its start, so as distances
+/// from `at` they take about half the digits of two more epoch times, and they read back to
+/// the nanosecond all the same.
 #[derive(Serialize, Deserialize)]
-struct StoredProgress(i128, u64);
+struct StoredProgress(i128, u64, Option<i128>, i128);
 
 impl From<Progress> for StoredProgress {
     fn from(progress: Progress) -> Self {
-        Self(progress.at.as_nanosecond(), progress.sequence)
+        let at = progress.at;
+        Self(
+            at.as_nanosecond(),
+            progress.sequence,
+            progress
+                .arrived_after
+                .map(|after| at.duration_since(after).as_nanos()),
+            progress.arrived_by.duration_since(at).as_nanos(),
+        )
     }
 }
 
 impl TryFrom<StoredProgress> for Progress {
     type Error = &'static str;
 
-    fn try_from(StoredProgress(at, sequence): StoredProgress) -> Result<Self, Self::Error> {
+    fn try_from(
+        StoredProgress(at, sequence, before, took): StoredProgress,
+    ) -> Result<Self, Self::Error> {
+        let at = stored_timestamp(at)?;
+        let arrived_after = before
+            .map(|before| {
+                at.checked_sub(stored_duration(before)?)
+                    .map_err(|_| TIMESTAMP_OUT_OF_RANGE)
+            })
+            .transpose()?;
+        let arrived_by = at
+            .checked_add(stored_duration(took)?)
+            .map_err(|_| TIMESTAMP_OUT_OF_RANGE)?;
         Ok(Self {
-            at: stored_timestamp(at)?,
+            at,
             sequence,
+            arrived_after,
+            arrived_by,
         })
     }
 }
 
+const TIMESTAMP_OUT_OF_RANGE: &str = "a stored timestamp is out of range";
+
 /// A stored timestamp, in nanoseconds since the Unix epoch.
 fn stored_timestamp(nanos: i128) -> Result<Timestamp, &'static str> {
-    Timestamp::from_nanosecond(nanos).map_err(|_| "a stored timestamp is out of range")
+    Timestamp::from_nanosecond(nanos).map_err(|_| TIMESTAMP_OUT_OF_RANGE)
 }
 
 /// A stored duration, in nanoseconds.
@@ -771,7 +799,7 @@ pub struct Restart {
 /// the playlist as an earlier read saw it: DNS round robin over CDN edges whose caches refill
 /// at different times hands out such copies on a healthy stream. Not a restart; the checks
 /// ignore what it lists, since it shows the past, not the stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StaleCopy {
     /// Start of the read.
     pub at: Timestamp,

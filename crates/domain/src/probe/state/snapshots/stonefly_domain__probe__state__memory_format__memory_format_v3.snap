@@ -4,7 +4,7 @@ description: "The stored form of EndpointState for one MEMORY_FORMAT. If this ch
 expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
 ---
 {
-  "memory_format": 2,
+  "memory_format": 3,
   "state": {
     "history": {
       "ladder": {
@@ -40,13 +40,16 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
       "renditions": {
         "audio/en.m3u8": {
           "advanced": false,
+          "copies_out_of_step": false,
           "failures": null,
+          "known_starts": {},
           "lag_samples": [],
           "last_ok_at": null,
           "last_read_at": "2027-01-15T08:00:58.25Z",
           "latest": null,
           "latest_lag": "no_timestamps",
           "newest_first_seen_at": null,
+          "newest_last_listed_at": null,
           "progress": [],
           "restart": null,
           "segments": {
@@ -58,11 +61,16 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
             "slow_fail": 0,
             "slow_warn": 0
           },
+          "stale_copy": null,
           "timeline_reset": null
         },
         "video/360p.m3u8": {
           "advanced": true,
+          "copies_out_of_step": false,
           "failures": null,
+          "known_starts": {
+            "220": "2027-01-15T08:00:54.25Z"
+          },
           "lag_samples": [],
           "last_ok_at": "2027-01-15T08:00:59.25Z",
           "last_read_at": "2027-01-15T08:00:59.25Z",
@@ -103,10 +111,13 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
             }
           },
           "newest_first_seen_at": "2027-01-15T08:00:59.25Z",
+          "newest_last_listed_at": "2027-01-15T08:00:59.25Z",
           "progress": [
             [
               1800000059250000000,
-              220
+              220,
+              null,
+              90000000
             ]
           ],
           "restart": null,
@@ -125,6 +136,7 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
             "slow_fail": 0,
             "slow_warn": 0
           },
+          "stale_copy": null,
           "timeline_reset": {
             "unseen": {
               "at": "2027-01-15T08:00:59.25Z",
@@ -135,6 +147,7 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
         },
         "video/720p.m3u8": {
           "advanced": true,
+          "copies_out_of_step": true,
           "failures": {
             "count": 2,
             "first_at": "2027-01-15T08:00:40.25Z",
@@ -145,6 +158,11 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
               }
             },
             "last_at": "2027-01-15T08:00:46.25Z"
+          },
+          "known_starts": {
+            "100": "2027-01-15T08:00:48.25Z",
+            "101": "2027-01-15T08:00:54.25Z",
+            "99": "2027-01-15T08:00:42.25Z"
           },
           "lag_samples": [
             [
@@ -193,14 +211,19 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
             }
           },
           "newest_first_seen_at": "2027-01-15T08:00:54.25Z",
+          "newest_last_listed_at": "2027-01-15T08:00:57.25Z",
           "progress": [
             [
               1800000048250000000,
-              100
+              100,
+              3000000000,
+              150000000
             ],
             [
               1800000054250000000,
-              101
+              101,
+              15000000000,
+              175000000
             ]
           ],
           "restart": {
@@ -216,6 +239,11 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
             "sampled": true,
             "slow_fail": 1,
             "slow_warn": 3
+          },
+          "stale_copy": {
+            "at": "2027-01-15T08:01:00.25Z",
+            "behind": 1,
+            "newest": 100
           },
           "timeline_reset": {
             "step": {
