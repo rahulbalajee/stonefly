@@ -38,6 +38,7 @@ stonefly-domain.workspace = true
 stonefly-infra-crypto.workspace = true
 stonefly-infra-postgres.workspace = true
 stonefly-testkit = { workspace = true, features = ["origin"] }
+async-trait.workspace = true
 http-body-util.workspace = true
 sqlx.workspace = true
 tower.workspace = true

@@ -1,5 +1,7 @@
 //! The whole agent: registration, the assignments long poll, the supervisor with its probe
-//! sessions and probe tests, and the uploader, wired together and stopped in order.
+//! sessions and probe tests, and the uploader, wired together and stopped in order. A graceful
+//! stop ends with a deregistration, after the last batch was sent, so the agent's endpoints
+//! move to other agents at the engine's next pass (ADR 0013).
 //!
 //! The binary adds its configuration, the real fetcher and control-plane client, and the
 //! operations port; tests run the same wiring in process against fakes.
@@ -15,8 +17,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::assignments::{poll_assignments, register};
+use crate::backoff::Backoff;
 use crate::clock::ClockOffset;
-use crate::control::ControlPlane;
+use crate::control::{ControlError, ControlPlane};
 use crate::health::{Health, Liveness};
 use crate::http::{Http, PLAYLIST_FETCHES_PER_AGENT, PlaylistSlots};
 use crate::link::Link;
@@ -64,7 +67,15 @@ pub struct AgentSettings {
     /// How long an assignments poll may take; `None` derives it from the liveness timeout the
     /// server states at registration ([`crate::link::poll_timeout_for`]).
     pub poll_timeout: Option<Duration>,
+    /// How long a stop may take, from the moment it begins: deregistration retries end with
+    /// it (`STONEFLY_AGENT_SHUTDOWN_GRACE`).
+    pub shutdown_grace: Duration,
 }
+
+/// The most a stopping agent spends deregistering, within its shutdown grace: a few quick
+/// retries of a 5xx or a lost connection. Past it the server moves the endpoints one liveness
+/// timeout after the agent's last request anyway.
+pub const DEREGISTER_FOR: Duration = Duration::from_secs(3);
 
 impl Default for AgentSettings {
     fn default() -> Self {
@@ -75,6 +86,7 @@ impl Default for AgentSettings {
             playlist_fetches_at_once: PLAYLIST_FETCHES_PER_AGENT,
             queue: 10_000,
             poll_timeout: None,
+            shutdown_grace: Duration::from_secs(10),
         }
     }
 }
@@ -83,6 +95,7 @@ impl Default for AgentSettings {
 #[derive(Debug)]
 pub struct Agent {
     link: Arc<Link>,
+    shutdown_grace: Duration,
     health: Health,
     uploader: Uploader,
     stop: CancellationToken,
@@ -171,6 +184,7 @@ impl Agent {
         ));
         Self {
             link: link_for_agent,
+            shutdown_grace: settings.shutdown_grace,
             health,
             uploader,
             stop,
@@ -204,19 +218,78 @@ impl Agent {
         self.uploader.stats()
     }
 
-    /// Stops in order: not ready, no more polls, sessions stopped, then what is buffered sent
-    /// for a few seconds. Returns once everything has ended, with why the agent failed when a
-    /// part of it had ended before (the process must then exit as failed).
+    /// Stops in order: not ready, no more polls, sessions stopped, what is buffered sent for a
+    /// few seconds, then deregistered, so the endpoints move to other agents at once. Returns
+    /// once everything has ended, with why the agent failed when a part of it had ended before
+    /// (the process must then exit as failed); a failed agent deregisters too, as its
+    /// replacement is a new agent anyway.
     pub async fn stop(self) -> Option<String> {
+        let until = tokio::time::Instant::now() + self.shutdown_grace;
         self.health.stopping();
         self.stop.cancel();
-        let agent_id = self.agent_id();
         let failure = match self.core.await {
             Ok(failure) => failure,
             Err(error) => Some(format!("watching the agent failed: {error}")),
         };
-        tracing::info!(agent_id = ?agent_id, "the agent stopped");
+        // Only now: from the server's answer on, every request of this agent is refused as
+        // unknown, so a batch still to send would be lost.
+        deregister(
+            &self.link,
+            until.min(tokio::time::Instant::now() + DEREGISTER_FOR),
+        )
+        .await;
+        tracing::info!(agent_id = ?self.link.agent_id(), "the agent stopped");
         failure
+    }
+}
+
+/// Deregisters, retrying a 5xx or a lost connection until `until`. Done at a 204, and at
+/// `unknown_agent` or 401 too: the server no longer counts the agent live, so nothing is left
+/// to hand over. Giving up costs only time: the endpoints move one liveness timeout after the
+/// agent's last request.
+async fn deregister(link: &Link, until: tokio::time::Instant) {
+    let mut backoff = Backoff::new(Duration::from_millis(200), Duration::from_secs(1));
+    loop {
+        let error = match tokio::time::timeout_at(until, link.deregister()).await {
+            Ok(Ok(None)) => return,
+            Ok(Ok(Some(agent_id))) => {
+                tracing::info!(
+                    %agent_id,
+                    "deregistered: the agent's endpoints move to other agents at the engine's \
+                     next pass"
+                );
+                metrics::counter!("stonefly_agent_deregistrations_total", "outcome" => "done")
+                    .increment(1);
+                return;
+            }
+            Ok(Err(error)) => error,
+            Err(_) => ControlError::Unavailable("no answer within the shutdown grace".to_owned()),
+        };
+        let retry = match &error {
+            ControlError::UnknownAgent | ControlError::Unauthenticated => {
+                tracing::info!(%error, "nothing to deregister: the server no longer counts this agent live");
+                metrics::counter!("stonefly_agent_deregistrations_total", "outcome" => "gone")
+                    .increment(1);
+                return;
+            }
+            ControlError::Unavailable(_) => true,
+            ControlError::TooManyAgents(_)
+            | ControlError::StaleGeneration(_)
+            | ControlError::TooLarge(_)
+            | ControlError::Refused { .. } => false,
+        };
+        let wait = backoff.next_wait();
+        if !retry || tokio::time::Instant::now() + wait >= until {
+            tracing::warn!(
+                %error,
+                "could not deregister: the agent's endpoints move one liveness timeout after \
+                 its last request"
+            );
+            metrics::counter!("stonefly_agent_deregistrations_total", "outcome" => "failed")
+                .increment(1);
+            return;
+        }
+        tokio::time::sleep(wait).await;
     }
 }
 

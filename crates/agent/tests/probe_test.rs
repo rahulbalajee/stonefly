@@ -20,9 +20,9 @@ use stonefly_agent_core::registry::Registries;
 use stonefly_agent_core::supervisor::ProbeTestLauncher;
 use stonefly_application::ports::Clock;
 use stonefly_protocol::{
-    AssignmentsResponse, BatchReceipt, Capabilities, Credential, FailureKind, ObservationBatch,
-    ProbeTestJob, ProbeTestOutcome, ProbeTestResult, RegisterRequest, RegisterResponse,
-    SecretValue, Source,
+    AssignmentsResponse, BatchReceipt, Capabilities, Credential, DeregisterRequest, FailureKind,
+    ObservationBatch, ProbeTestJob, ProbeTestOutcome, ProbeTestResult, RegisterRequest,
+    RegisterResponse, SecretValue, Source,
 };
 use stonefly_testkit::origin::{Fault, Target};
 use uuid::Uuid;
@@ -59,6 +59,10 @@ impl ControlPlane for Plane {
 
     async fn observations(&self, _batch: &ObservationBatch) -> Result<BatchReceipt, ControlError> {
         Ok(BatchReceipt::default())
+    }
+
+    async fn deregister(&self, _request: &DeregisterRequest) -> Result<(), ControlError> {
+        Ok(())
     }
 
     async fn probe_test_result(

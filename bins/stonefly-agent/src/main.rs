@@ -112,6 +112,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         playlist_fetches_at_once: usize::try_from(cli.playlist_fetches_at_once)
             .context("playlist fetches at once too large")?,
         poll_timeout: cli.poll_timeout,
+        shutdown_grace: cli.shutdown_grace,
         ..AgentSettings::default()
     };
 
@@ -156,7 +157,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
     };
     // `/readyz` turns not ready at once (and `/livez` fails when the agent failed); the
-    // operations port stays up while the agent stops.
+    // operations port stays up while the agent stops. The agent ends its deregistration
+    // retries within the grace itself; this bounds the whole stop.
     let stopped = match tokio::time::timeout(cli.shutdown_grace, agent.stop()).await {
         Ok(failure) => failure,
         Err(_) => {

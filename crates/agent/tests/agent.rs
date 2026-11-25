@@ -1,24 +1,26 @@
 //! The whole agent in process, on paused time: it registers with what its registries hold,
 //! long polls, probes what it is assigned through the session port, uploads what it sees with
-//! its clock offset, is ready while it polls, and stops in order, sending what it holds.
+//! its clock offset, is ready while it polls, and stops in order, sending what it holds and
+//! then deregistering, retrying a 5xx briefly within its shutdown grace.
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
 mod support;
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use jiff::SignedDuration;
-use stonefly_agent_core::agent::{Agent, AgentParts, AgentSettings};
+use stonefly_agent_core::agent::{Agent, AgentParts, AgentSettings, DEREGISTER_FOR};
 use stonefly_agent_core::control::{ControlError, ControlPlane, PollQuery};
 use stonefly_agent_core::health::{Liveness, Readiness};
 use stonefly_agent_core::registry::Registries;
 use stonefly_application::ports::Clock;
 use stonefly_protocol::{
-    AssignmentsResponse, BatchReceipt, ObservationBatch, ProbeTestResult, RegisterRequest,
-    RegisterResponse,
+    AssignmentsResponse, BatchReceipt, DeregisterRequest, ObservationBatch, ProbeTestResult,
+    RegisterRequest, RegisterResponse,
 };
 use uuid::Uuid;
 
@@ -36,9 +38,49 @@ struct Plane {
     registered: Mutex<Vec<RegisterRequest>>,
     polls: Mutex<Vec<PollQuery>>,
     batches: Mutex<Vec<ObservationBatch>>,
+    /// How long a batch takes to answer.
+    batch_takes: Duration,
+    /// Batch answers and deregistrations, as they happened, with when.
+    ends: Mutex<Vec<(Duration, End)>>,
+    /// Answers to the next deregistrations; 204 once they run out.
+    deregister_answers: Mutex<VecDeque<Result<(), ControlError>>>,
+}
+
+/// How a call to the plane ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum End {
+    BatchAnswered,
+    Deregistered(Uuid),
 }
 
 impl Plane {
+    fn new(clock: &PausedClock) -> Arc<Self> {
+        Self::taking(clock, Duration::ZERO)
+    }
+
+    /// A plane whose batches each take `batch_takes` to answer.
+    fn taking(clock: &PausedClock, batch_takes: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            clock: clock.clone(),
+            registered: Mutex::new(Vec::new()),
+            polls: Mutex::new(Vec::new()),
+            batches: Mutex::new(Vec::new()),
+            batch_takes,
+            ends: Mutex::new(Vec::new()),
+            deregister_answers: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    fn deregistrations(&self) -> Vec<Duration> {
+        self.ends
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, end)| matches!(end, End::Deregistered(_)))
+            .map(|(at, _)| *at)
+            .collect()
+    }
+
     fn server_time(&self) -> jiff::Timestamp {
         self.clock
             .now()
@@ -79,6 +121,11 @@ impl ControlPlane for Plane {
 
     async fn observations(&self, batch: &ObservationBatch) -> Result<BatchReceipt, ControlError> {
         self.batches.lock().unwrap().push(batch.clone());
+        tokio::time::sleep(self.batch_takes).await;
+        self.ends
+            .lock()
+            .unwrap()
+            .push((self.clock.elapsed(), End::BatchAnswered));
         Ok(BatchReceipt {
             stored: batch
                 .reports
@@ -97,6 +144,18 @@ impl ControlPlane for Plane {
     ) -> Result<(), ControlError> {
         Ok(())
     }
+
+    async fn deregister(&self, request: &DeregisterRequest) -> Result<(), ControlError> {
+        self.ends
+            .lock()
+            .unwrap()
+            .push((self.clock.elapsed(), End::Deregistered(request.agent_id)));
+        self.deregister_answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Ok(()))
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -104,12 +163,7 @@ async fn the_agent_registers_polls_probes_uploads_and_stops_in_order() {
     let clock = PausedClock::new();
     let origin = origin(4, &clock);
     let http = Arc::new(OriginHttp::new(&origin, clock.clone()));
-    let plane = Arc::new(Plane {
-        clock: clock.clone(),
-        registered: Mutex::new(Vec::new()),
-        polls: Mutex::new(Vec::new()),
-        batches: Mutex::new(Vec::new()),
-    });
+    let plane = Plane::new(&clock);
     let agent = Agent::start(AgentParts {
         name: "agent-in-test".to_owned(),
         plane: plane.clone(),
@@ -171,12 +225,7 @@ async fn a_poll_the_server_holds_keeps_the_agent_ready() {
     // through quiet holds (a hold longer than the liveness timeout is the health unit tests').
     let clock = PausedClock::new();
     let origin = origin(4, &clock);
-    let plane = Arc::new(Plane {
-        clock: clock.clone(),
-        registered: Mutex::new(Vec::new()),
-        polls: Mutex::new(Vec::new()),
-        batches: Mutex::new(Vec::new()),
-    });
+    let plane = Plane::new(&clock);
     let agent = Agent::start(AgentParts {
         name: "agent-in-test".to_owned(),
         plane: plane.clone(),
@@ -229,6 +278,10 @@ impl ControlPlane for Panicking {
     ) -> Result<(), ControlError> {
         Ok(())
     }
+
+    async fn deregister(&self, _request: &DeregisterRequest) -> Result<(), ControlError> {
+        Ok(())
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -259,12 +312,7 @@ async fn a_part_that_ends_outside_shutdown_fails_the_agent() {
 async fn stopping_is_not_a_failure() {
     let clock = PausedClock::new();
     let origin = origin(4, &clock);
-    let plane = Arc::new(Plane {
-        clock: clock.clone(),
-        registered: Mutex::new(Vec::new()),
-        polls: Mutex::new(Vec::new()),
-        batches: Mutex::new(Vec::new()),
-    });
+    let plane = Plane::new(&clock);
     let agent = Agent::start(AgentParts {
         name: "agent-in-test".to_owned(),
         plane,
@@ -277,4 +325,102 @@ async fn stopping_is_not_a_failure() {
     let health = agent.health();
     assert_eq!(agent.stop().await, None);
     assert_eq!(health.liveness(), Liveness::Alive);
+}
+
+/// Starts an agent on `plane` probing one endpoint of 1 s segments (so observations always
+/// wait for their batch), lets it run 10 s, and stops it; how long the stop took.
+async fn run_and_stop(
+    plane: &Arc<Plane>,
+    clock: &PausedClock,
+    settings: AgentSettings,
+) -> Duration {
+    let origin = origin(1, clock);
+    let agent = Agent::start(AgentParts {
+        name: "agent-in-test".to_owned(),
+        plane: plane.clone(),
+        http: Arc::new(OriginHttp::new(&origin, clock.clone())),
+        clock: Arc::new(clock.clone()),
+        registries: Arc::new(Registries::builtin()),
+        settings,
+    });
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let started = tokio::time::Instant::now();
+    // Paused time: a stop that never ends fails here at once.
+    let stopped = tokio::time::timeout(Duration::from_secs(120), agent.stop()).await;
+    assert_eq!(stopped, Ok(None), "the stop ended, not as a failure");
+    started.elapsed()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_graceful_stop_deregisters_once_after_the_final_flush() {
+    let clock = PausedClock::new();
+    // Each batch takes 300 ms to answer: a deregistration sent beside the final batch would
+    // reach the server before that batch's answer, and the server would refuse the batch.
+    let plane = Plane::taking(&clock, Duration::from_millis(300));
+    run_and_stop(&plane, &clock, AgentSettings::default()).await;
+    let ends = plane.ends.lock().unwrap().clone();
+    let (deregistered_at, last) = ends.last().cloned().unwrap();
+    assert_eq!(last, End::Deregistered(AGENT), "{ends:?}");
+    assert_eq!(plane.deregistrations().len(), 1, "{ends:?}");
+    let flushed: Vec<Duration> = ends
+        .iter()
+        .filter(|(at, end)| *end == End::BatchAnswered && *at > Duration::from_secs(10))
+        .map(|(at, _)| *at)
+        .collect();
+    assert!(!flushed.is_empty(), "no final flush: {ends:?}");
+    assert!(flushed.iter().all(|at| *at <= deregistered_at), "{ends:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn deregistration_retries_a_5xx_briefly_then_gives_up_within_the_grace() {
+    let refusing = |plane: &Plane| {
+        plane.deregister_answers.lock().unwrap().extend(
+            (0..1_000).map(|_| Err(ControlError::Unavailable("503 unavailable".to_owned()))),
+        );
+    };
+    let clock = PausedClock::new();
+    let plane = Plane::new(&clock);
+    refusing(&plane);
+    let took = run_and_stop(&plane, &clock, AgentSettings::default()).await;
+    let attempts = plane.deregistrations();
+    assert!(attempts.len() >= 3, "{attempts:?}");
+    assert!(
+        took <= DEREGISTER_FOR + Duration::from_millis(500),
+        "took {took:?}: {attempts:?}"
+    );
+    // A shorter shutdown grace ends the retries sooner.
+    let clock = PausedClock::new();
+    let plane = Plane::new(&clock);
+    refusing(&plane);
+    let settings = AgentSettings {
+        shutdown_grace: Duration::from_secs(1),
+        ..AgentSettings::default()
+    };
+    let took = run_and_stop(&plane, &clock, settings).await;
+    assert!(took <= Duration::from_millis(1_100), "took {took:?}");
+    assert!(!plane.deregistrations().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_5xx_then_a_204_deregisters_and_a_404_or_401_ends_it_at_once() {
+    let clock = PausedClock::new();
+    let plane = Plane::new(&clock);
+    plane.deregister_answers.lock().unwrap().extend([
+        Err(ControlError::Unavailable("connection refused".to_owned())),
+        Err(ControlError::Unavailable("502 bad gateway".to_owned())),
+    ]);
+    run_and_stop(&plane, &clock, AgentSettings::default()).await;
+    assert_eq!(plane.deregistrations().len(), 3, "two 5xx, then 204");
+    // The server no longer counts the agent live: nothing is left to hand over.
+    for answer in [ControlError::UnknownAgent, ControlError::Unauthenticated] {
+        let clock = PausedClock::new();
+        let plane = Plane::new(&clock);
+        plane
+            .deregister_answers
+            .lock()
+            .unwrap()
+            .push_back(Err(answer.clone()));
+        run_and_stop(&plane, &clock, AgentSettings::default()).await;
+        assert_eq!(plane.deregistrations().len(), 1, "{answer:?}");
+    }
 }

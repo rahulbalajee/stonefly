@@ -15,8 +15,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use stonefly_domain::agents::has_agent_token_form;
 use stonefly_protocol::{
-    AssignmentsResponse, BatchReceipt, ObservationBatch, PATH_PREFIX, ProbeTestResult, Problem,
-    RegisterRequest, RegisterResponse, StaleGeneration,
+    AssignmentsResponse, BatchReceipt, DeregisterRequest, ObservationBatch, PATH_PREFIX,
+    ProbeTestResult, Problem, RegisterRequest, RegisterResponse, StaleGeneration,
 };
 use url::Url;
 use uuid::Uuid;
@@ -40,6 +40,10 @@ pub trait ControlPlane: Send + Sync {
         test: Uuid,
         result: &ProbeTestResult,
     ) -> Result<(), ControlError>;
+
+    /// `POST /agent/v1/deregister`: the agent stops, and its endpoints move at the engine's
+    /// next pass. Answered 204, again 204 when repeated.
+    async fn deregister(&self, request: &DeregisterRequest) -> Result<(), ControlError>;
 }
 
 /// The query of one assignments poll.
@@ -375,6 +379,18 @@ impl ControlPlane for HttpControlPlane {
         self.call::<serde_json::Value>(Method::POST, url, Some(json(result)?), self.request_timeout)
             .await
             .map(|_| ())
+    }
+
+    async fn deregister(&self, request: &DeregisterRequest) -> Result<(), ControlError> {
+        let url = self.url("/deregister")?;
+        self.call::<serde_json::Value>(
+            Method::POST,
+            url,
+            Some(json(request)?),
+            self.request_timeout,
+        )
+        .await
+        .map(|_| ())
     }
 }
 

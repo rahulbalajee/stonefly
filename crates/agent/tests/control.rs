@@ -19,8 +19,8 @@ use stonefly_agent_core::control::{
     AgentToken, ControlError, ControlPlane, HttpControlPlane, PollQuery,
 };
 use stonefly_protocol::{
-    BatchReceipt, Capabilities, FencedEndpoint, ObservationBatch, ProbeTestOutcome,
-    ProbeTestResult, Problem, RegisterRequest, StaleGeneration,
+    BatchReceipt, Capabilities, DeregisterRequest, FencedEndpoint, ObservationBatch,
+    ProbeTestOutcome, ProbeTestResult, Problem, RegisterRequest, StaleGeneration,
 };
 use tokio::net::TcpListener;
 use url::Url;
@@ -77,6 +77,7 @@ async fn serve() -> (Fake, Url) {
         .route("/agent/v1/assignments", get(record))
         .route("/agent/v1/observations", post(record))
         .route("/agent/v1/probe-tests/{id}/result", post(record))
+        .route("/agent/v1/deregister", post(record))
         .with_state(fake.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -167,6 +168,12 @@ async fn each_call_sends_the_bearer_token_and_its_message() {
         .probe_test_result(Uuid::from_u128(0xa1), Uuid::from_u128(0x7e57), &result)
         .await
         .unwrap();
+    plane
+        .deregister(&DeregisterRequest {
+            agent_id: Uuid::from_u128(0xa1),
+        })
+        .await
+        .unwrap();
 
     let seen = fake.seen.lock().unwrap().clone();
     let paths: Vec<&str> = seen.iter().map(|seen| seen.path.as_str()).collect();
@@ -177,6 +184,7 @@ async fn each_call_sends_the_bearer_token_and_its_message() {
             "/agent/v1/assignments",
             "/agent/v1/observations",
             "/agent/v1/probe-tests/00000000-0000-0000-0000-000000007e57/result",
+            "/agent/v1/deregister",
         ]
     );
     for call in &seen {
@@ -196,6 +204,7 @@ async fn each_call_sends_the_bearer_token_and_its_message() {
         Some("agent_id=00000000-0000-0000-0000-0000000000a1")
     );
     assert_eq!(seen[3].body["outcome"]["failed"]["kind"], json!("timeout"));
+    assert_eq!(seen[4].body, json!({ "agent_id": Uuid::from_u128(0xa1) }));
 }
 
 #[tokio::test]

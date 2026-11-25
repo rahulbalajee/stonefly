@@ -22,10 +22,10 @@ use stonefly_agent_core::supervisor::Event;
 use stonefly_agent_core::uploader::{UploadStats, Uploader, UploaderSettings};
 use stonefly_application::ports::Clock;
 use stonefly_protocol::{
-    AssignmentsResponse, BatchReceipt, Capabilities, EndpointReport, Failure, FailureKind,
-    FencedEndpoint, LadderOutcome, LadderRead, MAX_OBSERVATIONS_PER_BATCH, ObservationBatch, Poll,
-    ProbeTestResult, ReadOutcome, RegisterRequest, RegisterResponse, RenditionRead, RequestRecord,
-    Sample, SampleOutcome, StaleGeneration,
+    AssignmentsResponse, BatchReceipt, Capabilities, DeregisterRequest, EndpointReport, Failure,
+    FailureKind, FencedEndpoint, LadderOutcome, LadderRead, MAX_OBSERVATIONS_PER_BATCH,
+    ObservationBatch, Poll, ProbeTestResult, ReadOutcome, RegisterRequest, RegisterResponse,
+    RenditionRead, RequestRecord, Sample, SampleOutcome, StaleGeneration,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -216,6 +216,10 @@ impl ControlPlane for FakePlane {
             )));
         }
         Ok(receipt)
+    }
+
+    async fn deregister(&self, _request: &DeregisterRequest) -> Result<(), ControlError> {
+        Ok(())
     }
 
     async fn probe_test_result(

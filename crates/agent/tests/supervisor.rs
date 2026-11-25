@@ -21,9 +21,9 @@ use stonefly_agent_core::supervisor::{
 };
 use stonefly_application::ports::Clock;
 use stonefly_protocol::{
-    Assignment, AssignmentsResponse, BatchReceipt, Capabilities, ObservationBatch, ProbeSettings,
-    ProbeTestJob, ProbeTestResult, RegisterRequest, RegisterResponse, RenditionSelection, Sampling,
-    Source,
+    Assignment, AssignmentsResponse, BatchReceipt, Capabilities, DeregisterRequest,
+    ObservationBatch, ProbeSettings, ProbeTestJob, ProbeTestResult, RegisterRequest,
+    RegisterResponse, RenditionSelection, Sampling, Source,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -95,6 +95,10 @@ impl ControlPlane for ScriptedPlane {
 
     async fn observations(&self, _batch: &ObservationBatch) -> Result<BatchReceipt, ControlError> {
         Ok(BatchReceipt::default())
+    }
+
+    async fn deregister(&self, _request: &DeregisterRequest) -> Result<(), ControlError> {
+        Ok(())
     }
 
     async fn probe_test_result(

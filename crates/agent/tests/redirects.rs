@@ -33,9 +33,9 @@ use stonefly_application::ports::Clock;
 use stonefly_application::system::SystemClock;
 use stonefly_infra_http::{AddressPolicy, Fetcher, HostResolver};
 use stonefly_protocol::{
-    Assignment, AssignmentsResponse, BatchReceipt, Capabilities, ObservationBatch, ProbeSettings,
-    ProbeTestJob, ProbeTestOutcome, ProbeTestResult, ReadOutcome, RegisterRequest,
-    RegisterResponse, RenditionSelection, SampleOutcome, Sampling, Source,
+    Assignment, AssignmentsResponse, BatchReceipt, Capabilities, DeregisterRequest,
+    ObservationBatch, ProbeSettings, ProbeTestJob, ProbeTestOutcome, ProbeTestResult, ReadOutcome,
+    RegisterRequest, RegisterResponse, RenditionSelection, SampleOutcome, Sampling, Source,
 };
 use stonefly_testkit::origin::{Origin, OriginConfig, SyntheticSegments};
 use tokio::net::TcpListener;
@@ -237,6 +237,10 @@ impl ControlPlane for Plane {
 
     async fn observations(&self, _batch: &ObservationBatch) -> Result<BatchReceipt, ControlError> {
         Ok(BatchReceipt::default())
+    }
+
+    async fn deregister(&self, _request: &DeregisterRequest) -> Result<(), ControlError> {
+        Ok(())
     }
 
     async fn probe_test_result(

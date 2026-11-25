@@ -123,8 +123,8 @@ pub(crate) struct Cli {
           value_parser = clap::value_parser!(u32).range(1..=64))]
     pub(crate) probe_tests_at_once: u32,
 
-    /// After a shutdown signal, how long the agent may take to stop its sessions and send the
-    /// observations it holds.
+    /// After a shutdown signal, how long the agent may take to stop its sessions, send the
+    /// observations it holds and deregister (so its streams move to other agents at once).
     #[arg(long, env = "STONEFLY_AGENT_SHUTDOWN_GRACE", default_value = "10s", value_parser = parse_duration)]
     pub(crate) shutdown_grace: Duration,
 }

@@ -28,9 +28,9 @@ use stonefly_agent_core::supervisor::{Event, Fence};
 use stonefly_agent_core::uploader::{Uploader, UploaderSettings};
 use stonefly_application::ports::Clock;
 use stonefly_protocol::{
-    AssignmentsResponse, BatchReceipt, Capabilities, Failure, FailureKind, FencedEndpoint,
-    ObservationBatch, ProbeTestOutcome, ProbeTestResult, RegisterRequest, RegisterResponse, Sample,
-    SampleOutcome, StaleGeneration,
+    AssignmentsResponse, BatchReceipt, Capabilities, DeregisterRequest, Failure, FailureKind,
+    FencedEndpoint, ObservationBatch, ProbeTestOutcome, ProbeTestResult, RegisterRequest,
+    RegisterResponse, Sample, SampleOutcome, StaleGeneration,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -61,6 +61,7 @@ enum Call {
     Result {
         agent: Uuid,
     },
+    Deregister(Uuid),
 }
 
 /// Mints `0xa1`, `0xa2`, ... at each registration and answers `unknown_agent` for an id it has
@@ -233,6 +234,11 @@ impl ControlPlane for Plane {
                 StaleGeneration::new(fenced, receipt),
             )))
         }
+    }
+
+    async fn deregister(&self, request: &DeregisterRequest) -> Result<(), ControlError> {
+        self.record(Call::Deregister(request.agent_id));
+        self.known(request.agent_id)
     }
 
     async fn probe_test_result(
@@ -593,6 +599,7 @@ async fn an_agent_has_no_id_until_the_server_mints_one() {
     assert!(matches!(agent.health().readiness(), Readiness::NotReady(_)));
     assert_eq!(plane.calls(), [], "nothing is sent before registering");
     agent.stop().await;
+    assert_eq!(plane.calls(), [], "and nothing to deregister");
 }
 
 #[tokio::test(start_paused = true)]
@@ -653,9 +660,11 @@ async fn the_reports_of_a_forgotten_registration_are_fenced_never_delivered() {
             Call::Batch {
                 agent, generations, ..
             } => Some((agent, generations)),
-            Call::Registered(_) | Call::AtCapacity | Call::Poll { .. } | Call::Result { .. } => {
-                None
-            }
+            Call::Registered(_)
+            | Call::AtCapacity
+            | Call::Poll { .. }
+            | Call::Result { .. }
+            | Call::Deregister(_) => None,
         })
         .collect();
     assert_eq!(
@@ -689,9 +698,11 @@ async fn a_batch_whose_registration_is_refused_for_the_cap_waits_and_keeps_its_b
         .into_iter()
         .filter_map(|call| match call {
             Call::Batch { agent, batch, .. } => Some((agent, batch)),
-            Call::Registered(_) | Call::AtCapacity | Call::Poll { .. } | Call::Result { .. } => {
-                None
-            }
+            Call::Registered(_)
+            | Call::AtCapacity
+            | Call::Poll { .. }
+            | Call::Result { .. }
+            | Call::Deregister(_) => None,
         })
         .collect();
     // Refused unknown twice while the cap held, then sent under A2: one batch id throughout.

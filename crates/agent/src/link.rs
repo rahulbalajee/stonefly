@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use stonefly_application::ports::Clock;
 use stonefly_protocol::{
-    AssignmentsResponse, BatchReceipt, EndpointReport, ObservationBatch, ProbeTestResult,
-    RegisterRequest,
+    AssignmentsResponse, BatchReceipt, DeregisterRequest, EndpointReport, ObservationBatch,
+    ProbeTestResult, RegisterRequest,
 };
 use uuid::Uuid;
 
@@ -277,6 +277,21 @@ impl Link {
             }
             other => other,
         }
+    }
+
+    /// Tells the server this agent stops, so its endpoints move at the engine's next pass
+    /// instead of one liveness timeout after its last request. The id deregistered, `None`
+    /// when the agent never registered (nothing to hand over).
+    pub async fn deregister(&self) -> Result<Option<Uuid>, ControlError> {
+        let Some(current) = self.registered() else {
+            return Ok(None);
+        };
+        self.plane
+            .deregister(&DeregisterRequest {
+                agent_id: current.agent_id,
+            })
+            .await?;
+        Ok(Some(current.agent_id))
     }
 
     fn measure(&self, sent: jiff::Timestamp, server_time: jiff::Timestamp) {

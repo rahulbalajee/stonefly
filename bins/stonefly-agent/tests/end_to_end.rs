@@ -1,33 +1,39 @@
 //! End to end in one process (plan task 1.5.6): the agent listener of the API and the engine
-//! over a throwaway PostgreSQL, the agent with the real fetcher and control-plane client, and
+//! over a throwaway PostgreSQL, two agents with the real fetcher and control-plane client, and
 //! the fake origin serving 1 s segments, all on loopback and on the real clock.
 //!
-//! One endpoint goes up, a stall of the whole stream turns it down, recovery turns it up again,
-//! and stopping the agent turns it unknown once its reports have stopped for the staleness
-//! window (15 s here: the larger of 15 s and three target durations, ADR 0012). The measured
-//! timings are printed.
+//! One endpoint goes up, a stall of the whole stream turns it down, recovery turns it up again;
+//! a graceful stop of the agent holding it (final flush, then deregistration) moves it to the
+//! other agent without it ever reading unknown; and a crash of that agent (nothing reaches the
+//! server any more) turns it unknown once its reports have stopped for the staleness window
+//! (15 s here: the larger of 15 s and three target durations, ADR 0012). The measured timings
+//! are printed on lines starting `E2E`.
 //!
 //! How fast a stall turns down, with 1 s segments: the stall check fails at the first read more
 //! than 4 target durations after the read that first listed the newest segment, and that read
 //! came up to one target duration after the segment appeared, which is up to one before the
 //! fault froze the playlist. Unchanged playlists are read every half target duration, and the
 //! uploader sends a batch once its oldest observation has waited 2 s. So down comes 3.5 to 7.5
-//! s after the stall; measured over ten runs, 4.9 to 7.0 s. The test allows the 7.5 s the design bounds, plus
-//! 0.5 s for ingestion and for this test's own polling.
+//! s after the stall; measured over ten runs, 4.9 to 7.0 s. The test allows the 7.5 s the
+//! design bounds, plus 0.5 s for ingestion and for this test's own polling.
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use ipnet::IpNet;
 use jiff::Timestamp;
 use secrecy::ExposeSecret;
 use serde_json::json;
 use sqlx::PgPool;
 use stonefly_agent_core::agent::{Agent, AgentParts, AgentSettings};
-use stonefly_agent_core::control::{AgentToken, ControlPlane, HttpControlPlane, PollQuery};
+use stonefly_agent_core::control::{
+    AgentToken, ControlError, ControlPlane, HttpControlPlane, PollQuery,
+};
 use stonefly_agent_core::registry::Registries;
 use stonefly_api::{AgentState, HttpLimits, LongPoll, agent_router};
 use stonefly_application::agents::{
@@ -37,7 +43,7 @@ use stonefly_application::audit::{AuditActor, AuditEntry};
 use stonefly_application::engine::{EngineService, EngineSettings, EngineStores, RetentionPlan};
 use stonefly_application::ingest::{IngestService, IngestWindow};
 use stonefly_application::monitoring::ProbeSecrets;
-use stonefly_application::ports::{ChannelRepository, TenantRepository};
+use stonefly_application::ports::{ChannelRepository, Clock, TenantRepository};
 use stonefly_application::system::{SystemClock, UuidV7Generator};
 use stonefly_domain::agents::{AgentName, Region};
 use stonefly_domain::identity::{Tenant, TenantId, TenantName, TenantSlug};
@@ -52,7 +58,8 @@ use stonefly_infra_postgres::{
     PgEngineStore, PgIngestStore, PgProbeTestRepository, PgTenantRepository,
 };
 use stonefly_protocol::{
-    EndpointReport, ObservationBatch, Poll, ReadOutcome, RegisterRequest, RenditionRead, Sample,
+    AssignmentsResponse, BatchReceipt, DeregisterRequest, EndpointReport, ObservationBatch, Poll,
+    ProbeTestResult, ReadOutcome, RegisterRequest, RegisterResponse, RenditionRead, Sample,
     SampleOutcome, Snapshot,
 };
 use stonefly_testkit::origin::{Fault, Origin, OriginConfig, RunningOrigin, SyntheticSegments};
@@ -256,8 +263,132 @@ async fn wait_for(pool: &PgPool, wanted: &str, limit: Duration) -> Duration {
     }
 }
 
+/// The agent's control-plane client with a switch that cuts it off, as a crash or a lost
+/// network would: from then on no request of the agent reaches the server, a deregistration
+/// included.
+struct Severable {
+    inner: HttpControlPlane,
+    severed: AtomicBool,
+}
+
+impl Severable {
+    fn cut(&self) -> Result<(), ControlError> {
+        if self.severed.load(Ordering::SeqCst) {
+            Err(ControlError::Unavailable("severed by the test".to_owned()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[async_trait]
+impl ControlPlane for Severable {
+    async fn register(&self, request: &RegisterRequest) -> Result<RegisterResponse, ControlError> {
+        self.cut()?;
+        self.inner.register(request).await
+    }
+
+    async fn assignments(&self, query: &PollQuery) -> Result<AssignmentsResponse, ControlError> {
+        self.cut()?;
+        self.inner.assignments(query).await
+    }
+
+    async fn observations(&self, batch: &ObservationBatch) -> Result<BatchReceipt, ControlError> {
+        self.cut()?;
+        self.inner.observations(batch).await
+    }
+
+    async fn probe_test_result(
+        &self,
+        agent_id: Uuid,
+        test: Uuid,
+        result: &ProbeTestResult,
+    ) -> Result<(), ControlError> {
+        self.cut()?;
+        self.inner.probe_test_result(agent_id, test, result).await
+    }
+
+    async fn deregister(&self, request: &DeregisterRequest) -> Result<(), ControlError> {
+        self.cut()?;
+        self.inner.deregister(request).await
+    }
+}
+
+/// An agent on the listener with the real fetcher (loopback allowed for the fake origin),
+/// its plane severable, and its clock `clock`.
+fn start_agent(
+    listener: &Url,
+    token: &str,
+    name: &str,
+    clock: Arc<dyn Clock>,
+) -> (Agent, Arc<Severable>) {
+    let fetcher =
+        Fetcher::builder(AddressPolicy::new().allow(["127.0.0.1/32".parse::<IpNet>().unwrap()]))
+            .clock(clock.clone())
+            .build()
+            .unwrap();
+    let plane = Arc::new(Severable {
+        inner: HttpControlPlane::new(
+            listener.clone(),
+            AgentToken::parse(&token.to_owned().into()).unwrap(),
+            Duration::from_secs(10),
+        )
+        .unwrap(),
+        severed: AtomicBool::new(false),
+    });
+    let agent = Agent::start(AgentParts {
+        name: name.to_owned(),
+        plane: plane.clone(),
+        http: Arc::new(fetcher),
+        clock,
+        registries: Arc::new(Registries::builtin()),
+        settings: AgentSettings::default(),
+    });
+    (agent, plane)
+}
+
+/// The agent holding the endpoint now, if any.
+async fn owner(pool: &PgPool) -> Option<Uuid> {
+    sqlx::query_scalar::<_, Option<Uuid>>("select agent_id from assignments where endpoint_id = $1")
+        .bind(Uuid::from_u128(ENDPOINT))
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        .flatten()
+}
+
+/// Waits until `check` holds, up to `limit`; returns how long it took.
+async fn wait_until<F, Fut>(limit: Duration, what: &str, mut check: F) -> Duration
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let start = Instant::now();
+    while !check().await {
+        assert!(start.elapsed() < limit, "{what} not within {limit:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    start.elapsed()
+}
+
+/// Status changes of the endpoint recorded at or after `since`, oldest first: (from, to).
+async fn changes_since(pool: &PgPool, since: Timestamp) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "select from_status, to_status from status_changes
+          where endpoint_id = $1 and recorded_at >= $2::text::timestamptz
+          order by at, recorded_at",
+    )
+    .bind(Uuid::from_u128(ENDPOINT))
+    .bind(since.to_string())
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_endpoint_goes_up_down_up_and_unknown_end_to_end(pool: PgPool) {
+async fn an_endpoint_goes_up_down_up_moves_on_a_graceful_stop_and_turns_unknown_after_a_crash(
+    pool: PgPool,
+) {
     let stop = CancellationToken::new();
     let config = OriginConfig::from_json(
         r#"{"streams": [{
@@ -276,50 +407,96 @@ async fn an_endpoint_goes_up_down_up_and_unknown_end_to_end(pool: PgPool) {
     engine.maintain_partitions().await.unwrap();
     let (listener, token) = serve_agent_listener(&pool, stop.clone()).await;
 
-    let fetcher =
-        Fetcher::builder(AddressPolicy::new().allow(["127.0.0.1/32".parse::<IpNet>().unwrap()]))
-            .clock(Arc::new(SystemClock))
-            .build()
-            .unwrap();
-    let plane = HttpControlPlane::new(
-        listener,
-        AgentToken::parse(&token.into()).unwrap(),
-        Duration::from_secs(10),
-    )
-    .unwrap();
+    // Two agents of one token: the endpoint goes to one of them by rendezvous.
     let started = Instant::now();
-    let agent = Agent::start(AgentParts {
-        name: "e2e-agent".to_owned(),
-        plane: Arc::new(plane),
-        http: Arc::new(fetcher),
-        clock: Arc::new(SystemClock),
-        registries: Arc::new(Registries::builtin()),
-        settings: AgentSettings::default(),
-    });
+    let (first, first_plane) = start_agent(&listener, &token, "e2e-agent-1", Arc::new(SystemClock));
+    let (second, second_plane) =
+        start_agent(&listener, &token, "e2e-agent-2", Arc::new(SystemClock));
 
     let up = wait_for(&pool, "up", Duration::from_secs(30)).await;
-    eprintln!("up {:.1} s after the agent started", up.as_secs_f64());
+    eprintln!("E2E up {:.1} s after the agents started", up.as_secs_f64());
     // Let it settle, then freeze every playlist.
     tokio::time::sleep(Duration::from_secs(3)).await;
     origin
         .apply_fault("demo", Fault::Stall { rendition: None })
         .unwrap();
     let down = wait_for(&pool, "down", Duration::from_secs(20)).await;
-    eprintln!("down {:.1} s after the stall", down.as_secs_f64());
+    eprintln!("E2E down {:.1} s after the stall", down.as_secs_f64());
 
     origin.clear_faults("demo").unwrap();
     let recovered = wait_for(&pool, "up", Duration::from_secs(20)).await;
-    eprintln!("up {:.1} s after the recovery", recovered.as_secs_f64());
+    eprintln!("E2E up {:.1} s after the recovery", recovered.as_secs_f64());
 
-    let stats = agent.upload_stats();
-    agent.stop().await;
-    let unknown = wait_for(&pool, "unknown", Duration::from_secs(40)).await;
+    // A graceful stop of the owner: it sends what it holds, deregisters, and the endpoint
+    // moves to the other agent at the engine's next pass, inside the staleness window.
+    let holder = owner(&pool).await.unwrap();
+    let (owner_agent, other, other_plane) = if Some(holder) == first.agent_id() {
+        (first, second, second_plane)
+    } else {
+        assert_eq!(Some(holder), second.agent_id(), "held by neither agent");
+        (second, first, first_plane)
+    };
+    let other_id = other.agent_id().unwrap();
+    let owner_stats = owner_agent.upload_stats();
+    let stopped_at = Timestamp::now();
+    let stopping = Instant::now();
+    assert_eq!(owner_agent.stop().await, None);
+    let stop_took = stopping.elapsed();
+    let moved = wait_until(Duration::from_secs(10), "the move", || async {
+        owner(&pool).await == Some(other_id)
+    })
+    .await
+        + stop_took;
+    let reported = wait_until(
+        Duration::from_secs(15),
+        "a report of the new owner",
+        || async {
+            sqlx::query_scalar::<_, i64>(
+                "select count(*) from probe_polls where endpoint_id = $1 and agent_id = $2",
+            )
+            .bind(Uuid::from_u128(ENDPOINT))
+            .bind(other_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+                > 0
+        },
+    )
+    .await
+        + stop_took;
     eprintln!(
-        "unknown {:.1} s after the agent stopped ({} observations delivered, {} dropped)",
-        unknown.as_secs_f64(),
-        stats.delivered,
-        stats.dropped
+        "E2E graceful stop took {:.1} s; the endpoint moved {:.1} s and the new owner's first \
+         report was stored {:.1} s after it began",
+        stop_took.as_secs_f64(),
+        moved.as_secs_f64(),
+        reported.as_secs_f64()
     );
+    // Past the staleness window (15 s) from the stop: the endpoint never went unknown.
+    tokio::time::sleep(Duration::from_secs(16).saturating_sub(stopping.elapsed())).await;
+    let since_stop = changes_since(&pool, stopped_at).await;
+    assert!(
+        since_stop.iter().all(|(_, to)| to != "unknown"),
+        "unknown after a graceful stop: {since_stop:?}"
+    );
+    assert_eq!(status(&pool).await.as_deref(), Some("up"));
+
+    // A crash of the new owner: nothing reaches the server any more, no deregistration
+    // either, so the endpoint turns unknown once its reports have stopped for the staleness
+    // window.
+    let other_stats = other.upload_stats();
+    let crashed = Instant::now();
+    other_plane.severed.store(true, Ordering::SeqCst);
+    let unknown = wait_for(&pool, "unknown", Duration::from_secs(40)).await;
+    let unknown = crashed.elapsed().max(unknown);
+    eprintln!(
+        "E2E unknown {:.1} s after the crash ({} + {} observations delivered, {} + {} dropped)",
+        unknown.as_secs_f64(),
+        owner_stats.delivered,
+        other_stats.delivered,
+        owner_stats.dropped,
+        other_stats.dropped
+    );
+    other.stop().await;
 
     assert!(down <= Duration::from_secs(8), "down took {down:?}");
     assert!(
@@ -330,7 +507,9 @@ async fn an_endpoint_goes_up_down_up_and_unknown_end_to_end(pool: PgPool) {
         unknown <= Duration::from_secs(15 + 5),
         "unknown took {unknown:?}"
     );
-    assert_eq!(stats.dropped, 0);
+    assert!(moved <= Duration::from_secs(5), "the move took {moved:?}");
+    assert_eq!(owner_stats.dropped, 0);
+    assert_eq!(other_stats.dropped, 0);
     let changes: Vec<(String, String)> = sqlx::query_as(
         "select from_status, to_status from status_changes where endpoint_id = $1 order by at, recorded_at",
     )
@@ -345,7 +524,7 @@ async fn an_endpoint_goes_up_down_up_and_unknown_end_to_end(pool: PgPool) {
         .filter(|status| *status != "degraded")
         .collect();
     assert_eq!(path, ["up", "down", "up", "unknown"], "{changes:?}");
-    eprintln!("total {:.1} s", started.elapsed().as_secs_f64());
+    eprintln!("E2E total {:.1} s", started.elapsed().as_secs_f64());
     stop.cancel();
     running.stop().await.unwrap();
 }
