@@ -660,6 +660,7 @@ pub(crate) async fn stream_events(
     if let Some(id) = last.and_then(|raw| Uuid::try_parse(raw.trim()).ok()) {
         replayed.insert(id);
     }
+    let fresh = matches!(resume, Resume::Fresh);
     let (replay, resync) = match resume {
         Resume::Fresh => (Vec::new(), None),
         Resume::Replay(events) => (events, None),
@@ -669,9 +670,14 @@ pub(crate) async fn stream_events(
             (Vec::new(), Some(reason))
         }
     };
+    // Only a fresh stream's `ready` carries a cursor. After a `Last-Event-ID` the client must
+    // keep its own id until the replay (or the `resync`) has reached it: a cursor for now on
+    // `ready` would let a client that drops before the next event resume from now, skipping
+    // everything since its last event with no `resync` to tell it.
+    let ready_id = fresh.then_some(cursor);
     queued.push_back(sse(
         "ready",
-        Some(cursor),
+        ready_id,
         &StreamReadyEvent {
             live_from,
             replayed: replay.len(),

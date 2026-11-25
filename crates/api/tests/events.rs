@@ -11,6 +11,7 @@
 )]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -94,11 +95,22 @@ fn actor(tenant_n: u128) -> Actor {
 
 /// A status change taken now, as production ids are.
 fn event(tenant_n: u128, to: Status) -> StatusEvent {
+    event_ago(tenant_n, to, Duration::ZERO)
+}
+
+/// A status change whose id was taken `ago` before now.
+fn event_ago(tenant_n: u128, to: Status, ago: Duration) -> StatusEvent {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
     let now = Timestamp::now();
+    let millis =
+        u64::try_from(now.as_millisecond()).unwrap() - u64::try_from(ago.as_millis()).unwrap();
+    let mut random = [0_u8; 10];
+    random[2..].copy_from_slice(&NEXT.fetch_add(1, Ordering::SeqCst).to_be_bytes());
+    let id = uuid::Builder::from_unix_timestamp_millis(millis, &random).into_uuid();
     StatusEvent {
         tenant_id: tenant(tenant_n),
         change: ChangeRow {
-            id: Uuid::now_v7(),
+            id,
             endpoint_id: EndpointId::from_uuid(Uuid::from_u128(21)),
             channel_id: ChannelId::from_uuid(Uuid::from_u128(10)),
             from: Status::Up,
@@ -428,6 +440,43 @@ async fn a_follower_resumes_with_last_event_id_and_gets_only_what_it_missed() {
 }
 
 #[tokio::test]
+async fn a_follower_that_drops_right_after_ready_resumes_from_its_own_last_event() {
+    let events = Events::default().await;
+    // Older than the lookback, so a resume from a fresh cursor would not reach them.
+    let seen = event_ago(HOME, Status::Down, Duration::from_secs(300));
+    events.feed.commit(seen.clone());
+    let missed: Vec<_> = [240, 180, 120]
+        .into_iter()
+        .map(|ago| event_ago(HOME, Status::Up, Duration::from_secs(ago)))
+        .collect();
+    for change in &missed {
+        events.feed.commit(change.clone());
+    }
+    settle().await;
+
+    // The client reads `ready` and loses the connection before the first replayed event,
+    // as reconnects do in bursts at every deploy. A browser keeps the id of the last event
+    // that carried one.
+    let last = seen.change.id.to_string();
+    let mut dropped = events.follow(HOME, Some(&last)).await;
+    let ready = dropped.next_event().await;
+    assert_eq!(named(&ready), "ready");
+    assert_eq!(ready.data.unwrap()["replayed"], 3);
+    let kept = ready.id.unwrap_or(last);
+    drop(dropped);
+
+    let mut again = events.follow(HOME, Some(&kept)).await;
+    assert_eq!(named(&again.next_event().await), "ready");
+    let mut replayed = Vec::new();
+    for _ in 0..3 {
+        replayed.push(again.next_event().await.id.unwrap());
+    }
+    let expected: Vec<_> = missed.iter().map(|e| e.change.id.to_string()).collect();
+    assert_eq!(replayed, expected);
+    events.stop().await;
+}
+
+#[tokio::test]
 async fn a_follower_that_cannot_be_caught_up_is_told_to_reload() {
     let events = Events::start(
         EventStreamSettings::default(),
@@ -447,7 +496,11 @@ async fn a_follower_that_cannot_be_caught_up_is_told_to_reload() {
         ("not-an-event-id".to_owned(), "unknown_event_id"),
     ] {
         let mut follower = events.follow(HOME, Some(&last)).await;
-        assert_eq!(named(&follower.next_event().await), "ready");
+        let ready = follower.next_event().await;
+        assert_eq!(named(&ready), "ready");
+        // No cursor before the resync: a client that drops right after `ready` must still
+        // learn, on its next connection, that it has to reload.
+        assert_eq!(ready.id, None, "{reason}");
         let resync = follower.next_event().await;
         assert_eq!(named(&resync), "resync");
         assert_eq!(resync.data.unwrap()["reason"], reason);

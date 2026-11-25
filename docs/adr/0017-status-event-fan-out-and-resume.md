@@ -60,8 +60,12 @@ serves, while that connection may still be refused and backing off, so the hub r
 a lookback before the moment it was made. More than 5,000 such changes, or none readable,
 and every follower gets `resync` (`server_gap`) instead.
 
-**Cursors that stay fresh.** Every stream starts with a `ready` event whose id is a cursor
-for the hub's up-to-date moment (the smallest UUIDv7 of that millisecond). A keepalive comment
+**Cursors that stay fresh.** Every stream starts with a `ready` event. On a fresh stream (no
+`Last-Event-ID`) its id is a cursor for the hub's up-to-date moment (the smallest UUIDv7 of
+that millisecond). On a resumed stream `ready` carries no id, so the client keeps its own
+until the replay, or the `resync`, reaches it: a cursor for now on `ready` would let a client
+that drops before the next event resume from now and skip everything since its last event,
+with no `resync` to tell it. A keepalive comment
 comes after every 15 seconds without an event, with an `id` field holding a fresh cursor and
 no data: browsers dispatch nothing for it but remember the id, so a client that reconnects
 after a quiet hour resumes instead of reloading. A client should load what it shows after
