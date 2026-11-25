@@ -4,7 +4,7 @@ description: "The stored form of EndpointState for one MEMORY_FORMAT. If this ch
 expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
 ---
 {
-  "memory_format": 1,
+  "memory_format": 2,
   "state": {
     "history": {
       "ladder": {
@@ -104,10 +104,10 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
           },
           "newest_first_seen_at": "2027-01-15T08:00:59.25Z",
           "progress": [
-            {
-              "at": "2027-01-15T08:00:59.25Z",
-              "sequence": 220
-            }
+            [
+              1800000059250000000,
+              220
+            ]
           ],
           "restart": null,
           "segments": {
@@ -147,11 +147,11 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
             "last_at": "2027-01-15T08:00:46.25Z"
           },
           "lag_samples": [
-            {
-              "at": "2027-01-15T08:00:55.25Z",
-              "first_seen_within": "PT6.1S",
-              "lag": "PT13.5S"
-            }
+            [
+              1800000055250000000,
+              13500000000,
+              6100000000
+            ]
           ],
           "last_ok_at": "2027-01-15T08:01:00.25Z",
           "last_read_at": "2027-01-15T08:01:00.25Z",
@@ -194,14 +194,14 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
           },
           "newest_first_seen_at": "2027-01-15T08:00:54.25Z",
           "progress": [
-            {
-              "at": "2027-01-15T08:00:48.25Z",
-              "sequence": 100
-            },
-            {
-              "at": "2027-01-15T08:00:54.25Z",
-              "sequence": 101
-            }
+            [
+              1800000048250000000,
+              100
+            ],
+            [
+              1800000054250000000,
+              101
+            ]
           ],
           "restart": {
             "at": "2027-01-15T08:00:30.25Z",

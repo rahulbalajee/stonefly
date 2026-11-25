@@ -703,7 +703,12 @@ impl FailureRun {
 /// cache the copy changes only when it refreshes, so it refreshed after an earlier read that
 /// listed an older newest segment. The production rate and the live edge are judged on these
 /// bounds rather than on when the reads happened to look.
+///
+/// Stored compactly as an array whose times are nanoseconds since the Unix epoch: each
+/// rendition keeps a few minutes of these, and every report reads and writes them all (see
+/// [`StoredProgress`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "StoredProgress", try_from = "StoredProgress")]
 pub struct Progress {
     /// Start of the read.
     pub at: Timestamp,
@@ -718,6 +723,40 @@ pub struct Progress {
     pub arrived_after: Option<Timestamp>,
     /// End of the read.
     pub arrived_by: Timestamp,
+}
+
+/// [`Progress`] as stored. Ingestion rewrites an endpoint's whole memory with every report
+/// (ADR 0015), and the progress points and lag samples are most of it; as numbers in a short
+/// array they take under half the bytes of named fields with ISO 8601 strings, at the same
+/// nanosecond precision.
+#[derive(Serialize, Deserialize)]
+struct StoredProgress(i128, u64);
+
+impl From<Progress> for StoredProgress {
+    fn from(progress: Progress) -> Self {
+        Self(progress.at.as_nanosecond(), progress.sequence)
+    }
+}
+
+impl TryFrom<StoredProgress> for Progress {
+    type Error = &'static str;
+
+    fn try_from(StoredProgress(at, sequence): StoredProgress) -> Result<Self, Self::Error> {
+        Ok(Self {
+            at: stored_timestamp(at)?,
+            sequence,
+        })
+    }
+}
+
+/// A stored timestamp, in nanoseconds since the Unix epoch.
+fn stored_timestamp(nanos: i128) -> Result<Timestamp, &'static str> {
+    Timestamp::from_nanosecond(nanos).map_err(|_| "a stored timestamp is out of range")
+}
+
+/// A stored duration, in nanoseconds.
+fn stored_duration(nanos: i128) -> Result<SignedDuration, &'static str> {
+    SignedDuration::try_from_nanos_i128(nanos).ok_or("a stored duration is out of range")
 }
 
 /// The newest sequence went backwards: an encoder restart or a failover to another pipeline.
@@ -803,7 +842,10 @@ pub enum LagReading {
     ClockUntrusted { offset: Option<SignedDuration> },
 }
 
+/// Stored as `[at, lag, first_seen_within]` in nanoseconds, `at` since the Unix epoch and the
+/// last `null` when unset, for the reason [`StoredProgress`] gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "StoredLagSample", try_from = "StoredLagSample")]
 pub struct LagSample {
     pub at: Timestamp,
     pub lag: SignedDuration,
@@ -815,6 +857,32 @@ pub struct LagSample {
     /// segment as the origin's newest, so it bounds how much of the lag is the playlist's
     /// staleness rather than the stream's.
     pub first_seen_within: Option<SignedDuration>,
+}
+
+/// [`LagSample`] as stored.
+#[derive(Serialize, Deserialize)]
+struct StoredLagSample(i128, i128, Option<i128>);
+
+impl From<LagSample> for StoredLagSample {
+    fn from(sample: LagSample) -> Self {
+        Self(
+            sample.at.as_nanosecond(),
+            sample.lag.as_nanos(),
+            sample.first_seen_within.map(|within| within.as_nanos()),
+        )
+    }
+}
+
+impl TryFrom<StoredLagSample> for LagSample {
+    type Error = &'static str;
+
+    fn try_from(StoredLagSample(at, lag, within): StoredLagSample) -> Result<Self, Self::Error> {
+        Ok(Self {
+            at: stored_timestamp(at)?,
+            lag: stored_duration(lag)?,
+            first_seen_within: within.map(stored_duration).transpose()?,
+        })
+    }
 }
 
 /// Runs over sampled segment downloads.

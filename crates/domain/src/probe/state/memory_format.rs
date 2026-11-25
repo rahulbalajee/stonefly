@@ -31,7 +31,7 @@ use crate::probe::{
 /// Every memory format this repository has written, with the FNV-1a digest of its pinned form
 /// (the compact JSON of [`pinned`]). Append a line when raising `MEMORY_FORMAT`; never edit
 /// one, because rows of that format may exist.
-const FORMATS: [(u32, u64); 1] = [(1, 0x85cd_9896_7340_ca12)];
+const FORMATS: [(u32, u64); 2] = [(1, 0x85cd_9896_7340_ca12), (2, 0x52b9_59d6_24f6_a794)];
 
 fn representative() -> EndpointState {
     let results = [

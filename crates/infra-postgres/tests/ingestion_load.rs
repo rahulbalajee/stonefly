@@ -906,41 +906,25 @@ async fn report_memory(pool: &PgPool) -> String {
         state.status().as_str(),
     )
     .unwrap();
-    // In process: what decoding and encoding the memory costs the server per report.
+    // In process: what decoding and encoding the memory costs the server per report, straight
+    // between the stored text and the state, as the adapter does.
     let rounds = 200;
-    let started = Instant::now();
-    for _ in 0..rounds {
-        let value: Value = serde_json::from_slice(&compact).unwrap();
-        std::hint::black_box(value);
-    }
-    let parse = started.elapsed() / rounds;
-    let started = Instant::now();
-    for _ in 0..rounds {
-        let decoded: EndpointState = serde_json::from_value(memory.clone()).unwrap();
-        std::hint::black_box(decoded);
-    }
-    let from_value = started.elapsed() / rounds;
-    let started = Instant::now();
-    for _ in 0..rounds {
-        let value = serde_json::to_value(&state).unwrap();
-        std::hint::black_box(serde_json::to_vec(&value).unwrap());
-    }
-    let encode = started.elapsed() / rounds;
     let started = Instant::now();
     for _ in 0..rounds {
         let decoded: EndpointState = serde_json::from_slice(&compact).unwrap();
         std::hint::black_box(decoded);
     }
-    let direct = started.elapsed() / rounds;
+    let decode = started.elapsed() / rounds;
+    let started = Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(serde_json::to_string(&state).unwrap());
+    }
+    let encode = started.elapsed() / rounds;
     writeln!(
         out,
-        "memory in process: bytes to Value {:.3} ms, Value to state {:.3} ms (as stored now: \
-         {:.3} ms); state to Value to bytes {:.3} ms; bytes straight to state {:.3} ms",
-        ms(parse),
-        ms(from_value),
-        ms(parse + from_value),
+        "memory in process: text to state {:.3} ms, state to text {:.3} ms",
+        ms(decode),
         ms(encode),
-        ms(direct),
     )
     .unwrap();
     // The judge alone, on a copy of the warm state, for one round of eight reads.
