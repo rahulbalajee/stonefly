@@ -106,14 +106,13 @@ pub(crate) const NEWER_FORMAT_GRACE: jiff::SignedDuration = jiff::SignedDuration
 
 /// What locking a state row found.
 pub(crate) enum Lock {
-    Held(LockedState),
+    /// Boxed: the state is large, and the other outcomes are a word at most.
+    Held(Box<LockedState>),
     /// No state row (and, for [`lock_or_create`], no endpoint in the tenant).
     Missing,
     /// A newer build wrote the row's memory, in this format, within [`NEWER_FORMAT_GRACE`]:
     /// nothing is read or written, and the lock is let go with the transaction.
-    Newer {
-        stored_format: i64,
-    },
+    Newer { stored_format: i64 },
 }
 
 /// Locks an existing state row. `now` stamps the change to unknown when the stored memory is
@@ -182,7 +181,7 @@ pub(crate) async fn lock(
             (state, reason, Some((reset, change)))
         }
     };
-    Ok(Lock::Held(LockedState {
+    Ok(Lock::Held(Box::new(LockedState {
         tenant,
         endpoint,
         channel: ChannelId::from_uuid(row.channel_id),
@@ -192,7 +191,7 @@ pub(crate) async fn lock(
         heard_at: row.last_heard_at.map(|t| t.to_jiff()),
         recent_batches: row.recent_batches,
         reset,
-    }))
+    })))
 }
 
 /// Whether a memory stored in `stored_format`, last written at `updated_at`, belongs to a newer
