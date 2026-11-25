@@ -20,7 +20,7 @@ use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{
     ChannelId, CredentialKind, EndpointId, SourceKind, StreamFormat,
 };
-use stonefly_domain::probe::StatusChange;
+use stonefly_domain::probe::{EndpointState, StatusChange};
 
 use crate::agents::capabilities_from;
 use crate::error::{corrupt, map_sqlx};
@@ -223,14 +223,21 @@ impl StalenessStore for PgEngineStore {
             // SKIP LOCKED: a row the other engine or an ingestion holds is left to it. A row an
             // ingestion refreshed no longer matches once its lock is released. Strictly before
             // now, as the domain expires strictly after the window.
+            // A row a newer build wrote within the grace is its engine's to expire: left out
+            // here, or it would be claimed again on every turn of this loop.
             let claimed = sqlx::query!(
                 "select tenant_id, endpoint_id
                    from endpoint_state
                   where stale_after < $1
+                    and (memory_format <= $2 or updated_at < $3)
                   order by stale_after
                   limit 1
                     for update skip locked",
                 now.to_sqlx() as _,
+                i32::try_from(EndpointState::MEMORY_FORMAT).unwrap_or(i32::MAX),
+                now.checked_sub(state::NEWER_FORMAT_GRACE)
+                    .unwrap_or(now)
+                    .to_sqlx() as _,
             )
             .fetch_optional(&mut *tx)
             .await
@@ -241,8 +248,9 @@ impl StalenessStore for PgEngineStore {
             summary.examined += 1;
             let tenant = TenantId::from_uuid(row.tenant_id);
             let endpoint = EndpointId::from_uuid(row.endpoint_id);
-            let Some(mut locked) = state::lock(&mut tx, tenant, endpoint, now).await? else {
-                continue;
+            let mut locked = match state::lock(&mut tx, tenant, endpoint, now).await? {
+                state::Lock::Held(locked) => locked,
+                state::Lock::Missing | state::Lock::Newer { .. } => continue,
             };
             // A memory set aside turned the endpoint unknown already; that change is recorded
             // here, first, whatever the expiry finds.

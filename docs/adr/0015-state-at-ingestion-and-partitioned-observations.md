@@ -51,10 +51,17 @@ the stored JSON in an insta snapshot named after the format; and it pins a diges
 per format in a list that is appended to, never edited. Re-recording the snapshot alone cannot
 make a changed form pass.
 
-Reading a row back, only this build's number is decoded. A row of an earlier format, of a
-number this build does not know (written by a newer build during a rollout, or left by one
-rolled back), or of this build's number that does not decode is never decoded blindly: it is
-set aside, and the endpoint resumes with a fresh state (`EndpointState::resume`). It reads
+Reading a row back, only this build's number is decoded. A row of a format above this
+build's that a newer build wrote within the last 60 s belongs to that build (a rollout in
+progress): this build neither reads nor writes it. Ingestion refuses the report with 503
+`unavailable`, logged and counted in `stonefly_state_newer_format_refusals_total`, so the
+agent sends the batch again (to a replica of the newer build, or here later; what was stored
+of the batch is then a duplicate), and the staleness pass leaves the row to the newer build's
+engine. Setting it aside instead would have the newer build set this build's memory aside in
+turn, each time a report moved between them. A row of an earlier format, one a newer build
+stopped writing more than 60 s ago (it was rolled back), one of a number below 1, or one of
+this build's number that does not decode is never decoded blindly: it is set aside, and the
+endpoint resumes with a fresh state (`EndpointState::resume`). It reads
 `unknown` while its checks measure afresh and is never left `down`, or `up`, on measurements
 it can no longer show. Leaving the stored status is a status change like any other, recorded
 in the same transaction with the reason "measuring afresh: ..." and stamped at the last
@@ -124,9 +131,13 @@ hourly, under an advisory lock.
   `unknown`, then `down` again once its checks have measured it. Such a deploy shows as a burst
   of `stonefly_state_memory_resets_total{cause="older_format"}`; any other cause outside a
   rollout is a stored form changed without a new number, or a damaged row.
-- While builds of two formats run side by side (a rolling deploy), an endpoint whose reports
-  reach both can be set aside more than once until the rollout ends; each time it reads
-  `unknown`, never `down`.
+- While builds of two formats run side by side (a rolling deploy), the older build refuses
+  the reports of endpoints the newer one judges, and an agent sends one batch at a time, so an
+  agent whose connection stays on an older replica stops delivering until the retry reaches a
+  newer one, the older replica goes, or the newer build has not written the row for 60 s and
+  the older takes it over (setting it aside once, `unknown`, never `down`). Its endpoints can
+  read `unknown` meanwhile once their staleness window passes. After a rollback the older
+  build takes every such row over 60 s after the newer build last wrote it.
 - A fresh install has no partitions until the engine first runs, so ingestion fails until
   then; the engine creates them at start.
 - Revisit the raw retention or the partition size if a day's partition grows past what a

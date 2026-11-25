@@ -221,6 +221,22 @@ pub(super) async fn observations(
             "observations outside the time window dropped"
         );
     }
+    if !outcome.newer_format.is_empty() {
+        // A rollout: a newer build judges these endpoints. Retried, the batch can reach one of
+        // its replicas; what was stored here is then recognised as a duplicate.
+        for (endpoint, stored_format) in &outcome.newer_format {
+            tracing::warn!(
+                agent_id = %batch.agent_id,
+                endpoint_id = %endpoint,
+                stored_format,
+                current_format = EndpointState::MEMORY_FORMAT,
+                "report refused for a retry: a newer build is judging this endpoint"
+            );
+        }
+        metrics::counter!("stonefly_state_newer_format_refusals_total")
+            .increment(u64::try_from(outcome.newer_format.len()).unwrap_or(u64::MAX));
+        return Err(ApiError::Unavailable.into());
+    }
     let receipt = protocol::BatchReceipt {
         stored: outcome.stored.iter().map(|id| id.as_uuid()).collect(),
         duplicates: outcome.duplicates.iter().map(|id| id.as_uuid()).collect(),

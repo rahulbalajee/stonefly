@@ -1511,6 +1511,16 @@ async fn store_memory(pool: &PgPool, endpoint: u128, format: i32, memory: serde_
         .unwrap();
 }
 
+/// Sets when the row was last written, as a build that stopped writing it long ago leaves it.
+async fn written_at(pool: &PgPool, endpoint: u128, at: Timestamp) {
+    sqlx::query("update endpoint_state set updated_at = $2::timestamptz where endpoint_id = $1")
+        .bind(Uuid::from_u128(endpoint))
+        .bind(at.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 /// One endpoint's status changes in order: from, to, source, reason and time.
 async fn changes_of(
     pool: &PgPool,
@@ -1578,6 +1588,8 @@ async fn a_memory_this_build_cannot_read_is_set_aside_and_the_endpoint_measures_
     // a later one, and this build's number holding something else.
     store_memory(&pool, ENDPOINT, current_format() - 1, memory.clone()).await;
     store_memory(&pool, ENDPOINT + 1, current_format() + 1, memory).await;
+    // Left by a newer build rolled back: not written for longer than the grace it is given.
+    written_at(&pool, ENDPOINT + 1, plus(-3600.0)).await;
     store_memory(
         &pool,
         ENDPOINT + 2,
@@ -1690,6 +1702,72 @@ async fn a_memory_this_build_cannot_read_is_set_aside_and_the_endpoint_measures_
     assert_eq!(changes_of(&pool, ENDPOINT).await.len(), before);
 }
 
+/// During a rollout a newer build judges the endpoint whose memory it wrote lately: this build
+/// leaves the row alone, ingestion and staleness alike, so the two never set each other's
+/// memory aside in turn. A row the newer build stopped writing (a rollback) is taken over once
+/// the grace has passed, so no endpoint stays frozen.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_memory_a_newer_build_writes_is_left_to_it_until_it_stops(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let ids = SequentialIds::default();
+    ingest(&pool, AGENT_A, 10, &up_then_down(ENDPOINT), &ids).await;
+    let newer = current_format() + 1;
+    store_memory(&pool, ENDPOINT, newer, json!({ "from": "the future" })).await;
+    let snapshot = || async {
+        sqlx::query_as::<_, (String, serde_json::Value, i32, Vec<Uuid>, String)>(
+            "select status, memory, memory_format, recent_batches, updated_at::text
+               from endpoint_state where endpoint_id = $1",
+        )
+        .bind(Uuid::from_u128(ENDPOINT))
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let before = snapshot().await;
+    let changes = changes_of(&pool, ENDPOINT).await.len();
+
+    let outcome = ingest(
+        &pool,
+        AGENT_A,
+        11,
+        &report(ENDPOINT, 1, vec![ok(25.0, 107)]),
+        &ids,
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        IngestOutcome::NewerFormat {
+            stored_format: i64::from(newer)
+        }
+    );
+    // Past its staleness, within the grace: the newer build's engine expires it, not this one.
+    let engine = PgEngineStore::new(pool.clone());
+    let pass = engine
+        .expire_stale(plus(80.0), 100, &EngineExpire, &ids)
+        .await
+        .unwrap();
+    assert_eq!(pass.examined, 0);
+    assert_eq!(snapshot().await, before);
+    assert_eq!(count(&pool, "probe_polls").await, 11);
+    assert_eq!(changes_of(&pool, ENDPOINT).await.len(), changes);
+
+    // The newer build has not written it for longer than the grace: taken over.
+    let pass = engine
+        .expire_stale(plus(95.0), 100, &EngineExpire, &ids)
+        .await
+        .unwrap();
+    assert_eq!(pass.examined, 1);
+    assert_eq!(
+        pass.memory_resets,
+        [MemoryReset {
+            endpoint: endpoint_id(ENDPOINT),
+            stored_format: i64::from(newer),
+            cause: MemoryResetCause::UnknownFormat,
+        }]
+    );
+    assert_eq!(state_row(&pool, ENDPOINT).await.2, current_format());
+}
+
 /// The staleness pass reads the memory too: an unreadable one is set aside the same way, and
 /// the endpoint, already unknown afresh, is not expired a second time.
 #[sqlx::test(migrations = "../../migrations")]
@@ -1698,6 +1776,7 @@ async fn the_staleness_pass_sets_an_unreadable_memory_aside_too(pool: PgPool) {
     let ids = SequentialIds::default();
     ingest(&pool, AGENT_A, 10, &up_then_down(ENDPOINT), &ids).await;
     store_memory(&pool, ENDPOINT, current_format() + 1, json!(null)).await;
+    written_at(&pool, ENDPOINT, plus(-3600.0)).await;
 
     let before = changes_of(&pool, ENDPOINT).await.len();
 

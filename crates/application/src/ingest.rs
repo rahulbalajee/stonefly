@@ -67,6 +67,10 @@ pub struct BatchOutcome {
     /// Endpoints whose stored memory was set aside instead of decoded (ADR 0015), for the
     /// transport to log and count.
     pub memory_resets: Vec<MemoryReset>,
+    /// Endpoints a newer build is judging, with the format it stored: their reports were not
+    /// stored, and the transport answers 503 so the agent sends the batch again (the rest of
+    /// it is then recognised as already stored).
+    pub newer_format: Vec<(EndpointId, i64)>,
 }
 
 pub struct IngestService {
@@ -169,6 +173,9 @@ impl IngestService {
                 IngestOutcome::Duplicate => outcome.duplicates.push(endpoint),
                 IngestOutcome::Fenced { current_generation } => {
                     outcome.fenced.push((endpoint, current_generation));
+                }
+                IngestOutcome::NewerFormat { stored_format } => {
+                    outcome.newer_format.push((endpoint, stored_format));
                 }
             }
         }

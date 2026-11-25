@@ -1061,6 +1061,59 @@ async fn a_batch_reporting_one_endpoint_twice_is_422_naming_both_places() {
     );
 }
 
+/// During a rollout a newer build judges an endpoint whose memory it wrote: this build
+/// leaves the memory alone and answers 503, counted, so the agent sends the batch again (to a
+/// replica of the newer build, or here once it is ours again); the rest of the batch was
+/// stored and is recognised as a duplicate then.
+#[tokio::test]
+async fn a_report_of_an_endpoint_a_newer_build_judges_is_503_for_a_retry() {
+    let metrics = metrics();
+    let l = registered(quick()).await;
+    l.store.assign(endpoint(20, None), Some(agent()), 1, None);
+    l.store.assign(endpoint(21, None), Some(agent()), 1, None);
+    let newer = i64::from(stonefly_domain::probe::EndpointState::MEMORY_FORMAT) + 1;
+    l.store
+        .make_memory_newer(EndpointId::from_uuid(Uuid::from_u128(21)), Some(newer));
+    let both = batch(
+        1,
+        vec![
+            report(20, 1, vec![read(now(&l), 1)]),
+            report(21, 1, vec![read(now(&l), 1)]),
+        ],
+    );
+    let (status, content_type, body) = send(
+        &l.app,
+        post("/agent/v1/observations", Some(&l.token), &both),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(content_type, "application/problem+json");
+    assert_eq!(body["code"], "unavailable");
+    let untouched = l
+        .store
+        .stored(EndpointId::from_uuid(Uuid::from_u128(21)))
+        .unwrap();
+    assert_eq!((untouched.polls, untouched.batches.len()), (0, 0));
+    let rendered = metrics.render();
+    assert!(
+        rendered
+            .lines()
+            .any(|line| line == "stonefly_state_newer_format_refusals_total 1"),
+        "{rendered}"
+    );
+
+    l.store
+        .make_memory_newer(EndpointId::from_uuid(Uuid::from_u128(21)), None);
+    let (status, _, body) = send(
+        &l.app,
+        post("/agent/v1/observations", Some(&l.token), &both),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["duplicates"], json!([Uuid::from_u128(20)]));
+    assert_eq!(body["stored"], json!([Uuid::from_u128(21)]));
+}
+
 /// The numbers the server does arithmetic with are bounded at the protocol boundary: an
 /// absurd clock offset, byte count or duration is a 422 naming its place, never a panic or a
 /// wrapped sum; a poll's offset is bounded the same way.

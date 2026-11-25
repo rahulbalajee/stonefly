@@ -47,6 +47,9 @@ pub struct StoredEndpoint {
     /// memory unreadable for this reason, as the PostgreSQL adapter would a row of another
     /// format.
     unreadable: Option<(i64, MemoryResetCause)>,
+    /// Set by [`InMemoryAgentStore::make_memory_newer`]: a newer build judges the endpoint,
+    /// so reports are refused with this stored format until it is cleared.
+    newer: Option<i64>,
 }
 
 #[derive(Debug, Default)]
@@ -133,6 +136,12 @@ impl InMemoryAgentStore {
             .entry(endpoint)
             .or_default()
             .unreadable = Some((format, cause));
+    }
+
+    /// Makes the endpoint's memory one a newer build wrote just now (`Some(format)`), or
+    /// gives it back to this build (`None`).
+    pub fn make_memory_newer(&self, endpoint: EndpointId, format: Option<i64>) {
+        lock(&self.state).stored.entry(endpoint).or_default().newer = format;
     }
 
     pub fn agents(&self) -> Vec<AgentRecord> {
@@ -479,6 +488,9 @@ impl IngestStore for InMemoryAgentStore {
             });
         }
         let stored = state.stored.entry(report.endpoint_id).or_default();
+        if let Some(stored_format) = stored.newer {
+            return Ok(IngestOutcome::NewerFormat { stored_format });
+        }
         if stored.batches.contains(&unit.batch_id) {
             return Ok(IngestOutcome::Duplicate);
         }

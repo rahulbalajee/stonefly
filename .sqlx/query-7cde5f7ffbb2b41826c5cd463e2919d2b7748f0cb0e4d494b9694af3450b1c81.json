@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select tenant_id, endpoint_id\n                   from endpoint_state\n                  where stale_after < $1\n                  order by stale_after\n                  limit 1\n                    for update skip locked",
+  "query": "select tenant_id, endpoint_id\n                   from endpoint_state\n                  where stale_after < $1\n                    and (memory_format <= $2 or updated_at < $3)\n                  order by stale_after\n                  limit 1\n                    for update skip locked",
   "describe": {
     "columns": [
       {
@@ -28,6 +28,8 @@
     ],
     "parameters": {
       "Left": [
+        "Timestamptz",
+        "Int4",
         "Timestamptz"
       ]
     },
@@ -36,5 +38,5 @@
       false
     ]
   },
-  "hash": "918cffe24a3df0a2839ff4d5ba170706cf7002f21fa00bc3418789aa300bfbcf"
+  "hash": "7cde5f7ffbb2b41826c5cd463e2919d2b7748f0cb0e4d494b9694af3450b1c81"
 }

@@ -12,7 +12,7 @@ use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::EndpointId;
 
 use crate::error::map_sqlx;
-use crate::state::{self, ChangeSource};
+use crate::state::{self, ChangeSource, Lock};
 
 #[derive(Debug, Clone)]
 pub struct PgIngestStore {
@@ -78,14 +78,21 @@ impl IngestStore for PgIngestStore {
         {
             return Ok(fenced);
         }
-        let Some(mut locked) =
-            state::lock_or_create(&mut tx, unit.tenant, report.endpoint_id, unit.received_at)
+        let mut locked =
+            match state::lock_or_create(&mut tx, unit.tenant, report.endpoint_id, unit.received_at)
                 .await?
-        else {
-            return Ok(IngestOutcome::Fenced {
-                current_generation: None,
-            });
-        };
+            {
+                Lock::Held(locked) => locked,
+                Lock::Missing => {
+                    return Ok(IngestOutcome::Fenced {
+                        current_generation: None,
+                    });
+                }
+                // Left to the newer build: rolled back untouched, and the agent retries.
+                Lock::Newer { stored_format } => {
+                    return Ok(IngestOutcome::NewerFormat { stored_format });
+                }
+            };
         if locked.has_batch(unit.batch_id) {
             // Nothing is written, so a memory set aside here stays as stored, for the next
             // new batch to set aside and report.

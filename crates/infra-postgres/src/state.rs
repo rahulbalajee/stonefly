@@ -77,7 +77,7 @@ pub(crate) async fn lock_or_create(
     tenant: TenantId,
     endpoint: EndpointId,
     now: jiff::Timestamp,
-) -> Result<Option<LockedState>, RepoError> {
+) -> Result<Lock, RepoError> {
     sqlx::query!(
         "insert into endpoint_state
             (endpoint_id, tenant_id, channel_id, status, reason, memory, memory_format, updated_at)
@@ -97,18 +97,39 @@ pub(crate) async fn lock_or_create(
     lock(conn, tenant, endpoint, now).await
 }
 
-/// Locks an existing state row. `None` when there is none. `now` stamps the change to unknown
-/// when the stored memory is set aside and the row has no observation to stamp it with.
+/// How long a memory a newer build wrote is left to it: while that build wrote the row this
+/// recently it is running and judging the endpoint (a rollout), and this build stays away
+/// rather than set the memory aside and have the newer build set it aside again in turn. A
+/// row it has not written for longer is taken over as any other unreadable memory, so a
+/// rollback never leaves endpoints frozen.
+pub(crate) const NEWER_FORMAT_GRACE: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
+
+/// What locking a state row found.
+pub(crate) enum Lock {
+    Held(LockedState),
+    /// No state row (and, for [`lock_or_create`], no endpoint in the tenant).
+    Missing,
+    /// A newer build wrote the row's memory, in this format, within [`NEWER_FORMAT_GRACE`]:
+    /// nothing is read or written, and the lock is let go with the transaction.
+    Newer {
+        stored_format: i64,
+    },
+}
+
+/// Locks an existing state row. `now` stamps the change to unknown when the stored memory is
+/// set aside and the row has no observation to stamp it with, and judges the grace a newer
+/// build's memory is given.
 pub(crate) async fn lock(
     conn: &mut PgConnection,
     tenant: TenantId,
     endpoint: EndpointId,
     now: jiff::Timestamp,
-) -> Result<Option<LockedState>, RepoError> {
+) -> Result<Lock, RepoError> {
     let row = sqlx::query!(
         "select s.channel_id, s.status, s.status_since as \"status_since: Timestamp\",
                 s.reason, s.last_observation_at as \"last_observation_at: Timestamp\",
                 s.last_heard_at as \"last_heard_at: Timestamp\",
+                s.updated_at as \"updated_at: Timestamp\",
                 s.memory, s.memory_format, s.recent_batches, p.kind as profile
            from endpoint_state s
            join endpoints e on e.id = s.endpoint_id
@@ -122,10 +143,13 @@ pub(crate) async fn lock(
     .await
     .map_err(map_sqlx)?;
     let Some(row) = row else {
-        return Ok(None);
+        return Ok(Lock::Missing);
     };
     let status = status_from(&row.status)?;
     let stored_format = i64::from(row.memory_format);
+    if newer_and_recent(stored_format, row.updated_at.to_jiff(), now) {
+        return Ok(Lock::Newer { stored_format });
+    }
     // Only a memory in this build's format is decoded: any other was written for another
     // shape, and decoding it anyway could misread a field instead of failing. Whatever cannot
     // be read is set aside and the endpoint measures afresh (ADR 0015); ingestion keeps
@@ -158,7 +182,7 @@ pub(crate) async fn lock(
             (state, reason, Some((reset, change)))
         }
     };
-    Ok(Some(LockedState {
+    Ok(Lock::Held(LockedState {
         tenant,
         endpoint,
         channel: ChannelId::from_uuid(row.channel_id),
@@ -169,6 +193,19 @@ pub(crate) async fn lock(
         recent_batches: row.recent_batches,
         reset,
     }))
+}
+
+/// Whether a memory stored in `stored_format`, last written at `updated_at`, belongs to a newer
+/// build still writing it: a format above this build's, written within the grace.
+pub(crate) fn newer_and_recent(
+    stored_format: i64,
+    updated_at: jiff::Timestamp,
+    now: jiff::Timestamp,
+) -> bool {
+    stored_format > i64::from(EndpointState::MEMORY_FORMAT)
+        && now
+            .checked_sub(NEWER_FORMAT_GRACE)
+            .is_ok_and(|since| updated_at >= since)
 }
 
 /// Writes a locked state back. `stale_after` is when the engine should turn the endpoint

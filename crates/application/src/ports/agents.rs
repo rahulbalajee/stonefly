@@ -432,6 +432,11 @@ pub enum IngestOutcome {
     /// The session no longer holds the assignment (another agent or a newer generation, or the
     /// endpoint is assigned to nobody): nothing written.
     Fenced { current_generation: Option<i64> },
+    /// A newer build is judging the endpoint (its memory is in a format above this build's and
+    /// it wrote it lately, a rollout in progress): nothing read or written, so the two builds
+    /// never set each other's memory aside in turn. The report is refused for a retry, which a
+    /// replica of the newer build can take (ADR 0015).
+    NewerFormat { stored_format: i64 },
 }
 
 /// An endpoint whose stored memory was set aside instead of decoded, so it measures afresh
