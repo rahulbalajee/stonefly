@@ -19,10 +19,12 @@ import {
   timelineQuery,
 } from "@/api/status";
 import { formatBytes, formatDateTime, formatMs, formatRatio, formatTime } from "@/lib/format";
+import { CELL_HEIGHT } from "@/lib/strip";
 import { cn } from "@/lib/utils";
 import { ErrorPanel } from "./error-panel";
 import { NoData } from "./no-data";
 import { STATUS_FILL, STATUS_WORD, StatusBadge } from "./status-badge";
+import { NO_DATA_FILL } from "./status-strip";
 import { Button } from "./ui/button";
 import { Card, CardDescription, CardHeader, CardTitle } from "./ui/card";
 import { Field } from "./ui/field";
@@ -236,27 +238,28 @@ function TimelineSection({
           <div
             role="img"
             aria-label={timelineSummary(timeline.data)}
-            className={cn(
-              "flex h-6 items-stretch overflow-hidden rounded-sm",
-              dense ? "bg-line" : "gap-px",
-            )}
+            // Cells stand on the baseline at their status's height (`CELL_HEIGHT`): the shape
+            // says the status as well as the colour. No fill behind them, or the heights merge.
+            className={cn("flex h-6 items-end overflow-hidden rounded-sm", !dense && "gap-px")}
           >
-            {cells.map((cell, index) => (
-              <span
-                // biome-ignore lint/suspicious/noArrayIndexKey: a slot is its place in time
-                key={index}
-                title={cell === null ? undefined : cellTitle(cell, resolution)}
-                data-status={cell?.status ?? "none"}
-                className={cn(
-                  "flex-1",
-                  !dense && "min-w-px",
-                  cell === null || cell.status === null || cell.status === undefined
-                    ? "bg-line"
-                    : STATUS_FILL[cell.status],
-                  cell?.provisional === true && "strip-provisional",
-                )}
-              />
-            ))}
+            {cells.map((cell, index) => {
+              const status = cell?.status ?? null;
+              return (
+                <span
+                  // biome-ignore lint/suspicious/noArrayIndexKey: a slot is its place in time
+                  key={index}
+                  title={cell === null ? undefined : cellTitle(cell, resolution)}
+                  data-status={status ?? "none"}
+                  style={{ height: `${CELL_HEIGHT[status ?? "none"]}%` }}
+                  className={cn(
+                    "flex-1",
+                    !dense && "min-w-px",
+                    status === null ? NO_DATA_FILL : STATUS_FILL[status],
+                    cell?.provisional === true && "strip-provisional",
+                  )}
+                />
+              );
+            })}
           </div>
           {/* The bar's summary is read out already; this one is for the eye only. */}
           {timeline.data.cells.length === 0 && (

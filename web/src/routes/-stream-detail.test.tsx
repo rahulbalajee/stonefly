@@ -137,6 +137,12 @@ describe("a stream's page", () => {
       "title",
       expect.stringContaining(STALLED),
     );
+    // As on the overview's strips, the worse the taller: never colour alone.
+    const height = (status: string) =>
+      Number.parseFloat(
+        (timeline.querySelector(`[data-status="${status}"]`) as HTMLElement).style.height,
+      );
+    expect(height("down")).toBeGreaterThan(height("up"));
 
     await userEvent.click(within(history).getByRole("button", { name: "Hours" }));
     await waitFor(() =>

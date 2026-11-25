@@ -7,6 +7,20 @@ import type { Status } from "@/api/client";
 
 export type StripCell = Status | null;
 
+/**
+ * Each status's cell height, in percent of the strip: the worse, the taller. With colour this
+ * is a second sign (WCAG 1.4.1), so a strip reads for an operator who cannot tell the red from
+ * the green. Unknown (the monitor cannot see) sits between up and degraded: not an outage, but
+ * not to be read as healthy. A minute without data is a low mark, nothing to see.
+ */
+export const CELL_HEIGHT: Readonly<Record<Status | "none", number>> = {
+  none: 15,
+  up: 35,
+  unknown: 55,
+  degraded: 75,
+  down: 100,
+};
+
 export interface StripRun {
   status: StripCell;
   length: number;

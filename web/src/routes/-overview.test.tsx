@@ -90,6 +90,14 @@ describe("the overview", () => {
       "Last 60 minutes, oldest first: up for 56 min, degraded for 4 min. The last 5 min are still counting.",
     );
     expect(hour.querySelectorAll("[data-provisional]")).toHaveLength(5);
+    // A degraded minute is taller than an up one: its shape says it, not only its colour.
+    const height = (status: string) =>
+      Number.parseFloat(
+        (hour.querySelector(`[data-status="${status}"]`) as HTMLElement).style.height,
+      );
+    expect(height("degraded")).toBeGreaterThan(height("up"));
+    // The legend gives the key to the shapes in words.
+    expect(screen.getByText(/Taller is worse/)).toBeVisible();
     // A measure the endpoint has not got reads as the strip's legend says it: no data.
     expect(within(rowOf("Example News")).getAllByRole("cell")[4]).toHaveTextContent(/^No data$/);
     // One endpoint: nothing to say which, and nothing disagrees.
