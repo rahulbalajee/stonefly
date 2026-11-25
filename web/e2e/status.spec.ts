@@ -1,3 +1,4 @@
+import { FAKE_EPOCH } from "../src/test/fake-api";
 import { expect, realApi, test } from "./fixtures";
 
 // These play the event stream and the agents' findings through the fake API.
@@ -55,7 +56,10 @@ test("the page warns when live updates stop, and stops warning when they resume"
   api,
   live,
 }) => {
-  await page.clock.install();
+  // The page's clock starts where the fake API's does, so the times shown match its data.
+  // Liveness never depends on today's date: `ready` and the heartbeats both come from the
+  // fake's clock.
+  await page.clock.install({ time: FAKE_EPOCH });
   api.addChannel("Example Sports 1", {}, [
     { name: "primary", url: "https://origin.example.com/live/master.m3u8" },
   ]);

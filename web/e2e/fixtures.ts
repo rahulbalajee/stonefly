@@ -22,7 +22,9 @@ export const test = base.extend<Fixtures>({
     async ({ page }, use) => {
       const fake = new FakeApi();
       if (!realApi) {
-        // The event stream is played in the page itself: see fake-events.ts.
+        // The event stream is played in the page itself: see fake-events.ts. Its `ready`
+        // reads the fake's clock, so it and the fake's heartbeats share one timeline.
+        await page.exposeFunction("__stoneflyServerTime", () => fake.serverTime());
         await page.addInitScript(installFakeEventSource);
         await page.route("**/api/v1/**", async (route) => {
           const request = route.request();

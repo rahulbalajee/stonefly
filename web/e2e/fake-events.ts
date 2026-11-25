@@ -5,6 +5,10 @@
  * end after its first events. Instead the page gets this stand-in before any of its scripts
  * run (`page.addInitScript`). Every stream opens with `ready` like the server's (with an id on a
  * fresh stream, none on a resumed one), and the test sends the rest through `emit`.
+ *
+ * `ready`'s `live_from` is the fake API's clock (`window.__stoneflyServerTime`, exposed by the
+ * fixtures), never the page's: the page compares it with heartbeats from that same clock, and
+ * the page's clock is whatever date the test runs on.
  */
 
 import type { Page } from "@playwright/test";
@@ -19,6 +23,8 @@ interface PageEvents {
 declare global {
   interface Window {
     __stoneflyEvents: PageEvents;
+    /** The fake API's clock, from the test side; absent when the test exposes none. */
+    __stoneflyServerTime?: () => Promise<string>;
   }
 }
 
@@ -41,12 +47,10 @@ export function installFakeEventSource(): void {
       this.url = new URL(String(url), window.location.href).href;
       sources.push(this);
       const resumed = new URL(this.url).searchParams.has("last_event_id");
-      window.setTimeout(() => {
-        this.dispatch(
-          "ready",
-          { live_from: new Date().toISOString(), replayed: 0 },
-          resumed ? undefined : `ready-${sources.length}`,
-        );
+      const id = resumed ? undefined : `ready-${sources.length}`;
+      window.setTimeout(async () => {
+        const liveFrom = (await window.__stoneflyServerTime?.()) ?? new Date().toISOString();
+        this.dispatch("ready", { live_from: liveFrom, replayed: 0 }, id);
       }, 0);
     }
 

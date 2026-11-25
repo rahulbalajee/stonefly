@@ -72,6 +72,14 @@ export interface FakeEndpointHealth {
 const STRIP_MINUTES = 60;
 /** The newest minutes of a strip, counted from raw rounds and still open. */
 const PROVISIONAL_MINUTES = 5;
+/** The server sends a heartbeat after every 15 quiet seconds (ADR 0017). */
+const HEARTBEAT_MS = 15_000;
+/**
+ * Where the fake's own clock starts. It only moves forward, a second per write and a
+ * heartbeat's gap per heartbeat, so a browser test that sets the page's clock here sees the
+ * same moments the fake reports.
+ */
+export const FAKE_EPOCH = "2027-01-15T08:00:00Z";
 const RANK: Readonly<Record<Status, number>> = { unknown: 0, up: 1, degraded: 2, down: 3 };
 export const STATUS_NAMES: readonly Status[] = ["up", "degraded", "down", "unknown"];
 
@@ -237,7 +245,7 @@ export class FakeApi {
 
   private lastId = 0;
   private lastEventId = 0;
-  private now = Date.parse("2027-01-15T08:00:00Z");
+  private now = Date.parse(FAKE_EPOCH);
   private overrides: Override[] = [];
 
   /** Answers the next request matching `method` and `path` with `response`, once. */
@@ -374,9 +382,20 @@ export class FakeApi {
     this.health.set(endpointId, { ...this.healthOf(endpointId), ...changes });
   }
 
-  /** A heartbeat: the server has heard every change up to now. */
+  /**
+   * A heartbeat, a heartbeat's gap after the fake's last moment: the server has heard every
+   * change up to then. Each is newer than the last and than any stream's `ready`, which
+   * takes the fake's clock too (`serverTime`), so a heartbeat always proves the page live,
+   * whatever date the test runs on.
+   */
   heartbeat(): FakeEvent {
+    this.now += HEARTBEAT_MS;
     return { type: "heartbeat", id: this.nextEventId(), data: { live_as_of: this.stamp() } };
+  }
+
+  /** The fake server's clock now, RFC 3339: what a new stream's `ready` says as `live_from`. */
+  serverTime(): string {
+    return this.stamp();
   }
 
   // ---- seeding and other operators' changes, for tests -------------------------------------
