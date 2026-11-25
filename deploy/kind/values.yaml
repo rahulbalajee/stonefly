@@ -41,6 +41,13 @@ gateway:
 # The engine keeps the chart's two replicas, so kind runs two engines side by side with no
 # leader, as every deployed environment does; kind-smoke checks both are ready.
 
+# Two probe agents, as kind-smoke's E4 needs: it kills one and checks its streams move to the
+# other. Their token is in the chart's default Secret, stonefly-agent-token, which up.sh creates
+# with `stonefly-server agent-token create` (region home) and pipes straight in. Their fetch
+# allowance is the fake origin's address alone (testorigin.clusterIP, as a /32).
+agent:
+  replicas: 2
+
 networkPolicy:
   enabled: true
   # The agent port keeps the chart's peers (networkPolicy.agentFrom): pods labelled

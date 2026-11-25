@@ -223,13 +223,13 @@ web-dev:
 
 revision := `git rev-parse --short=12 HEAD 2>/dev/null || echo dev`
 
-# Build the images for the local architecture: server, console, and the fake origin.
-images: testorigin-image
+# Build the images for the local architecture: server, console, probe agent and the fake
+# origin.
+images: testorigin-image agent-image
     docker build -f Dockerfile.server --build-arg STONEFLY_BUILD_REVISION={{ revision }} -t stonefly-server:dev .
     docker build -f Dockerfile.web -t stonefly-web:dev .
 
-# Build the probe agent's image for the local architecture. Not part of `images` until the
-# chart deploys agents.
+# Build the probe agent's image for the local architecture.
 agent-image:
     docker build -f Dockerfile.agent --build-arg STONEFLY_BUILD_REVISION={{ revision }} -t stonefly-agent:dev .
 
@@ -360,6 +360,7 @@ helm-check:
 
 # STONEFLY_KIND_CLUSTER and STONEFLY_KIND_HOST_PORT (defaults stonefly and 8088) run a second
 # cluster beside the usual one; kind-smoke and kind-down read them too.
+# The agents' token comes from `stonefly-server agent-token create`, piped into its Secret.
 # Create the kind cluster, build and load the images, create the secrets key, install the chart.
 kind-up: images
     deploy/kind/up.sh

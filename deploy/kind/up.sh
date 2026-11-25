@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Creates (or reuses) the kind cluster, installs the Gateway and PostgreSQL, creates the
-# secrets key, loads the locally built images and installs the chart. Safe to re-run: every
-# step converges.
+# secrets key, loads the locally built images, installs the chart and gives the probe agents
+# their token. Safe to re-run: every step converges.
 #
 # STONEFLY_KIND_CLUSTER and STONEFLY_KIND_HOST_PORT (defaults stonefly and 8088) run a second
 # cluster beside the usual one, for example to try a branch without touching it:
@@ -20,6 +20,14 @@ ENVOY_GATEWAY_VERSION=v1.10.0
 # (server.secretsKey.existingSecret and activeKey).
 SECRETS_KEY_SECRET=stonefly-secrets-key
 SECRETS_KEY_ENTRY=key
+# The Secret and entry the agents read their token from (agent.token.existingSecret and key),
+# and the token behind it: the dev user's tenant, a name for people, and the region every agent
+# presenting it probes from (the token decides the region, not the agent).
+AGENT_TOKEN_SECRET=stonefly-agent-token
+AGENT_TOKEN_ENTRY=token
+AGENT_TOKEN_TENANT=default
+AGENT_TOKEN_NAME=kind-agents
+AGENT_REGION=home
 
 step() { printf '\n==> %s\n' "$*"; }
 
@@ -74,7 +82,7 @@ fi
 
 step "Images"
 # Tag by content, so a rebuilt image always rolls the pods and an unchanged one never does.
-images=(stonefly-server stonefly-web stonefly-testorigin)
+images=(stonefly-server stonefly-web stonefly-testorigin stonefly-agent)
 ids=()
 for image in "${images[@]}"; do
   ids+=("$(docker image inspect "${image}:dev" --format '{{.Id}}')")
@@ -88,13 +96,112 @@ done
 kind load docker-image --name "$CLUSTER" "${tagged[@]}"
 echo "loaded tag ${tag}"
 
+step "Fake origin address"
+# The fake origin's media Service has a pinned address (testorigin.clusterIP), which the agents'
+# fetch policy admits as a /32. A cluster set up before the pin gave the Service another one,
+# and a Service's address cannot change in place: delete it, and the chart recreates it.
+wanted_ip="$(helm template stonefly deploy/helm/stonefly -f deploy/kind/values.yaml \
+  --show-only templates/testorigin.yaml | awk '$1 == "clusterIP:" { print $2; exit }')"
+current_ip="$(kubectl --context "$CONTEXT" -n stonefly get service stonefly-testorigin \
+  --ignore-not-found -o jsonpath='{.spec.clusterIP}')"
+if [ -z "$wanted_ip" ]; then
+  echo "deploy/kind/values.yaml pins no address for the fake origin (testorigin.clusterIP)" >&2
+  exit 1
+elif [ -n "$current_ip" ] && [ "$current_ip" != "$wanted_ip" ]; then
+  echo "the fake origin's Service has ${current_ip}, not ${wanted_ip}: recreating it"
+  kubectl --context "$CONTEXT" -n stonefly delete service stonefly-testorigin
+else
+  echo "the fake origin's Service is at ${wanted_ip} or not created yet"
+fi
+
+# Whether the agent token Secret holds a token the database knows and has not revoked. Only the
+# token's SHA-256 leaves the Secret, which is all the database stores of it anyway; the token
+# itself is never printed. False when the Secret or the agent_tokens table is missing (a fresh
+# cluster, or a PostgreSQL pod that lost its emptyDir).
+agent_token_live() {
+  local digest live
+  if [ -z "$(kubectl --context "$CONTEXT" -n stonefly get secret "$AGENT_TOKEN_SECRET" \
+    --ignore-not-found -o name)" ]; then
+    return 1
+  fi
+  digest="$(kubectl --context "$CONTEXT" -n stonefly get secret "$AGENT_TOKEN_SECRET" \
+    -o "jsonpath={.data.${AGENT_TOKEN_ENTRY}}" | base64 -d | shasum -a 256 | cut -c1-64)"
+  live="$(kubectl --context "$CONTEXT" -n stonefly-deps exec deploy/postgres -- \
+    psql -U stonefly -d stonefly -Atc "select count(*) from agent_tokens
+      where token_hash = decode('${digest}', 'hex') and revoked_at is null" 2>/dev/null || true)"
+  [ "$live" = 1 ]
+}
+
+# stonefly-server's agent-token command, run in the server's pod: it has the database URL and
+# the network path to PostgreSQL (ADR 0013: tokens are made by whoever may reach the database).
+agent_token_command() {
+  kubectl --context "$CONTEXT" -n stonefly exec deploy/stonefly-server -c server -- \
+    /usr/local/bin/stonefly-server agent-token "$@"
+}
+
+# Creates the agent token and puts it straight into its Secret: from the command's output
+# through a pipe into `kubectl create secret`, never a file, a variable, an argument or the
+# terminal. `create`, not `apply`, which would copy it into an annotation. The token is the
+# only output line of its shape (sfa_ and 64 hexadecimal characters).
+create_agent_token() {
+  local base="http://localhost:${HOST_PORT}" stale
+  # The tenant the token belongs to is the dev user's, which the API provisions on its first
+  # request.
+  for _ in $(seq 1 60); do
+    if curl -fsS -o /dev/null "${base}/api/v1/me"; then break; fi
+    sleep 2
+  done
+  curl -fsS -o /dev/null "${base}/api/v1/me"
+  # A live token of the same name is left over from an earlier run whose Secret went stale or
+  # missing. Revoke it, so its name is free and nothing it granted outlives it.
+  stale="$(agent_token_command list --tenant "$AGENT_TOKEN_TENANT" \
+    | awk -v name="$AGENT_TOKEN_NAME" 'NR > 1 && $4 == "-" && $5 == name { print $1 }')"
+  for id in $stale; do
+    echo "revoking the stale agent token ${id}"
+    agent_token_command revoke --tenant "$AGENT_TOKEN_TENANT" --id "$id" >/dev/null
+  done
+  kubectl --context "$CONTEXT" -n stonefly delete secret "$AGENT_TOKEN_SECRET" --ignore-not-found
+  if ! agent_token_command create --tenant "$AGENT_TOKEN_TENANT" --name "$AGENT_TOKEN_NAME" \
+    --region "$AGENT_REGION" \
+    | grep -Ex 'sfa_[0-9a-f]{64}' | tr -d '\n' \
+    | kubectl --context "$CONTEXT" -n stonefly create secret generic "$AGENT_TOKEN_SECRET" \
+      --from-file="${AGENT_TOKEN_ENTRY}=/dev/stdin" >/dev/null \
+    || ! agent_token_live; then
+    kubectl --context "$CONTEXT" -n stonefly delete secret "$AGENT_TOKEN_SECRET" --ignore-not-found
+    echo "could not put a live agent token into Secret ${AGENT_TOKEN_SECRET}" >&2
+    exit 1
+  fi
+  echo "created agent token ${AGENT_TOKEN_NAME} (region ${AGENT_REGION}) into Secret ${AGENT_TOKEN_SECRET}"
+}
+
+install_chart() {
+  helm upgrade --install stonefly deploy/helm/stonefly \
+    --namespace stonefly \
+    --kube-context "$CONTEXT" \
+    -f deploy/kind/values.yaml \
+    --set image.tag="$tag" \
+    --wait --timeout 5m \
+    "$@"
+}
+
+step "Agent token"
+if agent_token_live; then
+  echo "Secret ${AGENT_TOKEN_SECRET} holds a live agent token; keeping it"
+  token_ready=yes
+else
+  echo "no live agent token yet: installing without agents, then creating it"
+  token_ready=no
+fi
+
 step "Stonefly chart"
-helm upgrade --install stonefly deploy/helm/stonefly \
-  --namespace stonefly \
-  --kube-context "$CONTEXT" \
-  -f deploy/kind/values.yaml \
-  --set image.tag="$tag" \
-  --wait --timeout 5m
+if [ "$token_ready" = no ]; then
+  # The token needs the migrated database and the dev tenant, so the server must run first; the
+  # agents need the token. Install without agents, create it, then install them.
+  install_chart --set agent.replicas=0
+  kubectl --context "$CONTEXT" -n stonefly wait --for=condition=Programmed gateway/stonefly --timeout 120s
+  create_agent_token
+fi
+install_chart
 
 step "Gateway route"
 kubectl --context "$CONTEXT" -n stonefly wait --for=condition=Programmed gateway/stonefly --timeout 120s
@@ -107,6 +214,7 @@ Stonefly is running on kind (cluster ${CLUSTER}).
   API docs   http://localhost:${HOST_PORT}/api/docs
   Fake origin, in the cluster:
              http://stonefly-testorigin.stonefly.svc.cluster.local:8080/live/demo/master.m3u8
+  Probe agents: kubectl --context ${CONTEXT} -n stonefly get pods -l app.kubernetes.io/component=agent
 Check it:    just kind-smoke
 Remove it:   just kind-down
 EOF
