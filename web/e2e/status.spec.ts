@@ -74,6 +74,27 @@ test("the page warns when live updates stop, and stops warning when they resume"
   await expect(page.getByText("Live", { exact: true })).toBeVisible();
 });
 
+test("a day of minutes fits the timeline, newest minute included", async ({ page, api }) => {
+  const { channel, endpoints } = api.addChannel("Example Sports 1", {}, [
+    { name: "primary", url: "https://origin.example.com/live/master.m3u8" },
+  ]);
+  const primary = endpoints[0];
+  if (primary === undefined) throw new Error("no endpoint");
+  api.setStatus(primary.id, "down", STALLED, { strip: new Array(60).fill("down") });
+
+  await page.goto(`/streams/${channel.id}?endpoint=${primary.id}&resolution=minute`);
+  const bar = page.getByRole("region", { name: "History" }).getByRole("img");
+  await expect(bar).toHaveAccessibleName(/^60 minutes with reads/);
+  // 1440 slots in a bar under 1440 px wide: the newest, at the right, must still be inside it.
+  const box = await bar.boundingBox();
+  const newest = await bar.locator('[data-status="down"]').last().boundingBox();
+  expect(box).not.toBeNull();
+  expect(newest).not.toBeNull();
+  if (box === null || newest === null) return;
+  expect(newest.x + newest.width).toBeLessThanOrEqual(box.x + box.width + 0.5);
+  expect(newest.width).toBeGreaterThan(0);
+});
+
 test("Test reads the URL before saving and shows the ladder; saving opens the stream", async ({
   page,
   api,

@@ -139,6 +139,9 @@ function cellTitle(cell: TimelineCell, resolution: TimelineResolution): string {
   return `${when} ${word}${reason}${failed}${cell.provisional ? ", still counting" : ""}`;
 }
 
+/** Above this many slots the timeline drops the gaps between them (see `TimelineSection`). */
+const DENSE_SLOTS = 300;
+
 const UNIT: Readonly<Record<TimelineResolution, [string, string]>> = {
   poll: ["round", "rounds"],
   minute: ["minute", "minutes"],
@@ -198,6 +201,11 @@ function TimelineSection({
 }) {
   const api = useApiClient();
   const timeline = useQuery(timelineQuery(api, endpointId, resolution));
+  const cells = timeline.data === undefined ? [] : slots(timeline.data);
+  // A day of minutes is 1440 slots: with a pixel's gap and a pixel's minimum each they would
+  // overflow the bar and hide its newest end. Past a few hundred, slots touch and may be
+  // narrower than a pixel; runs of one status still read as bands.
+  const dense = cells.length > DENSE_SLOTS;
   return (
     <section aria-labelledby="timeline-heading" className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -227,16 +235,20 @@ function TimelineSection({
           <div
             role="img"
             aria-label={timelineSummary(timeline.data)}
-            className="flex h-6 items-stretch gap-px overflow-hidden rounded-sm"
+            className={cn(
+              "flex h-6 items-stretch overflow-hidden rounded-sm",
+              dense ? "bg-line" : "gap-px",
+            )}
           >
-            {slots(timeline.data).map((cell, index) => (
+            {cells.map((cell, index) => (
               <span
                 // biome-ignore lint/suspicious/noArrayIndexKey: a slot is its place in time
                 key={index}
                 title={cell === null ? undefined : cellTitle(cell, resolution)}
                 data-status={cell?.status ?? "none"}
                 className={cn(
-                  "min-w-px flex-1",
+                  "flex-1",
+                  !dense && "min-w-px",
                   cell === null || cell.status === null || cell.status === undefined
                     ? "bg-line"
                     : STATUS_FILL[cell.status],
