@@ -226,12 +226,15 @@ pub(crate) fn split(
 }
 
 /// A ladder of `renditions` variants (`r0/index.m3u8`, ...) at `/master.m3u8`, behind the
-/// session's HTTP port, whose media playlists never change. Every playlist answer takes
-/// `delay`; the most playlist fetches in flight at once is kept, and each path served.
+/// session's HTTP port, whose media playlists never change unless [`LadderHttp::live`]. Every
+/// playlist answer takes `delay`; the most playlist fetches in flight at once is kept, and
+/// each path served.
 pub(crate) struct LadderHttp {
     clock: PausedClock,
     renditions: usize,
     delay: Duration,
+    live: bool,
+    segment_delay: Duration,
     in_flight: AtomicUsize,
     peak: AtomicUsize,
     served: Mutex<Vec<String>>,
@@ -243,10 +246,24 @@ impl LadderHttp {
             clock: clock.clone(),
             renditions,
             delay,
+            live: false,
+            segment_delay: Duration::ZERO,
             in_flight: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             served: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Media playlists that gain a 4 s segment every 4 s of the test, keeping the newest 3.
+    pub(crate) fn live(mut self) -> Self {
+        self.live = true;
+        self
+    }
+
+    /// Every segment download takes `delay`.
+    pub(crate) fn segment_delay(mut self, delay: Duration) -> Self {
+        self.segment_delay = delay;
+        self
     }
 
     /// The most playlist fetches that were in flight at once.
@@ -274,10 +291,20 @@ impl LadderHttp {
             .strip_suffix("/index.m3u8")?
             .parse()
             .ok()?;
+        let newest = if self.live {
+            3 + self.clock.elapsed().as_secs() / 4
+        } else {
+            3
+        };
         (index < self.renditions).then(|| {
-            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:1\n\
-             #EXTINF:4.0,\n1.ts\n#EXTINF:4.0,\n2.ts\n#EXTINF:4.0,\n3.ts\n"
-                .to_owned()
+            let mut body = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{}\n",
+                newest - 2
+            );
+            for sequence in newest - 2..=newest {
+                body.push_str(&format!("#EXTINF:4.0,\n{sequence}.ts\n"));
+            }
+            body
         })
     }
 }
@@ -294,6 +321,8 @@ impl Http for LadderHttp {
             self.peak.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        } else {
+            tokio::time::sleep(self.segment_delay).await;
         }
         let body = if playlist {
             self.body(url.path())

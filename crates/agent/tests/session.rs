@@ -824,3 +824,49 @@ async fn a_long_target_duration_paces_only_its_own_playlist() {
         .collect();
     assert!(keys.contains("subs/index.m3u8"), "{keys:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn segment_samples_reach_every_rendition_of_a_long_ladder() {
+    // Ten renditions under Full, each gaining a segment every 4 s, on a CDN where a segment
+    // takes 6 s to download: demand outruns any fixed number of downloads at once. The last
+    // renditions of the ladder (often its audio and subtitles) must still be sampled.
+    let clock = PausedClock::new();
+    let http = Arc::new(
+        LadderHttp::new(&clock, 10, Duration::from_millis(10))
+            .live()
+            .segment_delay(Duration::from_secs(6)),
+    );
+    let (sink, _receiver) = ObservationSink::channel(100_000);
+    let sessions = ProbeSessions::new(
+        Arc::new(Registries::builtin()),
+        http.clone(),
+        Arc::new(clock.clone()),
+        sink,
+        SessionSettings::default(),
+    );
+    let stop = CancellationToken::new();
+    let task = sessions.start(
+        assignment(
+            "http://origin.example/master.m3u8",
+            profile("full"),
+            None,
+            &[],
+        ),
+        stop.clone(),
+    );
+    sleep(60.0).await;
+    stop.cancel();
+    task.await.unwrap();
+
+    let mut sampled: BTreeMap<String, usize> = BTreeMap::new();
+    for path in http.served() {
+        if let Some(segment) = path.strip_suffix(".ts") {
+            let rendition = segment.split('/').nth(1).unwrap().to_owned();
+            *sampled.entry(rendition).or_default() += 1;
+        }
+    }
+    assert_eq!(sampled.len(), 10, "{sampled:?}");
+    // One download at a time each, each taking 6 s, new segments every 4 s: one sample
+    // every 8 s, about seven a minute, for the first rendition as for the last.
+    assert!(sampled.values().all(|count| *count >= 6), "{sampled:?}");
+}

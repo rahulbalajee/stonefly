@@ -359,6 +359,11 @@ impl Plan {
         }
     }
 
+    /// How many renditions the session reads now.
+    pub(crate) fn rendition_count(&self) -> usize {
+        self.target_keys().len()
+    }
+
     fn target_keys(&self) -> Vec<RenditionKey> {
         match &self.mode {
             Mode::Unknown => Vec::new(),

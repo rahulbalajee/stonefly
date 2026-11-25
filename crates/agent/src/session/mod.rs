@@ -18,6 +18,7 @@
 
 mod plan;
 
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,8 +50,9 @@ pub struct SessionSettings {
     pub ladder_every: Duration,
     /// The target duration assumed until a playlist states its own.
     pub default_target: Duration,
-    /// Segment downloads one session runs at once; a sample due beyond it is skipped and
-    /// counted, so a slow CDN cannot pile up downloads.
+    /// Segment downloads one session runs at once, raised to one per rendition it reads; a
+    /// sample due beyond it is skipped and counted, so a slow CDN cannot pile up downloads.
+    /// Each rendition may hold an equal share ([`sample_slot_free`]).
     pub max_samples_in_flight: usize,
     /// The most new segments one read samples under `every new segment`.
     pub max_new_segments: usize,
@@ -217,6 +219,8 @@ struct Session {
     plan: Plan,
     reads: JoinSet<Done>,
     samples: JoinSet<()>,
+    /// The rendition of each segment download under way, by task.
+    downloads: HashMap<tokio::task::Id, domain::RenditionKey>,
     round: Option<Round>,
     rounds: u64,
     parts: Parts,
@@ -261,6 +265,7 @@ impl Session {
             plan,
             reads: JoinSet::new(),
             samples: JoinSet::new(),
+            downloads: HashMap::new(),
             round: None,
             rounds: 0,
             parts,
@@ -296,7 +301,6 @@ impl Session {
     /// Starts reading every playlist that is due, as one round.
     async fn start_due(&mut self) {
         self.refresh_source(Instant::now()).await;
-        while self.samples.try_join_next().is_some() {}
         let now = Instant::now();
         let due = self.plan.due(now, &self.url);
         if due.is_empty() {
@@ -477,9 +481,29 @@ impl Session {
         RenditionRead::from_domain(&read, Some(request_record(&fetch.record)))
     }
 
-    /// Downloads one segment in the background and reports it when done.
+    /// Downloads one segment in the background and reports it when done, unless its rendition
+    /// has used its share of the session's downloads.
     fn sample(&mut self, order: SampleOrder) {
-        if self.samples.len() >= self.parts.settings.max_samples_in_flight {
+        while let Some(joined) = self.samples.try_join_next_with_id() {
+            // A download that panicked frees its slot as one that finished does.
+            let id = match joined {
+                Ok((id, ())) => id,
+                Err(error) => error.id(),
+            };
+            self.downloads.remove(&id);
+        }
+        let own = self
+            .downloads
+            .values()
+            .filter(|key| **key == order.key)
+            .count();
+        let free = sample_slot_free(
+            self.samples.len(),
+            own,
+            self.plan.rendition_count(),
+            self.parts.settings.max_samples_in_flight,
+        );
+        if !free {
             metrics::counter!("stonefly_agent_samples_skipped_total").increment(1);
             return;
         }
@@ -493,7 +517,8 @@ impl Session {
         let http = self.parts.http.clone();
         let sink = self.parts.sink.clone();
         let (endpoint_id, generation) = (self.endpoint_id, self.generation);
-        self.samples.spawn(async move {
+        let key = order.key.clone();
+        let download = self.samples.spawn(async move {
             let fetch = http.fetch(&request).await;
             record_fetch(RequestKind::Segment, &fetch);
             let record = &fetch.record;
@@ -524,6 +549,7 @@ impl Session {
                 item: Item::Sample(Sample::from_domain(&sample, Some(request_record(record)))),
             });
         });
+        self.downloads.insert(download.id(), key);
     }
 
     fn emit(&self, item: Item) {
@@ -564,6 +590,19 @@ impl Session {
             }
         }
     }
+}
+
+/// Whether a rendition with `own` downloads under way may start another, while the session has
+/// `total` under way, reads `renditions` and is allowed `limit`. The limit is raised to one per
+/// rendition, and each rendition may hold an equal share of it, at least one: downloads start
+/// as reads complete, which is in ladder order when the CDN is even, so a plain limit would
+/// give every slot to the first renditions listed each time and never sample the last ones
+/// (the audio and subtitles tracks a ladder lists after its variants).
+fn sample_slot_free(total: usize, own: usize, renditions: usize, limit: usize) -> bool {
+    let renditions = renditions.max(1);
+    let limit = limit.max(renditions);
+    let share = (limit / renditions).max(1);
+    own < share && total < limit
 }
 
 async fn sleep_until(at: Option<Instant>) {
@@ -610,6 +649,20 @@ mod tests {
         assert_eq!(direct_key(&url).unwrap().as_str(), "playlist");
         let long = Url::parse(&format!("https://cdn.example.com/{}", "a".repeat(600))).unwrap();
         assert_eq!(direct_key(&long).unwrap().as_str().len(), 512);
+    }
+
+    #[test]
+    fn each_rendition_has_an_equal_share_of_the_downloads() {
+        // Three renditions under the default of eight: two each.
+        assert!(sample_slot_free(4, 1, 3, 8));
+        assert!(!sample_slot_free(4, 2, 3, 8));
+        // Ten renditions: the limit rises to ten, one each.
+        assert!(sample_slot_free(9, 0, 10, 8));
+        assert!(!sample_slot_free(9, 1, 10, 8));
+        assert!(!sample_slot_free(10, 0, 10, 8));
+        // Before the ladder is read, or a limit of zero: one at a time.
+        assert!(sample_slot_free(0, 0, 0, 0));
+        assert!(!sample_slot_free(1, 0, 0, 0));
     }
 
     #[test]
