@@ -74,8 +74,12 @@ describe("settings: agents", () => {
     const table = await screen.findByRole("table", { name: "Agents" });
     expect(within(table).getAllByRole("rowheader")).toHaveLength(2);
     expect(screen.getByText("Showing 2 agents, more to load")).toBeInTheDocument();
+    // The next page is read later, on a server clock 15 s on: its "ago" counts from its own read.
+    fake.heartbeat();
     await userEvent.click(screen.getByRole("button", { name: "Show more" }));
     await waitFor(() => expect(within(table).getAllByRole("rowheader")).toHaveLength(3));
+    expect(row("probe-eu-old")).toHaveTextContent("60 min 15 s ago");
+    expect(row("probe-eu-1")).toHaveTextContent("3.0 s ago");
   });
 
   it("is not offered without agents:read, and says why when opened anyway", async () => {

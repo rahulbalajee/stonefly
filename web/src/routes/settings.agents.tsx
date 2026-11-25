@@ -42,8 +42,11 @@ function Agents() {
   const navigate = Route.useNavigate();
   const api = useApiClient();
   const list = useInfiniteQuery(agentListQuery(api, live));
-  const agents = list.data?.pages.flatMap((page) => page.items) ?? [];
-  const asOf = list.data?.pages[0]?.as_of;
+  // Each page is read at its own moment ("Show more" much later than the first): an agent's
+  // "ago" counts from the read that brought it.
+  const agents =
+    list.data?.pages.flatMap((page) => page.items.map((agent) => ({ agent, asOf: page.as_of }))) ??
+    [];
   const forbidden = list.error instanceof ApiError && list.error.status === 403;
 
   return (
@@ -132,7 +135,7 @@ function Agents() {
                   </tr>
                 </thead>
                 <tbody>
-                  {agents.map((agent) => (
+                  {agents.map(({ agent, asOf }) => (
                     <AgentRow key={agent.id} agent={agent} asOf={asOf} />
                   ))}
                 </tbody>
@@ -160,14 +163,13 @@ function Agents() {
   );
 }
 
-/** How long before the list was read, on the server's clock: no skew from this machine. */
-function seenAgo(lastSeen: string, asOf: string | undefined): string {
-  if (asOf === undefined) return "";
+/** How long before its page was read, on the server's clock: no skew from this machine. */
+function seenAgo(lastSeen: string, asOf: string): string {
   const ms = Date.parse(asOf) - Date.parse(lastSeen);
   return Number.isFinite(ms) && ms >= 0 ? `${formatMs(ms)} ago` : "";
 }
 
-function AgentRow({ agent, asOf }: { agent: Agent; asOf: string | undefined }) {
+function AgentRow({ agent, asOf }: { agent: Agent; asOf: string }) {
   const offset = agent.clock_offset_ms;
   const large = offset !== null && offset !== undefined && Math.abs(offset) > LARGE_OFFSET_MS;
   return (
