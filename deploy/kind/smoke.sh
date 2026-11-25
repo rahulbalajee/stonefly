@@ -1,19 +1,42 @@
 #!/usr/bin/env bash
 # End-to-end check of a running kind stack (`just kind-up`): the route, the API backed by
-# PostgreSQL, the console's security headers, readiness, and the browser flow with the real
-# API and the real web server.
+# PostgreSQL, the console's security headers, readiness, the secrets key, the fake origin,
+# the NetworkPolicies, and the browser flow with the real API and the real web server.
+# STONEFLY_KIND_CLUSTER and STONEFLY_KIND_HOST_PORT pick another cluster, as for up.sh.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-CONTEXT=kind-stonefly
-BASE=http://localhost:8088
+CLUSTER="${STONEFLY_KIND_CLUSTER:-stonefly}"
+CONTEXT="kind-${CLUSTER}"
+BASE="http://localhost:${STONEFLY_KIND_HOST_PORT:-8088}"
 failures=0
 
 pass() { printf '  ok    %s\n' "$*"; }
 fail() { printf '  FAIL  %s\n' "$*" >&2; failures=$((failures + 1)); }
 
-echo "Smoke test against ${BASE}"
+# Pods matching a label selector that are not on their way out. Right after an upgrade the
+# previous pods terminate for up to their grace period, and their logs and readiness describe
+# the release being replaced.
+current_pods() {
+  kubectl --context "$CONTEXT" -n stonefly get pods -l "$1" --field-selector=status.phase=Running \
+    -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.deletionTimestamp}{"\n"}{end}' \
+    | awk 'NF == 1 { print $1 }'
+}
+
+forward=""
+cleanup() {
+  if [ -n "$forward" ]; then kill "$forward" 2>/dev/null || true; fi
+  kubectl --context "$CONTEXT" delete -f deploy/kind/smoke-clients.yaml \
+    --ignore-not-found --wait=false >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+echo "Smoke test against ${BASE} (cluster ${CLUSTER})"
+
+# Client pods for the in-cluster checks further down; created first so their image pull
+# overlaps the checks before them.
+kubectl --context "$CONTEXT" apply -f deploy/kind/smoke-clients.yaml >/dev/null
 
 # Retry briefly: right after install the Gateway may still be programming its routes.
 for _ in $(seq 1 30); do
@@ -52,7 +75,6 @@ fi
 # Readiness is on the operations port, which the Gateway never exposes.
 kubectl --context "$CONTEXT" -n stonefly port-forward svc/stonefly-server-ops 19090:9090 >/dev/null 2>&1 &
 forward=$!
-trap 'kill "$forward" 2>/dev/null || true' EXIT
 sleep 2
 ready="$(curl -fsS http://127.0.0.1:19090/readyz || true)"
 if printf '%s' "$ready" | grep -q '"postgres":"ok"'; then
@@ -67,6 +89,57 @@ if [ -n "$schema" ]; then
   pass "the migration job applied schema version ${schema}"
 else
   fail "no applied migrations found"
+fi
+
+# The server runs in the environment its Deployment sets, with the secrets key the chart mounts
+# from the Secret up.sh created (ADR 0014). Each server pod's start log says both, and sealing
+# a credential proves the key works: without one, creating an auth profile answers 503.
+environment="$(kubectl --context "$CONTEXT" -n stonefly get deployment/stonefly-server \
+  -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="STONEFLY_ENVIRONMENT")].value}')"
+server_pods="$(current_pods app.kubernetes.io/component=server)"
+for pod in $server_pods; do
+  # The start lines come first; a long-lived pod's request log does not matter here.
+  start_log="$(kubectl --context "$CONTEXT" -n stonefly logs "$pod" -c server 2>/dev/null \
+    | head -n 50 || true)"
+  if [ -n "$environment" ] && printf '%s\n' "$start_log" | grep '"message":"serving"' \
+    | grep -qi "\"environment\":\"${environment}\""; then
+    pass "${pod} runs in its configured environment (${environment})"
+  else
+    fail "${pod}: the start log does not show environment '${environment:-unset}'"
+  fi
+  key_line="$(printf '%s\n' "$start_log" | grep '"message":"secrets key loaded"' | tail -n1 || true)"
+  if [ -z "$key_line" ] || printf '%s\n' "$start_log" | grep -q 'no secrets key'; then
+    fail "${pod} did not load a secrets key"
+    continue
+  fi
+  key_id="$(printf '%s' "$key_line" | sed -nE 's/.*"key_id":"([^"]+)".*/\1/p')"
+  pass "${pod} loaded the mounted secrets key (key id ${key_id:-unknown})"
+  # The chart asks for mode 0400 and Kubernetes adds group read for the pod's fsGroup (the
+  # server's own group), so the file arrives as 0440. The server accepts that and warns only
+  # when others have access or the group may write the file, which must never happen here.
+  key_warning="$(printf '%s\n' "$start_log" | grep 'secrets key file is open to others' \
+    | tail -n1 || true)"
+  if [ -z "$key_warning" ]; then
+    pass "${pod}: the server found the secrets key file closed to others"
+  else
+    key_mode="$(printf '%s' "$key_warning" | sed -nE 's/.*"mode":"([0-7]+)".*/\1/p')"
+    fail "${pod}: the secrets key file is open to others or writable by its group (mode ${key_mode:-unknown})"
+  fi
+done
+[ -n "$server_pods" ] || fail "no running server pod"
+profile_name="kind-smoke-$(date +%s)-$$"
+created="$(curl -sS -w '\n%{http_code}' -H 'content-type: application/json' \
+  -d "{\"name\":\"${profile_name}\",\"allowed_hosts\":[\"cdn.example.com\"],\"credential\":{\"kind\":\"static\",\"headers\":{\"X-Smoke\":\"smoke-value\"}}}" \
+  "${BASE}/api/v1/auth-profiles" || true)"
+status="$(printf '%s\n' "$created" | tail -n1)"
+profile_id="$(printf '%s\n' "$created" | sed -nE 's/.*"id":"([0-9a-f-]{36})".*/\1/p' | head -n1)"
+if [ "$status" = "201" ] && [ -n "$profile_id" ]; then
+  pass "an auth profile's credential is sealed with the key (201)"
+  deleted="$(curl -s -o /dev/null -w '%{http_code}' -X DELETE \
+    "${BASE}/api/v1/auth-profiles/${profile_id}?version=1")"
+  [ "$deleted" = "204" ] || fail "deleting the smoke auth profile returned ${deleted}"
+else
+  fail "creating an auth profile returned ${status:-no response}"
 fi
 
 nonroot="$(kubectl --context "$CONTEXT" -n stonefly get pods \
@@ -95,11 +168,55 @@ else
   fail "cluster pods cannot reach the operations port"
 fi
 
+# The fake origin, from inside the cluster. Both client pods sit in the stonefly namespace and
+# differ only in the label the origin's NetworkPolicy admits to its control port.
+if kubectl --context "$CONTEXT" -n stonefly wait --for=condition=Ready \
+  pod/kind-smoke-runner pod/kind-smoke-stranger --timeout 120s >/dev/null; then
+  in_pod() {
+    local pod="$1" url="$2"
+    kubectl --context "$CONTEXT" -n stonefly exec "$pod" -- wget -q -T 3 -O - "$url" 2>/dev/null
+  }
+  media=http://stonefly-testorigin.stonefly.svc.cluster.local:8080
+  control=http://stonefly-testorigin-control.stonefly.svc.cluster.local:8081
+  playlist="${media}/live/demo/720p/index.m3u8"
+  sequence() { printf '%s\n' "$1" | sed -nE 's/^#EXT-X-MEDIA-SEQUENCE:([0-9]+).*/\1/p'; }
+  first="$(in_pod kind-smoke-stranger "$playlist" || true)"
+  # One segment lasts 4 s, so a live playlist has moved on 6 s later.
+  sleep 6
+  second="$(in_pod kind-smoke-stranger "$playlist" || true)"
+  before="$(sequence "$first")"
+  after="$(sequence "$second")"
+  if [ -n "$before" ] && [ -n "$after" ] && [ "$after" -gt "$before" ] \
+    && ! printf '%s\n' "$second" | grep -q '^#EXT-X-ENDLIST'; then
+    pass "the fake origin serves a live playlist in the cluster (media sequence ${before} then ${after})"
+  else
+    fail "no live playlist from the fake origin (media sequence '${before}' then '${after}')"
+  fi
+  if in_pod kind-smoke-runner "${control}/control/streams" | grep -q '"demo"'; then
+    pass "a test-runner pod reaches the fake origin's control API"
+  else
+    fail "a test-runner pod cannot reach the fake origin's control API"
+  fi
+  # The refusal only means something if the same pod reaches the media port, which it just
+  # did for the playlist.
+  if [ -z "$before" ]; then
+    fail "cannot judge the control port: the unlabelled pod could not read the media port either"
+  elif in_pod kind-smoke-stranger "${control}/control/streams" >/dev/null; then
+    fail "a pod without the test-runner label reached the fake origin's control API"
+  else
+    pass "a pod without the test-runner label is refused on the control port, yet reads the media port"
+  fi
+else
+  fail "the smoke client pods did not start"
+fi
+
 # Kubelet probes come from the node, which the policies do not list. Ready pods with no
 # restarts mean the CNI lets them through.
+# Pods still terminating after an upgrade are not ready by design, so they are left out.
 unready="$(kubectl --context "$CONTEXT" -n stonefly get pods -l app.kubernetes.io/part-of=stonefly \
   --field-selector=status.phase=Running \
-  -o jsonpath='{range .items[*]}{.metadata.name} ready={.status.containerStatuses[0].ready} restarts={.status.containerStatuses[0].restartCount}{"\n"}{end}')"
+  -o jsonpath='{range .items[*]}{.metadata.name} ready={.status.containerStatuses[0].ready} restarts={.status.containerStatuses[0].restartCount} {.metadata.deletionTimestamp}{"\n"}{end}' \
+  | awk 'NF == 3')"
 if printf '%s\n' "$unready" | grep -q 'ready=true restarts=0' \
   && ! printf '%s\n' "$unready" | grep -qv 'ready=true restarts=0'; then
   pass "kubelet probes pass under the NetworkPolicies"

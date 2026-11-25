@@ -2,12 +2,15 @@
 {{- $server := dict "root" . "component" "server" -}}
 {{- $web := dict "root" . "component" "web" -}}
 {{- $migrate := dict "root" . "component" "migrate" -}}
-# Ingress is closed by default and opened per port, always to an explicit peer list: a rule
-# without `from` would admit every source, inside or outside the cluster.
+{{- $testorigin := dict "root" . "component" "testorigin" -}}
+# Ingress is closed by default and opened per port, and egress per destination, always to an
+# explicit peer list: a rule without `from` admits every source and one without `to` every
+# destination, inside or outside the cluster.
 #
-# Egress stays open in this phase: the probes that arrive later fetch arbitrary stream
-# origins, and the egress rules for them (deny private ranges, allow the database and DNS)
-# come with that work.
+# The server and the migration job reach DNS and PostgreSQL only; the fake origin reaches
+# nothing. The console's egress stays open (it serves static files and connects nowhere), and
+# the agents' egress (the internet minus private ranges, the server's agent port) comes with
+# the agent.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -18,7 +21,7 @@ spec:
   podSelector:
     matchLabels:
       {{- include "stonefly.selectorLabels" $server | nindent 6 }}
-  policyTypes: ["Ingress"]
+  policyTypes: ["Ingress", "Egress"]
   ingress:
     - ports:
         - port: http
@@ -30,6 +33,8 @@ spec:
           protocol: TCP
       from:
         {{- include "stonefly.networkPeers" (dict "peers" .Values.networkPolicy.metricsFrom "name" "metricsFrom") | nindent 8 }}
+  egress:
+    {{- include "stonefly.serverEgress" . | nindent 4 }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -49,7 +54,8 @@ spec:
       from:
         {{- include "stonefly.networkPeers" (dict "peers" .Values.networkPolicy.ingressFrom "name" "ingressFrom") | nindent 8 }}
 ---
-# The migration job accepts no connections at all.
+# The migration job accepts no connections at all and reaches only DNS and PostgreSQL. A Helm
+# hook runs before this policy exists on a first install; every upgrade runs under it.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -60,5 +66,34 @@ spec:
   podSelector:
     matchLabels:
       {{- include "stonefly.selectorLabels" $migrate | nindent 6 }}
-  policyTypes: ["Ingress"]
+  policyTypes: ["Ingress", "Egress"]
+  egress:
+    {{- include "stonefly.serverEgress" . | nindent 4 }}
+{{- if .Values.testorigin.enabled }}
+---
+# The fake origin: playlists for readers, the control API for test runners only, and no
+# egress at all (Egress listed without a rule), since it connects to nothing.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "stonefly.component" $testorigin }}
+  labels:
+    {{- include "stonefly.labels" $testorigin | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "stonefly.selectorLabels" $testorigin | nindent 6 }}
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - ports:
+        - port: http
+          protocol: TCP
+      from:
+        {{- include "stonefly.networkPeers" (dict "peers" .Values.networkPolicy.testorigin.mediaFrom "name" "testorigin.mediaFrom") | nindent 8 }}
+    - ports:
+        - port: control
+          protocol: TCP
+      from:
+        {{- include "stonefly.networkPeers" (dict "peers" .Values.networkPolicy.testorigin.controlFrom "name" "testorigin.controlFrom") | nindent 8 }}
+{{- end }}
 {{- end }}

@@ -27,6 +27,23 @@ server:
     existingSecret: stonefly-database
     urlKey: url
     maxConnections: 10
+  # The key that encrypts auth profile credentials at rest (ADR 0014), mounted as files from a
+  # Secret created outside the chart (External Secrets in AWS, deploy/kind/up.sh on kind), so
+  # the chart never sees key material. Required when environment is production: the schema
+  # refuses to render without it and the server refuses to start. A local server may leave
+  # existingSecret empty; it then runs without a key and auth profiles answer 503.
+  #
+  # Rotation: add the new key to the Secret under a new entry, make that entry activeKey and
+  # move the old one to retiredKeys, so the values it sealed still open. Changing either list
+  # rolls the pods, which read the keys only at start. Losing a key loses every credential it
+  # sealed, so back the Secret up apart from the database.
+  secretsKey:
+    existingSecret: stonefly-secrets-key
+    # Entry of that Secret holding the active key: 64 hexadecimal characters, as written by
+    # `openssl rand -hex 32`.
+    activeKey: key
+    # Entries holding earlier keys. They open what they sealed and seal nothing new.
+    retiredKeys: []
   http:
     requestTimeout: 30s
     bodyLimitBytes: 1048576
@@ -69,6 +86,32 @@ web:
   tolerations: []
   affinity: {}
 
+# The fake live origin (stonefly-testorigin): synthetic live HLS streams with fault injection,
+# for kind and CI only. Never in a deployed environment: whoever reaches its control port can
+# break the streams it serves, so the schema refuses it unless server.environment is local.
+# It always runs one replica, because faults live in the process's memory and two replicas
+# would answer the same request differently; there is no replicas setting.
+testorigin:
+  enabled: false
+  image:
+    repository: stonefly-testorigin
+  # Where segment bytes come from: `media` serves the 64 s loop of real MPEG-TS rendered into
+  # the image; `synthetic` serves null packets of the right size, for any segment duration.
+  segments: media
+  log:
+    format: json
+    filter: info
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 128Mi
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
 migrations:
   # Runs `stonefly-server migrate` before every install and upgrade.
   enabled: true
@@ -87,7 +130,7 @@ gateway:
 
 networkPolicy:
   enabled: true
-  # Who may connect, as NetworkPolicy peers. Both lists must name at least one peer: an empty
+  # Who may connect, as NetworkPolicy peers. Every list must name at least one peer: an empty
   # list in a NetworkPolicy means every source, including addresses outside the cluster, so
   # the schema refuses it. The default is every pod in the cluster and nothing else.
   #
@@ -106,3 +149,36 @@ networkPolicy:
   # metrics scraper's namespace once one exists.
   metricsFrom:
     - namespaceSelector: {}
+  #
+  # Egress of the server and the migration job: DNS and PostgreSQL, nothing else. The API
+  # never fetches stream URLs (agents do), so it needs no route to the internet. These lists
+  # follow the same rule as the ones above: never empty, because an empty `to` admits every
+  # destination.
+  #
+  # CoreDNS carries the label k8s-app=kube-dns on kind and on EKS alike.
+  dnsTo:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+  # Where PostgreSQL listens, on databasePort. The default is any pod in the cluster; on EKS
+  # the database is RDS, outside the cluster, so that environment lists the database subnets
+  # as an ipBlock instead.
+  databaseTo:
+    - namespaceSelector: {}
+  databasePort: 5432
+  #
+  # The fake origin (testorigin.enabled), whose two ports have their own peers.
+  testorigin:
+    # Playlists, segments and /healthz (8080): what agents and test runners read.
+    mediaFrom:
+      - namespaceSelector: {}
+    # The fault-injection control API (8081). Whoever reaches it can break the streams, so
+    # only test-runner pods of the release's namespace: a podSelector without a
+    # namespaceSelector matches in the policy's own namespace only.
+    controlFrom:
+      - podSelector:
+          matchLabels:
+            app.kubernetes.io/component: test-runner

@@ -2,7 +2,8 @@ name: deploy
 
 # Images for both architectures, the chart, and the whole stack on kind: the same Helm chart
 # and smoke test a developer runs with `just kind-up && just kind-smoke`. Images are built once:
-# the kind job runs the amd64 images the images job built, handed over as an artifact.
+# the kind job runs the amd64 images the images job built, handed over as an artifact. The fake
+# origin's image is built for amd64 only, because the kind job is its one consumer in CI.
 
 on:
   pull_request:
@@ -95,17 +96,38 @@ jobs:
           push: false
           cache-from: type=gha,scope=web-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=web-${{ matrix.arch }}
+      # The fake origin runs only on kind, and the kind job runs amd64. Developers on Apple
+      # silicon build the arm64 image with `just images`; building it here as well would cost a
+      # runner and a second cache of the Rust dependency layers, which competes with the server's
+      # caches for the repository's cache space.
+      - name: Build stonefly-testorigin
+        if: matrix.arch == 'amd64'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.testorigin
+          build-args: STONEFLY_BUILD_REVISION=${{ github.sha }}
+          tags: stonefly-testorigin:ci
+          load: true
+          push: false
+          cache-from: type=gha,scope=testorigin-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=testorigin-${{ matrix.arch }}
       - name: Images run as non-root and start
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          for image in stonefly-server:ci stonefly-web:ci; do
+          images="stonefly-server:ci stonefly-web:ci"
+          if [ "$ARCH" = amd64 ]; then images="$images stonefly-testorigin:ci"; fi
+          for image in $images; do
             user="$(docker image inspect "$image" --format '{{.Config.User}}')"
             echo "$image runs as $user"
             case "$user" in ""|0|0:*|root|root:*) echo "::error::$image runs as root"; exit 1;; esac
           done
           docker run --rm stonefly-server:ci --version
+          if [ "$ARCH" = amd64 ]; then docker run --rm stonefly-testorigin:ci --version; fi
       - name: Save the amd64 images for the kind job
         if: matrix.arch == 'amd64'
-        run: docker save -o "$RUNNER_TEMP/images.tar" stonefly-server:ci stonefly-web:ci
+        run: docker save -o "$RUNNER_TEMP/images.tar" stonefly-server:ci stonefly-web:ci stonefly-testorigin:ci
       - if: matrix.arch == 'amd64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -135,8 +157,9 @@ jobs:
       - name: Load the images the images job built
         run: |
           docker load -i "$RUNNER_TEMP/images.tar"
-          docker tag stonefly-server:ci stonefly-server:dev
-          docker tag stonefly-web:ci stonefly-web:dev
+          for image in stonefly-server stonefly-web stonefly-testorigin; do
+            docker tag "${image}:ci" "${image}:dev"
+          done
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: web/package.json

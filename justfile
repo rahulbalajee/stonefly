@@ -340,7 +340,9 @@ helm-check:
             -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{{{.Group}}/{{{{.ResourceKind}}_{{{{.ResourceAPIVersion}}.json'
     deploy/helm/stonefly/tests/schema-rejects.sh
 
-# Create the kind cluster, build and load the images, install the chart.
+# STONEFLY_KIND_CLUSTER and STONEFLY_KIND_HOST_PORT (defaults stonefly and 8088) run a second
+# cluster beside the usual one; kind-smoke and kind-down read them too.
+# Create the kind cluster, build and load the images, create the secrets key, install the chart.
 kind-up: images
     deploy/kind/up.sh
 
@@ -350,4 +352,4 @@ kind-smoke:
 
 # Delete the kind cluster.
 kind-down:
-    kind delete cluster --name stonefly
+    kind delete cluster --name "${STONEFLY_KIND_CLUSTER:-stonefly}"

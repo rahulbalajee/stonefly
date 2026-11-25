@@ -1,0 +1,153 @@
+{{- if .Values.testorigin.enabled -}}
+{{- if ne .Values.server.environment "local" -}}
+{{- fail "testorigin.enabled needs server.environment local: the fake origin is for kind and CI only, never a deployed environment" -}}
+{{- end -}}
+{{- if not .Values.networkPolicy.enabled -}}
+{{- fail "testorigin.enabled needs networkPolicy.enabled: the fake origin's control API listens on the pod network, and only its NetworkPolicy keeps it to test runners" -}}
+{{- end -}}
+{{- $ctx := dict "root" . "component" "testorigin" -}}
+{{- $t := .Values.testorigin -}}
+# The fake live origin (stonefly-testorigin), for kind and CI only. Exactly one replica and
+# the Recreate strategy: faults live in the process's memory, so two pods (even the old and
+# the new one of a rolling update) would answer the same request differently.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "stonefly.component" $ctx }}
+  labels:
+    {{- include "stonefly.labels" $ctx | nindent 4 }}
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "stonefly.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "stonefly.labels" $ctx | nindent 8 }}
+      {{- with $t.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "stonefly.component" $ctx }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # The origin lets open requests finish for 5 s after SIGTERM (its default grace).
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        {{- include "stonefly.podSecurityContext" (dict "uid" 65532) | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: testorigin
+          image: {{ include "stonefly.image" (dict "root" . "image" $t.image) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: STONEFLY_TESTORIGIN_LISTEN
+              value: "0.0.0.0:8080"
+            # The control API listens on loopback unless told otherwise. Here it listens on
+            # the pod network so test runners can inject faults, and the NetworkPolicy admits
+            # only networkPolicy.testorigin.controlFrom to it.
+            - name: STONEFLY_TESTORIGIN_CONTROL_LISTEN
+              value: "0.0.0.0:8081"
+            - name: STONEFLY_TESTORIGIN_SEGMENTS
+              value: {{ $t.segments | quote }}
+            - name: STONEFLY_LOG_FORMAT
+              value: {{ $t.log.format | quote }}
+            - name: STONEFLY_LOG
+              value: {{ $t.log.filter | quote }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: control
+              containerPort: 8081
+              protocol: TCP
+          # /healthz answers on the media port and no fault touches it, so an injected fault
+          # never restarts the pod and wipes the faults in force.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          resources:
+            {{- toYaml $t.resources | nindent 12 }}
+          securityContext:
+            {{- include "stonefly.containerSecurityContext" . | nindent 12 }}
+      {{- with $t.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $t.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $t.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+# Playlists, segments and /healthz.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "stonefly.component" $ctx }}
+  labels:
+    {{- include "stonefly.labels" $ctx | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "stonefly.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+---
+# The control API gets its own Service, as the server's operations port does, so nothing
+# that resolves the media Service is ever pointed at it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "stonefly.component" $ctx }}-control
+  labels:
+    {{- include "stonefly.labels" $ctx | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "stonefly.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - name: control
+      port: 8081
+      targetPort: control
+      protocol: TCP
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "stonefly.component" $ctx }}
+  labels:
+    {{- include "stonefly.labels" $ctx | nindent 4 }}
+automountServiceAccountToken: false
+{{- end }}

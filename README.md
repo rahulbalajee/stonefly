@@ -31,7 +31,7 @@ The whole stack on a local Kubernetes cluster, built from the same Helm chart as
 environment:
 
 ```sh
-just kind-up         # cluster, Gateway, PostgreSQL, images, chart
+just kind-up         # cluster, Gateway, PostgreSQL, secrets key, images, chart, fake origin
 just kind-smoke      # end-to-end checks, including a real browser
 open http://localhost:8088
 just kind-down       # remove the cluster

@@ -2,7 +2,8 @@
 {{- $s := .Values.server -}}
 {{- if ge (int $s.shutdownGraceSeconds) (sub (int $s.terminationGracePeriodSeconds) (int $s.preStopSleepSeconds)) -}}
 {{- fail "server.shutdownGraceSeconds must be less than terminationGracePeriodSeconds minus preStopSleepSeconds, or Kubernetes kills the pod mid-drain" -}}
-{{- end }}
+{{- end -}}
+{{- include "stonefly.secretsKey.check" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -73,6 +74,9 @@ spec:
               value: {{ $s.http.bodyLimitBytes | int | quote }}
             - name: STONEFLY_SHUTDOWN_GRACE
               value: {{ printf "%ds" (int $s.shutdownGraceSeconds) | quote }}
+            {{- with include "stonefly.secretsKey.env" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- with $s.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -113,6 +117,14 @@ spec:
             {{- toYaml $s.resources | nindent 12 }}
           securityContext:
             {{- include "stonefly.containerSecurityContext" . | nindent 12 }}
+          {{- with include "stonefly.secretsKey.volumeMounts" . }}
+          volumeMounts:
+            {{- . | nindent 12 }}
+          {{- end }}
+      {{- with include "stonefly.secretsKey.volumes" . }}
+      volumes:
+        {{- . | nindent 8 }}
+      {{- end }}
       {{- with $s.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

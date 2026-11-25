@@ -7,7 +7,9 @@ image:
 
 server:
   replicas: 1
-  # Local development: dev authentication signs every request in as one admin user.
+  # Local development: dev authentication signs every request in as one admin user. The
+  # secrets key still comes from the chart's default Secret, stonefly-secrets-key, which up.sh
+  # creates with a random key, so auth profiles work as they do in production.
   environment: local
   podDisruptionBudget:
     enabled: false
@@ -18,6 +20,13 @@ web:
   podDisruptionBudget:
     enabled: false
     maxUnavailable: 1
+
+# The fake live origin, which kind and CI exist to exercise; up.sh loads its image. Its peers
+# are the chart's defaults (networkPolicy.testorigin): any pod may read streams, and only pods
+# labelled app.kubernetes.io/component=test-runner in the stonefly namespace may inject faults.
+# kind-smoke checks that a pod without the label is refused on the control port.
+testorigin:
+  enabled: true
 
 gateway:
   enabled: true
@@ -34,3 +43,11 @@ networkPolicy:
           kubernetes.io/metadata.name: envoy-gateway-system
   metricsFrom:
     - namespaceSelector: {}
+  # PostgreSQL is deploy/kind/postgres.yaml; kind-smoke checks the server is ready through it.
+  databaseTo:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: stonefly-deps
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: postgres

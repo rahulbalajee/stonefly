@@ -77,8 +77,13 @@ to it for the API and the console.
 - **Key.** 32 random bytes written as 64 hexadecimal characters in a file
   (`--secrets-key-file`, `STONEFLY_SECRETS_KEY_FILE`; create one with `openssl rand -hex 32`).
   Surrounding whitespace is ignored; any other size or encoding refuses to start, without
-  echoing the file, and a file over 4 KiB is refused unread. A key file that group or others
-  can read loads with a warning in the log. The server refuses to start in production without
+  echoing the file, and a file over 4 KiB is refused unread. A key file that others can access,
+  or that its group can write, loads with a warning in the log. Group read alone is accepted:
+  Kubernetes adds it for the pod's fsGroup on every Secret volume (defaultMode 0400 arrives as
+  0440), and the non-root server reads the root-owned file through that group. The mode bits
+  cannot say who else is in a file's group, and comparing it with the server's own group needs
+  a syscall std does not offer (and would pass the `staff` group all macOS users share), so
+  keep a workstation's key at `chmod 600`. The server refuses to start in production without
   a key. A local server without one runs with `UnconfiguredCipher`: creating an auth profile
   and replacing a profile's credential answer 503 `secrets_unavailable`, because both seal;
   listing, reading, renaming and deleting profiles work, because none of them opens or seals a

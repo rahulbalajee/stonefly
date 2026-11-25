@@ -3,7 +3,7 @@
   "title": "Stonefly chart values",
   "type": "object",
   "additionalProperties": false,
-  "required": ["image", "server", "web", "migrations", "gateway", "networkPolicy"],
+  "required": ["image", "server", "web", "testorigin", "migrations", "gateway", "networkPolicy"],
   "$defs": {
     "duration": {
       "type": "string",
@@ -47,6 +47,21 @@
         "repository": { "type": "string", "minLength": 1 }
       }
     },
+    "log": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "filter"],
+      "properties": {
+        "format": { "enum": ["json", "pretty"] },
+        "filter": { "type": "string", "minLength": 1 }
+      }
+    },
+    "secretKeyName": {
+      "type": "string",
+      "pattern": "^[-._a-zA-Z0-9]+$",
+      "maxLength": 253,
+      "description": "A key (entry) of a Kubernetes Secret. It also names the mounted file, so it cannot hold a slash."
+    },
     "pdb": {
       "type": "object",
       "additionalProperties": false,
@@ -81,7 +96,7 @@
           }
         }
       },
-      "description": "NetworkPolicy peers. Never empty: Kubernetes reads an empty or missing peer list as every source, inside or outside the cluster."
+      "description": "NetworkPolicy peers. Never empty: Kubernetes reads an empty or missing peer list as every address, inside or outside the cluster (every source for ingress, every destination for egress)."
     }
   },
   "properties": {
@@ -114,6 +129,7 @@
         "auth",
         "log",
         "database",
+        "secretsKey",
         "http",
         "shutdownGraceSeconds",
         "terminationGracePeriodSeconds",
@@ -126,15 +142,7 @@
         "replicas": { "type": "integer", "minimum": 1 },
         "environment": { "enum": ["local", "production"] },
         "auth": { "enum": ["dev"] },
-        "log": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["format", "filter"],
-          "properties": {
-            "format": { "enum": ["json", "pretty"] },
-            "filter": { "type": "string", "minLength": 1 }
-          }
-        },
+        "log": { "$ref": "#/$defs/log" },
         "database": {
           "type": "object",
           "additionalProperties": false,
@@ -143,6 +151,21 @@
             "existingSecret": { "type": "string", "minLength": 1 },
             "urlKey": { "type": "string", "minLength": 1 },
             "maxConnections": { "type": "integer", "minimum": 1, "maximum": 500 }
+          }
+        },
+        "secretsKey": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["existingSecret", "activeKey", "retiredKeys"],
+          "description": "The Secret holding the key that encrypts auth profile credentials (ADR 0014). Required in production; empty means no key, which only a local server accepts.",
+          "properties": {
+            "existingSecret": { "type": "string" },
+            "activeKey": { "$ref": "#/$defs/secretKeyName" },
+            "retiredKeys": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/secretKeyName" }
+            }
           }
         },
         "http": {
@@ -171,6 +194,14 @@
         "nodeSelector": { "$ref": "#/$defs/scheduling/nodeSelector" },
         "tolerations": { "$ref": "#/$defs/scheduling/tolerations" },
         "affinity": { "$ref": "#/$defs/scheduling/affinity" }
+      },
+      "if": {
+        "required": ["environment"],
+        "properties": { "environment": { "const": "production" } }
+      },
+      "then": {
+        "$comment": "A production server refuses to start without its secrets key.",
+        "properties": { "secretsKey": { "properties": { "existingSecret": { "minLength": 1 } } } }
       }
     },
     "web": {
@@ -182,6 +213,26 @@
         "replicas": { "type": "integer", "minimum": 1 },
         "resources": { "$ref": "#/$defs/resources" },
         "podDisruptionBudget": { "$ref": "#/$defs/pdb" },
+        "podAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },
+        "nodeSelector": { "$ref": "#/$defs/scheduling/nodeSelector" },
+        "tolerations": { "$ref": "#/$defs/scheduling/tolerations" },
+        "affinity": { "$ref": "#/$defs/scheduling/affinity" }
+      }
+    },
+    "testorigin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "image", "segments", "log", "resources"],
+      "description": "The fake live origin, kind and CI only. No replicas setting: faults live in process memory, so it always runs one.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Deploys the fake origin. Refused unless server.environment is local."
+        },
+        "image": { "$ref": "#/$defs/image" },
+        "segments": { "enum": ["media", "synthetic"] },
+        "log": { "$ref": "#/$defs/log" },
+        "resources": { "$ref": "#/$defs/resources" },
         "podAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },
         "nodeSelector": { "$ref": "#/$defs/scheduling/nodeSelector" },
         "tolerations": { "$ref": "#/$defs/scheduling/tolerations" },
@@ -225,12 +276,59 @@
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled", "ingressFrom", "metricsFrom"],
+      "required": [
+        "enabled",
+        "ingressFrom",
+        "metricsFrom",
+        "dnsTo",
+        "databaseTo",
+        "databasePort",
+        "testorigin"
+      ],
       "properties": {
         "enabled": { "type": "boolean" },
         "ingressFrom": { "$ref": "#/$defs/peers" },
-        "metricsFrom": { "$ref": "#/$defs/peers" }
+        "metricsFrom": { "$ref": "#/$defs/peers" },
+        "dnsTo": { "$ref": "#/$defs/peers" },
+        "databaseTo": { "$ref": "#/$defs/peers" },
+        "databasePort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "testorigin": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mediaFrom", "controlFrom"],
+          "properties": {
+            "mediaFrom": { "$ref": "#/$defs/peers" },
+            "controlFrom": { "$ref": "#/$defs/peers" }
+          }
+        }
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "$comment": "The fake origin is for kind and CI only: never beside a production server.",
+      "if": {
+        "required": ["server"],
+        "properties": {
+          "server": {
+            "required": ["environment"],
+            "properties": { "environment": { "const": "production" } }
+          }
+        }
+      },
+      "then": {
+        "properties": { "testorigin": { "properties": { "enabled": { "const": false } } } }
+      }
+    },
+    {
+      "$comment": "The fake origin's control API listens on the pod network, so it needs the NetworkPolicy that admits only test runners.",
+      "if": {
+        "required": ["testorigin"],
+        "properties": { "testorigin": { "required": ["enabled"], "properties": { "enabled": { "const": true } } } }
+      },
+      "then": {
+        "properties": { "networkPolicy": { "properties": { "enabled": { "const": true } } } }
+      }
+    }
+  ]
 }
