@@ -41,6 +41,20 @@ impl ProbeSecrets {
         tenant: TenantId,
         id: AuthProfileId,
     ) -> Result<Option<Credential>, AppError> {
+        Ok(self
+            .credential_and_generation(tenant, id)
+            .await?
+            .map(|(credential, _)| credential))
+    }
+
+    /// [`Self::credential`], with the generation of the sealed secret it was opened from: what
+    /// a cache of opened credentials keys it by. It can be newer than a generation read just
+    /// before, when the credential was replaced in between.
+    pub async fn credential_and_generation(
+        &self,
+        tenant: TenantId,
+        id: AuthProfileId,
+    ) -> Result<Option<(Credential, i64)>, AppError> {
         let Some(stored) = self.profiles.sealed_credential(tenant, id).await? else {
             return Ok(None);
         };
@@ -51,6 +65,7 @@ impl ProbeSecrets {
                 &SecretContext::auth_profile(tenant, id, stored.generation),
             )
             .await?;
-        credential_codec::decode(&plaintext).map(Some)
+        let credential = credential_codec::decode(&plaintext)?;
+        Ok(Some((credential, stored.generation)))
     }
 }

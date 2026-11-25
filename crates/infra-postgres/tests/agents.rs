@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
-use serde_json::json;
+use secrecy::SecretString;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use stonefly_application::agents::{AgentPrincipal, AgentService, AgentSettings};
@@ -22,7 +23,10 @@ use stonefly_application::engine::{
 use stonefly_application::ingest::{
     BatchInput, IngestService, IngestWindow, heard_at, judge_report,
 };
-use stonefly_application::monitoring::{EndpointService, ProbeSecrets, UpdateEndpoint};
+use stonefly_application::monitoring::{
+    AuthProfileService, CreateAuthProfile, EndpointService, IngestScrubber, ProbeSecrets,
+    UpdateEndpoint,
+};
 use stonefly_application::ports::{
     AgentCap, AgentRegistration, AgentRepository, AgentSeen, AgentToken, AgentTokenRepository,
     AssignmentStore, CompleteOutcome, Expiry, IngestOutcome, IngestStore, IngestUnit, Judgement,
@@ -38,8 +42,9 @@ use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Re
 use stonefly_domain::identity::{Actor, Role, Tenant, TenantId, TenantName, TenantSlug, UserId};
 use stonefly_domain::monitoring::{
     AllowedHosts, AuthProfile, AuthProfileId, AuthProfileName, Channel, ChannelId, ChannelName,
-    CredentialSummary, Endpoint, EndpointChanges, EndpointId, EndpointName, EndpointSource, Labels,
-    NewAuthProfile, NewChannel, NewEndpoint, PlaybackUrl, ProbeProfileId, StreamFormat,
+    Credential, CredentialSummary, Endpoint, EndpointChanges, EndpointId, EndpointName,
+    EndpointSource, Labels, NewAuthProfile, NewChannel, NewEndpoint, PlaybackUrl, ProbeProfileId,
+    StaticCredential, StreamFormat,
 };
 use stonefly_domain::probe::{
     EndpointState, FailureKind, FetchFailure, ProbeProfile, ProfileKind, ReadOutcome, RenditionKey,
@@ -51,6 +56,7 @@ use stonefly_infra_postgres::{
     PgIngestStore, PgProbeTestRepository, PgStatusStore, PgTenantRepository,
     STATUS_TRANSACTION_TIMEOUT,
 };
+use stonefly_protocol as protocol;
 use stonefly_testkit::{FakeCipher, FixedClock, SequentialIds};
 use uuid::Uuid;
 
@@ -1622,6 +1628,8 @@ async fn staleness_skips_a_row_an_ingestion_holds_instead_of_waiting(pool: PgPoo
 /// Ingestion and the engine as the server runs them, over the pool, on a clock the test moves.
 struct Server {
     clock: Arc<FixedClock>,
+    cipher: Arc<FakeCipher>,
+    scrubber: Arc<IngestScrubber>,
     agents: Arc<AgentService>,
     ingest: IngestService,
     engine: EngineService,
@@ -1631,23 +1639,29 @@ struct Server {
 fn server(pool: &PgPool, at: Timestamp) -> Server {
     let clock = Arc::new(FixedClock::at(at));
     let ids = Arc::new(SequentialIds::default());
+    let cipher = Arc::new(FakeCipher::default());
+    let secrets = Arc::new(ProbeSecrets::new(
+        Arc::new(PgAuthProfileRepository::new(pool.clone())),
+        cipher.clone(),
+    ));
+    let scrubber = Arc::new(IngestScrubber::new(secrets.clone(), clock.clone()));
     let agents = Arc::new(AgentService::new(
         Arc::new(PgAgentRepository::new(pool.clone())),
         Arc::new(PgProbeTestRepository::new(pool.clone())),
-        Arc::new(ProbeSecrets::new(
-            Arc::new(PgAuthProfileRepository::new(pool.clone())),
-            Arc::new(FakeCipher::default()),
-        )),
+        secrets,
         clock.clone(),
         ids.clone(),
         AgentSettings::default(),
     ));
     let store = Arc::new(PgEngineStore::new(pool.clone()));
     Server {
+        cipher,
+        scrubber: scrubber.clone(),
         agents: agents.clone(),
         ingest: IngestService::new(
             Arc::new(PgIngestStore::new(pool.clone())),
             agents,
+            scrubber,
             clock.clone(),
             ids.clone(),
             IngestWindow::default(),
@@ -1985,6 +1999,7 @@ async fn a_batch_ingested_side_by_side_records_every_change_once_and_the_channel
                 .with_connections(NonZeroUsize::new(6).unwrap(), Duration::from_secs(30)),
         ),
         server.agents.clone(),
+        server.scrubber.clone(),
         server.clock.clone(),
         Arc::new(SequentialIds::default()),
         IngestWindow::default(),
@@ -2190,6 +2205,288 @@ async fn an_endpoint_delete_held_past_its_time_bound_is_cut_and_can_be_sent_agai
     assert_eq!(delete().await.unwrap(), WriteOutcome::Written);
 }
 
+// --- scrubbing at ingestion -------------------------------------------------------------------
+
+/// A query value with a space and a slash, so its percent-encoded forms differ from it.
+const QUERY_SECRET: &str = "q s3cr3t/value";
+const HEADER_SECRET: &str = "header-secret-value";
+
+/// An auth profile with a header and a query value, sealed as the API seals it, given to the
+/// endpoint.
+async fn give_credential(server: &Server, pool: &PgPool, endpoint: u128) {
+    let admin = Actor::new(
+        tenant(HOME),
+        UserId::from_uuid(Uuid::from_u128(6)),
+        Role::Admin,
+    );
+    sqlx::query(
+        "insert into users (id, tenant_id, email, display_name, role, created_at, updated_at, version)
+         values ($1, $2, 'admin@example.com', 'Admin', 'admin', now(), now(), 1)",
+    )
+    .bind(admin.user().as_uuid())
+    .bind(tenant(HOME).as_uuid())
+    .execute(pool)
+    .await
+    .unwrap();
+    let profile = AuthProfileService::new(
+        Arc::new(PgAuthProfileRepository::new(pool.clone())),
+        server.cipher.clone(),
+        server.clock.clone(),
+        Arc::new(SequentialIds::starting_after(2_000_000)),
+    )
+    .create(
+        &admin,
+        CreateAuthProfile {
+            name: AuthProfileName::parse("cdn query token").unwrap(),
+            allowed_hosts: AllowedHosts::parse(&["cdn.example.com"]).unwrap(),
+            credential: Credential::Static(
+                StaticCredential::new(
+                    vec![("X-Token".to_owned(), SecretString::from(HEADER_SECRET))],
+                    vec![("token".to_owned(), SecretString::from(QUERY_SECRET))],
+                    Vec::new(),
+                    None,
+                )
+                .unwrap(),
+            ),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("update endpoints set auth_profile_id = $1 where id = $2")
+        .bind(profile.id().as_uuid())
+        .bind(Uuid::from_u128(endpoint))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// The request record an agent that missed the secret would send: the query value in the URL
+/// percent-encoded, the header value echoed, a redirect carrying it form-encoded.
+fn leaky_request(path: &str) -> protocol::RequestRecord {
+    protocol::RequestRecord {
+        url: format!("https://cdn.example.com/live/{path}?token=q%20s3cr3t%2Fvalue"),
+        status: Some(200),
+        server_ip: Some("192.0.2.10".parse().unwrap()),
+        time_to_first_byte: Some(SignedDuration::from_millis(20)),
+        elapsed: SignedDuration::from_millis(80),
+        bytes: 900,
+        headers: vec![protocol::Header {
+            name: "x-echo".to_owned(),
+            value: HEADER_SECRET.to_uppercase(),
+        }],
+        redirects: vec![protocol::Redirect {
+            status: 302,
+            to: format!("https://edge.example.com/live/{path}?token=q+s3cr3t%2fvalue"),
+        }],
+    }
+}
+
+/// A healthy read and a refused one, then a failed download, each record and detail quoting
+/// the endpoint's secrets.
+fn leaky_report(endpoint: u128, at: f64) -> ReportInput {
+    let quoted = |read: RenditionRead| ReadInput {
+        stored: serde_json::to_value(protocol::RenditionRead::from_domain(
+            &read,
+            Some(leaky_request("video/720p.m3u8")),
+        ))
+        .unwrap(),
+        read,
+        bytes: 900,
+    };
+    let healthy = quoted(RenditionRead {
+        rendition: key(),
+        started_at: plus(at),
+        elapsed: SignedDuration::from_millis(80),
+        outcome: ReadOutcome::Ok(healthy(100)),
+    });
+    let refused = quoted(RenditionRead {
+        rendition: key(),
+        started_at: plus(at + 2.0),
+        elapsed: SignedDuration::from_millis(80),
+        outcome: ReadOutcome::Failed(FetchFailure {
+            kind: FailureKind::HttpStatus(403),
+            detail: format!("403 for token={QUERY_SECRET}"),
+        }),
+    });
+    let sample = SegmentSample {
+        rendition: key(),
+        sequence: 100,
+        started_at: plus(at + 1.0),
+        segment_duration: SignedDuration::from_secs(6),
+        outcome: SampleOutcome::Failed(FetchFailure {
+            kind: FailureKind::Timeout,
+            detail: format!("timed out, sent {HEADER_SECRET}"),
+        }),
+    };
+    ReportInput {
+        endpoint_id: endpoint_id(endpoint),
+        generation: 1,
+        clock_offset: Some(SignedDuration::ZERO),
+        polls: vec![
+            PollInput {
+                ladder: None,
+                renditions: vec![healthy],
+            },
+            PollInput {
+                ladder: None,
+                renditions: vec![refused],
+            },
+        ],
+        samples: vec![SampleInput {
+            sample,
+            request: Some(serde_json::to_value(leaky_request("video/720p/100.ts")).unwrap()),
+            bytes: 300,
+        }],
+    }
+}
+
+/// Every column ingestion wrote for the endpoint, as text: records, state (memory included)
+/// and status changes.
+async fn everything_stored(pool: &PgPool, endpoint: u128) -> String {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "select t::text from probe_polls t where endpoint_id = $1
+         union all select t::text from segment_samples t where endpoint_id = $1
+         union all select t::text from endpoint_state t where endpoint_id = $1
+         union all select t::text from status_changes t where endpoint_id = $1",
+    )
+    .bind(Uuid::from_u128(endpoint))
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    rows.join("\n")
+}
+
+/// Whether `text` holds a secret in a form a URL or a header carries it in.
+fn quotes_a_secret(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    [
+        QUERY_SECRET,
+        "q%20s3cr3t%2fvalue",
+        "q+s3cr3t%2fvalue",
+        HEADER_SECRET,
+    ]
+    .iter()
+    .any(|form| lowered.contains(form))
+}
+
+/// What ingestion stores is already scrubbed of the endpoint's secrets, in every form the agent
+/// could have let through: the records, the failure details and the state built from them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn ingestion_stores_records_and_state_scrubbed_of_the_endpoints_secrets(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let server = server(&pool, plus(30.0));
+    give_credential(&server, &pool, ENDPOINT).await;
+
+    let outcome = server
+        .ingest
+        .ingest(
+            &server.who,
+            BatchInput {
+                agent: agent_id(AGENT_A),
+                batch_id: Uuid::from_u128(1),
+                reports: vec![leaky_report(ENDPOINT, 0.0)],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.stored, [endpoint_id(ENDPOINT)]);
+    assert!(outcome.records_withheld.is_empty());
+    let stored = everything_stored(&pool, ENDPOINT).await;
+    assert!(!quotes_a_secret(&stored), "{stored}");
+    let records: Vec<Value> = sqlx::query_scalar(
+        "select renditions -> 0 from probe_polls where endpoint_id = $1 order by observed_at",
+    )
+    .bind(Uuid::from_u128(ENDPOINT))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let read: protocol::RenditionRead = serde_json::from_value(records[1].clone()).unwrap();
+    let request = read.request.unwrap();
+    assert_eq!(
+        request.url,
+        "https://cdn.example.com/live/video/720p.m3u8?token=REDACTED"
+    );
+    assert_eq!(request.headers[0].value, "REDACTED");
+    assert_eq!(
+        read.outcome,
+        protocol::ReadOutcome::Failed(protocol::Failure {
+            kind: protocol::FailureKind::HttpStatus,
+            status: Some(403),
+            detail: "403 for token=REDACTED".to_owned(),
+        })
+    );
+    // The refused read's detail is kept in the endpoint's memory, scrubbed.
+    let memory: String =
+        sqlx::query_scalar("select memory::text from endpoint_state where endpoint_id = $1")
+            .bind(Uuid::from_u128(ENDPOINT))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(memory.contains("403 for token=REDACTED"), "{memory}");
+}
+
+/// A credential that cannot be opened at ingestion never stops it: the observation is judged
+/// and stored with its status, and the parts of its records that could carry a secret are
+/// withheld (request records null, details empty), never stored as they came. The records
+/// still decode as the protocol's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_credential_that_cannot_be_opened_stores_the_observation_without_its_records(
+    pool: PgPool,
+) {
+    seed_assigned(&pool, 1).await;
+    let server = server(&pool, plus(30.0));
+    give_credential(&server, &pool, ENDPOINT).await;
+    server.cipher.set_configured(false);
+
+    let outcome = server
+        .ingest
+        .ingest(
+            &server.who,
+            BatchInput {
+                agent: agent_id(AGENT_A),
+                batch_id: Uuid::from_u128(1),
+                reports: vec![leaky_report(ENDPOINT, 0.0)],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.stored, [endpoint_id(ENDPOINT)]);
+    assert_eq!(outcome.records_withheld, [endpoint_id(ENDPOINT)]);
+    assert_eq!(outcome.changes.len(), 1, "judged as ever: unknown to up");
+    let stored = everything_stored(&pool, ENDPOINT).await;
+    assert!(!quotes_a_secret(&stored), "{stored}");
+    let polls: Vec<(String, Value)> = sqlx::query_as(
+        "select status, renditions -> 0 from probe_polls where endpoint_id = $1
+          order by observed_at",
+    )
+    .bind(Uuid::from_u128(ENDPOINT))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(polls.len(), 2);
+    let refused: protocol::RenditionRead = serde_json::from_value(polls[1].1.clone()).unwrap();
+    assert_eq!(refused.request, None);
+    assert_eq!(
+        refused.outcome,
+        protocol::ReadOutcome::Failed(protocol::Failure {
+            kind: protocol::FailureKind::HttpStatus,
+            status: Some(403),
+            detail: String::new(),
+        })
+    );
+    let (request, failure): (Option<Value>, Value) =
+        sqlx::query_as("select request, failure from segment_samples where endpoint_id = $1")
+            .bind(Uuid::from_u128(ENDPOINT))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(request, None);
+    assert_eq!(
+        failure,
+        json!({ "kind": "timeout", "status": null, "detail": "" })
+    );
+}
+
 /// The delete records its channel's move in `channel_changes`, which the event stream resumes
 /// from with the same lookback as status changes (ADR 0017), so it is bounded the same way:
 /// held up after recording the move (here behind the audit log, its last write), it is cut at
@@ -2353,7 +2650,7 @@ async fn the_commit_lag_of_every_committed_status_change_is_measured(pool: PgPoo
 // --- the stored memory's format ---------------------------------------------------------------
 
 /// Rewrites an endpoint's stored memory as another build, or a damaged row, would have left it.
-async fn store_memory(pool: &PgPool, endpoint: u128, format: i32, memory: serde_json::Value) {
+async fn store_memory(pool: &PgPool, endpoint: u128, format: i32, memory: Value) {
     sqlx::query("update endpoint_state set memory = $2, memory_format = $3 where endpoint_id = $1")
         .bind(Uuid::from_u128(endpoint))
         .bind(memory)
@@ -2430,7 +2727,7 @@ async fn a_memory_this_build_cannot_read_is_set_aside_and_the_endpoint_measures_
         assert_eq!(state_row(&pool, ENDPOINT + i).await.0, "down");
     }
     let (_, _, _, last) = state_row(&pool, ENDPOINT).await;
-    let memory: serde_json::Value =
+    let memory: Value =
         sqlx::query_scalar("select memory from endpoint_state where endpoint_id = $1")
             .bind(Uuid::from_u128(ENDPOINT))
             .fetch_one(&pool)
@@ -2566,7 +2863,7 @@ async fn a_memory_a_newer_build_writes_is_left_to_it_until_it_stops(pool: PgPool
     let newer = current_format() + 1;
     store_memory(&pool, ENDPOINT, newer, json!({ "from": "the future" })).await;
     let snapshot = || async {
-        sqlx::query_as::<_, (String, serde_json::Value, i32, Vec<Uuid>, String)>(
+        sqlx::query_as::<_, (String, Value, i32, Vec<Uuid>, String)>(
             "select status, memory, memory_format, recent_batches, updated_at::text
                from endpoint_state where endpoint_id = $1",
         )

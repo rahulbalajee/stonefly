@@ -8,13 +8,14 @@ use async_trait::async_trait;
 use jiff_sqlx::ToSqlx;
 use sqlx::{PgConnection, PgPool};
 use stonefly_application::ports::{
-    IdGenerator, IngestOutcome, IngestStore, IngestUnit, JudgedPoll, JudgedSample, RepoError,
-    ReportJudge,
+    EndpointCredential, IdGenerator, IngestOutcome, IngestStore, IngestUnit, JudgedPoll,
+    JudgedSample, RepoError, ReportJudge,
 };
 use stonefly_domain::agents::AgentId;
 use stonefly_domain::identity::TenantId;
-use stonefly_domain::monitoring::EndpointId;
+use stonefly_domain::monitoring::{AuthProfileId, EndpointId};
 use tokio::sync::{Semaphore, SemaphorePermit};
+use uuid::Uuid;
 
 use crate::error::map_sqlx;
 use crate::state::{self, ChangeSource, Lock};
@@ -112,6 +113,41 @@ async fn fence(
 
 #[async_trait]
 impl IngestStore for PgIngestStore {
+    async fn credential_keys(
+        &self,
+        tenant: TenantId,
+        endpoints: &[EndpointId],
+    ) -> Result<Vec<EndpointCredential>, RepoError> {
+        if endpoints.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Uuid> = endpoints
+            .iter()
+            .map(|endpoint| endpoint.as_uuid())
+            .collect();
+        // A read of the batch's endpoints by primary key, outside ingestion's connection limit:
+        // it holds no lock and no transaction, and comes once per batch, not per report.
+        let rows = sqlx::query!(
+            "select e.id, p.id as profile_id, p.secret_generation as \"generation!\"
+               from endpoints e
+               join auth_profiles p on p.tenant_id = e.tenant_id and p.id = e.auth_profile_id
+              where e.tenant_id = $1 and e.id = any($2) and p.deleted_at is null",
+            tenant.as_uuid(),
+            &ids,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| EndpointCredential {
+                endpoint: EndpointId::from_uuid(row.id),
+                profile: AuthProfileId::from_uuid(row.profile_id),
+                generation: row.generation,
+            })
+            .collect())
+    }
+
     async fn ingest(
         &self,
         unit: IngestUnit<'_>,

@@ -11,20 +11,24 @@ use std::sync::{Arc, Mutex};
 
 use jiff::{SignedDuration, Timestamp};
 use secrecy::{ExposeSecret, SecretString};
-use serde_json::json;
+use serde_json::{Value, json};
 use stonefly_application::AppError;
 use stonefly_application::agents::{
     AgentDirectory, AgentPrincipal, AgentService, AgentSettings, AgentTokenService, NewProbeTest,
     ProbeTestService, RegisterAnswer, Registered, Registration,
 };
-use stonefly_application::ingest::{BatchInput, IngestService, IngestWindow, judge_report};
+use stonefly_application::ingest::{
+    BatchInput, BatchOutcome, IngestService, IngestWindow, judge_report,
+};
 use stonefly_application::monitoring::{
-    AuthProfileService, CreateAuthProfile, ProbeSecrets, RecordScrubber,
+    AuthProfileService, CreateAuthProfile, IngestScrubber, ProbeSecrets, RETIRED_CREDENTIAL_KEPT,
+    RecordScrubber, UNOPENED_CREDENTIAL_RETRY, UpdateAuthProfile,
 };
 use stonefly_application::ports::{
-    AgentRecord, AssignedProfile, Clock, IdGenerator, IngestOutcome, IngestStore, IngestUnit,
-    MemoryReset, MemoryResetCause, Page, PageRequest, PollInput, ProbeTestStatus, ReadInput,
-    RepoError, ReportInput, ReportJudge, RequestedProfile, SampleInput,
+    AgentRecord, AssignedProfile, Clock, EndpointCredential, IdGenerator, IngestOutcome,
+    IngestStore, IngestUnit, LadderInput, MemoryReset, MemoryResetCause, Page, PageRequest,
+    PollInput, ProbeTestStatus, ReadInput, RepoError, ReportInput, ReportJudge, RequestedProfile,
+    SampleInput,
 };
 use stonefly_domain::agents::{AgentId, AgentName, Capabilities, Region};
 use stonefly_domain::identity::{Actor, Forbidden, Permission, Role, TenantId, UserId};
@@ -34,8 +38,9 @@ use stonefly_domain::monitoring::{
     StreamFormat,
 };
 use stonefly_domain::probe::{
-    EndpointState, FailureKind, FetchFailure, ProfileKind, ReadOutcome, RenditionKey,
-    RenditionRead, RenditionSnapshot, SampleOutcome, SegmentSample, Status,
+    EndpointState, FailureKind, FetchFailure, LadderOutcome, LadderRead, LadderSnapshot,
+    ProfileKind, ReadOutcome, RenditionKey, RenditionRead, RenditionSnapshot, SampleOutcome,
+    SegmentSample, SpecWarning, Status,
 };
 use stonefly_testkit::{
     FakeCipher, FakeTokenMinter, FixedClock, InMemoryAgentStore, InMemoryMonitoringStore,
@@ -50,6 +55,7 @@ struct Harness {
     agents: Arc<InMemoryAgentStore>,
     monitoring: Arc<InMemoryMonitoringStore>,
     cipher: Arc<FakeCipher>,
+    secrets: Arc<ProbeSecrets>,
     clock: Arc<FixedClock>,
     tokens: AgentTokenService,
     service: Arc<AgentService>,
@@ -69,7 +75,7 @@ fn harness() -> Harness {
     let service = Arc::new(AgentService::new(
         agents.clone(),
         agents.clone(),
-        secrets,
+        secrets.clone(),
         clock.clone(),
         // Its own sequence, so the first agent registered is `agent()`, the second 0xa2.
         Arc::new(SequentialIds::starting_after(0xa0)),
@@ -85,6 +91,7 @@ fn harness() -> Harness {
         ingest: IngestService::new(
             agents.clone(),
             service.clone(),
+            Arc::new(IngestScrubber::new(secrets.clone(), clock.clone())),
             clock.clone(),
             ids.clone(),
             IngestWindow::default(),
@@ -103,6 +110,7 @@ fn harness() -> Harness {
         ),
         auth: AuthProfileService::new(monitoring.clone(), cipher.clone(), clock.clone(), ids),
         cipher,
+        secrets,
         service,
         agents,
         monitoring,
@@ -816,6 +824,536 @@ async fn ingestion_judges_fences_and_drops_observations_outside_the_window() {
     assert_eq!(outcome.refused_too_old, 1);
 }
 
+// --- scrubbing at ingestion -------------------------------------------------------------------
+
+/// A query value with a space and a slash, so its percent-encoded forms differ from it.
+const QUERY_SECRET: &str = "q s3cr3t/value";
+
+/// A profile whose credential has a header value and a query value.
+async fn profile_with(h: &Harness, header: &str, query: &str) -> AssignedProfile {
+    profile_named(h, "CDN query token", header, query).await
+}
+
+async fn profile_named(h: &Harness, name: &str, header: &str, query: &str) -> AssignedProfile {
+    let profile = h
+        .auth
+        .create(
+            &actor(Role::Admin),
+            CreateAuthProfile {
+                name: AuthProfileName::parse(name).unwrap(),
+                allowed_hosts: AllowedHosts::parse(&["cdn.example.com"]).unwrap(),
+                credential: query_credential(header, query),
+            },
+        )
+        .await
+        .unwrap();
+    AssignedProfile {
+        id: profile.id(),
+        allowed_hosts: profile.allowed_hosts().clone(),
+        version: profile.version(),
+    }
+}
+
+/// Replaces the profile's credential with one whose query value is `query`, as an operator
+/// rotating a CDN token does: a new generation of its sealed secret.
+async fn replace_credential(
+    h: &Harness,
+    profile: &AssignedProfile,
+    query: &str,
+) -> AssignedProfile {
+    let replaced = h
+        .auth
+        .update(
+            &actor(Role::Admin),
+            profile.id,
+            UpdateAuthProfile {
+                version: profile.version,
+                name: None,
+                allowed_hosts: None,
+                credential: Some(query_credential(SECRET_VALUE, query)),
+            },
+        )
+        .await
+        .unwrap();
+    AssignedProfile {
+        version: replaced.version(),
+        ..profile.clone()
+    }
+}
+
+/// Assigns endpoint `n` to the agent with `profile` as its auth profile (none for `None`): what
+/// ingestion's lookup of the endpoint's credential then reads.
+fn assign_with(h: &Harness, n: u128, profile: Option<&AssignedProfile>) {
+    h.agents.assign(
+        endpoint(n, profile.map(|profile| profile.id)),
+        Some(agent()),
+        1,
+        profile.cloned(),
+    );
+}
+
+fn query_credential(header: &str, query: &str) -> Credential {
+    Credential::Static(
+        StaticCredential::new(
+            vec![("X-Token".to_owned(), SecretString::from(header.to_owned()))],
+            vec![("token".to_owned(), SecretString::from(query.to_owned()))],
+            Vec::new(),
+            None,
+        )
+        .unwrap(),
+    )
+}
+
+/// A round and a sample whose every record, and the details the state machine keeps, quote
+/// `secret`: as sent, upper-cased, percent-encoded and form-encoded.
+fn report_quoting(h: &Harness, endpoint: u128, at: f64, secret: &str) -> ReportInput {
+    let encoded = secret.replace(' ', "%20").replace('/', "%2F");
+    let form = secret.replace(' ', "+").replace('/', "%2f");
+    let request = json!({
+        "url": format!("https://cdn.example.com/live/v.m3u8?token={secret}"),
+        "elapsed": "PT0.05S",
+        "headers": [{ "name": "x-echo", "value": secret.to_uppercase() }],
+        "redirects": [{ "status": 302, "to": format!("https://edge.example.com/v.m3u8?token={encoded}") }],
+    });
+    let mut ok = ok_read(plus(h, at), 7);
+    ok.stored = json!({ "rendition": "v.m3u8", "request": request });
+    let failed = ReadInput {
+        read: RenditionRead {
+            rendition: RenditionKey::parse("a.m3u8").unwrap(),
+            started_at: plus(h, at),
+            elapsed: SignedDuration::from_millis(40),
+            outcome: ReadOutcome::Failed(FetchFailure {
+                kind: FailureKind::HttpStatus(403),
+                detail: format!("refused token={form}"),
+            }),
+        },
+        stored: json!({
+            "rendition": "a.m3u8",
+            "outcome": { "failed": { "kind": "http_status", "status": 403, "detail": format!("refused token={form}") } },
+            "request": { "url": format!("https://cdn.example.com/live/a.m3u8?token={encoded}") },
+        }),
+        bytes: 0,
+    };
+    let sample = SampleInput {
+        sample: SegmentSample {
+            rendition: RenditionKey::parse("v.m3u8").unwrap(),
+            sequence: 7,
+            started_at: plus(h, at),
+            segment_duration: SignedDuration::from_secs(6),
+            outcome: SampleOutcome::Failed(FetchFailure {
+                kind: FailureKind::Timeout,
+                detail: format!("timed out on token={secret}"),
+            }),
+        },
+        request: Some(json!({ "url": format!("https://cdn.example.com/live/7.ts?token={form}") })),
+        bytes: 10,
+    };
+    ReportInput {
+        endpoint_id: EndpointId::from_uuid(Uuid::from_u128(endpoint)),
+        generation: 1,
+        clock_offset: None,
+        polls: vec![PollInput {
+            ladder: None,
+            renditions: vec![ok, failed],
+        }],
+        samples: vec![sample],
+    }
+}
+
+/// Everything stored for the endpoint, as text: records, state and status changes.
+fn stored_text(h: &Harness, endpoint: u128) -> String {
+    let stored = h
+        .agents
+        .stored(EndpointId::from_uuid(Uuid::from_u128(endpoint)))
+        .unwrap();
+    format!(
+        "{} {:?} {:?}",
+        serde_json::to_string(&stored.records).unwrap(),
+        stored.state,
+        stored.changes
+    )
+}
+
+/// Whether `text` holds `secret` in any form a URL or a header carries it in.
+fn quotes(text: &str, secret: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    [
+        secret.to_owned(),
+        secret.replace(' ', "%20").replace('/', "%2f"),
+        secret.replace(' ', "+").replace('/', "%2f"),
+    ]
+    .iter()
+    .any(|form| lowered.contains(&form.to_ascii_lowercase()))
+}
+
+async fn ingest_one(
+    h: &Harness,
+    who: &AgentPrincipal,
+    batch: u128,
+    report: ReportInput,
+) -> BatchOutcome {
+    h.ingest
+        .ingest(
+            who,
+            BatchInput {
+                agent: agent(),
+                batch_id: Uuid::from_u128(batch),
+                reports: vec![report],
+            },
+        )
+        .await
+        .unwrap()
+}
+
+/// Ingestion scrubs an agent's records of the endpoint's credential before storing them, as
+/// sent and as a URL carries it, and the free text the state machine keeps (a failure's
+/// detail): what the database holds is clean whatever the agent missed.
+#[tokio::test]
+async fn ingestion_stores_records_scrubbed_of_the_endpoints_credential() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service.register(&who, registration()).await.unwrap();
+    let profile = profile_with(&h, SECRET_VALUE, QUERY_SECRET).await;
+    h.agents.assign(
+        endpoint(20, Some(profile.id)),
+        Some(agent()),
+        1,
+        Some(profile),
+    );
+
+    let mut report = report_quoting(&h, 20, -2.0, QUERY_SECRET);
+    report.polls[0].renditions[0].stored["request"]["headers"][0]["value"] =
+        json!(SECRET_VALUE.to_uppercase());
+    // A ladder whose playlist warning quotes a tokenised line: the ladder's history keeps it.
+    report.polls[0].ladder = Some(LadderInput {
+        read: LadderRead {
+            started_at: plus(&h, -2.0),
+            outcome: LadderOutcome::Ok(LadderSnapshot {
+                renditions: vec![
+                    RenditionKey::parse("v.m3u8").unwrap(),
+                    RenditionKey::parse("a.m3u8").unwrap(),
+                ],
+                spec_warnings: vec![SpecWarning {
+                    line: Some(3),
+                    message: format!("URI=\"k.key?token={QUERY_SECRET}\" is not quoted"),
+                }],
+            }),
+        },
+        stored: json!({ "outcome": { "ok": { "renditions": ["v.m3u8", "a.m3u8"] } } }),
+        bytes: 300,
+    });
+    let outcome = ingest_one(&h, &who, 1, report).await;
+    assert_eq!(outcome.stored, [EndpointId::from_uuid(Uuid::from_u128(20))]);
+    assert!(outcome.records_withheld.is_empty());
+
+    let text = stored_text(&h, 20);
+    assert!(!quotes(&text, QUERY_SECRET), "{text}");
+    assert!(!quotes(&text, SECRET_VALUE), "{text}");
+    let stored = h
+        .agents
+        .stored(EndpointId::from_uuid(Uuid::from_u128(20)))
+        .unwrap();
+    assert!(
+        stored.state.history().ladder().spec_warnings()[0]
+            .message
+            .contains("token=REDACTED")
+    );
+    // The ladder read, the two rendition reads, the sample's request and its failure.
+    assert_eq!(
+        stored.records[1]["request"]["url"],
+        "https://cdn.example.com/live/v.m3u8?token=REDACTED"
+    );
+    assert_eq!(
+        stored.records[1]["request"]["redirects"][0]["to"],
+        "https://edge.example.com/v.m3u8?token=REDACTED"
+    );
+    assert_eq!(
+        stored.records[2]["outcome"]["failed"]["detail"],
+        "refused token=REDACTED"
+    );
+    assert_eq!(
+        stored.records[3]["url"],
+        "https://cdn.example.com/live/7.ts?token=REDACTED"
+    );
+    assert_eq!(stored.records[4]["detail"], "timed out on token=REDACTED");
+}
+
+/// A credential that cannot be opened never stops ingestion: the observation is judged and
+/// stored, and the records that could carry a value are withheld (the request records go,
+/// details are emptied), never stored as they came. It is not tried again on every batch, and
+/// once it opens the records are scrubbed and kept again.
+#[tokio::test]
+async fn a_credential_that_cannot_be_opened_withholds_records_not_observations() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service.register(&who, registration()).await.unwrap();
+    let profile = profile_with(&h, SECRET_VALUE, QUERY_SECRET).await;
+    h.agents.assign(
+        endpoint(20, Some(profile.id)),
+        Some(agent()),
+        1,
+        Some(profile),
+    );
+    h.cipher.set_configured(false);
+    let opens = h.cipher.opens();
+
+    let outcome = ingest_one(&h, &who, 1, report_quoting(&h, 20, -2.0, QUERY_SECRET)).await;
+    let id = EndpointId::from_uuid(Uuid::from_u128(20));
+    assert_eq!(outcome.stored, [id]);
+    assert_eq!(outcome.records_withheld, [id]);
+    assert_eq!(outcome.changes.len(), 1, "the observation was judged");
+    let text = stored_text(&h, 20);
+    assert!(!quotes(&text, QUERY_SECRET), "{text}");
+    let stored = h.agents.stored(id).unwrap();
+    assert_eq!((stored.polls, stored.samples), (1, 1));
+    assert_eq!(stored.records[0]["request"], Value::Null);
+    assert_eq!(stored.records[0]["rendition"], "v.m3u8");
+    assert_eq!(stored.records[1]["outcome"]["failed"]["detail"], "");
+    assert_eq!(stored.records[1]["outcome"]["failed"]["status"], 403);
+    // The sample keeps no request, and its failure no detail.
+    assert_eq!(
+        stored.records[2],
+        json!({ "kind": "timeout", "status": null, "detail": "" })
+    );
+    assert_eq!(h.cipher.opens(), opens + 1);
+
+    // Working again, but not asked again until the retry is due.
+    h.cipher.set_configured(true);
+    let outcome = ingest_one(&h, &who, 2, report_quoting(&h, 20, -1.0, QUERY_SECRET)).await;
+    assert_eq!(outcome.records_withheld, [id]);
+    assert_eq!(h.cipher.opens(), opens + 1);
+
+    h.clock.advance(UNOPENED_CREDENTIAL_RETRY);
+    let outcome = ingest_one(&h, &who, 3, report_quoting(&h, 20, -1.0, QUERY_SECRET)).await;
+    assert!(outcome.records_withheld.is_empty());
+    assert_eq!(h.cipher.opens(), opens + 2);
+    let stored = h.agents.stored(id).unwrap();
+    let newest = &stored.records[stored.records.len() - 4];
+    assert_eq!(
+        newest["request"]["url"],
+        "https://cdn.example.com/live/v.m3u8?token=REDACTED"
+    );
+    assert!(!quotes(&stored_text(&h, 20), QUERY_SECRET));
+}
+
+/// A credential is opened once per generation of its sealed secret, whichever endpoints use it
+/// and however many batches they send; replaced, it is opened again at the next batch, and the
+/// value it replaced is still looked for while reports made with it may arrive.
+#[tokio::test]
+async fn an_opened_credential_is_reused_until_it_is_replaced() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service.register(&who, registration()).await.unwrap();
+    let profile = profile_with(&h, SECRET_VALUE, QUERY_SECRET).await;
+    for n in [20, 21] {
+        assign_with(&h, n, Some(&profile));
+    }
+    let opens = h.cipher.opens();
+    for batch in 1..=3 {
+        let reports = [20, 21]
+            .map(|n| {
+                report_quoting(
+                    &h,
+                    n,
+                    -3.0 + f64::from(u32::try_from(batch).unwrap()) * 0.5,
+                    QUERY_SECRET,
+                )
+            })
+            .to_vec();
+        let outcome = h
+            .ingest
+            .ingest(
+                &who,
+                BatchInput {
+                    agent: agent(),
+                    batch_id: Uuid::from_u128(batch),
+                    reports,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.stored.len(), 2);
+    }
+    assert_eq!(
+        h.cipher.opens(),
+        opens + 1,
+        "opened once for both endpoints and every batch"
+    );
+
+    // The credential is replaced: a new generation, opened at the next batch.
+    let renewed = replace_credential(&h, &profile, "n3w/s3cr3t value").await;
+    for n in [20, 21] {
+        assign_with(&h, n, Some(&renewed));
+    }
+    // A late report made with the old value, and one with the new.
+    let outcome = h
+        .ingest
+        .ingest(
+            &who,
+            BatchInput {
+                agent: agent(),
+                batch_id: Uuid::from_u128(10),
+                reports: vec![
+                    report_quoting(&h, 20, -1.0, QUERY_SECRET),
+                    report_quoting(&h, 21, -1.0, "n3w/s3cr3t value"),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.stored.len(), 2);
+    assert_eq!(h.cipher.opens(), opens + 2);
+    assert!(!quotes(&stored_text(&h, 20), QUERY_SECRET));
+    assert!(!quotes(&stored_text(&h, 21), "n3w/s3cr3t value"));
+
+    // Past the window no observation made with the old value is stored, and it is no longer
+    // looked for.
+    h.clock.advance(RETIRED_CREDENTIAL_KEPT);
+    ingest_one(&h, &who, 11, report_quoting(&h, 20, -1.0, QUERY_SECRET)).await;
+    assert!(quotes(&stored_text(&h, 20), QUERY_SECRET));
+    assert_eq!(h.cipher.opens(), opens + 2);
+}
+
+/// A credential replaced between a batch's lookup of it and its opening is cached as the
+/// generation that was opened, not the one the lookup read: the next batch, which reads that
+/// generation, finds it opened, and the credential the endpoint used before is still looked
+/// for. Cached under the generation it was asked for, it was opened again and the oldest
+/// credential forgotten.
+#[tokio::test]
+async fn a_credential_replaced_while_a_batch_looks_it_up_is_cached_as_opened() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service.register(&who, registration()).await.unwrap();
+    let first = profile_with(&h, SECRET_VALUE, QUERY_SECRET).await;
+    assign_with(&h, 20, Some(&first));
+    ingest_one(&h, &who, 1, report_quoting(&h, 20, -3.0, QUERY_SECRET)).await;
+    let opens = h.cipher.opens();
+
+    // Replaced twice: the batch's lookup read the second, its open finds the third.
+    let second = replace_credential(&h, &first, "s3cond/s3cr3t value").await;
+    let third = replace_credential(&h, &second, "th1rd/s3cr3t value").await;
+    assign_with(&h, 20, Some(&second));
+    ingest_one(
+        &h,
+        &who,
+        2,
+        report_quoting(&h, 20, -2.0, "th1rd/s3cr3t value"),
+    )
+    .await;
+    assert_eq!(h.cipher.opens(), opens + 1);
+    assert!(!quotes(&stored_text(&h, 20), "th1rd/s3cr3t value"));
+
+    // The next lookup reads the third: no open, and a late report made with the first is
+    // still scrubbed.
+    assign_with(&h, 20, Some(&third));
+    ingest_one(&h, &who, 3, report_quoting(&h, 20, -1.0, QUERY_SECRET)).await;
+    assert_eq!(h.cipher.opens(), opens + 1, "the third was opened once");
+    assert!(!quotes(&stored_text(&h, 20), QUERY_SECRET));
+}
+
+/// A replaced credential is still looked for when its successor did not open at first: the
+/// records are withheld until it opens, then scrubbed of both.
+#[tokio::test]
+async fn a_replaced_credential_is_looked_for_after_its_successor_failed_to_open() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service.register(&who, registration()).await.unwrap();
+    let first = profile_with(&h, SECRET_VALUE, QUERY_SECRET).await;
+    assign_with(&h, 20, Some(&first));
+    ingest_one(&h, &who, 1, report_quoting(&h, 20, -3.0, QUERY_SECRET)).await;
+
+    let second = replace_credential(&h, &first, "s3cond/s3cr3t value").await;
+    assign_with(&h, 20, Some(&second));
+    h.cipher.set_configured(false);
+    let id = EndpointId::from_uuid(Uuid::from_u128(20));
+    let outcome = ingest_one(&h, &who, 2, report_quoting(&h, 20, -2.0, QUERY_SECRET)).await;
+    assert_eq!(outcome.records_withheld, [id]);
+
+    h.cipher.set_configured(true);
+    h.clock.advance(UNOPENED_CREDENTIAL_RETRY);
+    let outcome = ingest_one(&h, &who, 3, report_quoting(&h, 20, -1.0, QUERY_SECRET)).await;
+    assert!(outcome.records_withheld.is_empty());
+    assert!(!quotes(&stored_text(&h, 20), QUERY_SECRET));
+}
+
+/// A credential that never opened cannot be looked for, so once it is replaced the records stay
+/// withheld while reports made with it may still arrive, and are kept again after that.
+#[tokio::test]
+async fn records_stay_withheld_while_reports_made_with_a_credential_that_never_opened_arrive() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service.register(&who, registration()).await.unwrap();
+    let first = profile_with(&h, SECRET_VALUE, QUERY_SECRET).await;
+    assign_with(&h, 20, Some(&first));
+    h.cipher.set_configured(false);
+    let id = EndpointId::from_uuid(Uuid::from_u128(20));
+    let outcome = ingest_one(&h, &who, 1, report_quoting(&h, 20, -3.0, QUERY_SECRET)).await;
+    assert_eq!(outcome.records_withheld, [id]);
+
+    // Replaced with one that opens: reports made with the first may still arrive.
+    h.cipher.set_configured(true);
+    let second = replace_credential(&h, &first, "s3cond/s3cr3t value").await;
+    assign_with(&h, 20, Some(&second));
+    let outcome = ingest_one(&h, &who, 2, report_quoting(&h, 20, -2.0, QUERY_SECRET)).await;
+    assert_eq!(outcome.records_withheld, [id]);
+    assert!(!quotes(&stored_text(&h, 20), QUERY_SECRET));
+
+    h.clock.advance(RETIRED_CREDENTIAL_KEPT);
+    let outcome = ingest_one(
+        &h,
+        &who,
+        3,
+        report_quoting(&h, 20, -1.0, "s3cond/s3cr3t value"),
+    )
+    .await;
+    assert!(outcome.records_withheld.is_empty());
+    assert!(!quotes(&stored_text(&h, 20), "s3cond/s3cr3t value"));
+}
+
+/// An endpoint given another auth profile, or none, keeps its assignment's generation (ADR
+/// 0015), so reports its session made with the old credential can still arrive: that
+/// credential's values are looked for until [`RETIRED_CREDENTIAL_KEPT`] has passed.
+#[tokio::test]
+async fn an_endpoint_moved_off_a_profile_has_its_values_looked_for_a_while() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service.register(&who, registration()).await.unwrap();
+    let first = profile_with(&h, SECRET_VALUE, QUERY_SECRET).await;
+    let other = profile_named(&h, "Other CDN", "other-header-value", "0ther/s3cr3t value").await;
+    assign_with(&h, 20, Some(&first));
+    ingest_one(&h, &who, 1, report_quoting(&h, 20, -4.0, QUERY_SECRET)).await;
+
+    // Given another profile: a late report made with the first.
+    assign_with(&h, 20, Some(&other));
+    ingest_one(&h, &who, 2, report_quoting(&h, 20, -3.0, QUERY_SECRET)).await;
+    assert!(!quotes(&stored_text(&h, 20), QUERY_SECRET));
+
+    // Given none: late reports made with either.
+    assign_with(&h, 20, None);
+    ingest_one(
+        &h,
+        &who,
+        3,
+        report_quoting(&h, 20, -2.0, "0ther/s3cr3t value"),
+    )
+    .await;
+    ingest_one(&h, &who, 4, report_quoting(&h, 20, -1.5, QUERY_SECRET)).await;
+    let text = stored_text(&h, 20);
+    assert!(!quotes(&text, "0ther/s3cr3t value"), "{text}");
+    assert!(!quotes(&text, QUERY_SECRET), "{text}");
+
+    // Past the window, no report made with them is stored, and they are no longer looked for.
+    h.clock.advance(RETIRED_CREDENTIAL_KEPT);
+    ingest_one(
+        &h,
+        &who,
+        5,
+        report_quoting(&h, 20, -1.0, "0ther/s3cr3t value"),
+    )
+    .await;
+    assert!(quotes(&stored_text(&h, 20), "0ther/s3cr3t value"));
+}
+
 /// The time window is judged on the server's clock: an agent whose clock is six minutes behind
 /// (or one ahead) and that reports its offset has its observations kept, and one that reports
 /// none is judged by its own times.
@@ -1099,6 +1637,14 @@ struct SlowStore {
 
 #[async_trait::async_trait]
 impl IngestStore for SlowStore {
+    async fn credential_keys(
+        &self,
+        _tenant: TenantId,
+        _endpoints: &[EndpointId],
+    ) -> Result<Vec<EndpointCredential>, RepoError> {
+        Ok(Vec::new())
+    }
+
     async fn ingest(
         &self,
         unit: IngestUnit<'_>,
@@ -1140,13 +1686,14 @@ async fn slow_ingest(
     store: Arc<SlowStore>,
     limit: usize,
     endpoints: std::ops::Range<u128>,
-) -> Result<stonefly_application::ingest::BatchOutcome, AppError> {
+) -> Result<BatchOutcome, AppError> {
     let h = harness();
     let who = principal(&h).await;
     h.service.register(&who, registration()).await.unwrap();
     let ingest = IngestService::new(
         store,
         h.service.clone(),
+        Arc::new(IngestScrubber::new(h.secrets.clone(), h.clock.clone())),
         h.clock.clone(),
         Arc::new(SequentialIds::default()),
         IngestWindow::default(),

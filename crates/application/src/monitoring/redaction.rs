@@ -1,5 +1,6 @@
-//! Scrubbing an endpoint's secret values out of what its agents reported, before a public read
-//! returns it.
+//! Scrubbing an endpoint's secret values out of what its agents reported: at ingestion, before
+//! it is stored ([`IngestScrubber`], ADR 0015), and again before a public read returns it
+//! ([`RecordScrubber`]).
 //!
 //! The agent's fetcher redacts and scrubs every record it sends (ADR 0016), so this is the
 //! second line, for an agent that missed one: an older or faulty build, or a field its scrub
@@ -13,17 +14,19 @@
 //! as sent or percent-encoded once (either case of hex digit, or form-encoded), comparing
 //! ASCII letters without case, but not encoded twice.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
+use jiff::{SignedDuration, Timestamp};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use stonefly_domain::identity::TenantId;
-use stonefly_domain::monitoring::{AuthProfileId, Credential};
+use stonefly_domain::monitoring::{AuthProfileId, Credential, EndpointId};
 
 use super::ProbeSecrets;
 use crate::AppError;
-use crate::ports::{AuthProfileRepository, Cipher};
+use crate::ports::{AuthProfileRepository, Cipher, Clock};
 
 /// What a secret value is replaced with: the word the agent's own redaction uses.
 pub const REDACTED: &str = "REDACTED";
@@ -81,6 +84,11 @@ impl Redactor {
                 needles.push(percent_encoded(value, space_as_plus).to_ascii_lowercase());
             }
         }
+        Self::from_needles(needles)
+    }
+
+    /// Longest first, so a value that contains another is replaced whole.
+    fn from_needles(mut needles: Vec<String>) -> Self {
         needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         needles.dedup();
         Self {
@@ -88,8 +96,33 @@ impl Redactor {
         }
     }
 
+    /// One redactor that finds the values of all of them: an endpoint's credential and those it
+    /// moved off, while records made with them may still arrive. One redactor rather than each
+    /// in turn, so a value that contains another's is still replaced whole.
+    pub fn union(redactors: &[Arc<Self>]) -> Self {
+        Self::from_needles(
+            redactors
+                .iter()
+                .flat_map(|redactor| &redactor.needles)
+                .map(|needle| needle.expose_secret().to_owned())
+                .collect(),
+        )
+    }
+
     pub fn is_empty(&self) -> bool {
         self.needles.is_empty()
+    }
+
+    /// Replaces every secret value in `text`, as [`Self::scrub`] does in each string of a record:
+    /// for the free text ingestion judges by and keeps in an endpoint's reason and memory (a
+    /// failure's detail, a playlist warning).
+    pub fn scrub_string(&self, text: &mut String) {
+        if self.needles.is_empty() {
+            return;
+        }
+        if let Some(scrubbed) = self.scrub_text(text) {
+            *text = scrubbed;
+        }
     }
 
     /// Replaces every secret value in every string of `record`. A string that is wholly a
@@ -162,8 +195,8 @@ fn replace_ignoring_ascii_case(text: &str, needle: &str) -> Option<String> {
 
 /// Whether `text` is wholly one of the structural strings a record holds.
 fn is_structure(text: &str) -> bool {
-    text.parse::<jiff::Timestamp>().is_ok()
-        || text.parse::<jiff::SignedDuration>().is_ok()
+    text.parse::<Timestamp>().is_ok()
+        || text.parse::<SignedDuration>().is_ok()
         || text.parse::<IpAddr>().is_ok()
 }
 
@@ -221,6 +254,292 @@ impl RecordScrubber {
             .await?
             .map_or_else(Redactor::none, |credential| Redactor::of(&credential)))
     }
+}
+
+/// What a record keeps when its endpoint's credential cannot be opened, so its secret values
+/// cannot be looked for: everything but the parts that can carry one. The request record (the
+/// URL asked for, the response headers kept, every redirect's target) becomes null, and every
+/// failure's `detail` and playlist warning's `message` becomes empty. Times, durations,
+/// counts, statuses, rendition keys (URIs without their query) and failure kinds stay, so the
+/// record still reads as what it is.
+///
+/// Dropping is the rule, not looking for anything URL-like: a credential's values travel in
+/// header values, cookies and bearer tokens no URL pattern matches, and what such a pattern can
+/// find the agent's own redaction has already replaced.
+pub fn withhold_record(record: &mut Value) {
+    match record {
+        Value::Object(fields) => {
+            for (name, value) in fields.iter_mut() {
+                match (name.as_str(), &mut *value) {
+                    ("request", _) => *value = Value::Null,
+                    ("detail" | "message", Value::String(text)) => text.clear(),
+                    _ => withhold_record(value),
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                withhold_record(item);
+            }
+        }
+        Value::String(_) | Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// How one report is made safe to store.
+#[derive(Debug, Clone)]
+pub enum Scrub {
+    /// Every value of the endpoint's credential is replaced (nothing, without one).
+    Redact(Arc<Redactor>),
+    /// The credential could not be opened: what could carry a value is dropped
+    /// ([`withhold_record`]), never stored as it came.
+    Withhold,
+}
+
+impl Scrub {
+    /// For an endpoint without an auth profile: nothing to look for.
+    pub fn nothing() -> Self {
+        Self::Redact(Arc::new(Redactor::none()))
+    }
+
+    /// Makes a stored record safe.
+    pub fn record(&self, record: &mut Value) {
+        match self {
+            Self::Redact(redactor) => redactor.scrub(record),
+            Self::Withhold => withhold_record(record),
+        }
+    }
+
+    /// Makes free text safe: scrubbed, or emptied when it cannot be.
+    pub fn text(&self, text: &mut String) {
+        match self {
+            Self::Redact(redactor) => redactor.scrub_string(text),
+            Self::Withhold => text.clear(),
+        }
+    }
+
+    /// Whether there is anything to do.
+    pub fn is_noop(&self) -> bool {
+        matches!(self, Self::Redact(redactor) if redactor.is_empty())
+    }
+}
+
+/// How long an endpoint's previous credential is still looked for once the endpoint moved off
+/// it (the credential replaced, or the endpoint given another auth profile or none): a little
+/// over the ingestion window's 5 minutes, past which no observation made with it is stored.
+/// Neither change moves the assignment's generation (ADR 0015), so the reports a session made
+/// with the old credential are still accepted meanwhile.
+pub const RETIRED_CREDENTIAL_KEPT: SignedDuration = SignedDuration::from_secs(6 * 60);
+
+/// How long a credential that did not open is left before ingestion tries it again: its
+/// endpoint's records are withheld meanwhile, and a key source that is down is not asked
+/// again on every batch.
+pub const UNOPENED_CREDENTIAL_RETRY: SignedDuration = SignedDuration::from_secs(30);
+
+/// More opened credentials than this, and the cache starts afresh, as a new process would:
+/// profiles are a few dozen, so only replaced generations could pile up.
+const MAX_CACHED_CREDENTIALS: usize = 4_096;
+
+/// More endpoints remembered than this, and they are forgotten, as by a new process: all that
+/// is lost is which credential each used before, looked for in the window after a move.
+const MAX_REMEMBERED_ENDPOINTS: usize = 65_536;
+
+/// Finds the endpoints' secret values in what their agents report, before ingestion stores it
+/// (ADR 0015): the server's line after the agent's own redaction, so what the database holds is
+/// already clean; the public reads scrub again ([`RecordScrubber`]).
+///
+/// Opening a credential costs a database read and an AES-GCM open, too much for every report
+/// (each endpoint reports about twice a second). So each one opened is kept, keyed by tenant,
+/// auth profile and the generation of its sealed secret. Ingestion looks up, once per batch,
+/// which profile each endpoint uses and that generation: a credential replaced gives a new key,
+/// opened at that batch; anything else is served from here. The key cached is the generation
+/// actually opened, which is newer than the one looked up when the credential was replaced in
+/// between: the next batch reads that generation and finds it.
+///
+/// An endpoint that moved off a credential (replaced, or another profile, or none) still has
+/// its values looked for, with the current one's, for [`RETIRED_CREDENTIAL_KEPT`] after this
+/// process first saw the move, since its session may still report what it made with the old
+/// one. Only values this process opened can be looked for: a process started after the move
+/// never knew the old ones. A credential that does not open is tried again after
+/// [`UNOPENED_CREDENTIAL_RETRY`]; meanwhile, and while the endpoint moved off one that never
+/// opened, its records are withheld.
+pub struct IngestScrubber {
+    secrets: Arc<ProbeSecrets>,
+    clock: Arc<dyn Clock>,
+    cache: Mutex<Cache>,
+}
+
+impl std::fmt::Debug for IngestScrubber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IngestScrubber").finish_non_exhaustive()
+    }
+}
+
+/// One auth profile's credential as sealed at one generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CredentialKey {
+    tenant: TenantId,
+    profile: AuthProfileId,
+    generation: i64,
+}
+
+#[derive(Default)]
+struct Cache {
+    /// Every credential this process opened, or failed to, by generation. A replaced one stays:
+    /// the database no longer holds its values, and late reports may quote them.
+    opened: HashMap<CredentialKey, Opened>,
+    /// The credential each endpoint was last scrubbed with, and those it moved off recently.
+    endpoints: HashMap<(TenantId, EndpointId), Seen>,
+}
+
+enum Opened {
+    Ready(Arc<Redactor>),
+    Failed { retry_at: Timestamp },
+}
+
+struct Seen {
+    current: Option<CredentialKey>,
+    /// Each credential the endpoint moved off, looked for until its time.
+    retired: Vec<(CredentialKey, Timestamp)>,
+}
+
+impl IngestScrubber {
+    pub fn new(secrets: Arc<ProbeSecrets>, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            secrets,
+            clock,
+            cache: Mutex::new(Cache::default()),
+        }
+    }
+
+    /// How to scrub the reports of `endpoint`, whose auth profile and its sealed secret's
+    /// generation are `credential` (`None` without a profile). Never fails: a credential that
+    /// cannot be opened is [`Scrub::Withhold`].
+    pub async fn scrub(
+        &self,
+        tenant: TenantId,
+        endpoint: EndpointId,
+        credential: Option<(AuthProfileId, i64)>,
+    ) -> Scrub {
+        let now = self.clock.now();
+        let current = match credential {
+            Some((profile, generation)) => {
+                let key = CredentialKey {
+                    tenant,
+                    profile,
+                    generation,
+                };
+                self.open(key, now).await
+            }
+            None => None,
+        };
+        lock(&self.cache).scrub_for((tenant, endpoint), current, now)
+    }
+
+    /// The key `key`'s credential is cached under, opened unless the cache holds it (or a
+    /// failure to open it that is not yet due for a retry); `None` when the profile was deleted
+    /// since the lookup, its credential erased.
+    async fn open(&self, key: CredentialKey, now: Timestamp) -> Option<CredentialKey> {
+        if lock(&self.cache).holds(key, now) {
+            return Some(key);
+        }
+        let opened = self
+            .secrets
+            .credential_and_generation(key.tenant, key.profile)
+            .await;
+        let mut cache = lock(&self.cache);
+        if cache.opened.len() >= MAX_CACHED_CREDENTIALS {
+            // The endpoints go too: the credentials they moved off would be forgotten anyway.
+            *cache = Cache::default();
+        }
+        match opened {
+            Ok(Some((credential, generation))) => {
+                let opened = CredentialKey { generation, ..key };
+                cache
+                    .opened
+                    .insert(opened, Opened::Ready(Arc::new(Redactor::of(&credential))));
+                Some(opened)
+            }
+            Ok(None) => None,
+            Err(_) => {
+                let retry_at = now.checked_add(UNOPENED_CREDENTIAL_RETRY).unwrap_or(now);
+                cache.opened.insert(key, Opened::Failed { retry_at });
+                Some(key)
+            }
+        }
+    }
+}
+
+impl Cache {
+    /// Whether `key` need not be opened now.
+    fn holds(&self, key: CredentialKey, now: Timestamp) -> bool {
+        match self.opened.get(&key) {
+            Some(Opened::Ready(_)) => true,
+            Some(Opened::Failed { retry_at }) => now < *retry_at,
+            None => false,
+        }
+    }
+
+    /// Records `current` as the endpoint's credential, the one it had before as retired when
+    /// they differ, and answers how to scrub its reports.
+    fn scrub_for(
+        &mut self,
+        endpoint: (TenantId, EndpointId),
+        current: Option<CredentialKey>,
+        now: Timestamp,
+    ) -> Scrub {
+        let mut retired = Vec::new();
+        if let Some(seen) = self.endpoints.remove(&endpoint) {
+            retired = seen.retired;
+            if let Some(before) = seen.current.filter(|before| Some(*before) != current) {
+                retired.retain(|(key, _)| *key != before);
+                let until = now.checked_add(RETIRED_CREDENTIAL_KEPT).unwrap_or(now);
+                retired.push((before, until));
+            }
+            retired.retain(|(key, until)| now < *until && Some(*key) != current);
+        }
+        let scrub = self.compose(current, &retired);
+        if current.is_some() || !retired.is_empty() {
+            if self.endpoints.len() >= MAX_REMEMBERED_ENDPOINTS {
+                self.endpoints.clear();
+            }
+            self.endpoints.insert(endpoint, Seen { current, retired });
+        }
+        scrub
+    }
+
+    /// One scrub that looks for the values of the current credential and of the retired ones,
+    /// or withholds when one of them never opened: its values cannot be looked for. One that
+    /// the cache forgot is skipped, as a new process never knew it. After a move, the union is
+    /// built for every batch until the retired ones expire: microseconds, against a report's
+    /// milliseconds of database time.
+    fn compose(
+        &self,
+        current: Option<CredentialKey>,
+        retired: &[(CredentialKey, Timestamp)],
+    ) -> Scrub {
+        let mut redactors = Vec::with_capacity(1 + retired.len());
+        for key in current.iter().chain(retired.iter().map(|(key, _)| key)) {
+            match self.opened.get(key) {
+                Some(Opened::Ready(redactor)) => redactors.push(redactor.clone()),
+                Some(Opened::Failed { .. }) => return Scrub::Withhold,
+                None => {}
+            }
+        }
+        match redactors.as_slice() {
+            [] => Scrub::nothing(),
+            [only] => Scrub::Redact(only.clone()),
+            several => Scrub::Redact(Arc::new(Redactor::union(several))),
+        }
+    }
+}
+
+/// The cache stays usable after a panic elsewhere: it holds no invariant a half-done update
+/// could break.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]

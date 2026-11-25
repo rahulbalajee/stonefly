@@ -13,9 +13,9 @@ use stonefly_application::audit::AuditEntry;
 use stonefly_application::ports::{
     AgentCap, AgentRecord, AgentRegistration, AgentRepository, AgentSeen, AgentToken,
     AgentTokenRepository, AssignedEndpoint, AssignedProfile, ClaimedProbeTest, CompleteOutcome,
-    IdGenerator, IngestOutcome, IngestStore, IngestUnit, MemoryReset, MemoryResetCause, Page,
-    PageRequest, ProbeTest, ProbeTestRepository, ProbeTestStatus, RegisterOutcome, RepoError,
-    ReportJudge, Standing, TokenHash, WriteOutcome,
+    EndpointCredential, IdGenerator, IngestOutcome, IngestStore, IngestUnit, MemoryReset,
+    MemoryResetCause, Page, PageRequest, ProbeTest, ProbeTestRepository, ProbeTestStatus,
+    RegisterOutcome, RepoError, ReportJudge, Standing, TokenHash, WriteOutcome,
 };
 use stonefly_domain::agents::{AgentId, AgentTokenId, Requirements};
 use stonefly_domain::identity::TenantId;
@@ -43,6 +43,9 @@ pub struct StoredEndpoint {
     pub polls: usize,
     pub samples: usize,
     pub changes: Vec<StatusChange>,
+    /// Every record stored, as the PostgreSQL adapter writes them: each round's ladder and
+    /// rendition reads, then each sample's request and failure.
+    pub records: Vec<Value>,
     /// Set by [`InMemoryAgentStore::make_memory_unreadable`]: the next report finds the
     /// memory unreadable for this reason, as the PostgreSQL adapter would a row of another
     /// format.
@@ -530,6 +533,32 @@ impl ProbeTestRepository for InMemoryAgentStore {
 
 #[async_trait]
 impl IngestStore for InMemoryAgentStore {
+    /// This store holds no auth profiles: an assigned endpoint's profile stands for them, its
+    /// version for the sealed secret's generation (a replaced credential moves both).
+    async fn credential_keys(
+        &self,
+        tenant: TenantId,
+        endpoints: &[EndpointId],
+    ) -> Result<Vec<EndpointCredential>, RepoError> {
+        self.check()?;
+        let state = lock(&self.state);
+        Ok(endpoints
+            .iter()
+            .filter_map(|endpoint| state.assignments.get(endpoint))
+            .filter(|assigned| assigned.endpoint.tenant_id() == tenant)
+            .filter_map(|assigned| {
+                assigned
+                    .auth_profile
+                    .as_ref()
+                    .map(|profile| EndpointCredential {
+                        endpoint: assigned.endpoint.id(),
+                        profile: profile.id,
+                        generation: profile.version,
+                    })
+            })
+            .collect())
+    }
+
     async fn ingest(
         &self,
         unit: IngestUnit<'_>,
@@ -585,6 +614,14 @@ impl IngestStore for InMemoryAgentStore {
         stored.batches.push(unit.batch_id);
         stored.polls += judgement.polls.len();
         stored.samples += judgement.samples.len();
+        for poll in judgement.polls {
+            stored.records.extend(poll.ladder);
+            stored.records.extend(poll.renditions);
+        }
+        for sample in judgement.samples {
+            stored.records.extend(sample.request);
+            stored.records.extend(sample.failure);
+        }
         stored.changes.extend(changes.iter().cloned());
         Ok(IngestOutcome::Stored {
             changes,

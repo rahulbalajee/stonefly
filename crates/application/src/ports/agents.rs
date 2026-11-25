@@ -599,6 +599,24 @@ pub trait IngestStore: Send + Sync {
         judge: &dyn ReportJudge,
         ids: &dyn IdGenerator,
     ) -> Result<IngestOutcome, RepoError>;
+
+    /// Of these endpoints of the tenant, those that use a live auth profile, with the profile
+    /// and its sealed secret's generation: what ingestion scrubs their records with, and the key
+    /// it caches the opened credential under. One read for a whole batch.
+    async fn credential_keys(
+        &self,
+        tenant: TenantId,
+        endpoints: &[EndpointId],
+    ) -> Result<Vec<EndpointCredential>, RepoError>;
+}
+
+/// The credential an endpoint's records are scrubbed of: its auth profile, and the generation
+/// of that profile's sealed secret, which moves whenever the credential is replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndpointCredential {
+    pub endpoint: EndpointId,
+    pub profile: AuthProfileId,
+    pub generation: i64,
 }
 
 // --- the engine -------------------------------------------------------------------------------

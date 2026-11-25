@@ -17,8 +17,8 @@ use stonefly_application::agents::{
 use stonefly_application::identity::IdentityService;
 use stonefly_application::ingest::{IngestService, IngestWindow};
 use stonefly_application::monitoring::{
-    AuthProfileService, ChannelService, EndpointService, ProbeProfileService, ProbeSecrets,
-    RecordScrubber,
+    AuthProfileService, ChannelService, EndpointService, IngestScrubber, ProbeProfileService,
+    ProbeSecrets, RecordScrubber,
 };
 use stonefly_application::ports::{Cipher, Clock, IdGenerator};
 use stonefly_application::status::{EventSettings, StatusEvents, StatusService, StatusSettings};
@@ -181,6 +181,8 @@ fn agent_state(
         Arc::new(PgAuthProfileRepository::new(pool.clone())),
         cipher,
     ));
+    // Ingestion scrubs what agents report of the same credentials it hands them out with.
+    let scrubber = Arc::new(IngestScrubber::new(secrets.clone(), clock.clone()));
     let agents = Arc::new(AgentService::new(
         agents_repo,
         Arc::new(PgProbeTestRepository::new(pool.clone())),
@@ -208,6 +210,7 @@ fn agent_state(
                     api.db.db_acquire_timeout,
                 )),
                 agents.clone(),
+                scrubber,
                 clock,
                 ids,
                 IngestWindow::default(),

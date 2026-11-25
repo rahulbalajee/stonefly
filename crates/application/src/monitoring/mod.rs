@@ -20,7 +20,10 @@ pub use channels::{ChannelService, CreateChannel, UpdateChannel};
 pub use endpoints::{EndpointService, EndpointSpec, UpdateEndpoint, UpdatedEndpoint};
 pub use probe_profiles::ProbeProfileService;
 pub use probe_secrets::ProbeSecrets;
-pub use redaction::{MIN_SCRUBBED_CHARS, REDACTED, RecordScrubber, Redactor};
+pub use redaction::{
+    IngestScrubber, MIN_SCRUBBED_CHARS, REDACTED, RETIRED_CREDENTIAL_KEPT, RecordScrubber,
+    Redactor, Scrub, UNOPENED_CREDENTIAL_RETRY, withhold_record,
+};
 
 use stonefly_domain::ValidationError;
 
