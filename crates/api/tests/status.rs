@@ -22,15 +22,17 @@ use stonefly_api::{
     AppState, AuthError, Authenticator, EventHub, EventStreamSettings, HttpLimits, router,
 };
 use stonefly_application::agents::{AgentDirectory, ProbeTestService};
+use stonefly_application::audit::{AuditActor, AuditEntry};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::monitoring::{
     AuthProfileService, ChannelService, CreateAuthProfile, EndpointService, ProbeProfileService,
     RecordScrubber,
 };
 use stonefly_application::ports::{
-    AgentRegistration, AgentRepository, Bucket, ChangeRow, ChangeSource, ChannelStatusRow,
-    EndpointDetailRow, EndpointStatusRow, LatestMeasures, PollRow, ProbeTestRepository, Resolution,
-    SampleRow,
+    AgentCap, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository, Bucket,
+    ChangeRow, ChangeSource, ChannelStatusRow, EndpointDetailRow, EndpointStatusRow,
+    LatestMeasures, PollRow, ProbeTestRepository, RegisterOutcome, Resolution, SampleRow, Standing,
+    TokenHash, WriteOutcome,
 };
 use stonefly_application::status::{EventSettings, StatusEvents, StatusService, StatusSettings};
 use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
@@ -291,22 +293,66 @@ impl Api {
         }
         // The minute rollup two minutes behind, as it normally is.
         status.set_rolled_up_to(Some(at(-120)));
-        for (agent, seen) in [(0xa1, at(-5)), (0xa2, at(-600))] {
-            self.agents
-                .register(&AgentRegistration {
-                    id: AgentId::from_uuid(Uuid::from_u128(agent)),
-                    tenant_id: home,
-                    token_id: AgentTokenId::from_uuid(Uuid::from_u128(0x70)),
-                    region: Region::parse("eu-west").unwrap(),
-                    name: AgentName::parse(&format!("agent-{agent:x}")).unwrap(),
-                    agent_version: "0.1.0".to_owned(),
-                    protocol_version: 1,
-                    capabilities: Capabilities::all(),
-                    at: seen,
-                })
+        // The agents' token: the store, as PostgreSQL does, registers none under a token it
+        // does not hold.
+        let token = AgentToken {
+            id: AgentTokenId::from_uuid(Uuid::from_u128(0x70)),
+            tenant_id: home,
+            name: AgentName::parse("eu-west agents").unwrap(),
+            region: Region::parse("eu-west").unwrap(),
+            created_at: at(-7_200),
+            revoked_at: None,
+        };
+        let created = AuditEntry {
+            id: Uuid::from_u128(0x71),
+            tenant_id: home,
+            occurred_at: at(-7_200),
+            actor: AuditActor::System("test"),
+            action: "agent_token.created",
+            target_kind: "agent_token",
+            target_id: Some(token.id.as_uuid()),
+            details: json!({}),
+        };
+        let inserted =
+            AgentTokenRepository::insert(&*self.agents, &token, &TokenHash([7; 32]), &created)
                 .await
                 .unwrap();
+        assert_eq!(inserted, WriteOutcome::Written);
+        for (agent, seen) in [(0xa1, at(-5)), (0xa2, at(-600)), (0xa3, at(-3))] {
+            let registered = self
+                .agents
+                .register(
+                    &AgentRegistration {
+                        id: AgentId::from_uuid(Uuid::from_u128(agent)),
+                        tenant_id: home,
+                        token_id: AgentTokenId::from_uuid(Uuid::from_u128(0x70)),
+                        region: Region::parse("eu-west").unwrap(),
+                        name: AgentName::parse(&format!("agent-{agent:x}")).unwrap(),
+                        agent_version: "0.1.0".to_owned(),
+                        protocol_version: 1,
+                        capabilities: Capabilities::all(),
+                        at: seen,
+                    },
+                    AgentCap {
+                        live_since: at(-3_600),
+                        max: 16,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(registered, RegisterOutcome::Registered);
         }
+        // Seen a moment ago, but it said it was stopping: not live.
+        let standing = self
+            .agents
+            .deregister(
+                AgentTokenId::from_uuid(Uuid::from_u128(0x70)),
+                AgentId::from_uuid(Uuid::from_u128(0xa3)),
+                at(-2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(standing, Standing::Current);
     }
 }
 
@@ -881,6 +927,17 @@ async fn agents_are_listed_with_whether_they_are_live_and_no_token_material() {
     let (_, live) = api.get("/api/v1/agents?live=true").await;
     assert_eq!(live["items"].as_array().unwrap().len(), 1);
     assert_eq!(live["items"][0]["live"], true);
+    let (_, gone) = api.get("/api/v1/agents?live=false").await;
+    let gone: Vec<_> = gone["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|agent| (agent["name"].clone(), agent["deregistered_at"].is_string()))
+        .collect();
+    assert_eq!(
+        gone,
+        [(json!("agent-a2"), false), (json!("agent-a3"), true)]
+    );
     let (_, elsewhere) = api
         .call_as(
             actor(OTHER, Role::Admin),

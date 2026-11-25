@@ -213,6 +213,9 @@ pub enum ChangeSource {
     Ingest,
     /// The engine, finding the reports had stopped.
     Staleness,
+    /// An update of the endpoint's probe configuration (its stream URL, format or probe
+    /// profile), which starts its measurements afresh (ADR 0015).
+    Config,
 }
 
 impl ChangeSource {
@@ -220,11 +223,12 @@ impl ChangeSource {
         match self {
             Self::Ingest => "ingest",
             Self::Staleness => "staleness",
+            Self::Config => "config",
         }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        [Self::Ingest, Self::Staleness]
+        [Self::Ingest, Self::Staleness, Self::Config]
             .into_iter()
             .find(|source| source.as_str() == raw)
     }

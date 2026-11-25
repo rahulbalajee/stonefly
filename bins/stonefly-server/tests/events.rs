@@ -30,14 +30,15 @@ use stonefly_application::agents::{AgentDirectory, ProbeTestService};
 use stonefly_application::audit::{AuditActor, AuditEntry};
 use stonefly_application::engine::{RendezvousPlanner, RetentionPlan};
 use stonefly_application::identity::IdentityService;
-use stonefly_application::ingest::judge_report;
+use stonefly_application::ingest::{heard_at, judge_report};
 use stonefly_application::monitoring::{
     AuthProfileService, ChannelService, EndpointService, ProbeProfileService, RecordScrubber,
 };
 use stonefly_application::ports::{
-    AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository, AssignmentStore,
-    ChannelRepository, Clock, IdGenerator, IngestOutcome, IngestStore, IngestUnit, Judgement,
-    PartitionStore, PollInput, ReadInput, ReportInput, ReportJudge, TenantRepository, TokenHash,
+    AgentCap, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository,
+    AssignmentStore, ChannelRepository, Clock, IdGenerator, IngestOutcome, IngestStore, IngestUnit,
+    Judgement, PartitionStore, PollInput, ReadInput, ReportInput, ReportJudge, TenantRepository,
+    TokenHash,
 };
 use stonefly_application::status::{EventSettings, StatusEvents, StatusService, StatusSettings};
 use stonefly_application::system::{SystemClock, UuidV7Generator};
@@ -156,17 +157,23 @@ async fn seed(pool: &PgPool) {
         .await
         .unwrap();
     PgAgentRepository::new(pool.clone())
-        .register(&AgentRegistration {
-            id: AgentId::from_uuid(Uuid::from_u128(AGENT)),
-            tenant_id: tenant(),
-            token_id: AgentTokenId::from_uuid(Uuid::from_u128(TOKEN)),
-            region: Region::parse("home").unwrap(),
-            name: AgentName::parse("agent").unwrap(),
-            agent_version: "0.1.0".to_owned(),
-            protocol_version: 1,
-            capabilities: Capabilities::all(),
-            at: now,
-        })
+        .register(
+            &AgentRegistration {
+                id: AgentId::from_uuid(Uuid::from_u128(AGENT)),
+                tenant_id: tenant(),
+                token_id: AgentTokenId::from_uuid(Uuid::from_u128(TOKEN)),
+                region: Region::parse("home").unwrap(),
+                name: AgentName::parse("agent").unwrap(),
+                agent_version: "0.1.0".to_owned(),
+                protocol_version: 1,
+                capabilities: Capabilities::all(),
+                at: now,
+            },
+            AgentCap {
+                live_since: now - SignedDuration::from_secs(15),
+                max: 16,
+            },
+        )
         .await
         .unwrap();
     let engine = PgEngineStore::new(pool.clone());
@@ -260,6 +267,7 @@ impl ReportJudge for Judge<'_> {
 }
 
 async fn ingest(pool: &PgPool, report: &ReportInput) {
+    let received_at = Timestamp::now();
     let outcome = PgIngestStore::new(pool.clone())
         .ingest(
             IngestUnit {
@@ -267,7 +275,8 @@ async fn ingest(pool: &PgPool, report: &ReportInput) {
                 agent: AgentId::from_uuid(Uuid::from_u128(AGENT)),
                 batch_id: Uuid::now_v7(),
                 report,
-                received_at: Timestamp::now(),
+                received_at,
+                heard_at: heard_at(report, received_at).unwrap(),
             },
             &Judge(report),
             &UuidV7Generator,

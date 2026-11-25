@@ -15,8 +15,7 @@ use stonefly_application::ports::{
     AgentTokenRepository, AssignedEndpoint, AssignedProfile, ClaimedProbeTest, CompleteOutcome,
     IdGenerator, IngestOutcome, IngestStore, IngestUnit, MemoryReset, MemoryResetCause, Page,
     PageRequest, ProbeTest, ProbeTestRepository, ProbeTestStatus, RegisterOutcome, RepoError,
-    ReportJudge, Standing,
-    TokenHash, WriteOutcome,
+    ReportJudge, Standing, TokenHash, WriteOutcome,
 };
 use stonefly_domain::agents::{AgentId, AgentTokenId, Requirements};
 use stonefly_domain::identity::TenantId;
@@ -365,8 +364,8 @@ impl AgentRepository for InMemoryAgentStore {
             .filter(|agent| agent.tenant_id == tenant)
             .filter(|agent| match seen {
                 AgentSeen::Any => true,
-                AgentSeen::Since(at) => agent.last_seen_at >= at,
-                AgentSeen::Before(at) => agent.last_seen_at < at,
+                AgentSeen::Live(at) => agent.last_seen_at >= at && agent.deregistered_at.is_none(),
+                AgentSeen::Gone(at) => agent.last_seen_at < at || agent.deregistered_at.is_some(),
             })
             .filter(|agent| page.after.is_none_or(|after| agent.id.as_uuid() > after))
             .map(|agent| AgentRecord {

@@ -407,6 +407,13 @@ export interface components {
              *     measured at its newest poll; null before the first measurement.
              */
             clock_offset_ms?: number | null;
+            /**
+             * Format: date-time
+             * @description When it said it was stopping, RFC 3339, UTC: from then on it is not live, and its
+             *     endpoints move at the engine's next pass. Null while it runs, and for one that stopped
+             *     without a word, which only `last_seen_at` tells.
+             */
+            deregistered_at?: string | null;
             /** Format: uuid */
             id: string;
             /**
@@ -414,7 +421,10 @@ export interface components {
              * @description Its newest poll, RFC 3339, UTC.
              */
             last_seen_at: string;
-            /** @description Seen within the liveness timeout: endpoints are assigned only to live agents. */
+            /**
+             * @description Seen within the liveness timeout and not deregistered: endpoints are assigned only to
+             *     live agents.
+             */
             live: boolean;
             name: string;
             /** Format: int32 */
@@ -501,11 +511,12 @@ export interface components {
             next_cursor?: string | null;
         };
         /**
-         * @description What recorded a status change: ingestion of an agent's report, or the engine finding the
-         *     reports had stopped (`staleness`).
+         * @description What recorded a status change: ingestion of an agent's report, the engine finding the
+         *     reports had stopped (`staleness`), or an update of the endpoint's probe configuration (its
+         *     stream URL, format or probe profile), which starts its measurements afresh (`config`).
          * @enum {string}
          */
-        ChangeSource: "ingest" | "staleness";
+        ChangeSource: "ingest" | "staleness" | "config";
         /**
          * @description A logical stream, as operators name it. Its endpoints are listed by
          *     `GET /api/v1/endpoints?channel_id=...`.
@@ -1617,7 +1628,10 @@ export interface operations {
     listAgents: {
         parameters: {
             query?: {
-                /** @description `true`: only live agents; `false`: only those no longer seen. Default: all. */
+                /**
+                 * @description `true`: only live agents; `false`: only those no longer seen or deregistered. Default:
+                 *     all.
+                 */
                 live?: boolean;
                 /** @description Page size, 1 to 200. Default 50. */
                 limit?: number;

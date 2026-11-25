@@ -274,14 +274,15 @@ pub trait AgentRepository: Send + Sync {
     ) -> Result<Page<AgentRecord>, RepoError>;
 }
 
-/// Which agents a list returns, by when they last polled.
+/// Which agents a list returns: all, or by whether they are live as the engine judges it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentSeen {
     Any,
-    /// Seen at or after this time: the live ones, given the liveness timeout before now.
-    Since(Timestamp),
-    /// Last seen before this time: the dead ones.
-    Before(Timestamp),
+    /// Seen at or after this time and not deregistered: the live ones, given the liveness
+    /// timeout before now.
+    Live(Timestamp),
+    /// Last seen before this time, or deregistered: the ones no endpoint is assigned to.
+    Gone(Timestamp),
 }
 
 // --- probe tests ------------------------------------------------------------------------------

@@ -17,14 +17,14 @@ use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use stonefly_application::audit::{AuditActor, AuditEntry};
 use stonefly_application::engine::{RendezvousPlanner, RetentionPlan};
-use stonefly_application::ingest::judge_report;
+use stonefly_application::ingest::{heard_at, judge_report};
 use stonefly_application::ports::{
-    AgentRegistration, AgentRepository, AgentSeen, AgentToken, AgentTokenRepository, Announcement,
-    AssignmentStore, ChangeCursor, ChannelChangeCause, ChannelRepository, EndpointRepository,
-    FeedEvent, FeedScope, IngestOutcome, IngestStore, IngestUnit, Judgement, OverviewFilter,
-    PageRequest, PartitionStore, PollCursor, PollInput, ReadInput, RepoError, ReportInput,
-    ReportJudge, Resolution, RollupStore, SampleCursor, SampleInput, StatusEvent, StatusFeed,
-    StatusStore, TenantRepository, TimeRange, TokenHash, WriteOutcome,
+    AgentCap, AgentRegistration, AgentRepository, AgentSeen, AgentToken, AgentTokenRepository,
+    Announcement, AssignmentStore, ChangeCursor, ChannelChangeCause, ChannelRepository,
+    EndpointRepository, FeedEvent, FeedScope, IngestOutcome, IngestStore, IngestUnit, Judgement,
+    OverviewFilter, PageRequest, PartitionStore, PollCursor, PollInput, ReadInput, RepoError,
+    ReportInput, ReportJudge, Resolution, RollupStore, SampleCursor, SampleInput, StatusEvent,
+    StatusFeed, StatusStore, TenantRepository, TimeRange, TokenHash, WriteOutcome,
 };
 use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
 use stonefly_domain::identity::{Tenant, TenantId, TenantName, TenantSlug};
@@ -182,17 +182,23 @@ async fn seed_agent(pool: &PgPool, tenant_n: u128, token: u128, agent: u128) {
         .await
         .unwrap();
     PgAgentRepository::new(pool.clone())
-        .register(&AgentRegistration {
-            id: AgentId::from_uuid(Uuid::from_u128(agent)),
-            tenant_id: tenant(tenant_n),
-            token_id: AgentTokenId::from_uuid(Uuid::from_u128(token)),
-            region: Region::parse("home").unwrap(),
-            name: AgentName::parse(&format!("agent {agent}")).unwrap(),
-            agent_version: "0.1.0".to_owned(),
-            protocol_version: 1,
-            capabilities: Capabilities::all(),
-            at: now(),
-        })
+        .register(
+            &AgentRegistration {
+                id: AgentId::from_uuid(Uuid::from_u128(agent)),
+                tenant_id: tenant(tenant_n),
+                token_id: AgentTokenId::from_uuid(Uuid::from_u128(token)),
+                region: Region::parse("home").unwrap(),
+                name: AgentName::parse(&format!("agent {agent}")).unwrap(),
+                agent_version: "0.1.0".to_owned(),
+                protocol_version: 1,
+                capabilities: Capabilities::all(),
+                at: now(),
+            },
+            AgentCap {
+                live_since: plus(-15.0),
+                max: 16,
+            },
+        )
         .await
         .unwrap();
 }
@@ -297,6 +303,7 @@ fn sample(at: f64, sequence: u64, total_ms: i64) -> SampleInput {
             },
         },
         request: Some(json!({ "url": "https://cdn.example.com/live/seg.ts" })),
+        bytes: 250_000,
     }
 }
 
@@ -333,6 +340,7 @@ async fn ingest(pool: &PgPool, tenant_n: u128, agent: u128, batch: u128, report:
                 batch_id: Uuid::from_u128(batch),
                 report,
                 received_at: plus(60.0),
+                heard_at: heard_at(report, plus(60.0)).unwrap(),
             },
             &Judge(report),
             &V7Ids,
@@ -1597,7 +1605,7 @@ async fn every_status_query_is_served_by_an_index(pool: PgPool) {
         .await
         .unwrap();
     PgAgentRepository::new(single.clone())
-        .list(tenant(HOME), AgentSeen::Since(now()), page(50))
+        .list(tenant(HOME), AgentSeen::Live(now()), page(50))
         .await
         .unwrap();
 

@@ -20,7 +20,7 @@
           {
             "name": "live",
             "in": "query",
-            "description": "`true`: only live agents; `false`: only those no longer seen. Default: all.",
+            "description": "`true`: only live agents; `false`: only those no longer seen or deregistered. Default:\nall.",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -2881,6 +2881,14 @@
             "format": "int64",
             "description": "How far its clock is ahead of the server's (negative: behind), in milliseconds, as\nmeasured at its newest poll; null before the first measurement."
           },
+          "deregistered_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it said it was stopping, RFC 3339, UTC: from then on it is not live, and its\nendpoints move at the engine's next pass. Null while it runs, and for one that stopped\nwithout a word, which only `last_seen_at` tells."
+          },
           "id": {
             "type": "string",
             "format": "uuid"
@@ -2892,7 +2900,7 @@
           },
           "live": {
             "type": "boolean",
-            "description": "Seen within the liveness timeout: endpoints are assigned only to live agents."
+            "description": "Seen within the liveness timeout and not deregistered: endpoints are assigned only to\nlive agents."
           },
           "name": {
             "type": "string"
@@ -3083,10 +3091,11 @@
       },
       "ChangeSource": {
         "type": "string",
-        "description": "What recorded a status change: ingestion of an agent's report, or the engine finding the\nreports had stopped (`staleness`).",
+        "description": "What recorded a status change: ingestion of an agent's report, the engine finding the\nreports had stopped (`staleness`), or an update of the endpoint's probe configuration (its\nstream URL, format or probe profile), which starts its measurements afresh (`config`).",
         "enum": [
           "ingest",
-          "staleness"
+          "staleness",
+          "config"
         ]
       },
       "Channel": {

@@ -22,9 +22,9 @@ use stonefly_application::monitoring::{
     AuthProfileService, CreateAuthProfile, ProbeSecrets, RecordScrubber,
 };
 use stonefly_application::ports::{
-    AssignedProfile, Clock, IdGenerator, IngestOutcome, IngestStore, IngestUnit, MemoryReset,
-    MemoryResetCause, PageRequest, PollInput, ProbeTestStatus, ReadInput, RepoError, ReportInput,
-    ReportJudge, RequestedProfile, SampleInput,
+    AgentRecord, AssignedProfile, Clock, IdGenerator, IngestOutcome, IngestStore, IngestUnit,
+    MemoryReset, MemoryResetCause, Page, PageRequest, PollInput, ProbeTestStatus, ReadInput,
+    RepoError, ReportInput, ReportJudge, RequestedProfile, SampleInput,
 };
 use stonefly_domain::agents::{AgentId, AgentName, Capabilities, Region};
 use stonefly_domain::identity::{Actor, Forbidden, Permission, Role, TenantId, UserId};
@@ -734,6 +734,13 @@ async fn a_probe_test_whose_credential_cannot_be_opened_is_failed_with_its_reaso
     assert_eq!(view.failed_probe_tests.len(), 1);
     assert_eq!(view.failed_probe_tests[0].id, test.id);
     assert_eq!(view.failed_probe_tests[0].auth_profile, Some(profile.id));
+    // Reading a test back scrubs its result with the same credential (ADR 0016), so the read
+    // fails while the credential cannot be opened, and works once it can.
+    assert!(matches!(
+        h.tests.get(&actor(Role::Operator), test.id).await,
+        Err(AppError::Secrets(_))
+    ));
+    h.cipher.set_configured(true);
     let done = h.tests.get(&actor(Role::Operator), test.id).await.unwrap();
     assert_eq!(done.status, ProbeTestStatus::Completed);
     let result = done.result.unwrap();
@@ -1378,4 +1385,48 @@ async fn every_role_lists_agents_with_whether_they_are_alive() {
         .await
         .unwrap();
     assert_eq!(dead.items.len(), 1);
+}
+
+/// An agent that deregistered as it stopped is not live, however recently it was seen: the
+/// engine moves its endpoints at its next pass, so the console must not show it serving them.
+#[tokio::test]
+async fn a_deregistered_agent_is_listed_as_not_live_at_once() {
+    let h = harness();
+    let who = principal(&h).await;
+    let RegisterAnswer::Registered(running) =
+        h.service.register(&who, registration()).await.unwrap()
+    else {
+        panic!("not registered");
+    };
+    let RegisterAnswer::Registered(stopping) =
+        h.service.register(&who, registration()).await.unwrap()
+    else {
+        panic!("not registered");
+    };
+    h.service.deregister(&who, stopping.agent_id).await.unwrap();
+    let all = PageRequest {
+        after: None,
+        limit: 50,
+    };
+    let viewer = actor(Role::Viewer);
+    let ids = |page: &Page<(AgentRecord, bool)>| {
+        page.items
+            .iter()
+            .map(|(agent, live)| (agent.id, *live))
+            .collect::<Vec<_>>()
+    };
+    let (at, listed) = h.directory.list(&viewer, None, all).await.unwrap();
+    let mut expected = vec![(running.agent_id, true), (stopping.agent_id, false)];
+    expected.sort_by_key(|(id, _)| id.as_uuid());
+    assert_eq!(ids(&listed), expected);
+    let gone = listed
+        .items
+        .iter()
+        .find(|(agent, _)| agent.id == stopping.agent_id)
+        .unwrap();
+    assert_eq!(gone.0.deregistered_at, Some(at));
+    let (_, live) = h.directory.list(&viewer, Some(true), all).await.unwrap();
+    assert_eq!(ids(&live), [(running.agent_id, true)]);
+    let (_, dead) = h.directory.list(&viewer, Some(false), all).await.unwrap();
+    assert_eq!(ids(&dead), [(stopping.agent_id, false)]);
 }

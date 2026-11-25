@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 use jiff_sqlx::{Timestamp, ToSqlx};
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgConnection, PgPool, Postgres, Transaction};
+// What recorded a status change: one type for what is written here and what the status reads
+// and the event stream parse back, so a new source cannot be written that they refuse.
+pub(crate) use stonefly_application::ports::ChangeSource;
 use stonefly_application::ports::{IdGenerator, MemoryReset, MemoryResetCause, RepoError};
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{ChannelId, EndpointId};
@@ -346,25 +349,6 @@ pub(crate) async fn write(
     Ok(())
 }
 
-/// What judged a status change.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum ChangeSource {
-    Ingest,
-    Staleness,
-    /// An update of the endpoint's probe configuration started its measurements afresh.
-    Config,
-}
-
-impl ChangeSource {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Ingest => "ingest",
-            Self::Staleness => "staleness",
-            Self::Config => "config",
-        }
-    }
-}
-
 /// Sets an endpoint's stored memory aside because its probe configuration changed (ADR 0015),
 /// inside the update's transaction: the endpoint turns unknown with a recorded change stamped
 /// `at` and measures afresh from its next report; nothing is expired until then. The memory is
@@ -485,29 +469,6 @@ pub(crate) async fn record_changes(
         update_channel(conn, locked.tenant, locked.channel, last.at, now).await?;
     }
     Ok(minted)
-}
-
-/// Brings a channel's status in step with its live endpoints after one of them left it (an
-/// endpoint deleted), stamped `at`. Does nothing for a channel no endpoint has judged yet.
-pub(crate) async fn refresh_channel(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    channel: ChannelId,
-    at: jiff::Timestamp,
-) -> Result<(), RepoError> {
-    let judged = sqlx::query_scalar!(
-        "select exists (select 1 from channel_state where tenant_id = $1 and channel_id = $2)
-             as \"judged!\"",
-        tenant.as_uuid(),
-        channel.as_uuid(),
-    )
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(map_sqlx)?;
-    if judged {
-        update_channel(conn, tenant, channel, at, at).await?;
-    }
-    Ok(())
 }
 
 /// Brings a channel's status in step with its live endpoints after one of them left it (an

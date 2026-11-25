@@ -33,9 +33,10 @@ impl AgentDirectory {
         }
     }
 
-    /// A page of the tenant's agents in id order, each with whether it is alive now (seen
-    /// within the liveness timeout, as the engine judges it). `live` keeps only the live
-    /// (`Some(true)`) or the dead (`Some(false)`) ones.
+    /// A page of the tenant's agents in id order, each with whether it is alive now, as the
+    /// engine judges it: seen within the liveness timeout and not deregistered (one that said
+    /// it was stopping loses its endpoints at the engine's next pass, however recently it was
+    /// seen). `live` keeps only the live (`Some(true)`) or the other (`Some(false)`) ones.
     pub async fn list(
         &self,
         actor: &Actor,
@@ -47,8 +48,8 @@ impl AgentDirectory {
         let live_since = now.checked_sub(self.liveness_timeout).unwrap_or(now);
         let seen = match live {
             None => AgentSeen::Any,
-            Some(true) => AgentSeen::Since(live_since),
-            Some(false) => AgentSeen::Before(live_since),
+            Some(true) => AgentSeen::Live(live_since),
+            Some(false) => AgentSeen::Gone(live_since),
         };
         let Page { items, next_after } = self.agents.list(actor.tenant(), seen, page).await?;
         Ok((
@@ -57,7 +58,8 @@ impl AgentDirectory {
                 items: items
                     .into_iter()
                     .map(|agent| {
-                        let alive = agent.last_seen_at >= live_since;
+                        let alive =
+                            agent.last_seen_at >= live_since && agent.deregistered_at.is_none();
                         (agent, alive)
                     })
                     .collect(),

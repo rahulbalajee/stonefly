@@ -31,8 +31,8 @@ use stonefly_application::ports::{
     SampleInput, StaleJudge, StalenessStore, Standing, TokenHash, WriteOutcome,
 };
 use stonefly_application::ports::{
-    AuthProfileRepository, ChannelRepository, EndpointRepository, Page, PageRequest,
-    TenantRepository,
+    AuthProfileRepository, ChangeSource, ChannelRepository, EndpointRepository, Page, PageRequest,
+    StatusStore, TenantRepository, TimeRange,
 };
 use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
 use stonefly_domain::identity::{Actor, Role, Tenant, TenantId, TenantName, TenantSlug, UserId};
@@ -48,7 +48,7 @@ use stonefly_domain::probe::{
 use stonefly_infra_postgres::{
     MAX_PASS_ADVANCE, PARTITION_LOCK_TIMEOUT, PgAgentRepository, PgAgentTokenRepository,
     PgAuthProfileRepository, PgChannelRepository, PgEndpointRepository, PgEngineStore,
-    PgIngestStore, PgProbeTestRepository, PgTenantRepository,
+    PgIngestStore, PgProbeTestRepository, PgStatusStore, PgTenantRepository,
 };
 use stonefly_testkit::{FakeCipher, FixedClock, SequentialIds};
 use uuid::Uuid;
@@ -558,7 +558,7 @@ async fn agents_are_listed_a_page_at_a_time_live_or_dead(pool: PgPool) {
         limit: 50,
     };
     let live = agents
-        .list(tenant(HOME), AgentSeen::Since(plus(20.0)), all)
+        .list(tenant(HOME), AgentSeen::Live(plus(20.0)), all)
         .await
         .unwrap();
     assert_eq!(
@@ -566,10 +566,37 @@ async fn agents_are_listed_a_page_at_a_time_live_or_dead(pool: PgPool) {
         [Uuid::from_u128(AGENT_B), Uuid::from_u128(AGENT_B + 1)]
     );
     let dead = agents
-        .list(tenant(HOME), AgentSeen::Before(plus(20.0)), all)
+        .list(tenant(HOME), AgentSeen::Gone(plus(20.0)), all)
         .await
         .unwrap();
     assert_eq!(ids(&dead), [Uuid::from_u128(AGENT_A)]);
+
+    // One that deregistered as it stopped is gone at once, though seen within the timeout.
+    register(&pool, AGENT_B + 2, plus(30.0)).await;
+    let token = AgentTokenId::from_uuid(Uuid::from_u128(TOKEN));
+    assert_eq!(
+        agents
+            .deregister(token, agent_id(AGENT_B + 2), plus(31.0))
+            .await
+            .unwrap(),
+        Standing::Current
+    );
+    let live = agents
+        .list(tenant(HOME), AgentSeen::Live(plus(20.0)), all)
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(&live),
+        [Uuid::from_u128(AGENT_B), Uuid::from_u128(AGENT_B + 1)]
+    );
+    let dead = agents
+        .list(tenant(HOME), AgentSeen::Gone(plus(20.0)), all)
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(&dead),
+        [Uuid::from_u128(AGENT_A), Uuid::from_u128(AGENT_B + 2)]
+    );
 }
 
 /// A token's live agents are capped, counted under the token row's lock so registrations at
@@ -800,7 +827,15 @@ async fn a_deregistered_agent_hands_its_endpoints_over_at_the_next_pass(pool: Pg
             .unwrap()
             .deregistered_at
     };
-    let listed = agents.list(tenant(HOME)).await.unwrap();
+    let all = PageRequest {
+        after: None,
+        limit: 50,
+    };
+    let listed = agents
+        .list(tenant(HOME), AgentSeen::Any, all)
+        .await
+        .unwrap()
+        .items;
     assert_eq!(deregistered_at(listed.clone(), AGENT_A), Some(plus(1.0)));
     assert_eq!(deregistered_at(listed, AGENT_B), None);
     assert_eq!(agents.standing(ours, a).await.unwrap(), Standing::Unknown);
@@ -883,7 +918,14 @@ async fn a_deregistered_agent_hands_its_endpoints_over_at_the_next_pass(pool: Pg
         Standing::Revoked
     );
     assert_eq!(
-        deregistered_at(agents.list(tenant(HOME)).await.unwrap(), AGENT_B),
+        deregistered_at(
+            agents
+                .list(tenant(HOME), AgentSeen::Any, all)
+                .await
+                .unwrap()
+                .items,
+            AGENT_B
+        ),
         None
     );
 }
@@ -927,7 +969,11 @@ async fn the_engine_forgets_agents_dead_past_the_retention_that_hold_nothing(poo
     let url = "https://cdn.example.com/live/master.m3u8";
     for (n, agent) in [(601, AGENT_A), (602, AGENT_B)] {
         tests
-            .insert(&probe_test(n, None, url), &audit(n, tenant(HOME), "x"))
+            .insert(
+                &probe_test(n, None, url),
+                &audit(n, tenant(HOME), "x"),
+                ANY_OPEN,
+            )
             .await
             .unwrap();
         sqlx::query(
@@ -1771,6 +1817,7 @@ async fn deleting_an_endpoint_brings_its_channel_status_in_step(pool: PgPool) {
             endpoint_id(ENDPOINT + 1),
             1,
             plus(90.0),
+            Uuid::from_u128(0xc4a1),
             &audit(300, tenant(HOME), "endpoint.deleted"),
         )
         .await
@@ -2121,6 +2168,7 @@ async fn an_endpoint_delete_held_past_its_time_bound_is_cut_and_can_be_sent_agai
             endpoint_id(ENDPOINT + 1),
             1,
             plus(90.0),
+            Uuid::from_u128(0xc4a1),
             &entry,
         )
     };
@@ -2614,6 +2662,24 @@ async fn a_new_probe_configuration_measures_afresh_and_fences_the_old_session(po
         ("down", "unknown", "config", plus(25.0))
     );
     assert!(reason.contains("probe configuration changed"), "{reason}");
+    // The status reads, and the event stream with them, name what recorded it.
+    let read = PgStatusStore::new(pool.clone())
+        .changes(
+            tenant(HOME),
+            endpoint_id(ENDPOINT),
+            TimeRange {
+                from: plus(-60.0),
+                to: plus(60.0),
+            },
+            None,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (read[0].from, read[0].to, read[0].source),
+        (Status::Down, Status::Unknown, ChangeSource::Config)
+    );
     let (status, reason, format, _) = state_row(&pool, ENDPOINT).await;
     assert_eq!(status, "unknown");
     assert!(reason.contains("probe configuration changed"), "{reason}");
@@ -3669,7 +3735,11 @@ async fn seed_their_side(pool: &PgPool) {
             ..probe_test(n, None, url)
         };
         tests
-            .insert(&test, &audit(n, tenant(OTHER), "probe_test.requested"))
+            .insert(
+                &test,
+                &audit(n, tenant(OTHER), "probe_test.requested"),
+                ANY_OPEN,
+            )
             .await
             .unwrap();
         if n == THEIR_RUNNING_TEST {
@@ -3760,9 +3830,17 @@ async fn another_tenants_ids_are_neither_read_nor_written_on_any_agent_path(pool
     );
     assert!(
         agents
-            .list(tenant(HOME))
+            .list(
+                tenant(HOME),
+                AgentSeen::Any,
+                PageRequest {
+                    after: None,
+                    limit: 50,
+                },
+            )
             .await
             .unwrap()
+            .items
             .iter()
             .all(|record| record.tenant_id == tenant(HOME))
     );
@@ -3796,7 +3874,7 @@ async fn another_tenants_ids_are_neither_read_nor_written_on_any_agent_path(pool
         "https://cdn.example.com/live/master.m3u8",
     );
     tests
-        .insert(&ours_waiting, &audit(802, tenant(HOME), "x"))
+        .insert(&ours_waiting, &audit(802, tenant(HOME), "x"), ANY_OPEN)
         .await
         .unwrap();
     assert!(

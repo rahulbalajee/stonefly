@@ -46,8 +46,14 @@ pub(crate) struct AgentResponse {
     /// Its newest poll, RFC 3339, UTC.
     #[schema(value_type = String, format = DateTime)]
     last_seen_at: Timestamp,
-    /// Seen within the liveness timeout: endpoints are assigned only to live agents.
+    /// Seen within the liveness timeout and not deregistered: endpoints are assigned only to
+    /// live agents.
     live: bool,
+    /// When it said it was stopping, RFC 3339, UTC: from then on it is not live, and its
+    /// endpoints move at the engine's next pass. Null while it runs, and for one that stopped
+    /// without a word, which only `last_seen_at` tells.
+    #[schema(value_type = Option<String>, format = DateTime)]
+    deregistered_at: Option<Timestamp>,
     /// How far its clock is ahead of the server's (negative: behind), in milliseconds, as
     /// measured at its newest poll; null before the first measurement.
     clock_offset_ms: Option<i64>,
@@ -84,6 +90,7 @@ impl AgentResponse {
             registered_at: agent.registered_at,
             last_seen_at: agent.last_seen_at,
             live,
+            deregistered_at: agent.deregistered_at,
             clock_offset_ms: agent
                 .clock_offset
                 .and_then(|offset| i64::try_from(offset.as_millis()).ok()),
@@ -106,7 +113,8 @@ pub(crate) struct AgentPage {
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub(crate) struct AgentListParams {
-    /// `true`: only live agents; `false`: only those no longer seen. Default: all.
+    /// `true`: only live agents; `false`: only those no longer seen or deregistered. Default:
+    /// all.
     live: Option<bool>,
     /// Page size, 1 to 200. Default 50.
     limit: Option<u32>,

@@ -52,14 +52,16 @@ impl From<Status> for StatusDto {
     }
 }
 
-/// What recorded a status change: ingestion of an agent's report, or the engine finding the
-/// reports had stopped (`staleness`).
+/// What recorded a status change: ingestion of an agent's report, the engine finding the
+/// reports had stopped (`staleness`), or an update of the endpoint's probe configuration (its
+/// stream URL, format or probe profile), which starts its measurements afresh (`config`).
 #[derive(Debug, Clone, Copy, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 #[schema(as = ChangeSource)]
 pub(crate) enum ChangeSourceDto {
     Ingest,
     Staleness,
+    Config,
 }
 
 impl From<ChangeSource> for ChangeSourceDto {
@@ -67,6 +69,7 @@ impl From<ChangeSource> for ChangeSourceDto {
         match source {
             ChangeSource::Ingest => Self::Ingest,
             ChangeSource::Staleness => Self::Staleness,
+            ChangeSource::Config => Self::Config,
         }
     }
 }

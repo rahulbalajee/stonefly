@@ -10,8 +10,7 @@ use stonefly_application::audit::AuditEntry;
 use stonefly_application::ports::{
     AgentCap, AgentRecord, AgentRegistration, AgentRepository, AgentSeen, AgentToken,
     AgentTokenRepository, AssignedEndpoint, AssignedProfile, Page, PageRequest, RegisterOutcome,
-    RepoError, Standing, TokenHash,
-    WriteOutcome,
+    RepoError, Standing, TokenHash, WriteOutcome,
 };
 use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
 use stonefly_domain::identity::TenantId;
@@ -411,11 +410,14 @@ impl AgentRepository for PgAgentRepository {
     ) -> Result<Page<AgentRecord>, RepoError> {
         let (since, before) = match seen {
             AgentSeen::Any => (None, None),
-            AgentSeen::Since(at) => (Some(at.to_sqlx()), None),
-            AgentSeen::Before(at) => (None, Some(at.to_sqlx())),
+            AgentSeen::Live(at) => (Some(at.to_sqlx()), None),
+            AgentSeen::Gone(at) => (None, Some(at.to_sqlx())),
         };
         // Keyset paging on the (tenant_id, id) key; the count of each agent's assignments
-        // uses the partial index on assignments (agent_id).
+        // uses the partial index on assignments (agent_id). Liveness is a filter on that
+        // scan, never an index of its own: a heartbeat moves last_seen_at, and an index on it
+        // would make every heartbeat a non-HOT update (0003). The scan reads at most the
+        // tenant's agents of the last day, since the engine forgets older dead ones.
         let rows = sqlx::query!(
             "select g.id, g.tenant_id, g.token_id, g.region, g.name, g.agent_version,
                     g.protocol_version, g.source_kinds, g.credential_kinds, g.formats,
@@ -427,8 +429,10 @@ impl AgentRepository for PgAgentRepository {
                from agents g
               where g.tenant_id = $1
                 and ($2::uuid is null or g.id > $2)
-                and ($3::timestamptz is null or g.last_seen_at >= $3)
-                and ($4::timestamptz is null or g.last_seen_at < $4)
+                and ($3::timestamptz is null
+                     or (g.last_seen_at >= $3 and g.deregistered_at is null))
+                and ($4::timestamptz is null
+                     or g.last_seen_at < $4 or g.deregistered_at is not null)
               order by g.id
               limit $5",
             tenant.as_uuid(),
