@@ -15,7 +15,7 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use stonefly_application::agents::{AgentPrincipal, AgentService, AgentSettings};
+use stonefly_application::agents::{AgentDirectory, AgentPrincipal, AgentService, AgentSettings};
 use stonefly_application::audit::{AuditActor, AuditEntry};
 use stonefly_application::engine::{
     EngineService, EngineSettings, EngineStores, NOT_PROBED, RendezvousPlanner, RetentionPlan,
@@ -604,6 +604,64 @@ async fn agents_are_listed_a_page_at_a_time_live_or_dead(pool: PgPool) {
         ids(&dead),
         [Uuid::from_u128(AGENT_A), Uuid::from_u128(AGENT_B + 2)]
     );
+}
+
+/// The console's agent list over PostgreSQL, in the case Codex raised: an agent heartbeats,
+/// then deregisters as it stops a second later, well inside the liveness timeout. The list
+/// shows it not live at once, whole and under either filter, as the engine judges it (its
+/// endpoints move at the next pass); the agent that keeps polling stays live.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_agent_that_deregisters_after_its_heartbeat_is_listed_as_not_live(pool: PgPool) {
+    seed_tenants(&pool).await;
+    seed_token(&pool).await;
+    let agents = PgAgentRepository::new(pool.clone());
+    let token = AgentTokenId::from_uuid(Uuid::from_u128(TOKEN));
+    for agent in [AGENT_A, AGENT_B] {
+        register(&pool, agent, now()).await;
+        assert!(
+            agents
+                .touch(token, agent_id(agent), plus(10.0), None)
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(
+        agents
+            .deregister(token, agent_id(AGENT_A), plus(11.0))
+            .await
+            .unwrap(),
+        Standing::Current
+    );
+    let directory = AgentDirectory::new(
+        Arc::new(agents),
+        Arc::new(FixedClock::at(plus(12.0))),
+        AgentSettings::default().liveness_timeout,
+    );
+    let viewer = Actor::new(
+        tenant(HOME),
+        UserId::from_uuid(Uuid::from_u128(0xbbbb)),
+        Role::Viewer,
+    );
+    let all = PageRequest {
+        after: None,
+        limit: 50,
+    };
+    let listed = |live: Option<bool>| {
+        let directory = &directory;
+        let viewer = &viewer;
+        async move {
+            let (_, page) = directory.list(viewer, live, all).await.unwrap();
+            page.items
+                .into_iter()
+                .map(|(agent, live)| (agent.id.as_uuid(), agent.deregistered_at, live))
+                .collect::<Vec<_>>()
+        }
+    };
+    let stopped = (Uuid::from_u128(AGENT_A), Some(plus(11.0)), false);
+    let polling = (Uuid::from_u128(AGENT_B), None, true);
+    assert_eq!(listed(None).await, [stopped, polling]);
+    assert_eq!(listed(Some(true)).await, [polling]);
+    assert_eq!(listed(Some(false)).await, [stopped]);
 }
 
 /// A token's live agents are capped, counted under the token row's lock so registrations at

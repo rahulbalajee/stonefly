@@ -1984,6 +1984,8 @@ async fn every_role_lists_agents_with_whether_they_are_alive() {
 
 /// An agent that deregistered as it stopped is not live, however recently it was seen: the
 /// engine moves its endpoints at its next pass, so the console must not show it serving them.
+/// The stopping agent deregisters a second after its last heartbeat, well inside the 15 s
+/// liveness timeout, so only its deregistration can make it not live.
 #[tokio::test]
 async fn a_deregistered_agent_is_listed_as_not_live_at_once() {
     let h = harness();
@@ -1998,6 +2000,11 @@ async fn a_deregistered_agent_is_listed_as_not_live_at_once() {
     else {
         panic!("not registered");
     };
+    h.clock.advance(SignedDuration::from_secs(10));
+    for agent in [running.agent_id, stopping.agent_id] {
+        h.service.heartbeat(&who, agent, None).await.unwrap();
+    }
+    h.clock.advance(SignedDuration::from_secs(1));
     h.service.deregister(&who, stopping.agent_id).await.unwrap();
     let all = PageRequest {
         after: None,
