@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { Pause, Pencil, Play, Trash2 } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { useState } from "react";
 import {
   ApiError,
   type Channel,
@@ -26,7 +26,8 @@ import { ConfirmDialog } from "@/components/confirm-dialog";
 import { EndpointHistory, type RequestLogKind } from "@/components/endpoint-history";
 import { ErrorPanel } from "@/components/error-panel";
 import { LabelChips } from "@/components/label-chips";
-import { LiveBanner, LiveIndicator } from "@/components/live-status";
+import { LiveBanner } from "@/components/live-status";
+import { NotLive, shownAsOf } from "@/components/not-live";
 import { Crumb, PageHeader } from "@/components/page-header";
 import { StatusAnnouncer } from "@/components/status-announcer";
 import { StatusBadge } from "@/components/status-badge";
@@ -71,7 +72,9 @@ function StreamDetail() {
   const channel = useQuery(channelQuery(api, id));
   const endpoints = useQuery(channelEndpointsQuery(api, id));
   const status = useQuery(channelStatusQuery(api, id));
+  // The live state itself is in the app header, where a scrolled wall still shows it.
   const live = useLiveEvents(useCan("channels:read"));
+  const asOf = shownAsOf(live, status.dataUpdatedAt);
 
   if (channel.isPending) {
     return (
@@ -94,7 +97,7 @@ function StreamDetail() {
   }
   return (
     <div className="flex flex-col gap-6">
-      <StreamHeader channel={channel.data} actions={<LiveIndicator live={live} />} />
+      <StreamHeader channel={channel.data} />
       <LiveBanner live={live} />
       <StatusAnnouncer />
       {status.isPending ? (
@@ -106,7 +109,7 @@ function StreamDetail() {
           onRetry={() => void status.refetch()}
         />
       ) : (
-        <StreamHealth status={status.data} />
+        <StreamHealth status={status.data} asOf={asOf} />
       )}
       <Card aria-labelledby="endpoints-heading">
         <CardHeader className="pb-3">
@@ -128,7 +131,9 @@ function StreamDetail() {
         ) : endpoints.data.length === 0 ? (
           <p className="px-5 pb-5 text-sm text-muted">This stream has no endpoints yet.</p>
         ) : (
-          <EndpointTable endpoints={endpoints.data} status={status.data} />
+          <NotLive asOf={asOf}>
+            <EndpointTable endpoints={endpoints.data} status={status.data} />
+          </NotLive>
         )}
       </Card>
       <p className="text-sm text-muted">
@@ -139,17 +144,20 @@ function StreamDetail() {
   );
 }
 
-function StreamHealth({ status }: { status: ChannelStatus }) {
+function StreamHealth({ status, asOf }: { status: ChannelStatus; asOf: number | undefined }) {
   const search = Route.useSearch();
   const navigate = Route.useNavigate();
   const selected =
     status.endpoints.find((e) => e.id === search.endpoint)?.id ?? status.endpoints[0]?.id;
   return (
     <>
-      <StreamStatusCard status={status} />
-      {status.endpoints.map((endpoint) => (
-        <EndpointHealth key={endpoint.id} endpoint={endpoint} />
-      ))}
+      <NotLive asOf={asOf}>
+        <StreamStatusCard status={status} />
+        {status.endpoints.map((endpoint) => (
+          <EndpointHealth key={endpoint.id} endpoint={endpoint} />
+        ))}
+      </NotLive>
+      {/* History is what happened, so it is never shown as out of date. */}
       {selected !== undefined && (
         <EndpointHistory
           endpoints={status.endpoints}
@@ -165,7 +173,7 @@ function StreamHealth({ status }: { status: ChannelStatus }) {
   );
 }
 
-function StreamHeader({ channel, actions }: { channel: Channel; actions: ReactNode }) {
+function StreamHeader({ channel }: { channel: Channel }) {
   const canWrite = useCan("channels:write");
   return (
     <PageHeader
@@ -179,7 +187,6 @@ function StreamHeader({ channel, actions }: { channel: Channel; actions: ReactNo
       actions={
         canWrite ? (
           <>
-            {actions}
             <Link
               to="/streams/$id/edit"
               params={{ id: channel.id }}
@@ -190,9 +197,7 @@ function StreamHeader({ channel, actions }: { channel: Channel; actions: ReactNo
             </Link>
             <DeleteStream channel={channel} />
           </>
-        ) : (
-          actions
-        )
+        ) : undefined
       }
     />
   );

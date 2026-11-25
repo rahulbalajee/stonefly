@@ -1,6 +1,7 @@
-import { formatShortTime } from "@/lib/format";
+import { formatShortTime, formatTime } from "@/lib/format";
 import { type StripCell, stripSummary } from "@/lib/strip";
 import { cn } from "@/lib/utils";
+import { useNotLiveAsOf } from "./not-live";
 import { STATUS_FILL, STATUS_WORD } from "./status-badge";
 
 interface StatusStripProps {
@@ -16,7 +17,8 @@ interface StatusStripProps {
 /**
  * A row of cells, one per minute, oldest first. Screen readers get the strip as one image
  * with its runs in words, not sixty cells read one by one; each cell's title says its minute
- * for a pointer.
+ * for a pointer. Inside a region that is not live (`<NotLive>`) it is dimmed, with the moment
+ * it is known as of written across it.
  */
 export function StatusStrip({
   cells,
@@ -26,11 +28,17 @@ export function StatusStrip({
   className,
 }: StatusStripProps) {
   const startMs = Date.parse(start);
-  return (
+  const asOf = useNotLiveAsOf();
+  const summary = stripSummary(cells, provisionalFrom);
+  const strip = (
     <div
       role="img"
-      aria-label={stripSummary(cells, provisionalFrom)}
-      className={cn("flex h-5 min-w-40 items-stretch gap-px", className)}
+      aria-label={asOf === undefined ? summary : `As of ${formatTime(asOf)}: ${summary}`}
+      className={cn(
+        "flex h-5 min-w-40 items-stretch gap-px",
+        asOf !== undefined && "opacity-40 grayscale",
+        className,
+      )}
     >
       {cells.map((cell, index) => {
         const open = index >= provisionalFrom;
@@ -51,6 +59,18 @@ export function StatusStrip({
           />
         );
       })}
+    </div>
+  );
+  if (asOf === undefined) return strip;
+  return (
+    <div data-not-live="" className="relative">
+      {strip}
+      {/* Said by the strip's own label; this is for the eye. */}
+      <span aria-hidden="true" className="absolute inset-0 flex items-center justify-center">
+        <span className="rounded-sm bg-surface/90 px-1.5 text-xs font-medium whitespace-nowrap">
+          as of {formatTime(asOf)}
+        </span>
+      </span>
     </div>
   );
 }

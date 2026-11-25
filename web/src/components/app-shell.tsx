@@ -5,6 +5,7 @@ import { useMe } from "@/api/queries";
 import { cn } from "@/lib/utils";
 import { DisplayMenu } from "./display-menu";
 import { ErrorPanel } from "./error-panel";
+import { HeaderLiveIndicator } from "./live-status";
 import { UserBadge } from "./user-badge";
 
 interface NavItem {
@@ -95,6 +96,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         <Wordmark />
         <MainNav />
         <div className="ml-auto flex items-center gap-2">
+          <HeaderLiveIndicator />
           <DisplayMenu />
           <UserBadge />
         </div>

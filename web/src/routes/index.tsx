@@ -10,12 +10,13 @@ import {
   type StatusOverview,
 } from "@/api/client";
 import { useApiClient } from "@/api/context";
-import { useLiveEvents } from "@/api/events";
+import { type LiveSnapshot, useLiveEvents } from "@/api/events";
 import { useCan } from "@/api/monitoring";
 import { STATUSES, statusOverviewQuery } from "@/api/status";
 import { ErrorPanel } from "@/components/error-panel";
 import { LabelChips } from "@/components/label-chips";
-import { LiveBanner, LiveIndicator } from "@/components/live-status";
+import { LiveBanner } from "@/components/live-status";
+import { NotLive, shownAsOf } from "@/components/not-live";
 import { PageHeader } from "@/components/page-header";
 import { StatusAnnouncer } from "@/components/status-announcer";
 import { STATUS_WORD, StatusBadge, StatusIcon } from "@/components/status-badge";
@@ -63,6 +64,7 @@ const ROLLUP_LAG_NOTE_MS = 5 * 60_000;
 /** Every stream's status at a glance, kept live by the event stream. */
 function Overview() {
   const canWrite = useCan("channels:write");
+  // The live state itself is in the app header, where a scrolled wall still shows it.
   const live = useLiveEvents(useCan("channels:read"));
   return (
     <div className="flex flex-col gap-6">
@@ -70,20 +72,17 @@ function Overview() {
         title="Overview"
         description="Live stream health at a glance."
         actions={
-          <>
-            <LiveIndicator live={live} />
-            {canWrite && (
-              <Link to="/streams/new" className={buttonVariants({ variant: "primary" })}>
-                <Plus aria-hidden="true" />
-                Add stream
-              </Link>
-            )}
-          </>
+          canWrite ? (
+            <Link to="/streams/new" className={buttonVariants({ variant: "primary" })}>
+              <Plus aria-hidden="true" />
+              Add stream
+            </Link>
+          ) : undefined
         }
       />
       <LiveBanner live={live} />
       <StatusAnnouncer />
-      <StreamList />
+      <StreamList live={live} />
     </div>
   );
 }
@@ -171,7 +170,7 @@ function overviewColumns(page: StatusOverview): StreamColumn<ChannelOverview>[] 
   ];
 }
 
-function StreamList() {
+function StreamList({ live }: { live: LiveSnapshot }) {
   const { labels = "", status = "" } = Route.useSearch();
   const statuses = parseStatuses(status);
   const navigate = Route.useNavigate();
@@ -279,7 +278,9 @@ function StreamList() {
       ) : (
         <>
           <StripLegend className="px-5 pt-3" />
-          <StreamTable rows={channels} columns={overviewColumns(first)} />
+          <NotLive asOf={shownAsOf(live, list.dataUpdatedAt)}>
+            <StreamTable rows={channels} columns={overviewColumns(first)} />
+          </NotLive>
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-5 py-3">
             <p className="text-sm text-muted">
               Showing {channels.length} {channels.length === 1 ? "stream" : "streams"}

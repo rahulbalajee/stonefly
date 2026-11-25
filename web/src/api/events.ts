@@ -122,10 +122,18 @@ export type Connection = "idle" | "connecting" | "open" | "reconnecting";
 
 export interface LiveSnapshot {
   connection: Connection;
+  /** A page that shows status follows the stream now (it stays open a while after). */
+  following: boolean;
   /** Nothing has shown the stream live for `STALE_AFTER_MS`. */
   stale: boolean;
   /** When something last showed the stream live, on this machine's clock (ms). */
   lastLiveAt: number | undefined;
+  /**
+   * Up to when what the events showed is known complete, on this machine's clock (ms): the
+   * last proof of life, except that it holds still while a resync is pending (changes were
+   * lost), and moves to the reload's start when one lands.
+   */
+  asOf: number | undefined;
   /** How far the server says its view is complete, RFC 3339. */
   liveAsOf: string | undefined;
   /** A `resync` came and no reload has succeeded since. */
@@ -147,8 +155,10 @@ export interface LiveSnapshot {
 
 const IDLE: LiveSnapshot = {
   connection: "idle",
+  following: false,
   stale: false,
   lastLiveAt: undefined,
+  asOf: undefined,
   liveAsOf: undefined,
   resyncPending: false,
   resyncOverdue: false,
@@ -233,6 +243,7 @@ export class LiveEvents {
     this.users += 1;
     clearTimeout(this.idleTimer);
     this.idleTimer = undefined;
+    this.set({ following: true });
     if (this.source === undefined && this.reconnectTimer === undefined) this.connect();
     let released = false;
     return () => {
@@ -240,6 +251,7 @@ export class LiveEvents {
       released = true;
       this.users -= 1;
       if (this.users === 0) {
+        this.set({ following: false });
         this.idleTimer = setTimeout(() => this.stop(), IDLE_CLOSE_MS);
       }
     };
@@ -353,8 +365,10 @@ export class LiveEvents {
 
   /** Something showed the stream live now. */
   private proof(): void {
-    this.liveSince = Date.now();
-    this.set({ lastLiveAt: this.liveSince });
+    const now = Date.now();
+    this.liveSince = now;
+    // While a resync is pending the stream is live but what it showed misses changes.
+    this.set({ lastLiveAt: now, ...(this.snapshot.resyncPending ? {} : { asOf: now }) });
     this.check();
   }
 
@@ -497,6 +511,8 @@ export class LiveEvents {
   }
 
   private resync(): void {
+    // Pending first, so the proof this event is does not move `asOf` past the loss.
+    this.set({ resyncPending: true });
     this.proof();
     this.resyncGeneration += 1;
     this.resyncFailures = 0;
@@ -504,7 +520,6 @@ export class LiveEvents {
     // The wait counts from the first resync of a run: a server that keeps sending them must
     // not keep the page looking merely busy.
     this.resyncSince ??= Date.now();
-    this.set({ resyncPending: true });
     this.watchResync();
     void this.reload(this.resyncGeneration);
   }
@@ -524,6 +539,7 @@ export class LiveEvents {
 
   /** Reloads every status read; only a success of the newest generation ends the resync. */
   private async reload(generation: number): Promise<void> {
+    const started = Date.now();
     try {
       // A read no page shows now would be shown from before the loss when a page opens it
       // later, with no reload pending for it. Dropping it makes that page read afresh.
@@ -538,7 +554,7 @@ export class LiveEvents {
       this.resyncSince = undefined;
       clearTimeout(this.overdueTimer);
       this.overdueTimer = undefined;
-      this.set({ resyncPending: false, resyncOverdue: false });
+      this.set({ resyncPending: false, resyncOverdue: false, asOf: started });
     } catch {
       // One failed reload is enough to say what is shown misses changes: the retry backs
       // off up to 30 s.
@@ -573,4 +589,20 @@ export function useLiveEvents(enabled = true): LiveSnapshot {
   useEffect(() => (enabled ? live.acquire() : undefined), [live, enabled]);
   const snapshot = useSyncExternalStore(live.subscribe, live.getSnapshot);
   return enabled ? snapshot : IDLE;
+}
+
+const subscribeToNothing = () => () => {};
+const idleSnapshot = () => IDLE;
+
+/**
+ * The stream's state without following it, for the app header: the pages that show status
+ * follow the stream (`following`), and the header says how live they are. Idle outside a
+ * `<LiveEventsProvider>`.
+ */
+export function useLiveStatus(): LiveSnapshot {
+  const live = use(LiveEventsContext);
+  return useSyncExternalStore(
+    live?.subscribe ?? subscribeToNothing,
+    live?.getSnapshot ?? idleSnapshot,
+  );
 }

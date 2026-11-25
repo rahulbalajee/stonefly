@@ -1,37 +1,50 @@
 import { CircleAlert, RefreshCw } from "lucide-react";
 import type { ReactNode } from "react";
-import type { LiveSnapshot } from "@/api/events";
+import { type LiveSnapshot, useLiveStatus } from "@/api/events";
 import { formatTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 /**
- * How live the page is, for its header: a word and a dot, never colour alone. Not a live
- * region: the banner below announces what matters, once.
+ * How live the page is, for the app header: a word and a dot, never colour alone. Not a live
+ * region: the banner on the page announces what matters, once.
  *
  * "Live" only while nothing is known to be missing: a pending resync means changes were lost
- * and are being reloaded, so it reads "Reloading", and "Not live" once that is overdue.
+ * and are being reloaded, so it reads "Reloading", and "Not live" once that is overdue. Both
+ * warnings are outlined and bold, so they read across a room.
  */
 export function LiveIndicator({ live }: { live: LiveSnapshot }) {
   if (live.connection === "idle") return null;
-  const [word, tone] =
+  const [word, tone, warn]: [string, string, boolean] =
     live.stale || (live.resyncPending && live.resyncOverdue)
-      ? ["Not live", "bg-status-degraded"]
+      ? ["Not live", "bg-status-degraded", true]
       : live.resyncPending
-        ? ["Reloading", "bg-status-degraded"]
+        ? ["Reloading", "bg-status-degraded", true]
         : live.connection === "open"
-          ? ["Live", "bg-status-up"]
+          ? ["Live", "bg-status-up", false]
           : live.connection === "connecting"
-            ? ["Connecting", "bg-status-unknown"]
-            : ["Reconnecting", "bg-status-unknown"];
+            ? ["Connecting", "bg-status-unknown", false]
+            : ["Reconnecting", "bg-status-unknown", false];
   return (
     <p
-      className="flex items-center gap-2 rounded-full border border-line px-3 py-1 text-sm"
+      className={cn(
+        "flex items-center gap-2 rounded-full border px-3 py-1 text-sm whitespace-nowrap",
+        warn ? "border-status-degraded bg-status-degraded/15 font-semibold" : "border-line",
+      )}
       {...(live.liveAsOf === undefined ? {} : { title: `Live as of ${formatTime(live.liveAsOf)}` })}
     >
       <span aria-hidden="true" className={cn("size-2 rounded-full", tone)} />
       {word}
     </p>
   );
+}
+
+/**
+ * The live state in the sticky app header, on every page that follows the stream: a wall
+ * scrolled down to its lower rows, or zoomed in, still shows it.
+ */
+export function HeaderLiveIndicator() {
+  const live = useLiveStatus();
+  return live.following ? <LiveIndicator live={live} /> : null;
 }
 
 /**

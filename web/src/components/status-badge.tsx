@@ -6,7 +6,9 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import type { Status } from "@/api/client";
+import { formatTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { useNotLiveAsOf } from "./not-live";
 
 export const STATUS_WORD: Readonly<Record<Status, string>> = {
   up: "Up",
@@ -44,14 +46,31 @@ export function StatusIcon({ status, className }: { status: Status; className?: 
   );
 }
 
-/** A status as its icon and word. */
+/**
+ * A status as its icon and word. Inside a region that is not live (`<NotLive>`) it is dimmed
+ * and says, in words, the moment it is known as of.
+ */
 export function StatusBadge({ status, className }: { status: Status; className?: string }) {
-  return (
+  const asOf = useNotLiveAsOf();
+  const badge = (
     <span
-      className={cn("inline-flex items-center gap-1.5 font-medium whitespace-nowrap", className)}
+      className={cn(
+        "inline-flex items-center gap-1.5 font-medium whitespace-nowrap",
+        asOf !== undefined && "opacity-60 grayscale",
+        className,
+      )}
     >
       <StatusIcon status={status} />
       {STATUS_WORD[status]}
+    </span>
+  );
+  if (asOf === undefined) return badge;
+  return (
+    <span data-not-live="" className="inline-flex flex-col items-start gap-0.5">
+      {badge}
+      <span className="text-xs font-normal whitespace-nowrap text-muted">
+        as of {formatTime(asOf)}
+      </span>
     </span>
   );
 }

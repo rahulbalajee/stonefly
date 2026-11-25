@@ -5,8 +5,10 @@ import { LiveBanner, LiveIndicator } from "./live-status";
 
 const OPEN: LiveSnapshot = {
   connection: "open",
+  following: true,
   stale: false,
   lastLiveAt: Date.parse("2027-01-15T08:00:00Z"),
+  asOf: Date.parse("2027-01-15T08:00:00Z"),
   liveAsOf: "2027-01-15T08:00:00Z",
   resyncPending: false,
   resyncOverdue: false,

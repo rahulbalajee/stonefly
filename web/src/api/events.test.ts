@@ -419,6 +419,57 @@ describe("the live event stream", () => {
     unsubscribe();
   });
 
+  it("says what is shown is complete as of the last proof, held while a resync is pending", async () => {
+    let mode: "ok" | "fail" = "ok";
+    const queryFn = vi.fn(async () => {
+      if (mode === "fail") throw new Error("unavailable");
+      return overview([row("up", 5, 7)]);
+    });
+    client.setQueryData(OVERVIEW_KEY, overview([row("up", 5, 7)]));
+    const observer = new QueryObserver(client, {
+      queryKey: OVERVIEW_KEY,
+      queryFn,
+      staleTime: Infinity,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    await vi.advanceTimersByTimeAsync(5_000);
+    fake.latest().emit("heartbeat", { live_as_of: "2027-01-15T08:00:05Z" }, "h1");
+    const proven = Date.now();
+    expect(live.getSnapshot().asOf).toBe(proven);
+
+    mode = "fail";
+    await vi.advanceTimersByTimeAsync(5_000);
+    fake.latest().emit("resync", { reason: "server_gap" }, "r1");
+    await vi.advanceTimersByTimeAsync(10);
+    fake.latest().emit("heartbeat", { live_as_of: "2027-01-15T08:00:12Z" }, "h2");
+    const laterProof = Date.now();
+    // The stream is live, but what is shown misses what the resync lost.
+    expect(live.getSnapshot()).toMatchObject({
+      asOf: proven,
+      lastLiveAt: laterProof,
+      resyncPending: true,
+    });
+
+    mode = "ok";
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(live.getSnapshot().resyncPending).toBe(false);
+    // Complete as of the reload that landed.
+    expect(live.getSnapshot().asOf).toBeGreaterThan(laterProof);
+    unsubscribe();
+  });
+
+  it("says whether a page follows the stream, apart from whether it is open", () => {
+    expect(live.getSnapshot().following).toBe(false);
+    const release = live.acquire();
+    expect(live.getSnapshot().following).toBe(true);
+    release();
+    // Kept open for the next page, but no page shows its state now.
+    expect(live.getSnapshot()).toMatchObject({ following: false, connection: "connecting" });
+  });
+
   it("turns stale when the server's view stops moving for 30 seconds", () => {
     live.acquire();
     const source = fake.latest();

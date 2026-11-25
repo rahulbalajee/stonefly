@@ -10,6 +10,13 @@ function render(fake: FakeApi, path: string) {
 
 const STALLED = "playlist_stalled: no new segment for 24 s (4 s target duration)";
 
+/** The sticky app header, the one around the main navigation. */
+function appHeader(): HTMLElement {
+  const header = screen.getByRole("navigation", { name: "Main" }).closest("header");
+  if (header === null) throw new Error("no app header");
+  return header;
+}
+
 function seed() {
   const fake = new FakeApi();
   const profile = fake.addAuthProfile("Example CDN token", ["*.example.net"], {
@@ -201,6 +208,44 @@ describe("a stream's page", () => {
     expect(
       await within(primaryRegion).findByText("downloads take 1.3x their duration"),
     ).toBeInTheDocument();
+  });
+
+  it("dims the stream's status while a resync reloads it, and labels it in words", async () => {
+    const { fake, channel } = seed();
+    const answer = fetchHandler(fake);
+    const statusPath = `/api/v1/channels/${channel.id}/status`;
+    let held: Promise<void> | undefined;
+    let release = () => {};
+    const { events } = renderApp(async (request) => {
+      if (held !== undefined && new URL(request.url).pathname === statusPath) await held;
+      return answer(request);
+    }, `/streams/${channel.id}`);
+    const status = await screen.findByRole("region", { name: "Status" });
+    const reads = () => fake.requests.filter((r) => new URL(r.url).pathname === statusPath).length;
+    const before = reads();
+    events.latest().emit("ready", { live_from: "2027-01-15T08:00:10Z", replayed: 0 }, "c0");
+    await waitFor(() => expect(reads()).toBeGreaterThan(before));
+    const header = appHeader();
+    await waitFor(() => expect(within(header).getByText("Live")).toBeInTheDocument());
+    expect(status).not.toHaveTextContent(/as of/);
+
+    held = new Promise((resolve) => {
+      release = resolve;
+    });
+    events.latest().emit("resync", { reason: "server_gap" }, "r1");
+    await waitFor(() => expect(within(header).getByText("Reloading")).toBeInTheDocument());
+    expect(status).toHaveTextContent(/Downas of \d/);
+    const cdnB = screen.getByRole("region", { name: "Endpoint cdn-b" });
+    expect(cdnB).toHaveTextContent(/Downas of \d/);
+    const table = screen.getByRole("table", { name: "Endpoints" });
+    expect(within(table).getByRole("row", { name: /cdn-b/ })).toHaveTextContent(/as of \d/);
+    // History is what happened, not a status that may have moved since: never dimmed.
+    expect(screen.getByRole("region", { name: "History" })).not.toHaveTextContent(/as of \d/);
+
+    held = undefined;
+    release();
+    await waitFor(() => expect(within(header).getByText("Live")).toBeInTheDocument());
+    expect(status).not.toHaveTextContent(/as of/);
   });
 
   it("pauses an endpoint through its enabled flag, with the version it read", async () => {

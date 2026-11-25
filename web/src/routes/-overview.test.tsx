@@ -47,6 +47,13 @@ function rowOf(name: string): HTMLElement {
   return row;
 }
 
+/** The sticky app header, the one around the main navigation. */
+function appHeader(): HTMLElement {
+  const header = screen.getByRole("navigation", { name: "Main" }).closest("header");
+  if (header === null) throw new Error("no app header");
+  return header;
+}
+
 describe("the overview", () => {
   it("shows each stream's status, why, its last hour, live-edge lag and speed", async () => {
     const { fake } = seed();
@@ -135,6 +142,64 @@ describe("the overview", () => {
         ),
       { timeout: 3_000 },
     );
+  });
+
+  it("keeps the live state in the sticky header, and dims what may be out of date", async () => {
+    const { fake } = seed();
+    // Holds the overview's reads, to see the page while a resync's reload is on its way.
+    const answer = fetchHandler(fake);
+    let held: Promise<void> | undefined;
+    let release = () => {};
+    const { events } = renderApp(async (request) => {
+      if (held !== undefined && new URL(request.url).pathname === "/api/v1/status") await held;
+      return answer(request);
+    }, "/");
+    await screen.findByRole("table", { name: "Streams" });
+    const reads = () =>
+      fake.requests.filter((r) => new URL(r.url).pathname === "/api/v1/status").length;
+    const before = reads();
+    events.latest().emit("ready", { live_from: "2027-01-15T08:00:10Z", replayed: 0 }, "c0");
+    // The fresh stream's own reload lands first.
+    await waitFor(() => expect(reads()).toBeGreaterThan(before));
+    const header = appHeader();
+    await waitFor(() => expect(within(header).getByText("Live")).toBeInTheDocument());
+    expect(screen.getByRole("main")).not.toHaveTextContent(/\bLive\b/);
+    expect(within(rowOf("Example Sports 1")).queryByText(/as of/)).not.toBeInTheDocument();
+
+    held = new Promise((resolve) => {
+      release = resolve;
+    });
+    events.latest().emit("resync", { reason: "server_gap" }, "r1");
+    await waitFor(() => expect(within(header).getByText("Reloading")).toBeInTheDocument());
+    const row = rowOf("Example Sports 1");
+    // Labelled in words, not by colour or fading alone.
+    expect(within(row).getAllByRole("cell")[0]).toHaveTextContent(/^Degradedas of \d/);
+    expect(within(row).getByRole("img")).toHaveAccessibleName(/^As of \d.*: Last 60 minutes/);
+    expect(within(row).getByText("Degraded").closest("[data-not-live]")).not.toBeNull();
+
+    held = undefined;
+    release();
+    await waitFor(() => expect(within(header).getByText("Live")).toBeInTheDocument());
+    expect(within(rowOf("Example Sports 1")).queryByText(/as of/)).not.toBeInTheDocument();
+    expect(document.querySelector("[data-not-live]")).toBeNull();
+  });
+
+  it("shows no live state in the header of a page that does not follow it", async () => {
+    const { fake } = seed();
+    const { events } = render(fake);
+    await screen.findByRole("table", { name: "Streams" });
+    events.latest().emit("ready", { live_from: "2027-01-15T08:00:10Z", replayed: 0 }, "c0");
+    await waitFor(() => expect(within(appHeader()).getByText("Live")).toBeInTheDocument());
+
+    // The stream stays open a while for the next page, but Settings shows no status.
+    await userEvent.click(
+      within(screen.getByRole("navigation", { name: "Main" })).getByRole("link", {
+        name: "Settings",
+      }),
+    );
+    await screen.findByRole("heading", { name: "Settings", level: 1 });
+    expect(events.latest().closed).toBe(false);
+    expect(within(appHeader()).queryByText(/Live|Connecting/)).toBeNull();
   });
 
   it("notes a minute history far behind, and one not rolled up yet", async () => {
