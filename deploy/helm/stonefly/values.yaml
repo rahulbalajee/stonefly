@@ -26,6 +26,9 @@ server:
     # a dev manifest on kind), so the chart never sees credentials.
     existingSecret: stonefly-database
     urlKey: url
+    # Each replica's pool. The API gives ingestion 6 of them by default
+    # (STONEFLY_INGEST_CONNECTIONS) and refuses to start unless 2 are left for the rest, so 8 at
+    # least (ADR 0015, "Ingestion's throughput").
     maxConnections: 10
   # The key that encrypts auth profile credentials at rest (ADR 0014), mounted as files from a
   # Secret created outside the chart (External Secrets in AWS, deploy/kind/up.sh on kind), so
