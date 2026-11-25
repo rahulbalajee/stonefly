@@ -37,6 +37,9 @@ pub const STATUS_CHANNEL: &str = "stonefly_status";
 /// retries (an agent sends its batch again, the engine's next pass takes the endpoint again,
 /// an operator's write answers 503). How long commits really take after their ids is
 /// `stonefly_status_change_commit_lag_seconds`.
+///
+/// Migration 0009 refuses a status change or a channel move written by a transaction without
+/// this bound or with a longer one, so the two change together; a test pins them equal.
 pub const STATUS_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Begins a transaction that may record status changes, bounded by `timeout` (in production

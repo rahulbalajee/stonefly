@@ -39,7 +39,8 @@ use stonefly_domain::probe::{
 };
 use stonefly_infra_postgres::{
     DbConfig, PgAgentRepository, PgAgentTokenRepository, PgChannelRepository, PgEndpointRepository,
-    PgEngineStore, PgIngestStore, PgStatusFeed, PgStatusStore, PgTenantRepository, feed_pools,
+    PgEngineStore, PgIngestStore, PgStatusFeed, PgStatusStore, PgTenantRepository,
+    STATUS_TRANSACTION_TIMEOUT, feed_pools,
 };
 use uuid::Uuid;
 
@@ -1366,6 +1367,16 @@ async fn seed_volume(pool: &PgPool) {
     .execute(pool)
     .await
     .unwrap();
+    // Changes are refused outside a transaction bounded as the live events' resume needs
+    // (0009).
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "set local transaction_timeout = {}",
+        STATUS_TRANSACTION_TIMEOUT.as_millis()
+    )))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
     sqlx::query(
         "insert into status_changes
             (id, tenant_id, endpoint_id, channel_id, from_status, to_status, at, reason, source,
@@ -1379,7 +1390,7 @@ async fn seed_volume(pool: &PgPool) {
     )
     .bind(Uuid::from_u128(HOME))
     .bind(now().to_sqlx())
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .unwrap();
     sqlx::query(
@@ -1393,9 +1404,10 @@ async fn seed_volume(pool: &PgPool) {
     )
     .bind(Uuid::from_u128(HOME))
     .bind(now().to_sqlx())
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .unwrap();
+    tx.commit().await.unwrap();
     sqlx::query("analyze").execute(pool).await.unwrap();
 }
 

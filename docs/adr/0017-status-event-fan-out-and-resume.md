@@ -62,8 +62,12 @@ tenant's endpoints and channels recorded from one minute (the lookback) before t
 time, minus the change it names. Only the newest, so an incident that flips 2,000
 endpoints many times replays as 2,000 events, bounded by the endpoint count and not the
 change count. The lookback covers the time between taking an id and committing, and the
-clock difference between replicas. So a resume may repeat a few changes the client has, and
-never skips one. Every event carries the current status of its endpoint and channel, so
+clock difference between replicas. Every transaction that writes `status_changes` or
+`channel_changes` (ingestion, the engine's staleness pass, an endpoint's update and its
+delete) starts with `set local transaction_timeout` at `STATUS_TRANSACTION_TIMEOUT`, 15
+seconds (`crates/infra-postgres/src/state.rs`), so PostgreSQL ends one that would commit
+later; migration 0009 refuses a change written by a transaction without that bound or with a
+longer one. So a resume may repeat a few changes the client has, and never skips one. Every event carries the current status of its endpoint and channel, so
 applying one twice is harmless. The stream subscribes before it reads the replay, so nothing
 falls between them.
 
@@ -144,10 +148,12 @@ period on streams that never end; clients reconnect to another replica.
   endpoint. Clients apply events by their contents and versions, not by counting them; the
   full history is the history endpoints'.
 - The lookback is only safe while every transaction that writes `status_changes` or
-  `channel_changes` commits within N seconds of taking its change's id, N well under the
-  minute: ingestion's transaction time bound, watched by its commit-lag metric, and the
-  endpoint delete, a handful of short statements. A transaction that could run longer would
-  need a longer lookback, or a commit watermark.
+  `channel_changes` commits within `STATUS_TRANSACTION_TIMEOUT` (15 seconds) of taking its
+  change's id, plus the clock skew between replicas, well under the minute. The bound is
+  enforced twice: each such transaction sets it, and the database refuses a change written
+  without it (migration 0009, so a new writer that forgets it fails its first test). How long
+  commits really take after their ids is `stonefly_status_change_commit_lag_seconds`; a
+  bound raised toward the minute needs a longer lookback, or a commit watermark.
 - The Gateway must not time out the event stream: Envoy's default 15 second route timeout would
   cut every stream, so the HTTPRoute rule for `/api/v1/events` sets its request timeout to none
   (master plan 4.10, in the chart PR).

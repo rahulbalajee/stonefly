@@ -49,6 +49,7 @@ use stonefly_infra_postgres::{
     MAX_PASS_ADVANCE, PARTITION_LOCK_TIMEOUT, PgAgentRepository, PgAgentTokenRepository,
     PgAuthProfileRepository, PgChannelRepository, PgEndpointRepository, PgEngineStore,
     PgIngestStore, PgProbeTestRepository, PgStatusStore, PgTenantRepository,
+    STATUS_TRANSACTION_TIMEOUT,
 };
 use stonefly_testkit::{FakeCipher, FixedClock, SequentialIds};
 use uuid::Uuid;
@@ -2187,6 +2188,122 @@ async fn an_endpoint_delete_held_past_its_time_bound_is_cut_and_can_be_sent_agai
     assert!(live, "the cut delete left the endpoint as it was");
 
     assert_eq!(delete().await.unwrap(), WriteOutcome::Written);
+}
+
+/// The delete records its channel's move in `channel_changes`, which the event stream resumes
+/// from with the same lookback as status changes (ADR 0017), so it is bounded the same way:
+/// held up after recording the move (here behind the audit log, its last write), it is cut at
+/// its bound and keeps neither the move nor the delete; sent again, it records the move once.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_endpoint_delete_held_after_recording_its_channel_move_is_cut_at_its_bound(
+    pool: PgPool,
+) {
+    seed_assigned(&pool, 2).await;
+    let ids = SequentialIds::default();
+    ingest(
+        &pool,
+        AGENT_A,
+        1,
+        &report(ENDPOINT, 1, vec![ok(0.0, 100)]),
+        &ids,
+    )
+    .await;
+    ingest(&pool, AGENT_A, 2, &up_then_down(ENDPOINT + 1), &ids).await;
+    assert_eq!(channel_state(&pool).await.unwrap().0, "down");
+    let repo = PgEndpointRepository::new(pool.clone()).with_transaction_timeout(TEST_BOUND);
+    let entry = audit(300, tenant(HOME), "endpoint.deleted");
+    let delete = || {
+        repo.delete(
+            tenant(HOME),
+            endpoint_id(ENDPOINT + 1),
+            1,
+            plus(90.0),
+            Uuid::from_u128(0xc4a1),
+            &entry,
+        )
+    };
+    let moves = || async {
+        sqlx::query_as::<_, (Uuid, String, String, String)>(
+            "select id, from_status, to_status, cause from channel_changes order by id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+
+    // An insert into the audit log waits for this lock, so the delete is held after it
+    // recorded the move.
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("lock table audit_log in share mode")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let cut = tokio::time::timeout(CUT_WITHIN, delete())
+        .await
+        .unwrap_or_else(|_| panic!("the transaction was not cut at its bound"));
+    assert!(matches!(cut, Err(RepoError::Unavailable(_))), "{cut:?}");
+    gate.commit().await.unwrap();
+    assert_eq!(moves().await, []);
+    assert_eq!(channel_state(&pool).await.unwrap().0, "down");
+
+    assert_eq!(delete().await.unwrap(), WriteOutcome::Written);
+    assert_eq!(
+        moves().await,
+        [(
+            Uuid::from_u128(0xc4a1),
+            "down".to_owned(),
+            "up".to_owned(),
+            "endpoint_deleted".to_owned()
+        )]
+    );
+}
+
+/// The event stream's resume holds only while every status change and channel move commits
+/// within [`STATUS_TRANSACTION_TIMEOUT`] of taking its id (ADR 0017), so the database refuses
+/// one written by a transaction without that bound or with a longer one: a writer that forgets
+/// the bound fails at its first test instead of skipping events in production.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_change_is_refused_outside_a_transaction_bounded_as_resumes_need(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let bound = STATUS_TRANSACTION_TIMEOUT.as_millis();
+    let rows = [
+        "insert into status_changes
+            (id, tenant_id, endpoint_id, channel_id, from_status, to_status, at, reason,
+             source, recorded_at)
+         values (gen_random_uuid(), $1, $2, $3, 'unknown', 'up', now(), 'test', 'ingest', now())",
+        "insert into channel_changes
+            (id, tenant_id, channel_id, from_status, to_status, at, cause, endpoint_id,
+             recorded_at)
+         values (gen_random_uuid(), $1, $3, 'down', 'up', now(), 'endpoint_deleted', $2, now())",
+    ];
+    for row in rows {
+        for (set, kept) in [
+            (None, false),
+            (Some(0), false),
+            (Some(bound + 1), false),
+            (Some(bound), true),
+            // A shorter bound, as the tests give their transactions, is as safe.
+            (Some(5_000), true),
+        ] {
+            let mut tx = pool.begin().await.unwrap();
+            if let Some(millis) = set {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "set local transaction_timeout = {millis}"
+                )))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            }
+            let written = sqlx::query(row)
+                .bind(tenant(HOME).as_uuid())
+                .bind(Uuid::from_u128(ENDPOINT))
+                .bind(Uuid::from_u128(CHANNEL))
+                .execute(&mut *tx)
+                .await;
+            assert_eq!(written.is_ok(), kept, "{row} with {set:?}: {written:?}");
+            tx.rollback().await.unwrap();
+        }
+    }
 }
 
 /// Each committed change's lag from its id to its commit is measured, for the lookback to be

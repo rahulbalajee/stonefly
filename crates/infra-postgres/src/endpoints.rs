@@ -334,8 +334,9 @@ impl EndpointRepository for PgEndpointRepository {
         change_id: Uuid,
         audit: &AuditEntry,
     ) -> Result<WriteOutcome, RepoError> {
-        // Bounded as a status change's transaction is: it moves the channel's status, which
-        // the event stream announces with the endpoints' changes (ADR 0015).
+        // Bounded as a status change's transaction is: it may record the channel's move in
+        // channel_changes, which the event stream resumes from with the same lookback as
+        // status changes (ADR 0017), and the database refuses one written without the bound.
         let mut tx = state::begin_bounded(&self.pool, self.transaction_timeout).await?;
         if let Some(outcome) = lock_for_write(&mut tx, tenant, id, expected_version).await? {
             return Ok(outcome);
