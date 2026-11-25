@@ -644,3 +644,167 @@ fn a_zero_sampling_interval_falls_back_to_a_minute() {
         Duration::from_secs(5)
     );
 }
+
+/// One playlist of a simulated stream: its ladder entry, the target duration it states, and
+/// when within that duration its body changes (a new segment appears).
+struct Simulated {
+    entry: LadderEntry,
+    target: u64,
+    phase_ms: u64,
+}
+
+/// How the simulated network and timer behave.
+#[derive(Clone, Copy)]
+enum Network {
+    /// Every request answers in 100 ms and sees the body as it was 50 ms after it started;
+    /// the session wakes exactly when a playlist falls due.
+    Exact,
+    /// Requests answer in 40 to 160 ms, seeing the body halfway, and the session wakes 1 ms
+    /// late, as a timer does: playlists read together drift apart whenever one of them
+    /// sees its body unchanged and the others do not.
+    Jittered,
+}
+
+/// What a session reads in an hour of a live stream: the rounds it reports (one stored row
+/// each on the server, ADR 0015) and the playlist requests it makes. The first minute, which
+/// starts every schedule, is not counted.
+fn an_hour_of(playlists: &[Simulated], network: Network) -> (u64, u64) {
+    let origin = Instant::now();
+    let ladder = ladder(
+        playlists
+            .iter()
+            .map(|playlist| playlist.entry.clone())
+            .collect(),
+    );
+    let (selection, sampling) = all();
+    let mut plan = Plan::new(selection, sampling, SETTINGS);
+    let counted_from = origin + Duration::from_secs(60);
+    let until = counted_from + Duration::from_secs(3_600);
+    // A fixed pseudo-random sequence (a 64-bit LCG), so every run measures the same.
+    let mut seed: u64 = 0x5eed;
+    let mut latency = move || match network {
+        Network::Exact => Duration::from_millis(100),
+        Network::Jittered => {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            Duration::from_millis(40 + (seed >> 33) % 121)
+        }
+    };
+    let late = match network {
+        Network::Exact => Duration::ZERO,
+        Network::Jittered => Duration::from_millis(1),
+    };
+    // Reads in flight: when each answers, what it read, when it started, and when the
+    // server answered it.
+    let mut in_flight: Vec<(Instant, Playlist, Instant, Instant)> = Vec::new();
+    let (mut rows, mut reads) = (0, 0);
+    let mut now = origin;
+    while now < until {
+        in_flight.sort_by_key(|(answers, ..)| *answers);
+        while in_flight
+            .first()
+            .is_some_and(|(answers, ..)| *answers <= now)
+        {
+            let (_, playlist, started, seen) = in_flight.remove(0);
+            match playlist {
+                Playlist::Ladder => plan.ladder_read(started, &base(), &ladder),
+                Playlist::Rendition(target) => {
+                    let simulated = playlists
+                        .iter()
+                        .find(|playlist| playlist.entry.key == target.key)
+                        .unwrap();
+                    let since = seen
+                        .duration_since(origin)
+                        .saturating_sub(Duration::from_millis(simulated.phase_ms));
+                    let newest = since.as_secs() / simulated.target;
+                    let td = i64::try_from(simulated.target).unwrap();
+                    plan.rendition_read(started, &ok_with(&target, td, newest, newest));
+                }
+                Playlist::Unresolvable(_) => unreachable!("every URI resolves"),
+            }
+        }
+        let due = plan.due(now, &base());
+        if !due.is_empty() && now >= counted_from {
+            rows += 1;
+            reads += due.len() as u64;
+        }
+        for playlist in due {
+            let took = latency();
+            in_flight.push((now + took, playlist, now, now + took / 2));
+        }
+        let answer = in_flight.iter().map(|(answers, ..)| *answers).min();
+        now = match (plan.next_wake(now).map(|wake| wake + late), answer) {
+            (Some(wake), Some(answer)) => wake.min(answer),
+            (Some(at), None) | (None, Some(at)) => at,
+            (None, None) => break,
+        };
+    }
+    (rows, reads)
+}
+
+/// The ladder of the sizing in ADR 0015: five video variants, two audio renditions and one
+/// subtitle rendition, the video changing at the start of each target duration, the audio
+/// `audio_ms` into it, the subtitles every `subtitle_target` seconds.
+fn typical(target: u64, audio_ms: u64, subtitle_target: u64) -> Vec<Simulated> {
+    let mut playlists: Vec<Simulated> = (0..5_u64)
+        .map(|index| Simulated {
+            entry: entry(&format!("v{index}"), Some(800_000 * (index + 1)), true),
+            target,
+            phase_ms: 0,
+        })
+        .collect();
+    playlists.extend((0..2).map(|index| Simulated {
+        entry: entry(&format!("a{index}"), None, false),
+        target,
+        phase_ms: audio_ms,
+    }));
+    playlists.push(Simulated {
+        entry: entry("subs", None, false),
+        target: subtitle_target,
+        phase_ms: 0,
+    });
+    playlists
+}
+
+#[test]
+fn rows_an_endpoint_stores_an_hour_for_typical_ladders() {
+    // The numbers ADR 0015 sizes storage by. Before each playlist ran on its own schedule,
+    // a session read every playlist together, one round (one row) per target duration (the
+    // longest of the round's): 1,800, 900 and 600 rows an hour at 2, 4 and 6 s.
+    let mut measured = Vec::new();
+    for target in [2, 4, 6] {
+        let mut row = vec![target];
+        for (audio_ms, subtitles, network) in [
+            (0, target, Network::Exact),
+            (target * 500, target, Network::Exact),
+            (0, target, Network::Jittered),
+            (target * 500, target, Network::Jittered),
+            (0, 30, Network::Jittered),
+        ] {
+            let (rows, reads) = an_hour_of(&typical(target, audio_ms, subtitles), network);
+            eprintln!(
+                "target {target} s, audio {audio_ms} ms apart, subtitles every {subtitles} s, \
+                 {}: {rows} rows, {reads} reads an hour",
+                match network {
+                    Network::Exact => "exact",
+                    Network::Jittered => "jittered",
+                }
+            );
+            row.push(rows);
+        }
+        measured.push(row);
+    }
+    // In step, the ladder's read every 30 s is a row of its own: 120 an hour more than
+    // before. Audio changing half a target duration after video splits the reads into two
+    // rounds a target duration. Subtitles stating 30 s are read every 30 s instead of every
+    // round, on their own row. ADR 0015 quotes these; change it with them.
+    assert_eq!(
+        measured,
+        [
+            [2, 1_920, 3_720, 1_920, 3_719, 2_040],
+            [4, 1_020, 1_920, 1_020, 1_920, 1_140],
+            [6, 720, 1_320, 720, 1_320, 840]
+        ]
+    );
+}

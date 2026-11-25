@@ -12,10 +12,10 @@ of failures), and any replica may receive the next report, so that memory cannot
 process.
 
 Observations are the largest data by far. At 2,000 endpoints, one row per reload round and one
-per sampled segment come to about 29 million polls and 17 million samples a day. The console
-needs recent detail (the last hours, per poll), longer trends (per minute for weeks, per hour
-for years), and the probe's egress (bytes downloaded). Deleting expired rows one by one at that
-rate would cost more than writing them.
+per sampled segment come to about 35 to 63 million polls and 17 million samples a day (sizing
+below). The console needs recent detail (the last hours, per poll), longer trends (per minute
+for weeks, per hour for years), and the probe's egress (bytes downloaded). Deleting expired
+rows one by one at that rate would cost more than writing them.
 
 ## Decision
 
@@ -335,6 +335,32 @@ an insert meanwhile is not held up, and the drops complete on the pass after the
   the expired raw partitions back: each pass warns, and the drops finish on the first pass
   after it ends. Creating is not held back, and partitions exist three days ahead, so
   ingestion does not notice.
+- Storage is sized by rows per endpoint and hour. Each playlist is reread on its own target
+  duration (RFC 8216 6.3.4), and the playlists due together are read as one round, one row. A
+  simulated hour of a typical ladder (five video variants, two audio renditions and one
+  subtitle rendition; `rows_an_endpoint_stores_an_hour_for_typical_ladders` in the agent's
+  plan tests pins it) gives:
+
+  | target duration | before (one round for all) | in step | audio half a target apart | subtitles at 30 s |
+  |---|---|---|---|---|
+  | 2 s | 1,800 | 1,920 | 3,720 | 2,040 |
+  | 4 s | 900 | 1,020 | 1,920 | 1,140 |
+  | 6 s | 600 | 720 | 1,320 | 840 |
+
+  Before, a round followed its longest target duration, so subtitles stating 30 s slowed every
+  playlist to a read every 30 s (120 rows an hour, and stalls seen minutes late), the fault the
+  playlist's own schedule fixed; the before column is the other ladders. In step, the
+  ladder's read every 30 s is a row of its own (120 an hour). Playlists whose
+  segments appear at different moments are read in rounds of their own: two phases double the
+  rows. Subtitles stating 30 s are read every 30 s instead of every round, so they cost fewer
+  reads (12,840 an hour instead of 14,520 at 2 s) but a row of their own. Timer lateness and
+  network jitter split none of these in the simulation; the bound is one row per playlist read
+  (4,920 an hour at 6 s, 14,520 at 2 s), reached only if every playlist settled on a phase of
+  its own. At 6 s and 2,000 endpoints that is 35 million polls a day in step and 63 million
+  with audio apart, against the 29 million one round for all gave; samples are unchanged, as
+  sampling does not follow the reload schedule. The reads' JSON, most of a row, follows the
+  reads, which barely change; what grows with the rows is each row's fixed part (its keys,
+  times, status and counts) and its index entries.
 - Revisit the raw retention or the partition size if a day's partition grows past what a
   vacuum handles comfortably, or move raw observations out of PostgreSQL (ADR 0002) if a
   measurement says so.
