@@ -8,13 +8,12 @@ import { type InfiniteData, infiniteQueryOptions, queryOptions } from "@tanstack
 import type {
   ApiClient,
   ChannelStatus,
-  EndpointStatus,
   Status,
   StatusOverview,
   TimelineResolution,
 } from "./client";
 import { unwrap } from "./client";
-import { mergeChannelStatus, mergeEndpointStatus, mergeOverview } from "./live-cache";
+import { mergeChannelStatus, mergeOverview } from "./live-cache";
 import { LIST_PAGE_SIZE, monitoringKeys } from "./monitoring";
 
 type Overview = InfiniteData<StatusOverview, string | undefined>;
@@ -116,16 +115,6 @@ export const channelStatusQuery = (api: ApiClient, id: string) =>
       unwrap(await api.GET("/api/v1/channels/{id}/status", { params: { path: { id } }, signal })),
     structuralSharing: (shown: unknown, fresh: unknown) =>
       mergeChannelStatus(shown as ChannelStatus | undefined, fresh as ChannelStatus),
-    refetchInterval: DETAIL_REFRESH_MS,
-  });
-
-export const endpointStatusQuery = (api: ApiClient, id: string) =>
-  queryOptions({
-    queryKey: monitoringKeys.endpointStatus(id),
-    queryFn: async ({ signal }) =>
-      unwrap(await api.GET("/api/v1/endpoints/{id}/status", { params: { path: { id } }, signal })),
-    structuralSharing: (shown: unknown, fresh: unknown) =>
-      mergeEndpointStatus(shown as EndpointStatus | undefined, fresh as EndpointStatus),
     refetchInterval: DETAIL_REFRESH_MS,
   });
 

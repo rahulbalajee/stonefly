@@ -18,7 +18,6 @@ import type {
   ChannelChangeEvent,
   ChannelOverview,
   ChannelStatus,
-  EndpointStatus,
   Status,
   StatusChange,
   StatusChangeEvent,
@@ -225,17 +224,6 @@ export function applyToChannelStatus(
   return { data: next, found, moves };
 }
 
-/** One endpoint's status. */
-export function applyToEndpointStatus(
-  endpoint: EndpointStatus,
-  event: StatusChangeEvent,
-): EndpointStatus {
-  if (event.endpoint_id !== endpoint.id || event.endpoint.version <= endpoint.version) {
-    return endpoint;
-  }
-  return withEndpointView(endpoint, event.endpoint);
-}
-
 /**
  * A fresh read of one channel against what is shown: the read wins, except views the shown
  * data holds at a higher version (applied from events the read predates).
@@ -294,14 +282,6 @@ export function mergeChannelStatus(
   fresh: ChannelStatus,
 ): ChannelStatus {
   return shown === undefined || shown.id !== fresh.id ? fresh : mergeChannel(shown, fresh);
-}
-
-export function mergeEndpointStatus(
-  shown: EndpointStatus | undefined,
-  fresh: EndpointStatus,
-): EndpointStatus {
-  if (shown === undefined || shown.id !== fresh.id || shown.version <= fresh.version) return fresh;
-  return withEndpointView(fresh, shown);
 }
 
 /**

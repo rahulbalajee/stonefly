@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import type {
   ChannelOverview,
   ChannelStatus,
-  EndpointStatus,
   StatusChange,
   StatusChangePage,
   StatusOverview,
@@ -12,9 +11,7 @@ import {
   applyChannelEvent,
   applyStatusEvent,
   applyToChannelStatus,
-  applyToEndpointStatus,
   mergeChannelStatus,
-  mergeEndpointStatus,
   mergeOverview,
   prependChange,
 } from "./live-cache";
@@ -262,26 +259,6 @@ describe("a stream's own status", () => {
     const merged = mergeChannelStatus(live.data, channelStatus());
     expect(merged.status).toBe("down");
     expect(merged.endpoints[0]?.status).toBe("down");
-  });
-
-  it("applies to one endpoint's status the same way", () => {
-    const endpoint: EndpointStatus = {
-      ...(channelStatus().endpoints[0] as EndpointStatus),
-      newest_poll: null,
-    };
-    const event = statusEvent(
-      { status: "down", version: 8, reason: "r" },
-      { status: "down", version: 6 },
-    );
-    const live = applyToEndpointStatus(endpoint, event);
-    expect(live).toMatchObject({ status: "down", reason: "r", version: 8 });
-    expect(
-      applyToEndpointStatus(
-        live,
-        statusEvent({ status: "up", version: 7, reason: "old" }, { status: "up", version: 5 }),
-      ),
-    ).toBe(live);
-    expect(mergeEndpointStatus(live, endpoint)).toMatchObject({ status: "down", version: 8 });
   });
 });
 

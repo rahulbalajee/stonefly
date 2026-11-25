@@ -41,7 +41,6 @@ import {
   ApiError,
   type ChannelChangeEvent,
   type ChannelStatus,
-  type EndpointStatus,
   type StatusChangeEvent,
   type StatusChangePage,
   type StatusOverview,
@@ -55,7 +54,6 @@ import {
   applyChannelEvent,
   applyStatusEvent,
   applyToChannelStatus,
-  applyToEndpointStatus,
   type ChannelMove,
   changeOf,
   prependChange,
@@ -519,13 +517,7 @@ export class LiveEvents {
 
   private status(event: StatusChangeEvent): void {
     this.proof();
-    let moved = this.applyEverywhere(event, (overview) => applyStatusEvent(overview, event));
-    this.write<EndpointStatus>(monitoringKeys.endpointStatus(event.endpoint_id), (shown) => {
-      if (shown === undefined) return shown;
-      const next = applyToEndpointStatus(shown, event);
-      if (next !== shown) moved = true;
-      return next;
-    });
+    const moved = this.applyEverywhere(event, (overview) => applyStatusEvent(overview, event));
     this.write<InfiniteData<StatusChangePage, string | undefined>>(
       monitoringKeys.statusChanges(event.endpoint_id),
       (shown) =>
@@ -536,7 +528,6 @@ export class LiveEvents {
     if (moved) {
       for (const queryKey of [
         monitoringKeys.channelStatus(event.channel_id),
-        monitoringKeys.endpointStatus(event.endpoint_id),
         monitoringKeys.endpointHistory(event.endpoint_id),
       ]) {
         void this.client.invalidateQueries({ queryKey });

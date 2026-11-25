@@ -46,7 +46,6 @@ export const monitoringKeys = {
   attentionOverview: (labels: string) =>
     ["status", "overview", { labels, statuses: "down,degraded,unknown", attention: true }] as const,
   channelStatus: (channelId: string) => ["status", "channel", channelId] as const,
-  endpointStatus: (endpointId: string) => ["status", "endpoint", endpointId] as const,
   statusChanges: (endpointId: string) => ["status", "changes", endpointId] as const,
   endpointHistory: (endpointId: string) => ["status", "history", endpointId] as const,
   timeline: (endpointId: string, resolution: string) =>
