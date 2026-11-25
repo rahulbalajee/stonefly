@@ -1316,3 +1316,234 @@ async fn unknown_routes_are_problem_documents() {
     let (status, _, _) = send(&l.app, get("/api/v1/channels", &l.token)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+// --- another tenant's ids ---------------------------------------------------------------------
+
+/// The other tenant's side of a listener: its token, its agent, an endpoint assigned to that
+/// agent at generation 3, a probe test the agent runs and one waiting.
+struct TheirSide {
+    token: String,
+    agent: Uuid,
+    endpoint: Uuid,
+    running: Uuid,
+    pending: Uuid,
+}
+
+fn their_operator() -> Actor {
+    Actor::new(
+        other_tenant(),
+        UserId::from_uuid(Uuid::from_u128(0xcccc)),
+        Role::Operator,
+    )
+}
+
+fn new_probe_test(url: &str) -> NewProbeTest {
+    NewProbeTest {
+        format: StreamFormat::Hls,
+        source: EndpointSource::Static {
+            url: PlaybackUrl::parse(url).unwrap(),
+        },
+        auth_profile_id: None,
+    }
+}
+
+async fn their_side(l: &Listener) -> TheirSide {
+    let created = l
+        .tokens
+        .create(
+            other_tenant(),
+            AgentName::parse("their agents").unwrap(),
+            Region::parse("home").unwrap(),
+        )
+        .await
+        .unwrap();
+    let token = created.secret.expose_secret().to_owned();
+    let (status, _, registered) = send(
+        &l.app,
+        post("/agent/v1/register", Some(&token), &register_body(1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let agent: Uuid = registered["agent_id"].as_str().unwrap().parse().unwrap();
+    let endpoint = Endpoint::new(NewEndpoint {
+        id: EndpointId::from_uuid(Uuid::from_u128(0x5e)),
+        tenant_id: other_tenant(),
+        channel_id: ChannelId::from_uuid(Uuid::from_u128(0x5c)),
+        name: EndpointName::parse("theirs").unwrap(),
+        labels: Labels::default(),
+        format: StreamFormat::Hls,
+        source: EndpointSource::Static {
+            url: PlaybackUrl::parse("https://cdn.example.com/theirs/master.m3u8").unwrap(),
+        },
+        auth_profile_id: None,
+        probe_profile_id: ProbeProfileId::STANDARD,
+        enabled: true,
+        now: Timestamp::constant(1_800_000_000, 0),
+    });
+    let endpoint_id = endpoint.id().as_uuid();
+    l.store
+        .assign(endpoint, Some(AgentId::from_uuid(agent)), 3, None);
+    let url = "https://cdn.example.com/theirs/master.m3u8";
+    let running = l
+        .tests
+        .create(&their_operator(), new_probe_test(url))
+        .await
+        .unwrap()
+        .id;
+    let path = format!("/agent/v1/assignments?agent_id={agent}");
+    let (status, _, polled) = send(&l.app, get(&path, &token)).await;
+    assert_eq!(status, StatusCode::OK, "{polled}");
+    assert_eq!(polled["probe_tests"][0]["id"], running.to_string());
+    let pending = l
+        .tests
+        .create(&their_operator(), new_probe_test(url))
+        .await
+        .unwrap()
+        .id;
+    TheirSide {
+        token,
+        agent,
+        endpoint: endpoint_id,
+        running,
+        pending,
+    }
+}
+
+/// Everything of theirs a route could move: their agent's record, their tests, their
+/// endpoint's stored judgement.
+async fn their_rows(l: &Listener, theirs: &TheirSide) -> String {
+    let agent = l
+        .store
+        .agents()
+        .into_iter()
+        .find(|record| record.id.as_uuid() == theirs.agent);
+    let mut tests = Vec::new();
+    for id in [theirs.running, theirs.pending] {
+        let test = l.tests.get(&their_operator(), id).await.unwrap();
+        tests.push((test.status, test.agent_id, test.result));
+    }
+    let stored = l
+        .store
+        .stored(EndpointId::from_uuid(theirs.endpoint))
+        .map(|stored| (stored.polls, stored.changes.len()));
+    format!("{agent:?} {tests:?} {stored:?}")
+}
+
+/// Every agent route, called with our own valid token and the other tenant's ids, answers
+/// exactly as it does for ids nobody has (so a caller cannot even learn which exist), and
+/// nothing of theirs moves: polls and deregistration under their agent's id, batches under
+/// their agent's id or reporting their endpoint at its real generation, results for their
+/// probe tests; and our own polls never carry their endpoint or their waiting test.
+#[tokio::test]
+async fn another_tenants_ids_get_the_answers_of_ids_nobody_has_on_every_route() {
+    let l = registered(quick()).await;
+    l.store.assign(endpoint(20, None), Some(agent()), 1, None);
+    let theirs = their_side(&l).await;
+    let before = their_rows(&l, &theirs).await;
+    let nobody = Uuid::from_u128(0xdead);
+    let ours = Uuid::from_u128(AGENT);
+    let at = now(&l);
+
+    let poll = |agent: Uuid| get(&format!("/agent/v1/assignments?agent_id={agent}"), &l.token);
+    let deregister = |agent: Uuid| {
+        post(
+            "/agent/v1/deregister",
+            Some(&l.token),
+            &json!({ "agent_id": agent }),
+        )
+    };
+    let batch_of = |agent: Uuid, endpoint: Uuid| {
+        json!({
+            "agent_id": agent,
+            "batch_id": Uuid::from_u128(0xb1),
+            "reports": [{
+                "endpoint_id": endpoint,
+                "generation": 3,
+                "polls": [{ "renditions": [read(at, 7)] }]
+            }]
+        })
+    };
+    let observe = |agent: Uuid, endpoint: Uuid| {
+        post(
+            "/agent/v1/observations",
+            Some(&l.token),
+            &batch_of(agent, endpoint),
+        )
+    };
+    let result = json!({
+        "started_at": at.to_string(),
+        "outcome": { "ok": { "manifest": "ladder" } }
+    });
+    let complete = |test: Uuid, agent: Uuid| {
+        post(
+            &format!("/agent/v1/probe-tests/{test}/result?agent_id={agent}"),
+            Some(&l.token),
+            &result,
+        )
+    };
+
+    // Their agent's id is nobody's to us, whatever the route.
+    let pairs = [
+        (poll(theirs.agent), poll(nobody)),
+        (deregister(theirs.agent), deregister(nobody)),
+        (
+            observe(theirs.agent, theirs.endpoint),
+            observe(nobody, theirs.endpoint),
+        ),
+        (
+            complete(theirs.running, theirs.agent),
+            complete(theirs.running, nobody),
+        ),
+    ];
+    for (n, (theirs_request, nobody_request)) in pairs.into_iter().enumerate() {
+        let answer = send(&l.app, theirs_request).await;
+        assert_eq!(answer.0, StatusCode::NOT_FOUND, "{n}: {}", answer.2);
+        assert_eq!(answer.2["code"], "unknown_agent", "{n}");
+        assert_eq!(answer, send(&l.app, nobody_request).await, "{n}");
+    }
+
+    // Our agent reporting their endpoint at its real generation: fenced as an endpoint nobody
+    // has, without its generation.
+    let (status, _, mut fenced) = send(&l.app, observe(ours, theirs.endpoint)).await;
+    let (_, _, unknown) = send(&l.app, observe(ours, nobody)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{fenced}");
+    assert_eq!(fenced["fenced"][0]["current_generation"], Value::Null);
+    fenced["fenced"][0]["endpoint_id"] = json!(nobody);
+    assert_eq!(fenced, unknown);
+
+    // Their tests, running or waiting, are tests nobody has to our agent.
+    for test in [theirs.running, theirs.pending] {
+        let answer = send(&l.app, complete(test, ours)).await;
+        assert_eq!(answer.0, StatusCode::NOT_FOUND, "{}", answer.2);
+        assert_eq!(answer.2["code"], "not_found");
+        assert_eq!(answer, send(&l.app, complete(nobody, ours)).await);
+    }
+
+    // Our own poll carries our endpoint only, and never their waiting test.
+    let (status, _, polled) = send(&l.app, poll(ours)).await;
+    assert_eq!(status, StatusCode::OK, "{polled}");
+    let assigned: Vec<&Value> = polled["assignments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|assignment| &assignment["endpoint_id"])
+        .collect();
+    assert_eq!(assigned, [&json!(Uuid::from_u128(20))]);
+    assert_eq!(polled["probe_tests"], json!([]));
+
+    assert_eq!(their_rows(&l, &theirs).await, before);
+    // And they are none the worse: their agent polls its endpoint as before.
+    let (status, _, polled) = send(
+        &l.app,
+        get(
+            &format!("/agent/v1/assignments?agent_id={}", theirs.agent),
+            &theirs.token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{polled}");
+    assert_eq!(
+        polled["assignments"][0]["endpoint_id"],
+        json!(theirs.endpoint)
+    );
+}

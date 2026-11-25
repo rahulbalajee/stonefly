@@ -410,7 +410,13 @@ impl ProbeTestRepository for InMemoryAgentStore {
     ) -> Result<Vec<ClaimedProbeTest>, RepoError> {
         self.check()?;
         let mut state = lock(&self.state);
-        let Some(capabilities) = state.agents.get(&agent).map(|a| a.capabilities.clone()) else {
+        // Only an agent of the tenant claims its tests, as the PostgreSQL claim joins them.
+        let Some(capabilities) = state
+            .agents
+            .get(&agent)
+            .filter(|record| record.tenant_id == tenant)
+            .map(|record| record.capabilities.clone())
+        else {
             return Ok(Vec::new());
         };
         let mut claimed = Vec::new();
@@ -504,15 +510,19 @@ impl IngestStore for InMemoryAgentStore {
         let report = unit.report;
         // One lock for the whole step: what the row lock gives the PostgreSQL adapter.
         let mut state = lock(&self.state);
-        let Some(assigned) = state.assignments.get(&report.endpoint_id).cloned() else {
+        // Another tenant's endpoint is one nobody has: its generation is not told, as the
+        // PostgreSQL fence reads assignments of the caller's tenant only.
+        let Some(assigned) = state
+            .assignments
+            .get(&report.endpoint_id)
+            .filter(|assigned| assigned.endpoint.tenant_id() == unit.tenant)
+            .cloned()
+        else {
             return Ok(IngestOutcome::Fenced {
                 current_generation: None,
             });
         };
-        if assigned.endpoint.tenant_id() != unit.tenant
-            || assigned.agent != Some(unit.agent)
-            || assigned.generation != report.generation
-        {
+        if assigned.agent != Some(unit.agent) || assigned.generation != report.generation {
             return Ok(IngestOutcome::Fenced {
                 current_generation: assigned.agent.map(|_| assigned.generation),
             });

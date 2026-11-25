@@ -3057,3 +3057,303 @@ async fn an_agent_claims_only_the_tests_it_can_run(pool: PgPool) {
         [Uuid::from_u128(504)]
     );
 }
+
+// --- another tenant's ids on the agent paths --------------------------------------------------
+
+const THEIR_CHANNEL: u128 = 11;
+const THEIR_ENDPOINT: u128 = 25;
+const THEIR_TOKEN: u128 = TOKEN + 5;
+const THEIR_AGENT: u128 = 0x50;
+const THEIR_RUNNING_TEST: u128 = 601;
+const THEIR_PENDING_TEST: u128 = 602;
+const OUR_PENDING_TEST: u128 = 603;
+/// An id no row of either tenant has.
+const NOBODY: u128 = 0xdead;
+
+/// Every row of the tenant's that an agent path could reach, as text, for a test to compare
+/// before and after.
+async fn tenant_rows(pool: &PgPool, n: u128) -> Vec<String> {
+    let mut rows = Vec::new();
+    for table in [
+        "agents",
+        "assignments",
+        "endpoint_state",
+        "channel_state",
+        "status_changes",
+        "probe_polls",
+        "segment_samples",
+        "probe_tests",
+    ] {
+        let found: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select t::text from {table} t where tenant_id = $1 order by 1"
+        )))
+        .bind(tenant(n).as_uuid())
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        rows.extend(found.into_iter().map(|row| format!("{table}: {row}")));
+    }
+    rows
+}
+
+/// The other tenant, set up as the home one: a channel whose endpoint is assigned to the
+/// tenant's own live agent and judged once, a probe test that agent runs and one waiting.
+async fn seed_their_side(pool: &PgPool) {
+    let channel = ChannelId::from_uuid(Uuid::from_u128(THEIR_CHANNEL));
+    let endpoint = Endpoint::new(NewEndpoint {
+        id: endpoint_id(THEIR_ENDPOINT),
+        tenant_id: tenant(OTHER),
+        channel_id: channel,
+        name: EndpointName::parse("theirs").unwrap(),
+        labels: Labels::default(),
+        format: StreamFormat::Hls,
+        source: EndpointSource::Static {
+            url: PlaybackUrl::parse("https://cdn.example.com/theirs/master.m3u8").unwrap(),
+        },
+        auth_profile_id: None,
+        probe_profile_id: ProbeProfileId::STANDARD,
+        enabled: true,
+        now: now(),
+    });
+    let inserted = PgChannelRepository::new(pool.clone())
+        .insert(
+            &Channel::new(NewChannel {
+                id: channel,
+                tenant_id: tenant(OTHER),
+                name: ChannelName::parse("Their channel").unwrap(),
+                labels: Labels::default(),
+                now: now(),
+            }),
+            &[endpoint],
+            &[audit(700, tenant(OTHER), "channel.created")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(inserted, WriteOutcome::Written);
+    PgAgentTokenRepository::new(pool.clone())
+        .insert(
+            &token(THEIR_TOKEN, OTHER, "their agents"),
+            &hash(9),
+            &audit(701, tenant(OTHER), "agent_token.created"),
+        )
+        .await
+        .unwrap();
+    let mut theirs = registration(THEIR_AGENT, now());
+    theirs.tenant_id = tenant(OTHER);
+    theirs.token_id = AgentTokenId::from_uuid(Uuid::from_u128(THEIR_TOKEN));
+    assert_eq!(
+        PgAgentRepository::new(pool.clone())
+            .register(&theirs, roomy())
+            .await
+            .unwrap(),
+        RegisterOutcome::Registered
+    );
+    PgEngineStore::new(pool.clone())
+        .rebalance(now(), plus(-15.0), &RendezvousPlanner)
+        .await
+        .unwrap()
+        .unwrap();
+    let judged = report(THEIR_ENDPOINT, 1, vec![ok(0.0, 100)]);
+    let outcome = PgIngestStore::new(pool.clone())
+        .ingest(
+            IngestUnit {
+                tenant: tenant(OTHER),
+                agent: agent_id(THEIR_AGENT),
+                batch_id: Uuid::from_u128(700),
+                report: &judged,
+                received_at: plus(30.0),
+                heard_at: heard_at(&judged, plus(30.0)).unwrap(),
+            },
+            &Judge(&judged),
+            &SequentialIds::starting_after(10_000),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, IngestOutcome::Stored { .. }),
+        "{outcome:?}"
+    );
+    let tests = PgProbeTestRepository::new(pool.clone());
+    let url = "https://cdn.example.com/theirs/master.m3u8";
+    for n in [THEIR_RUNNING_TEST, THEIR_PENDING_TEST] {
+        let test = ProbeTest {
+            tenant_id: tenant(OTHER),
+            ..probe_test(n, None, url)
+        };
+        tests
+            .insert(&test, &audit(n, tenant(OTHER), "probe_test.requested"))
+            .await
+            .unwrap();
+        if n == THEIR_RUNNING_TEST {
+            let claimed = tests
+                .claim(tenant(OTHER), agent_id(THEIR_AGENT), plus(1.0), 1)
+                .await
+                .unwrap();
+            assert_eq!(claimed.len(), 1);
+        }
+    }
+}
+
+/// An agent of the home tenant, under its own valid token, presents the other tenant's ids on
+/// every agent path: registration, heartbeat, standing, deregistration, assignments, the
+/// fence and ingestion, probe-test claims and results. Nothing of theirs is read or written,
+/// and every answer is the one an id nobody has gets, so it cannot even learn which exist.
+#[sqlx::test(migrations = "../../migrations")]
+async fn another_tenants_ids_are_neither_read_nor_written_on_any_agent_path(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    seed_their_side(&pool).await;
+    let before = tenant_rows(&pool, OTHER).await;
+    for table in [
+        "agents",
+        "assignments",
+        "endpoint_state",
+        "channel_state",
+        "status_changes",
+        "probe_polls",
+        "probe_tests",
+    ] {
+        assert!(
+            before.iter().any(|row| row.starts_with(table)),
+            "no row of theirs in {table}: the test would prove nothing there"
+        );
+    }
+    let ours = AgentTokenId::from_uuid(Uuid::from_u128(TOKEN));
+    let agents = PgAgentRepository::new(pool.clone());
+    let tests = PgProbeTestRepository::new(pool.clone());
+    let ids = SequentialIds::default();
+    let at = plus(5.0);
+
+    // Registration naming their token is refused as one naming no token at all.
+    let mut stolen = registration(0x51, at);
+    stolen.token_id = AgentTokenId::from_uuid(Uuid::from_u128(THEIR_TOKEN));
+    let mut made_up = registration(0x52, at);
+    made_up.token_id = AgentTokenId::from_uuid(Uuid::from_u128(NOBODY));
+    for registration in [&stolen, &made_up] {
+        assert_eq!(
+            agents.register(registration, roomy()).await.unwrap(),
+            RegisterOutcome::Revoked
+        );
+    }
+
+    // Their agent, through our token, is nobody: no heartbeat, no standing, no deregistration.
+    for agent in [THEIR_AGENT, NOBODY] {
+        let agent = agent_id(agent);
+        assert!(
+            !agents
+                .touch(ours, agent, at, Some(SignedDuration::from_secs(3)))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            agents.standing(ours, agent).await.unwrap(),
+            Standing::Unknown
+        );
+        assert_eq!(
+            agents.deregister(ours, agent, at).await.unwrap(),
+            Standing::Unknown
+        );
+        assert!(
+            agents
+                .assignments(tenant(HOME), agent)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        agents
+            .assignments(tenant(HOME), agent_id(AGENT_A))
+            .await
+            .unwrap()
+            .iter()
+            .map(|assigned| assigned.endpoint.id())
+            .collect::<Vec<_>>(),
+        [endpoint_id(ENDPOINT)]
+    );
+    assert!(
+        agents
+            .list(tenant(HOME))
+            .await
+            .unwrap()
+            .iter()
+            .all(|record| record.tenant_id == tenant(HOME))
+    );
+
+    // Their endpoint at its real generation, reported by our agent or under their agent's id,
+    // is fenced exactly as an endpoint nobody has.
+    for (batch, agent) in [(800, AGENT_A), (801, THEIR_AGENT)] {
+        for endpoint in [THEIR_ENDPOINT, NOBODY] {
+            assert_eq!(
+                ingest(
+                    &pool,
+                    agent,
+                    batch,
+                    &report(endpoint, 1, vec![failed(10.0)]),
+                    &ids
+                )
+                .await,
+                IngestOutcome::Fenced {
+                    current_generation: None
+                },
+                "agent {agent:x}, endpoint {endpoint:x}"
+            );
+        }
+    }
+
+    // Probe tests: their agent's id claims nothing here, even with a test of ours waiting; ours
+    // claims only ours; neither completes theirs, which answers as a test nobody has.
+    let ours_waiting = probe_test(
+        OUR_PENDING_TEST,
+        None,
+        "https://cdn.example.com/live/master.m3u8",
+    );
+    tests
+        .insert(&ours_waiting, &audit(802, tenant(HOME), "x"))
+        .await
+        .unwrap();
+    assert!(
+        tests
+            .claim(tenant(HOME), agent_id(THEIR_AGENT), at, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        tests
+            .claim(tenant(HOME), agent_id(AGENT_A), at, 10)
+            .await
+            .unwrap()
+            .iter()
+            .map(|claimed| claimed.test.id)
+            .collect::<Vec<_>>(),
+        [Uuid::from_u128(OUR_PENDING_TEST)]
+    );
+    let result = json!({ "started_at": at, "outcome": { "ok": { "manifest": "ladder" } } });
+    for test in [THEIR_RUNNING_TEST, THEIR_PENDING_TEST, NOBODY] {
+        for agent in [AGENT_A, THEIR_AGENT] {
+            assert_eq!(
+                tests
+                    .complete(
+                        tenant(HOME),
+                        Uuid::from_u128(test),
+                        agent_id(agent),
+                        &result,
+                        at
+                    )
+                    .await
+                    .unwrap(),
+                CompleteOutcome::NotFound,
+                "test {test:x}, agent {agent:x}"
+            );
+        }
+        assert_eq!(
+            tests
+                .get(tenant(HOME), Uuid::from_u128(test))
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    assert_eq!(tenant_rows(&pool, OTHER).await, before);
+}
