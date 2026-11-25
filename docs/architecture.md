@@ -9,31 +9,100 @@ Decisions with lasting effect are recorded in [adr/](adr/).
 ## Components
 
 ```
-                 operators (browser)                     PagerDuty   Slack   webhooks
-                        |                                     ^         ^        ^
-                 Gateway API (HTTPS)                          |         |        |
-                 /                \                           +---------+--------+
-        web (static SPA)        api  <---- /agent/v1, agent token ---- agents    |
-                                 |  ^                                   |        |
-                    SQL          |  | LISTEN/NOTIFY                     |        |
-                                 v  |                                   |        |
-                            PostgreSQL 18  <------ SQL ------ engine ---+--------+
-                                                              (timers, outbox,
-                                                               rollups, schedules)
+                         operators (browser)
+                                 |
+                 Gateway API: one HTTPRoute (Envoy Gateway on kind)
+              /api/v1/* |                          | everything else
+                        v                          v
+  stonefly-agent ---> stonefly-server (api)     stonefly-web
+  (probe agents) 8081   8080 public API          8080 static console
+        |               8081 agent API
+        |               9090 operations (never routed)
+        |                        |  SQL, LISTEN/NOTIFY
+        |                        v
+        |                 PostgreSQL 18  <---- SQL ----  stonefly-server (engine)
+        v
+  stream origins and CDNs on the internet
+  (on kind and in CI: stonefly-testorigin, the fake live origin)
 ```
 
 | Component | Binary and role | Scales by | State |
 |---|---|---|---|
-| api | `stonefly-server api`: public API, and the agent listener (port 8081, a Service of its own that no route names) | replicas behind the Gateway | none (PostgreSQL) |
+| api | `stonefly-server api`: the public API and live events, and the agent API (port 8081, a Service of its own that no route names) where agents register, take assignments and send observations, which it judges as they arrive | replicas behind the Gateway | none (PostgreSQL) |
 | engine | `stonefly-server engine`: agent liveness and assignment, staleness, rollups, partitions, probe-test expiry | 2 replicas; loops claim work with row or advisory locks | none (PostgreSQL) |
-| probe agent | `stonefly-agent probe` | replicas per region | in-memory session state |
-| analyze agent | `stonefly-agent analyze` | replicas, CPU bound | in-memory |
+| probe agent | `stonefly-agent`: reads the streams it is assigned, like a careful player, and reports what it sees | replicas per region (one token each) | in-memory session state |
+| analyze agent | content checks on decoded video (Phase 5) | replicas, CPU bound | in-memory |
 | web | static files on unprivileged nginx | replicas | none |
 | PostgreSQL | RDS in AWS, a container on kind | vertical first | all durable state |
 
-Phase 0 ships `api`, `migrate`, the web console and the chart. Phase 1 adds the agent
-listener, the engine and `agent-token` (create, list and revoke the tokens agents use), then the
-probe agent; the analyze agent arrives with Phase 5.
+Phase 0 shipped `api`, `migrate`, the web console and the chart. Phase 1 added the agent API,
+the engine, `agent-token` (create, list and revoke the tokens agents present), the probe agent
+and the fake origin; the analyze agent arrives with Phase 5.
+
+## Deployed workloads
+
+One Helm chart (`deploy/helm/stonefly`) deploys everything but PostgreSQL and the Gateway,
+which belong to the environment. Every pod runs as non-root with a read-only root filesystem,
+no capabilities and the default seccomp profile, under the restricted Pod Security level.
+
+| Workload | Kubernetes objects | Replicas (defaults, kind) | Ports |
+|---|---|---|---|
+| server | Deployment `stonefly-server`; Services `stonefly-server` (8080), `stonefly-server-agent` (8081), `stonefly-server-ops` (9090) | 2, 1 | 8080 public API, 8081 agent API, 9090 operations |
+| engine | Deployment `stonefly-engine`; Service `stonefly-engine-ops` (9090) | 2, 2 | 9090 operations |
+| agent | Deployment `stonefly-agent`; Service `stonefly-agent-ops` (9090) | 2, 2 | 9090 operations |
+| web | Deployment `stonefly-web`; Service `stonefly-web` (8080) | 2, 1 | 8080 |
+| testorigin | Deployment `stonefly-testorigin` (kind and CI only, never with `server.environment` other than `local`); Services `stonefly-testorigin` (8080, at a pinned cluster IP) and `stonefly-testorigin-control` (8081) | always 1 | 8080 playlists and segments, 8081 fault injection |
+| migrate | Job `stonefly-migrate`, a Helm hook before every install and upgrade | one run | none |
+
+Port 9090 serves `/livez`, `/readyz` and `/metrics` and is never routed through the Gateway.
+
+### How they talk
+
+- **Browser to the API and console.** The Gateway's `HTTPRoute` sends `/api` to the server's
+  port 8080 and everything else to the console. Live events (`GET /api/v1/events`, Server-Sent
+  Events) have a rule of their own with no route timeout, since Envoy's default of 15 s would
+  cut every stream.
+- **Agents to the server.** Plain HTTP inside the cluster to `stonefly-server-agent:8081`, the
+  agent token as a bearer token, read from a file mounted from the Secret `stonefly-agent-token`
+  (TLS arrives with agents in other regions, Phase 7). An agent registers (the token decides
+  its tenant and region), long-polls its assignments, sends observation batches of up to 500
+  observations, and deregisters when it stops, so its endpoints move at once. The agent API
+  hands out opened credentials, so no route reaches it and only agent pods may connect.
+- **Server to PostgreSQL.** Each observation batch is judged where it arrives: per endpoint,
+  one transaction locks the state row, runs the state machine and writes the observations, the
+  new state and any status change (ADR 0015). A change is announced with `NOTIFY`; each API
+  process holds one `LISTEN` and fans changes out to its consoles' event streams (ADR 0017).
+- **Engine to PostgreSQL.** Its loops place endpoints on live agents by rendezvous hashing and
+  move them when an agent stops (ADR 0013), turn endpoints that stopped reporting `unknown`,
+  roll observations up by minute and hour, keep the daily partitions, and expire probe tests.
+  It accepts no connections but its operations port.
+- **Agents to streams.** Through one guarded fetcher (ADR 0016) that refuses private and
+  special-purpose addresses after DNS and on every redirect. On kind it admits exactly one
+  private address, the fake origin's Service (`testorigin.clusterIP`, `10.96.0.240/32`), through
+  `STONEFLY_AGENT_FETCH_ALLOW_CIDR`.
+- **Test runners to the fake origin.** Faults are injected through the fake origin's control
+  API on port 8081, which only pods labelled `app.kubernetes.io/component=test-runner` may
+  reach; `deploy/kind/smoke.sh` reaches it through a port-forward.
+
+### Network policies
+
+Ingress is closed and opened per port; egress is opened per destination. Every rule names its
+peers: a NetworkPolicy rule without `from` or `to` admits every address, so the values schema
+and the templates refuse an empty peer list. kindnet enforces them on kind, so the smoke's
+negative checks mean something there.
+
+| Policy | Ingress | Egress |
+|---|---|---|
+| `stonefly-server` | 8080 from `ingressFrom` (kind: the Gateway's namespace); 9090 from `metricsFrom`; 8081 from `agentFrom` (agent pods of the release's namespace) | DNS (`dnsTo`) and PostgreSQL (`databaseTo`, `databasePort`) |
+| `stonefly-engine` | 9090 from `metricsFrom` | DNS and PostgreSQL |
+| `stonefly-migrate` | none | DNS and PostgreSQL |
+| `stonefly-web` | 8080 from `ingressFrom` | not limited (it connects nowhere) |
+| `stonefly-agent` | 9090 from `metricsFrom` | DNS; the server pods' port 8081; the fake origin pods' port 8080 when it runs; the internet on any port: `0.0.0.0/0` except the private and special-purpose ranges, and IPv6 global unicast (`2000::/3`) except its reserved blocks. Never PostgreSQL, another pod or a node. |
+| `stonefly-testorigin` | 8080 from `networkPolicy.testorigin.mediaFrom`; 8081 from `controlFrom` (test-runner pods) | none |
+
+The agents' fetch policy refuses the same addresses inside the process; the NetworkPolicy holds
+should it ever fail. Kubelet probes come from the node, which no policy lists: kindnet and the
+AWS VPC CNI let them through.
 
 ## Why this shape
 
@@ -70,7 +139,7 @@ probe agent; the analyze agent arrives with Phase 5.
 ## Code layers
 
 ```
-api, infra-postgres, infra-media, infra-crypto, infra-http, (later infra-aws, agent)
+api, agent, infra-postgres, infra-media, infra-crypto, infra-http (later infra-aws)
         |  implement ports, call use cases
         v
 application   use cases, port traits (repositories, clock, ids, notifier, ...)
@@ -140,7 +209,8 @@ each stream.
 - Containers run as non-root with a read-only root filesystem, no capabilities and the
   default seccomp profile, under the restricted Pod Security level. NetworkPolicies close
   ingress by default and admit named peers per port; the server, the engine and the migration
-  job reach only DNS and PostgreSQL, and the fake origin (kind and CI only) reaches nothing.
+  job reach only DNS and PostgreSQL, the agents DNS, the agent API and the internet minus
+  private ranges, and the fake origin (kind and CI only) nothing ("Network policies" above).
 - The agent listener hands out opened credentials, so it is never on the Gateway: it has a
   ClusterIP Service of its own that no HTTPRoute names, and its port admits only pods labelled
   `app.kubernetes.io/component=agent` in the release's namespace. It is plain HTTP inside the
@@ -159,10 +229,12 @@ Structured JSON logs with request ids, Prometheus metrics on a separate operatio
 ## Environments
 
 - **Inner loop:** `just deps-up`, `cargo run`, Vite.
-- **kind:** the full stack from the same chart (`just kind-up`), with Envoy Gateway and the
-  fake live origin (`stonefly-testorigin`) as the stream to probe. `just kind-smoke` checks,
-  among the rest, that both engine replicas are ready, that the engine created today's
-  partitions, and that only agent-labelled pods reach the agent port.
+- **kind:** the full stack from the same chart (`just kind-up`), with Envoy Gateway, two probe
+  agents and the fake live origin (`stonefly-testorigin`) as the stream to probe. `just
+  kind-smoke` checks the stack, the NetworkPolicies from both sides, live events through the
+  Gateway past 15 s, and the Phase 1 exit checks E1 to E4 against their budgets; CI runs it.
+  `just kind-load` (`deploy/kind/load.sh`) is E5: one agent probing 300 fake origin streams for
+  15 minutes, with its cost printed. The README says how to run each.
 - **AWS:** Terraform builds EKS in Auto Mode, RDS, S3, KMS and the rest (ADR 0007), applied
   and destroyed by the account owner. Argo CD deploys the chart (ADR 0008).
 
