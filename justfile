@@ -44,6 +44,7 @@ doctor:
     check kubectl         kubectl version --client
     check helm            helm version --short
     check kubeconform     kubeconform -v
+    check jq              jq --version
     echo "Database client"
     check psql            psql --version
     if [ "$missing" -ne 0 ]; then

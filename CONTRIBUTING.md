@@ -5,7 +5,7 @@
 macOS with Homebrew:
 
 ```sh
-brew install just pnpm kind kubernetes-cli helm kubeconform cargo-nextest cargo-deny \
+brew install just pnpm kind kubernetes-cli helm kubeconform jq cargo-nextest cargo-deny \
   cargo-llvm-cov sqlx-cli cargo-binstall
 cargo binstall cargo-machete
 rustup component add llvm-tools-preview

@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # End-to-end check of a running kind stack (`just kind-up`): the route, the API backed by
 # PostgreSQL, the console's security headers, readiness, the engine and the partitions it
-# keeps, the secrets key, the agent listener, the fake origin, the NetworkPolicies, and the
-# browser flow with the real API and the real web server.
+# keeps, the secrets key, the agent listener, the fake origin, the NetworkPolicies, the probe
+# agents and what they may reach, the exit checks E1 to E4 of the Phase 1 plan with their
+# budgets, live events through the Gateway past Envoy's default timeout, and the browser flow
+# with the real API and the real web server.
 # STONEFLY_KIND_CLUSTER and STONEFLY_KIND_HOST_PORT pick another cluster, as for up.sh.
+# Needs curl, jq, kubectl and pnpm (for Playwright).
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -12,6 +15,9 @@ CLUSTER="${STONEFLY_KIND_CLUSTER:-stonefly}"
 CONTEXT="kind-${CLUSTER}"
 BASE="http://localhost:${STONEFLY_KIND_HOST_PORT:-8088}"
 failures=0
+started_at="$EPOCHREALTIME"
+# Names this run's channel and in-cluster helpers, so runs never mix.
+run="$(date +%s)-$$"
 
 pass() { printf '  ok    %s\n' "$*"; }
 fail() { printf '  FAIL  %s\n' "$*" >&2; failures=$((failures + 1)); }
@@ -26,8 +32,26 @@ current_pods() {
 }
 
 forward=""
+control_forward=""
+sse_reader=""
+channel_id=""
+agents_scaled_from=""
+killer=""
 cleanup() {
   if [ -n "$forward" ]; then kill "$forward" 2>/dev/null || true; fi
+  if [ -n "$control_forward" ]; then kill "$control_forward" 2>/dev/null || true; fi
+  if [ -n "$sse_reader" ]; then kill "$sse_reader" 2>/dev/null || true; fi
+  if [ -n "${sse_log:-}" ]; then rm -f "$sse_log"; fi
+  # E3 scales the agents to zero; a run cut short there must not leave the cluster without them.
+  if [ -n "$agents_scaled_from" ]; then
+    kubectl --context "$CONTEXT" -n stonefly scale deployment/stonefly-agent \
+      --replicas="$agents_scaled_from" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$killer" ]; then
+    kubectl --context "$CONTEXT" -n default delete pod "$killer" --ignore-not-found \
+      --wait=false >/dev/null 2>&1 || true
+  fi
+  if [ -n "$channel_id" ]; then delete_smoke_channel >/dev/null 2>&1 || true; fi
   kubectl --context "$CONTEXT" delete -f deploy/kind/smoke-clients.yaml \
     --ignore-not-found --wait=false >/dev/null 2>&1 || true
 }
@@ -44,6 +68,21 @@ for _ in $(seq 1 30); do
   if curl -fsS -o /dev/null "${BASE}/api/v1/me"; then break; fi
   sleep 2
 done
+
+# Live events (GET /api/v1/events) through the Gateway, opened now and judged before E1, while
+# nothing changes status: the stream must outlive Envoy's default route timeout of 15 s (and
+# the server's 30 s request timeout) and carry the heartbeat sent after 15 quiet seconds. Each
+# line is stamped as it arrives; curl leaves at 35 s (exit 28) unless the stream was cut first.
+sse_log="$(mktemp)"
+sse_opened="$EPOCHREALTIME"
+{
+  # set -e holds in this group too: keep curl's exit code instead of ending on it.
+  code=0
+  curl -sS -N --max-time 35 -H 'accept: text/event-stream' "${BASE}/api/v1/events" 2>/dev/null \
+    || code=$?
+  echo "curl-exit ${code}"
+} | while IFS= read -r line; do printf '%s %s\n' "$EPOCHREALTIME" "$line"; done >"$sse_log" &
+sse_reader=$!
 
 me="$(curl -fsS "${BASE}/api/v1/me" || true)"
 if printf '%s' "$me" | grep -q '"email":"dev@stonefly.local"'; then
@@ -303,12 +342,528 @@ else
   fail "probe trouble under the NetworkPolicies: ${unready}"
 fi
 
+# ---------------------------------------------------------------------------------------------
+# The probe agents, what they may reach, and the exit checks E1 to E4 of the Phase 1 plan
+# (section 1) with their budgets. Every stream is the fake origin's: no real stream URL ever
+# enters this script. Measured times are printed beside their budgets and again at the end.
+
+timings=()
+record() { timings+=("$*"); }
+# Seconds since `$1` (an $EPOCHREALTIME), to a tenth.
+since() { awk -v start="$1" -v end="$EPOCHREALTIME" 'BEGIN { printf "%.1f", end - start }'; }
+# Whether `$1` seconds is within a budget of `$2`.
+within() { awk -v took="$1" -v budget="$2" 'BEGIN { exit !(took <= budget) }'; }
+api() { curl -fsS --max-time 10 "${BASE}$1"; }
+sql() {
+  kubectl --context "$CONTEXT" -n stonefly-deps exec deploy/postgres -- \
+    psql -U stonefly -d stonefly -Atc "$1"
+}
+# The database's clock now, as seconds since the epoch: windows over status_changes are cut on
+# the clock that stamps them.
+db_now() { sql "select extract(epoch from clock_timestamp())"; }
+# The busybox image the smoke client pods pin, for the helpers below.
+BUSYBOX="$(awk '$1 == "image:" { print $2; exit }' deploy/kind/smoke-clients.yaml)"
+ORIGIN="http://stonefly-testorigin.stonefly.svc.cluster.local:8080"
+STREAM_URL="${ORIGIN}/live/demo/master.m3u8"
+# The fake origin's demo stream has 4 s segments: E2's recovery budget is 2 target durations.
+TARGET_DURATION=4
+
+agent_pods() { current_pods app.kubernetes.io/name=stonefly,app.kubernetes.io/component=agent; }
+
+# Runs a probe test (the console's Test button) of `$1` and prints the finished test as JSON,
+# or nothing if it did not finish within 30 s.
+probe_test() {
+  local created id test status
+  created="$(curl -sS --max-time 10 -w '\n%{http_code}' -H 'content-type: application/json' \
+    -d "{\"source\":{\"kind\":\"static\",\"url\":\"$1\"}}" "${BASE}/api/v1/probe-tests" || true)"
+  [ "$(printf '%s\n' "$created" | tail -n1)" = 202 ] || return 0
+  id="$(printf '%s\n' "$created" | sed '$d' | jq -r '.id')"
+  for _ in $(seq 1 60); do
+    test="$(api "/api/v1/probe-tests/${id}" || true)"
+    status="$(printf '%s' "$test" | jq -r '.status' 2>/dev/null || true)"
+    case "$status" in
+      completed | expired) printf '%s' "$test"; return 0 ;;
+    esac
+    sleep 0.5
+  done
+}
+
+# This run's endpoints as "name<TAB>status<TAB>reason" lines, from the status overview.
+endpoint_states() {
+  api "/api/v1/status?labels=kind-smoke-run=${run}&limit=200" \
+    | jq -r '.items[].endpoints[] | "\(.name)\t\(.status)\t\(.reason)"'
+}
+
+# Waits up to `$2` seconds, from `$3` (an $EPOCHREALTIME), until every endpoint of this run has
+# status `$1` with a reason matching the extended regular expression `$4` (any when empty).
+# Prints the seconds it took; fails when the time is up.
+wait_all() {
+  local status="$1" limit="$2" start="$3" reason="${4:-}" states matching
+  while :; do
+    states="$(endpoint_states 2>/dev/null || true)"
+    matching="$(printf '%s\n' "$states" | awk -F '\t' -v s="$status" -v r="$reason" \
+      '$2 == s && (r == "" || $3 ~ r)' | grep -c . || true)"
+    if [ "$matching" = "$endpoint_count" ]; then since "$start"; return 0; fi
+    within "$(since "$start")" "$limit" || return 1
+    sleep 0.5
+  done
+}
+
+# The agent holding each of this run's endpoints, one id per line ("none" when unassigned).
+owners() {
+  local id
+  for id in $endpoint_ids; do
+    api "/api/v1/endpoints/${id}/status" | jq -r '.assignment.agent_id // "none"'
+  done
+}
+
+# The ids of the live agents, one per line.
+live_agents() { api '/api/v1/agents?live=true&limit=200' | jq -r '.items[].id'; }
+
+# Waits up to `$2` seconds, from `$3`, until no endpoint of this run is held by agent `$1` and
+# every one is held by a live agent. Prints the seconds it took; fails when the time is up.
+wait_moved_off() {
+  local gone="$1" limit="$2" start="$3" held live
+  while :; do
+    held="$(owners 2>/dev/null || true)"
+    live="$(live_agents 2>/dev/null || true)"
+    if [ -n "$held" ] && ! printf '%s\n' "$held" | grep -qx -- "$gone" \
+      && ! printf '%s\n' "$held" | grep -qxv -F -f <(printf '%s\n' "$live"); then
+      since "$start"
+      return 0
+    fi
+    within "$(since "$start")" "$limit" || return 1
+    sleep 0.5
+  done
+}
+
+# Changes of this run's endpoints to status `$1` recorded since `$2` (db_now).
+changes_to() {
+  sql "select count(*) from status_changes where endpoint_id in (${endpoint_list})
+         and to_status = '$1' and recorded_at >= to_timestamp($2)"
+}
+
+# The agent (its id) holding most of this run's endpoints, and its pod.
+busiest_agent() { owners | grep -vx none | sort | uniq -c | sort -rn | awk 'NR == 1 { print $2 }'; }
+pod_of_agent() { api '/api/v1/agents?limit=200' | jq -r --arg id "$1" '.items[] | select(.id == $id) | .name'; }
+
+# Waits until both agents are live and every endpoint of this run is up, before a check that
+# needs them.
+settle() {
+  local start="$EPOCHREALTIME"
+  while :; do
+    if [ "$(live_agents 2>/dev/null | grep -c . || true)" = 2 ] \
+      && [ "$(endpoint_states 2>/dev/null | awk -F '\t' '$2 == "up"' | grep -c . || true)" = "$endpoint_count" ]; then
+      return 0
+    fi
+    within "$(since "$start")" 90 || return 1
+    sleep 1
+  done
+}
+
+# Waits up to 90 s until the agent pods not on their way out are as many as wanted, every one
+# ready and never restarted.
+wait_agents_fresh() {
+  local start="$EPOCHREALTIME" pods
+  while :; do
+    pods="$(kubectl --context "$CONTEXT" -n stonefly get pods \
+      -l app.kubernetes.io/name=stonefly,app.kubernetes.io/component=agent \
+      -o jsonpath='{range .items[*]}{.metadata.name} {.status.containerStatuses[0].ready}/{.status.containerStatuses[0].restartCount} {.metadata.deletionTimestamp}{"\n"}{end}' \
+      | awk 'NF == 2' || true)"
+    if [ "$(printf '%s\n' "$pods" | awk '$2 == "true/0"' | grep -c . || true)" = "$agents_wanted" ] \
+      && [ "$(printf '%s\n' "$pods" | grep -c . || true)" = "$agents_wanted" ]; then
+      return 0
+    fi
+    within "$(since "$start")" 90 || return 1
+    sleep 1
+  done
+}
+
+delete_smoke_channel() {
+  local id version
+  for id in $endpoint_ids; do
+    version="$(api "/api/v1/endpoints/${id}" | jq -r '.version')"
+    curl -fsS -o /dev/null -X DELETE "${BASE}/api/v1/endpoints/${id}?version=${version}"
+  done
+  version="$(api "/api/v1/channels/${channel_id}" | jq -r '.version')"
+  curl -fsS -o /dev/null -X DELETE "${BASE}/api/v1/channels/${channel_id}?version=${version}"
+}
+
+echo "Probe agents"
+agents_wanted="$(kubectl --context "$CONTEXT" -n stonefly get deployment/stonefly-agent \
+  -o jsonpath='{.spec.replicas}' 2>/dev/null || true)"
+agents_ready="$(kubectl --context "$CONTEXT" -n stonefly get deployment/stonefly-agent \
+  -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
+agents_ok=no
+if [ "${agents_wanted:-0}" -ge 2 ] && [ "${agents_ready:-0}" = "$agents_wanted" ]; then
+  pass "the agents run ${agents_ready} ready replicas (registered and polling)"
+  agents_ok=yes
+else
+  fail "the agents are not ready (${agents_ready:-0} of ${agents_wanted:-no} replicas; E4 needs 2)"
+fi
+regions="$(api '/api/v1/agents?live=true&limit=200' | jq -r '[.items[].region] | unique | join(",")' || true)"
+live_count="$(live_agents 2>/dev/null | grep -c . || true)"
+if [ "$agents_ok" = yes ] && [ "$live_count" = "$agents_ready" ] && [ "$regions" = home ]; then
+  pass "${live_count} agents are live in region home, their token's"
+else
+  fail "live agents: ${live_count:-none}, regions '${regions}' (want ${agents_ready:-2} in home)"
+fi
+# The fetch policy admits exactly the fake origin's Service address, as a /32; each agent logs
+# its lists at start (ADR 0016).
+origin_ip="$(kubectl --context "$CONTEXT" -n stonefly get service stonefly-testorigin \
+  -o jsonpath='{.spec.clusterIP}' 2>/dev/null || true)"
+[ -n "$(agent_pods)" ] || fail "no running agent pod to read the fetch allowance of"
+for pod in $(agent_pods); do
+  policy_line="$(kubectl --context "$CONTEXT" -n stonefly logs "$pod" -c agent 2>/dev/null \
+    | grep '"message":"outbound fetch policy"' | tail -n1 || true)"
+  allowed="$(printf '%s' "$policy_line" | jq -r '.allowed // .fields.allowed // empty' 2>/dev/null || true)"
+  if [ -n "$origin_ip" ] && [ "$allowed" = "[${origin_ip}/32]" ]; then
+    pass "${pod} admits only the fake origin's address (${allowed})"
+  else
+    fail "${pod}: fetch allowance '${allowed:-not logged}', want [${origin_ip:-?}/32]"
+  fi
+done
+
+# What an agent pod may reach, from its own network: an ephemeral container in one agent pod,
+# under the agent's NetworkPolicy (it shares the pod's network). The agent's own image has no
+# shell, hence busybox.
+agent_pod="$(agent_pods | head -n1)"
+if [ -z "$agent_pod" ]; then
+  fail "no running agent pod to check its network from"
+else
+  net_container="smoke-net-${run}"
+  net_script='reach() { if nc -z -w 3 "$2" "$3" 2>/dev/null; then echo "$1 open"; else echo "$1 closed"; fi; }
+reach agent-port stonefly-server-agent.stonefly.svc.cluster.local 8081
+reach origin-media stonefly-testorigin.stonefly.svc.cluster.local 8080
+reach postgres postgres.stonefly-deps.svc.cluster.local 5432
+reach server-ops stonefly-server-ops.stonefly.svc.cluster.local 9090
+reach kubernetes-api kubernetes.default.svc.cluster.local 443'
+  kubectl --context "$CONTEXT" -n stonefly debug "pod/${agent_pod}" --image="$BUSYBOX" \
+    --profile=restricted --container="$net_container" --quiet -- sh -c "$net_script" >/dev/null \
+    || fail "could not add a network check container to ${agent_pod}"
+  for _ in $(seq 1 60); do
+    exited="$(kubectl --context "$CONTEXT" -n stonefly get pod "$agent_pod" -o jsonpath="{.status.ephemeralContainerStatuses[?(@.name==\"${net_container}\")].state.terminated.exitCode}" || true)"
+    [ -n "$exited" ] && break
+    sleep 1
+  done
+  reached="$(kubectl --context "$CONTEXT" -n stonefly logs "pod/${agent_pod}" -c "$net_container" 2>/dev/null || true)"
+  verdict() { printf '%s\n' "$reached" | awk -v what="$1" '$1 == what { print $2 }'; }
+  # From the stranger pod, which no egress policy limits: what the agent is refused must exist.
+  stranger_reaches() {
+    kubectl --context "$CONTEXT" -n stonefly exec kind-smoke-stranger -- nc -z -w 3 "$1" "$2" >/dev/null 2>&1
+  }
+  if [ "$(verdict agent-port)" = open ] && [ "$(verdict origin-media)" = open ]; then
+    pass "an agent pod reaches the server's agent port and the fake origin's media port"
+  else
+    fail "an agent pod cannot reach what it needs: ${reached:-no output}"
+  fi
+  if ! stranger_reaches postgres.stonefly-deps.svc.cluster.local 5432; then
+    fail "cannot judge PostgreSQL: the unrestricted stranger pod cannot reach it either"
+  elif [ "$(verdict postgres)" = closed ]; then
+    pass "an agent pod cannot reach PostgreSQL, which a pod without egress rules can"
+  else
+    fail "an agent pod reached PostgreSQL: ${reached:-no output}"
+  fi
+  for target in "server-ops stonefly-server-ops.stonefly.svc.cluster.local 9090" \
+    "kubernetes-api kubernetes.default.svc.cluster.local 443"; do
+    set -- $target
+    if ! stranger_reaches "$2" "$3"; then
+      fail "cannot judge $1: the unrestricted stranger pod cannot reach it either"
+    elif [ "$(verdict "$1")" = closed ]; then
+      pass "an agent pod cannot reach $1 ($2:$3), a private address outside its allowance"
+    else
+      fail "an agent pod reached $1 ($2:$3): ${reached:-no output}"
+    fi
+  done
+fi
+
+# The same from inside the agent: its fetch policy refuses a private address outside the
+# allowance before connecting (a probe test fails as blocked).
+blocked="$(probe_test "http://stonefly-server-ops.stonefly.svc.cluster.local:9090/livez")"
+blocked_kind="$(printf '%s' "$blocked" | jq -r '.result.failure.kind // empty' 2>/dev/null || true)"
+if [ "$blocked_kind" = blocked ]; then
+  pass "the agents' fetch policy refuses a private address outside the allowance (blocked)"
+else
+  fail "a probe test of a private address outside the allowance: ${blocked:-no result}"
+fi
+
+# The live events stream opened at the start, through the Gateway. It is read before E1, whose
+# status changes would reset the heartbeat's 15 quiet seconds.
+wait "$sse_reader" 2>/dev/null || true
+sse_reader=""
+sse_heartbeat="$(awk -v open="$sse_opened" '$2 == "event:" && $3 == "heartbeat" { printf "%.1f\n", $1 - open }' "$sse_log" \
+  | awk '$1 >= 15 { print; exit }')"
+sse_end="$(awk -v open="$sse_opened" '$2 == "curl-exit" { printf "%s %.1f", $3, $1 - open }' "$sse_log")"
+if grep -q ' event: ready$' "$sse_log" && [ -n "$sse_heartbeat" ] && [ "${sse_end%% *}" = 28 ]; then
+  pass "live events through the Gateway: a heartbeat ${sse_heartbeat} s in, still open when the client left at ${sse_end#* } s"
+  record "SSE through the Gateway: heartbeat at ${sse_heartbeat} s, open until the client left at ${sse_end#* } s (must outlive 15 s)"
+else
+  fail "live events through the Gateway: heartbeat after 15 s '${sse_heartbeat:-none}', stream ended '${sse_end:-?}' (curl exit, seconds): Envoy's 15 s route timeout?"
+  record "SSE through the Gateway: FAIL (heartbeat '${sse_heartbeat:-none}', ended '${sse_end:-?}')"
+fi
+rm -f "$sse_log"
+
+echo "Exit checks E1 to E4, against the fake origin"
+endpoint_count=4
+endpoint_ids=""
+endpoint_list=""
+
+# E1: test the stream with a probe test, save it, and see its first status within 10 s of
+# saving. Four endpoints on the fake origin's stream, so both agents hold some for E4.
+tested_at="$EPOCHREALTIME"
+tested="$(probe_test "$STREAM_URL")"
+test_took="$(since "$tested_at")"
+findings="$(printf '%s' "$tested" | jq -c '.result.findings // empty' 2>/dev/null || true)"
+if [ "$(printf '%s' "$tested" | jq -r '.status' 2>/dev/null)" = completed ] \
+  && [ "$(printf '%s' "$findings" | jq -r '"\(.manifest) \(.live) \(.renditions | length)"')" = "ladder true 3" ]; then
+  pass "E1: a probe test of the fake origin's stream finds a live ladder of 3 renditions (${test_took} s)"
+else
+  fail "E1: the probe test did not describe the fake origin's stream: ${tested:-no result}"
+fi
+endpoints_json="$(jq -nc --arg url "$STREAM_URL" \
+  '[range(1; 5) | {name: "e\(.)", source: {kind: "static", url: $url}}]')"
+created="$(curl -sS --max-time 10 -w '\n%{http_code}' -H 'content-type: application/json' \
+  -d "{\"name\":\"kind-smoke-${run}\",\"labels\":{\"kind-smoke-run\":\"${run}\"},\"endpoints\":${endpoints_json}}" \
+  "${BASE}/api/v1/channels" || true)"
+saved_at="$EPOCHREALTIME"
+if [ "$(printf '%s\n' "$created" | tail -n1)" = 201 ]; then
+  channel_id="$(printf '%s\n' "$created" | sed '$d' | jq -r '.id')"
+  endpoint_ids="$(api "/api/v1/endpoints?channel_id=${channel_id}&limit=200" | jq -r '.items[].id' || true)"
+  endpoint_list="$(printf "'%s'," $endpoint_ids | sed 's/,$//')"
+fi
+e1_ok=no
+if [ -z "$channel_id" ] || [ "$(printf '%s\n' "$endpoint_ids" | grep -c . || true)" != "$endpoint_count" ]; then
+  fail "E1: saving the stream returned $(printf '%s\n' "$created" | tail -n1)"
+elif took="$(wait_all up 30 "$saved_at")" && within "$took" 10; then
+  pass "E1: every endpoint's first status (up) came ${took} s after saving (budget 10 s)"
+  record "E1 first status after saving: ${took} s (budget 10 s)"
+  e1_ok=yes
+else
+  fail "E1: first status ${took:-not} within 10 s of saving: $(endpoint_states | tr '\t\n' ' ;')"
+  record "E1 first status after saving: ${took:-over 30} s (budget 10 s) FAIL"
+fi
+
+# E2: stall the stream at the fake origin (its control API, through a port-forward from here):
+# down within 25 s with the stall as its reason; clear it: up within 2 target durations.
+if [ "$e1_ok" = yes ]; then
+  kubectl --context "$CONTEXT" -n stonefly port-forward svc/stonefly-testorigin-control \
+    19081:8081 >/dev/null 2>&1 &
+  control_forward=$!
+  control=http://127.0.0.1:19081/control/streams/demo/faults
+  for _ in $(seq 1 20); do curl -fsS -o /dev/null "$control" 2>/dev/null && break; sleep 0.5; done
+  settle || true
+  stalled=no
+  curl -fsS -o /dev/null -H 'content-type: application/json' -d '{"kind":"stall"}' "$control" \
+    && stalled=yes
+  stalled_at="$EPOCHREALTIME"
+  if [ "$stalled" = no ]; then
+    fail "E2: the fake origin's control API did not take the stall"
+  elif took="$(wait_all down 40 "$stalled_at" 'playlist_stalled|not advancing')" && within "$took" 25; then
+    pass "E2: every endpoint went down ${took} s after the stall, for the stall (budget 25 s)"
+    record "E2 down after the stall: ${took} s (budget 25 s)"
+  else
+    fail "E2: not down for the stall within 25 s (${took:-over 40} s): $(endpoint_states | tr '\t\n' ' ;')"
+    record "E2 down after the stall: ${took:-over 40} s (budget 25 s) FAIL"
+  fi
+  curl -fsS -o /dev/null -X DELETE "$control" || fail "E2: the fake origin's control API did not clear the stall"
+  cleared_at="$EPOCHREALTIME"
+  budget=$((2 * TARGET_DURATION))
+  if took="$(wait_all up 30 "$cleared_at")" && within "$took" "$budget"; then
+    pass "E2: every endpoint was up ${took} s after the stall cleared (budget ${budget} s, 2 target durations)"
+    record "E2 up after clearing: ${took} s (budget ${budget} s)"
+  else
+    fail "E2: not up within ${budget} s of clearing (${took:-over 30} s): $(endpoint_states | tr '\t\n' ' ;')"
+    record "E2 up after clearing: ${took:-over 30} s (budget ${budget} s) FAIL"
+  fi
+  kill "$control_forward" 2>/dev/null || true
+  control_forward=""
+fi
+
+# E3: scale the agents to zero: every endpoint unknown within 30 s and none down; scale back
+# and they recover.
+if [ "$e1_ok" = yes ] && [ "$agents_ok" = yes ]; then
+  settle || true
+  mark="$(db_now)"
+  agents_scaled_from="$agents_wanted"
+  kubectl --context "$CONTEXT" -n stonefly scale deployment/stonefly-agent --replicas=0 >/dev/null \
+    || fail "E3: could not scale the agents to zero"
+  scaled_at="$EPOCHREALTIME"
+  if took="$(wait_all unknown 45 "$scaled_at")" && within "$took" 30; then
+    pass "E3: with no agent, every endpoint was unknown ${took} s after scaling to zero (budget 30 s)"
+    record "E3 unknown after scaling to zero: ${took} s (budget 30 s)"
+  else
+    fail "E3: not all unknown within 30 s (${took:-over 45} s): $(endpoint_states | tr '\t\n' ' ;')"
+    record "E3 unknown after scaling to zero: ${took:-over 45} s (budget 30 s) FAIL"
+  fi
+  downs="$(changes_to down "$mark")"
+  if [ "$downs" = 0 ]; then
+    pass "E3: no endpoint went down while no agent ran"
+  else
+    fail "E3: ${downs} change(s) to down while no agent ran"
+  fi
+  record "E3 changes to down: ${downs} (budget 0)"
+  kubectl --context "$CONTEXT" -n stonefly scale deployment/stonefly-agent \
+    --replicas="$agents_scaled_from" >/dev/null || fail "E3: could not scale the agents back"
+  agents_scaled_from=""
+  back_at="$EPOCHREALTIME"
+  if took="$(wait_all up 90 "$back_at")"; then
+    pass "E3: scaled back, every endpoint was up again ${took} s later"
+    record "E3 up again after scaling back: ${took} s (no budget; pods start, register and report)"
+  else
+    fail "E3: not up again within 90 s of scaling back: $(endpoint_states | tr '\t\n' ' ;')"
+    record "E3 up again after scaling back: over 90 s FAIL"
+  fi
+fi
+
+# E4: with two agents, one fails hard: its endpoints move to the other within 20 s, none goes
+# down. Then a graceful delete: they move at once.
+if [ "$e1_ok" = yes ] && [ "$agents_ok" = yes ]; then
+  if ! settle; then
+    fail "E4: two live agents with every endpoint up did not come back within 90 s"
+  else
+    victim="$(busiest_agent || true)"
+    victim_pod="$(pod_of_agent "$victim" || true)"
+    killed_pod="$victim_pod"
+    held="$(owners | grep -cx -- "$victim" || true)"
+    node="$(kubectl --context "$CONTEXT" -n stonefly get pod "$victim_pod" -o jsonpath='{.spec.nodeName}' || true)"
+    pod_uid="$(kubectl --context "$CONTEXT" -n stonefly get pod "$victim_pod" -o jsonpath='{.metadata.uid}' || true)"
+    mark="$(db_now)"
+    # Timed from before the helper pod starts, so its start counts against the budget.
+    killed_at="$EPOCHREALTIME"
+    # A pod in the node's process namespace finds the agent process of that pod by the pod's
+    # uid in its cgroup, freezes it (SIGSTOP) and kills it (SIGKILL) 25 s later. Frozen, the
+    # agent sends nothing, deregisters nothing and is not restarted, as an agent on a node that
+    # died; a SIGKILL alone would have the kubelet restart it in place within seconds, and the
+    # new agent would take endpoints by rendezvous before the liveness timeout is ever tested.
+    # Deleting the pod would not do either: the agent deregisters on SIGTERM in milliseconds.
+    # The default namespace allows a host process namespace; the stonefly namespace's
+    # restricted Pod Security level would not.
+    killer="kind-smoke-killer-${run}"
+    kubectl --context "$CONTEXT" -n default create -f - >/dev/null <<EOF || true
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${killer}
+  labels:
+    app.kubernetes.io/name: kind-smoke
+spec:
+  nodeName: ${node}
+  hostPID: true
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: killer
+      image: ${BUSYBOX}
+      env:
+        - name: POD_UID
+          value: "${pod_uid}"
+      command:
+        - sh
+        - -c
+        - |
+          alt="\$(echo "\$POD_UID" | tr - _)"
+          pid=""
+          for proc in /proc/[0-9]*; do
+            [ "\$(cat "\$proc/comm" 2>/dev/null)" = stonefly-agent ] || continue
+            grep -qE "pod(\$POD_UID|\$alt)" "\$proc/cgroup" 2>/dev/null || continue
+            pid="\${proc#/proc/}"
+          done
+          [ -n "\$pid" ] || { echo "no agent process"; exit 1; }
+          kill -STOP "\$pid" && echo "stopped \$pid"
+          sleep 25
+          kill -KILL "\$pid" && echo "killed \$pid"
+EOF
+    stopped=no
+    for _ in $(seq 1 60); do
+      if kubectl --context "$CONTEXT" -n default logs "$killer" 2>/dev/null | grep -q '^stopped '; then
+        stopped=yes
+        break
+      fi
+      sleep 0.5
+    done
+    if [ "$stopped" = no ]; then
+      fail "E4: could not stop the agent in ${victim_pod}: $(kubectl --context "$CONTEXT" -n default logs "$killer" 2>&1 | tail -n1)"
+    elif took="$(wait_moved_off "$victim" 40 "$killed_at")" && within "$took" 20; then
+      pass "E4: ${held} endpoint(s) of the failed agent moved to the other ${took} s after it stopped dead (budget 20 s)"
+      record "E4 moved after a hard failure: ${took} s (budget 20 s; ${held} endpoint(s))"
+    else
+      fail "E4: the failed agent's endpoints did not move within 20 s (${took:-over 40} s)"
+      record "E4 moved after a hard failure: ${took:-over 40} s (budget 20 s) FAIL"
+    fi
+    downs="$(changes_to down "$mark")"
+    if [ "$downs" = 0 ]; then
+      pass "E4: no endpoint went down after the hard failure"
+    else
+      fail "E4: ${downs} change(s) to down after the hard failure"
+    fi
+    record "E4 changes to down after the hard failure: ${downs} (budget 0)"
+    for _ in $(seq 1 80); do
+      phase="$(kubectl --context "$CONTEXT" -n default get pod "$killer" -o jsonpath='{.status.phase}' || true)"
+      case "$phase" in Succeeded | Failed) break ;; esac
+      sleep 0.5
+    done
+    if ! kubectl --context "$CONTEXT" -n default logs "$killer" 2>/dev/null | grep -q '^killed '; then
+      fail "E4: the frozen agent in ${victim_pod} was not killed"
+    fi
+    kubectl --context "$CONTEXT" -n default delete pod "$killer" --wait=false >/dev/null || true
+    killer=""
+
+    # A graceful delete: SIGTERM, the agent sends what it holds and deregisters, and its
+    # endpoints move at the engine's next pass, never turning unknown.
+    if ! settle; then
+      fail "E4: two live agents with every endpoint up did not come back after the hard failure"
+    else
+      victim="$(busiest_agent || true)"
+      victim_pod="$(pod_of_agent "$victim" || true)"
+      held="$(owners | grep -cx -- "$victim" || true)"
+      mark="$(db_now)"
+      deleted_at="$EPOCHREALTIME"
+      if ! kubectl --context "$CONTEXT" -n stonefly delete pod "$victim_pod" --wait=false >/dev/null; then
+        fail "E4: could not delete the agent pod '${victim_pod}'"
+      elif took="$(wait_moved_off "$victim" 40 "$deleted_at")" && within "$took" 20; then
+        pass "E4: ${held} endpoint(s) of the deleted agent moved ${took} s after a graceful delete (budget 20 s)"
+        record "E4 moved after a graceful delete: ${took} s (budget 20 s; ${held} endpoint(s))"
+      else
+        fail "E4: the deleted agent's endpoints did not move within 20 s (${took:-over 40} s)"
+        record "E4 moved after a graceful delete: ${took:-over 40} s (budget 20 s) FAIL"
+      fi
+      # Past the staleness window (15 s) from the delete before counting.
+      sleep "$(awk -v t="$(since "$deleted_at")" 'BEGIN { w = 17 - t; print (w > 0 ? w : 0) }')"
+      downs="$(changes_to down "$mark")"
+      unknowns="$(changes_to unknown "$mark")"
+      if [ "$downs" = 0 ] && [ "$unknowns" = 0 ]; then
+        pass "E4: after the graceful delete no endpoint went down or unknown"
+      else
+        fail "E4: after the graceful delete, ${downs} change(s) to down and ${unknowns} to unknown"
+      fi
+      record "E4 changes after the graceful delete: ${downs} to down, ${unknowns} to unknown (budget 0)"
+    fi
+    # The failed agent's container restarted in its pod after the SIGKILL. Replace the pod, so
+    # the stack is left as a fresh install leaves it: the probe check above counts restarts.
+    kubectl --context "$CONTEXT" -n stonefly delete pod "$killed_pod" --ignore-not-found \
+      --wait=false >/dev/null || true
+    if ! wait_agents_fresh; then
+      fail "E4: the agents did not come back as ${agents_wanted} fresh ready pods"
+    fi
+  fi
+fi
+
+if [ -n "$channel_id" ]; then
+  if delete_smoke_channel; then channel_id=""; else fail "could not delete the smoke channel ${channel_id}"; fi
+fi
+
 echo "Browser flow (Playwright, real API)"
 if (cd web && STONEFLY_E2E_BASE_URL="$BASE" pnpm exec playwright test); then
   pass "the console shows the signed-in user"
 else
   fail "Playwright against the kind stack"
 fi
+
+echo "Measured (phase plan section 1 budgets)"
+for timing in "${timings[@]+"${timings[@]}"}"; do printf '  %s\n' "$timing"; done
+echo "Smoke test wall time: $(since "$started_at") s"
 
 if [ "$failures" -ne 0 ]; then
   echo "${failures} check(s) failed" >&2
