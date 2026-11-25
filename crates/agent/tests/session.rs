@@ -582,6 +582,63 @@ async fn a_ladder_over_the_limit_is_read_as_far_as_the_limit_and_says_so() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_rendition_whose_uri_does_not_resolve_is_reported_failed_never_left_unread() {
+    let clock = PausedClock::new();
+    let http = Arc::new(LadderHttp::new(&clock, 3, Duration::from_millis(10)).unresolvable(2));
+    let (sink, mut receiver) = ObservationSink::channel(100_000);
+    let sessions = ProbeSessions::new(
+        Arc::new(Registries::builtin()),
+        http.clone(),
+        Arc::new(clock.clone()),
+        sink,
+        SessionSettings::default(),
+    );
+    let stop = CancellationToken::new();
+    let task = sessions.start(
+        assignment(
+            "http://origin.example/master.m3u8",
+            profile("light"),
+            None,
+            &[],
+        ),
+        stop.clone(),
+    );
+    sleep(20.0).await;
+    stop.cancel();
+    task.await.unwrap();
+    let mut observed = Vec::new();
+    while let Ok(item) = receiver.try_recv() {
+        observed.push(item);
+    }
+    let (polls, _) = split(&observed);
+    let broken: Vec<&stonefly_protocol::RenditionRead> = polls
+        .iter()
+        .flat_map(|poll| &poll.renditions)
+        .filter(|read| read.rendition == "http://[::1/r2/index.m3u8")
+        .collect();
+    // Read as a failing rendition is: at once, then every half target (3 s, the default).
+    assert!(broken.len() >= 6, "{} reads", broken.len());
+    for read in &broken {
+        let ReadOutcome::Failed(failure) = &read.outcome else {
+            panic!("an unresolvable URI read well");
+        };
+        assert_eq!(failure.kind, stonefly_protocol::FailureKind::Invalid);
+        assert!(failure.detail.contains("does not resolve"), "{failure:?}");
+        assert_eq!(read.request, None);
+    }
+    // Nothing was requested for it; it is the top rendition, so Light read the whole ladder.
+    let requested: BTreeSet<String> = http
+        .served()
+        .into_iter()
+        .filter(|path| path.ends_with(".m3u8"))
+        .collect();
+    assert_eq!(
+        requested,
+        BTreeSet::from(["/master.m3u8", "/r0/index.m3u8", "/r1/index.m3u8"].map(str::to_owned))
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn playlist_reads_at_once_are_bounded_per_session_and_across_the_agent() {
     let clock = PausedClock::new();
     let run = |http: Arc<LadderHttp>, slots: Option<PlaylistSlots>, sessions_count: u128| {

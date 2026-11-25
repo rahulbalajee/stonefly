@@ -100,6 +100,12 @@ pub(crate) enum Playlist {
     /// The endpoint's URL, read as a ladder (or, before the first read, as whatever it is).
     Ladder,
     Rendition(Target),
+    /// A rendition the ladder lists at a URI that does not resolve against the ladder's URL:
+    /// nothing can be requested, so each time it falls due it is reported as an invalid read.
+    /// Left out, it would stay listed and never read, and the checks never call an endpoint
+    /// down while its ladder lists renditions nobody read (ADR 0012), nor does `top and
+    /// bottom` narrow again while one has no successful read.
+    Unresolvable(RenditionKey),
 }
 
 /// One rendition read, as the plan needs it.
@@ -175,11 +181,20 @@ impl Plan {
             self.ladder_in_flight = true;
             due.push(Playlist::Ladder);
         }
-        for target in self.targets(url) {
-            let state = self.renditions.entry(target.key.clone()).or_default();
+        // Every key `next_wake` counts must be able to fall due here, or a session would wake
+        // for it at once, find nothing due, and wake again without end.
+        for playlist in self.playlists(url) {
+            let key = match &playlist {
+                Ok(target) => target.key.clone(),
+                Err(key) => key.clone(),
+            };
+            let state = self.renditions.entry(key).or_default();
             if !state.in_flight && state.next_read.is_none_or(|at| at <= now) {
                 state.in_flight = true;
-                due.push(Playlist::Rendition(target));
+                due.push(match playlist {
+                    Ok(target) => Playlist::Rendition(target),
+                    Err(key) => Playlist::Unresolvable(key),
+                });
             }
         }
         due
@@ -213,14 +228,15 @@ impl Plan {
     /// The target duration a playlist's requests are paced and budgeted by: its own, else
     /// the quickest rendition's for the ladder, else the default.
     pub(crate) fn pace(&self, playlist: &Playlist) -> Duration {
-        match playlist {
-            Playlist::Ladder => self.quickest(),
-            Playlist::Rendition(target) => self
-                .renditions
-                .get(&target.key)
-                .and_then(|state| state.target)
-                .unwrap_or(self.settings.default_target),
-        }
+        let key = match playlist {
+            Playlist::Ladder => return self.quickest(),
+            Playlist::Rendition(target) => &target.key,
+            Playlist::Unresolvable(key) => key,
+        };
+        self.renditions
+            .get(key)
+            .and_then(|state| state.target)
+            .unwrap_or(self.settings.default_target)
     }
 
     /// How long the reads started together may wait for each other before what they read is
@@ -273,23 +289,39 @@ impl Plan {
         self.mode = Mode::Direct { key };
     }
 
+    /// A rendition whose URI does not resolve fell due: nothing was requested, and it counts
+    /// as a read started at `started` that failed.
+    pub(crate) fn unresolvable(&mut self, started: Instant, key: &RenditionKey) {
+        self.record(started, key, None);
+    }
+
     /// Records one rendition read that started at `started`: whether it changed, its target
     /// duration, when it is read next, and whether a `top and bottom` session widens or
     /// narrows. A read of a rendition no longer read (the ladder dropped it, or the session
     /// narrowed while it was in flight) only frees it.
     pub(crate) fn rendition_read(&mut self, started: Instant, read: &RoundRead) {
-        let listed = self.ladder_order().contains(&read.key);
+        let view = read.read.as_ref().map(|(view, digest)| (view, *digest));
+        self.record(started, &read.key, view);
+    }
+
+    fn record(
+        &mut self,
+        started: Instant,
+        key: &RenditionKey,
+        read: Option<(&RenditionView, u64)>,
+    ) {
+        let listed = self.ladder_order().contains(key);
         if !listed {
-            self.renditions.remove(&read.key);
+            self.renditions.remove(key);
             return;
         }
         let default = self.settings.default_target;
-        let state = self.renditions.entry(read.key.clone()).or_default();
+        let state = self.renditions.entry(key.clone()).or_default();
         state.in_flight = false;
-        let changed = match &read.read {
+        let changed = match read {
             Some((view, digest)) => {
-                let changed = state.last_body != Some(*digest);
-                state.last_body = Some(*digest);
+                let changed = state.last_body != Some(digest);
+                state.last_body = Some(digest);
                 if let Ok(stated) = Duration::try_from(view.snapshot.target_duration) {
                     state.target = Some(stated.clamp(MIN_TARGET, MAX_TARGET));
                 }
@@ -297,10 +329,10 @@ impl Plan {
             }
             None => false,
         };
-        state.ok = Some(read.read.is_some());
+        state.ok = Some(read.is_some());
         let target = state.target.unwrap_or(default);
         state.next_read = Some(started + if changed { target } else { target / 2 });
-        self.widen_or_narrow(read.read.is_some());
+        self.widen_or_narrow(read.is_some());
     }
 
     fn widen_or_narrow(&mut self, ok: bool) {
@@ -336,27 +368,37 @@ impl Plan {
         }
     }
 
-    /// The renditions the session reads, in ladder order. `url` is the endpoint's URL, which
-    /// a direct playlist is read at.
-    fn targets(&self, url: &Url) -> Vec<Target> {
+    /// The renditions the session reads, in ladder order, each with the URL its URI resolves
+    /// to against the ladder's, or its key when the URI does not resolve. `url` is the
+    /// endpoint's URL, which a direct playlist is read at.
+    fn playlists(&self, url: &Url) -> Vec<Result<Target, RenditionKey>> {
         match &self.mode {
             Mode::Unknown => Vec::new(),
-            Mode::Direct { key } => vec![Target {
+            Mode::Direct { key } => vec![Ok(Target {
                 key: key.clone(),
                 url: url.clone(),
-            }],
+            })],
             Mode::Ladder { base, entries } => self
                 .selected(entries)
                 .into_iter()
-                .filter_map(|entry| {
-                    let resolved = base.join(&entry.uri).ok()?;
-                    Some(Target {
+                .map(|entry| match base.join(&entry.uri) {
+                    Ok(resolved) => Ok(Target {
                         key: entry.key.clone(),
                         url: resolved,
-                    })
+                    }),
+                    Err(_) => Err(entry.key.clone()),
                 })
                 .collect(),
         }
+    }
+
+    /// The renditions the session reads whose URIs resolve, in ladder order.
+    #[cfg(test)]
+    fn targets(&self, url: &Url) -> Vec<Target> {
+        self.playlists(url)
+            .into_iter()
+            .filter_map(Result::ok)
+            .collect()
     }
 
     /// How many renditions the session reads now.

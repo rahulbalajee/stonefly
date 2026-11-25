@@ -108,7 +108,7 @@ fn renditions(due: &[Playlist]) -> Vec<Target> {
     due.iter()
         .filter_map(|playlist| match playlist {
             Playlist::Rendition(target) => Some(target.clone()),
-            Playlist::Ladder => None,
+            Playlist::Ladder | Playlist::Unresolvable(_) => None,
         })
         .collect()
 }
@@ -118,6 +118,7 @@ fn keys(due: &[Playlist]) -> Vec<String> {
         .map(|playlist| match playlist {
             Playlist::Ladder => "ladder".to_owned(),
             Playlist::Rendition(target) => target.key.as_str().to_owned(),
+            Playlist::Unresolvable(key) => format!("unresolvable {}", key.as_str()),
         })
         .collect()
 }
@@ -320,6 +321,44 @@ fn top_and_bottom_widens_on_a_failure_and_narrows_once_all_recover() {
     assert!(plan.widened());
     plan.rendition_read(now, &ok(&wide[0], 13, 4));
     assert!(plan.widened(), "540p and audio not read since");
+}
+
+#[test]
+fn a_rendition_whose_uri_does_not_resolve_falls_due_and_fails_like_a_read() {
+    let now = Instant::now();
+    let mut entries = three().renditions;
+    // The bottom one, which `top and bottom` reads: an IPv6 host left open.
+    entries[1].uri = "http://[::1/360p/index.m3u8".to_owned();
+    let view = ladder(entries);
+    let mut plan = after_ladder(
+        RenditionSelection::TopAndBottom,
+        Sampling::LowestEvery {
+            every: SignedDuration::from_mins(1),
+        },
+        now,
+        &view,
+    );
+    let bottom = view.renditions[1].key.clone();
+    assert_eq!(
+        keys(&plan.due(now, &base())),
+        [
+            "720p/index.m3u8".to_owned(),
+            format!("unresolvable {}", bottom.as_str())
+        ]
+    );
+    assert_eq!(
+        plan.pace(&Playlist::Unresolvable(bottom.clone())),
+        SETTINGS.default_target
+    );
+    // Nothing is requested; it counts as a failed read, so `top and bottom` reads the whole
+    // ladder until it reads well, and it falls due again as a failed read does.
+    plan.unresolvable(now, &bottom);
+    assert!(plan.widened());
+    let later = now + SETTINGS.default_target / 2;
+    assert!(
+        keys(&plan.due(later, &base())).contains(&format!("unresolvable {}", bottom.as_str())),
+        "due again half a target later"
+    );
 }
 
 #[test]

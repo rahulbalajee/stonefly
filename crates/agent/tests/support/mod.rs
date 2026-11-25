@@ -235,6 +235,7 @@ pub(crate) struct LadderHttp {
     delay: Duration,
     live: bool,
     segment_delay: Duration,
+    unresolvable: Option<usize>,
     in_flight: AtomicUsize,
     peak: AtomicUsize,
     served: Mutex<Vec<String>>,
@@ -248,10 +249,18 @@ impl LadderHttp {
             delay,
             live: false,
             segment_delay: Duration::ZERO,
+            unresolvable: None,
             in_flight: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             served: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The ladder lists rendition `index` at a URI that does not resolve (an IPv6 host left
+    /// open), keyed `http://[::1/r<index>/index.m3u8`.
+    pub(crate) fn unresolvable(mut self, index: usize) -> Self {
+        self.unresolvable = Some(index);
+        self
     }
 
     /// Media playlists that gain a 4 s segment every 4 s of the test, keeping the newest 3.
@@ -279,8 +288,13 @@ impl LadderHttp {
         if path == "/master.m3u8" {
             let mut body = String::from("#EXTM3U\n");
             for index in 0..self.renditions {
+                let host = if self.unresolvable == Some(index) {
+                    "http://[::1/"
+                } else {
+                    ""
+                };
                 body.push_str(&format!(
-                    "#EXT-X-STREAM-INF:BANDWIDTH={}\nr{index}/index.m3u8\n",
+                    "#EXT-X-STREAM-INF:BANDWIDTH={}\n{host}r{index}/index.m3u8\n",
                     100_000 * (index + 1)
                 ));
             }

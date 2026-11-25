@@ -23,6 +23,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
+use jiff::SignedDuration;
 use stonefly_application::ports::Clock;
 use stonefly_domain::probe as domain;
 use stonefly_infra_http::{Fetch, Redaction, RequestKind};
@@ -319,10 +320,15 @@ impl Session {
                 renditions: Vec::new(),
             },
         });
+        let mut unresolvable = Vec::new();
         for playlist in due {
             let url = match &playlist {
                 Playlist::Ladder => self.url.clone(),
                 Playlist::Rendition(target) => target.url.clone(),
+                Playlist::Unresolvable(key) => {
+                    unresolvable.push(key.clone());
+                    continue;
+                }
             };
             let pace = self.plan.pace(&playlist);
             let requester = self.requester.clone();
@@ -336,6 +342,30 @@ impl Session {
                 }
             });
         }
+        // Nothing to request: each is a failed read of this round at once, after the fetches
+        // have started, so the round cannot be reported before they are counted.
+        for key in unresolvable {
+            let read = self.unresolvable_read(now, key);
+            self.report(id, None, Some(read));
+        }
+    }
+
+    /// The read of a rendition whose URI does not resolve against the ladder's URL: invalid,
+    /// nothing requested, saying why without quoting the URI (it may carry a token).
+    fn unresolvable_read(&mut self, started: Instant, key: domain::RenditionKey) -> RenditionRead {
+        self.plan.unresolvable(started, &key);
+        metrics::counter!("stonefly_agent_unresolvable_renditions_total").increment(1);
+        let read = domain::RenditionRead {
+            rendition: key,
+            started_at: self.parts.clock.now(),
+            elapsed: SignedDuration::ZERO,
+            outcome: domain::ReadOutcome::Failed(domain::FetchFailure::new(
+                domain::FailureKind::Invalid,
+                "the ladder lists this rendition at a URI that does not resolve against the \
+                 ladder's URL, so it cannot be requested",
+            )),
+        };
+        RenditionRead::from_domain(&read, None)
     }
 
     /// One read answered: what it says goes to the plan and into its round.
@@ -351,6 +381,8 @@ impl Session {
             Playlist::Rendition(target) => {
                 (None, Some(self.rendition_read(started, target, &fetch)))
             }
+            // Never fetched: reported as it falls due, in `start_due`.
+            Playlist::Unresolvable(key) => (None, Some(self.unresolvable_read(started, key))),
         };
         self.report(round, ladder, rendition);
     }
