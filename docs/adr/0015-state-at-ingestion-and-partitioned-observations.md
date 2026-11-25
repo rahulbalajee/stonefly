@@ -40,9 +40,10 @@ holds, and `EndpointState::MEMORY_FORMAT` names that form: the row stores the nu
 JSON. The rule: any change to the stored form raises the number in the same change. That is a
 field added, removed, renamed or retyped, an enum variant added, a serde attribute changed, or a
 stored value that keeps its shape but changes its meaning; a rule that only reads the memory
-differently does not need it. No deployed build has stored a memory yet, so format 1 is the
-form this ADR first stores, timeline breaks included, and the rule binds every change from
-here on (the per-rendition high-water marks in flight among them).
+differently does not need it. No deployed build has stored a memory yet; format 1 was the form
+this ADR first stored, timeline breaks included, and format 2 stores the live-edge history
+(progress points and lag samples) as arrays of nanoseconds ("Ingestion's throughput"). The
+rule binds every change from here on (the per-rendition high-water marks in flight among them).
 
 A test enforces it (`crates/domain/src/probe/state/memory_format.rs`). It builds a
 representative state with struct literals, so a stored field added, removed or renamed stops it
@@ -163,8 +164,71 @@ and failed samples, the largest lag and speed ratio, and bytes downloaded. A min
 from the raw rows 2 minutes after it closes and the last 5 minutes are recomputed on each pass
 for late observations; an hour from its minutes once all of them are done. Every write is an
 upsert of a whole bucket, so recomputing gives the same row; each rollup's progress row is
-locked with `SKIP LOCKED`, so one engine does a turn and the other skips it. A pass covers at
-most an hour of minutes, so catching up after an outage never becomes one huge statement.
+locked with `SKIP LOCKED`, so one engine does a turn and the other skips it.
+
+A pass reads every endpoint's raw rows of its minutes in one statement, under the engine's
+statement timeout (10 s by default), so it is bounded by work: it recomputes the 5-minute window
+behind its progress and moves on by at most 15 minutes (`MAX_PASS_ADVANCE`), counted from where
+it stopped, so every pass makes progress whatever the recompute window. After an outage the
+passes, every 30 s, catch up 15 minutes each, 30 times real time. Both raw tables carry a BRIN
+index on the observation time (`autosummarize` on, so each block range is usable once it
+fills): rows arrive close to time order, the index takes kilobytes a day, and a pass reads only
+its minutes' pages instead of the whole day's partition. Measured at the plan's scale (2,000
+endpoints, 1.2 million polls and 0.72 million samples an hour, rows shaped like ingestion's,
+three hours in the day's partition, the `rollup_load` benchmark in a release build against
+PostgreSQL 18 in Docker on a laptop): before, an hour of minutes in one pass took 5 to 9 s and
+read both partitions whole (537,000 pages of polls for 1.2 million of their 3.8 million rows),
+growing with the partition through the day until a catch-up pass would hit the timeout, roll
+back and never move on; after, a 20-minute pass reads its 57,000 pages through the BRIN index and
+takes 1.7 to 1.9 s cold and 0.9 s warm, and a steady pass of 5 minutes 0.2 to 0.3 s.
+
+**Ingestion's throughput.** Each endpoint report is one transaction on one connection with
+the state row locked and the fence checked, so a report's cost is mostly fixed: reading,
+judging and writing back the endpoint's memory. A report takes five round trips: `BEGIN` with
+the transaction's time bound (one simple query), the fence, the state row locked (created and
+locked again only on the endpoint's first report), one statement of data-modifying CTEs that
+writes the polls, the samples and the state together, and `COMMIT`; a status change adds its
+statements. The pool checks a connection it hands out only when it sat idle for a second or
+more, instead of on every acquire. The memory is a `json` column (stored as the text it
+arrives as: nothing queries into it, and `jsonb` would parse it on every write and print it on
+every read) compressed with lz4, read and written as text straight to and from the state, and
+its live-edge history (progress points and lag samples, most of its bytes) is stored as arrays
+of nanoseconds. A busy eight-rendition ladder with `EXT-X-PROGRAM-DATE-TIME` keeps 74 KB of
+text (8.7 KB stored), from 150 KB of `jsonb`.
+
+A batch's reports run side by side, each in its own transaction on its own endpoint, so no
+endpoint's observations change order: up to `STONEFLY_INGEST_BATCH_CONCURRENCY` at once, started
+in the batch's order, each on a task of its own (judging and the memory's coding spread over
+the runtime's threads, and a report runs to its end even if the request is dropped). Every
+report runs to its end when another fails; outcomes come back in the batch's order, and a
+failure answers the batch after all have run, so the agent's retry finds the others stored.
+Across all batches ingestion holds at most `STONEFLY_INGEST_CONNECTIONS` connections; a report
+that waits longer than `STONEFLY_DB_ACQUIRE_TIMEOUT` for one answers 503 for a retry. The
+server refuses to start unless ingestion leaves at least two of `STONEFLY_DB_MAX_CONNECTIONS`
+to everything else (the public API, the agents' polls and heartbeats) and a batch's
+concurrency is within ingestion's. Defaults: 6 and 6 of a pool of 10. Size the pool to the
+database's `max_connections` divided among the replicas, less the engine's connections and
+some for administration; ingestion's share then follows.
+
+Measured with the `ingestion_load` benchmark (release build, 300 endpoints at a 2 s target
+duration, 1,250 observations a second, warm state through ingestion itself; PostgreSQL 18 in
+Docker Desktop on an Apple laptop, a prepared `select 1` round trip 0.27 ms mean): one report
+after another with ten round trips and the memory as `jsonb` managed 73 to 76 reports a second
+(13 ms each, 0.2 to 0.4 times the load), and 127 to 138 with five round trips; now, at 6
+connections,
+763 to 777 reports a second with audio half a target duration apart from video (the worst case,
+about 310 reports a second: 2.3 to 2.5 times the load) and 718 to 776 in step (3.9 to 4.2
+times), with 5.3 ms of client time per report. More connections do not help on this machine:
+Docker's virtual machine is then the limit, moving the memory both ways. A 5-minute backlog
+(375,000 observations, 1,250 a second still arriving) takes 202 s to drain with audio apart and
+93 s in step, because a report in a backlog batch of 500 carries 4 to 7 observations and costs
+the same as one of 20. Batches that carry more of each endpoint's observations per report are
+the remaining lever, and they are the agent's cadence: cut at 2,500 observations (about 2 s of
+every endpoint) the same server ingests 6,607 a second (5.3 times the load), and at 10,000 (20
+observations a report) 13,413 (10.7 times, a 5-minute backlog in about 31 s). In production the
+round trip to a managed PostgreSQL in the same region is similar or longer and there is no
+virtual machine in between; budget by the per-report figure (about 1.3 ms of a connection
+for each report, whatever it carries).
 
 **Partitions.** The engine creates partitions from two days behind to three days ahead, and
 drops a partition once its whole range is past retention: retention is a `DROP TABLE`, never a
@@ -196,11 +260,11 @@ an insert meanwhile is not held up, and the drops complete on the pass after the
 
 - Any replica can ingest any report, and a replica that dies mid-transaction loses nothing: the
   transaction rolls back and the agent retries the batch.
-- Each report costs a row lock and a JSON read and write of the memory (a few kilobytes). At
-  2,000 endpoints reporting every few seconds that is hundreds of small transactions per second.
-  Polls and samples are inserted one statement per table per report: one report of 500 polls
-  and 500 samples took about 50 ms in a debug build against a local PostgreSQL (the ingestion
-  test prints it).
+- Each report costs a row lock and a read and write of the memory (tens of kilobytes for a
+  busy ladder), about 1.3 ms of a connection whatever the report carries ("Ingestion's
+  throughput"). At 2,000 endpoints reporting every few seconds that is hundreds of transactions
+  per second across the replicas; the agent's batching decides how many observations each one
+  carries.
 - Raising `MEMORY_FORMAT` costs every endpoint its measurements once, at its first report
   after the deploy: each reads `unknown` and measures afresh, which takes minutes (the
   live-edge trend needs up to its 150 target duration window). A stream that is down shows
