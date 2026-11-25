@@ -43,9 +43,9 @@ struct Plane {
 
 #[async_trait]
 impl ControlPlane for Plane {
-    async fn register(&self, request: &RegisterRequest) -> Result<RegisterResponse, ControlError> {
+    async fn register(&self, _request: &RegisterRequest) -> Result<RegisterResponse, ControlError> {
         Ok(RegisterResponse {
-            agent_id: request.agent_id,
+            agent_id: Uuid::from_u128(0xa7),
             region: "home".to_owned(),
             protocol_version: 1,
             server_time: self.clock.now(),
@@ -97,7 +97,6 @@ fn link(clock: &PausedClock, results: &Arc<Results>) -> Arc<Link> {
         }),
         Arc::new(clock.clone()),
         RegisterRequest {
-            agent_id: Uuid::from_u128(0xa7),
             name: "agent-7".to_owned(),
             agent_version: "0.1.0".to_owned(),
             protocol_version: 1,

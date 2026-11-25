@@ -27,6 +27,8 @@ pub struct Link {
     offset: ClockOffset,
     estimator: Mutex<OffsetEstimator>,
     liveness: Mutex<Duration>,
+    /// The id the server minted at the latest registration; `None` before the first.
+    agent_id: Mutex<Option<Uuid>>,
     /// One registration at a time: two calls answered `unknown_agent` together register once
     /// each, which is harmless, but in turn.
     registering: tokio::sync::Mutex<()>,
@@ -35,7 +37,7 @@ pub struct Link {
 impl std::fmt::Debug for Link {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Link")
-            .field("agent_id", &self.registration.agent_id)
+            .field("agent_id", &*lock(&self.agent_id))
             .field("offset", &self.offset.get())
             .finish_non_exhaustive()
     }
@@ -55,12 +57,14 @@ impl Link {
             offset,
             estimator: Mutex::new(OffsetEstimator::default()),
             liveness: Mutex::new(DEFAULT_LIVENESS),
+            agent_id: Mutex::new(None),
             registering: tokio::sync::Mutex::new(()),
         }
     }
 
+    /// The id of the latest registration; nil before the first, when nothing is sent yet.
     pub fn agent_id(&self) -> Uuid {
-        self.registration.agent_id
+        lock(&self.agent_id).unwrap_or_default()
     }
 
     pub fn offset(&self) -> &ClockOffset {
@@ -72,11 +76,12 @@ impl Link {
         *lock(&self.liveness)
     }
 
-    /// Registers (again). Registering with the same id updates the record.
+    /// Registers (again): each registration is a new agent, under the id the server mints.
     pub async fn register(&self) -> Result<RegisterResponse, ControlError> {
         let _turn = self.registering.lock().await;
         let sent = self.clock.now();
         let answer = self.plane.register(&self.registration).await?;
+        *lock(&self.agent_id) = Some(answer.agent_id);
         self.measure(sent, answer.server_time);
         if let Ok(liveness) = Duration::try_from(answer.liveness_timeout)
             && !liveness.is_zero()
@@ -84,7 +89,7 @@ impl Link {
             *lock(&self.liveness) = liveness;
         }
         tracing::info!(
-            agent_id = %self.registration.agent_id,
+            agent_id = %answer.agent_id,
             region = answer.region,
             clock_offset_ms = self.offset.millis(),
             "registered with the control plane"
@@ -96,7 +101,7 @@ impl Link {
     /// the version is dropped, so the answer carries the whole set.
     pub async fn poll(&self, version: Option<&str>) -> Result<AssignmentsResponse, ControlError> {
         let query = PollQuery {
-            agent_id: self.registration.agent_id,
+            agent_id: self.agent_id(),
             version: version.map(str::to_owned),
             clock_offset_ms: self.offset.millis(),
         };
@@ -104,9 +109,9 @@ impl Link {
             Err(ControlError::UnknownAgent) => {
                 self.register().await?;
                 let query = PollQuery {
+                    agent_id: self.agent_id(),
                     version: None,
                     clock_offset_ms: self.offset.millis(),
-                    ..query
                 };
                 self.timed_poll(&query).await
             }
@@ -121,12 +126,30 @@ impl Link {
         Ok(answer)
     }
 
-    /// Posts a batch as it is: a retry after a lost answer must keep its batch id.
+    /// Registers unless a registration has given this agent an id already.
+    async fn registered(&self) -> Result<(), ControlError> {
+        if lock(&self.agent_id).is_none() {
+            self.register().await?;
+        }
+        Ok(())
+    }
+
+    /// Posts a batch under this agent's current id; a retry after a lost answer must keep its
+    /// batch id.
     pub async fn send_batch(&self, batch: &ObservationBatch) -> Result<BatchReceipt, ControlError> {
-        match self.plane.observations(batch).await {
+        self.registered().await?;
+        let batch = ObservationBatch {
+            agent_id: self.agent_id(),
+            ..batch.clone()
+        };
+        match self.plane.observations(&batch).await {
             Err(ControlError::UnknownAgent) => {
                 self.register().await?;
-                self.plane.observations(batch).await
+                let batch = ObservationBatch {
+                    agent_id: self.agent_id(),
+                    ..batch.clone()
+                };
+                self.plane.observations(&batch).await
             }
             other => other,
         }
@@ -137,11 +160,17 @@ impl Link {
         test: Uuid,
         result: &ProbeTestResult,
     ) -> Result<(), ControlError> {
-        let agent = self.registration.agent_id;
-        match self.plane.probe_test_result(agent, test, result).await {
+        self.registered().await?;
+        match self
+            .plane
+            .probe_test_result(self.agent_id(), test, result)
+            .await
+        {
             Err(ControlError::UnknownAgent) => {
                 self.register().await?;
-                self.plane.probe_test_result(agent, test, result).await
+                self.plane
+                    .probe_test_result(self.agent_id(), test, result)
+                    .await
             }
             other => other,
         }

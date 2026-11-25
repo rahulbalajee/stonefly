@@ -17,6 +17,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,7 @@ use jiff::Timestamp;
 use secrecy::ExposeSecret;
 use serde_json::json;
 use sqlx::PgPool;
-use stonefly_agent_core::agent::{Agent, AgentParts, AgentSettings, new_agent_id};
+use stonefly_agent_core::agent::{Agent, AgentParts, AgentSettings};
 use stonefly_agent_core::control::{AgentToken, ControlPlane, HttpControlPlane, PollQuery};
 use stonefly_agent_core::registry::Registries;
 use stonefly_api::{AgentState, HttpLimits, LongPoll, agent_router};
@@ -63,6 +64,7 @@ use uuid::Uuid;
 const TENANT: u128 = 0x7e;
 const CHANNEL: u128 = 0xc0;
 const ENDPOINT: u128 = 0xe0;
+const SIX: NonZeroUsize = NonZeroUsize::new(6).unwrap();
 
 fn tenant() -> TenantId {
     TenantId::from_uuid(Uuid::from_u128(TENANT))
@@ -161,20 +163,30 @@ async fn serve_agent_listener(pool: &PgPool, stop: CancellationToken) -> (Url, S
             Arc::new(UnconfiguredCipher),
         )),
         clock.clone(),
+        ids.clone(),
         ServerAgentSettings::default(),
     ));
     let router = agent_router(
         AgentState {
             tokens,
-            ingest: Arc::new(IngestService::new(
-                Arc::new(PgIngestStore::new(pool.clone())),
-                agents.clone(),
-                clock,
-                ids,
-                IngestWindow::default(),
-            )),
+            // As `stonefly-server api` builds it: six ingestion connections, a batch's reports
+            // six at a time.
+            ingest: Arc::new(
+                IngestService::new(
+                    Arc::new(
+                        PgIngestStore::new(pool.clone())
+                            .with_connections(SIX, Duration::from_secs(5)),
+                    ),
+                    agents.clone(),
+                    clock,
+                    ids,
+                    IngestWindow::default(),
+                )
+                .with_batch_concurrency(SIX),
+            ),
             agents,
             long_poll: LongPoll::default(),
+            shutdown: stop.clone(),
         },
         &HttpLimits {
             request_timeout: Duration::from_secs(35),
@@ -278,7 +290,6 @@ async fn an_endpoint_goes_up_down_up_and_unknown_end_to_end(pool: PgPool) {
     .unwrap();
     let started = Instant::now();
     let agent = Agent::start(AgentParts {
-        agent_id: new_agent_id(),
         name: "e2e-agent".to_owned(),
         plane: Arc::new(plane),
         http: Arc::new(fetcher),
@@ -404,17 +415,16 @@ async fn what_a_batch_costs_ingestion(pool: PgPool) {
         Duration::from_secs(40),
     )
     .unwrap();
-    let agent_id = new_agent_id();
-    plane
+    let agent_id = plane
         .register(&RegisterRequest {
-            agent_id,
             name: "cost-agent".to_owned(),
             agent_version: "0.1.0".to_owned(),
             protocol_version: 1,
             capabilities: Registries::builtin().capabilities(),
         })
         .await
-        .unwrap();
+        .unwrap()
+        .agent_id;
     let mut assignments = Vec::new();
     for _ in 0..40 {
         let answer = plane

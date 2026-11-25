@@ -65,10 +65,12 @@ impl ScriptedPlane {
 
 #[async_trait]
 impl ControlPlane for ScriptedPlane {
-    async fn register(&self, request: &RegisterRequest) -> Result<RegisterResponse, ControlError> {
-        *self.registrations.lock().unwrap() += 1;
+    async fn register(&self, _request: &RegisterRequest) -> Result<RegisterResponse, ControlError> {
+        // The server mints a new id at each registration: 0xa1, 0xa2, ...
+        let mut registrations = self.registrations.lock().unwrap();
+        *registrations += 1;
         Ok(RegisterResponse {
-            agent_id: request.agent_id,
+            agent_id: Uuid::from_u128(0xa0 + u128::from(*registrations)),
             region: "home".to_owned(),
             protocol_version: 1,
             server_time: self.server_time(),
@@ -201,7 +203,6 @@ impl Rig {
             plane.clone(),
             clock,
             RegisterRequest {
-                agent_id: Uuid::from_u128(0xa1),
                 name: "agent-1".to_owned(),
                 agent_version: "0.1.0".to_owned(),
                 protocol_version: 1,

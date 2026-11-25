@@ -117,9 +117,9 @@ impl FakePlane {
 
 #[async_trait]
 impl ControlPlane for FakePlane {
-    async fn register(&self, request: &RegisterRequest) -> Result<RegisterResponse, ControlError> {
+    async fn register(&self, _request: &RegisterRequest) -> Result<RegisterResponse, ControlError> {
         Ok(RegisterResponse {
-            agent_id: request.agent_id,
+            agent_id: Uuid::from_u128(0xa1),
             region: "home".to_owned(),
             protocol_version: 1,
             server_time: self.clock.now(),
@@ -356,7 +356,6 @@ fn start(settings: UploaderSettings) -> Running {
         plane.clone(),
         Arc::new(clock.clone()),
         RegisterRequest {
-            agent_id: Uuid::from_u128(0xa1),
             name: "agent-1".to_owned(),
             agent_version: "0.1.0".to_owned(),
             protocol_version: 1,
@@ -595,7 +594,6 @@ async fn observations_lost_before_the_uploader_took_them_count_as_dropped() {
         plane.clone(),
         Arc::new(clock.clone()),
         RegisterRequest {
-            agent_id: Uuid::from_u128(0xa1),
             name: "agent-1".to_owned(),
             agent_version: "0.1.0".to_owned(),
             protocol_version: 1,

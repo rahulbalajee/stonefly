@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
-use stonefly_agent_core::agent::{Agent, AgentParts, AgentSettings, new_agent_id};
+use stonefly_agent_core::agent::{Agent, AgentParts, AgentSettings};
 use stonefly_agent_core::control::HttpControlPlane;
 use stonefly_agent_core::registry::Registries;
 use stonefly_agent_core::session::SessionSettings;
@@ -66,13 +66,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     cli.validate().map_err(anyhow::Error::msg)?;
     let token = cli.agent_token()?;
     let policy = cli.address_policy()?;
-    let agent_id = new_agent_id();
     let name = cli.agent_name();
+    // No agent id yet: the server mints it at registration, which logs it.
     tracing::info!(
         service = "stonefly-agent",
         version = VERSION,
         revision = REVISION,
-        %agent_id,
         name,
         control_plane = %cli.control_plane_url,
         "starting"
@@ -124,7 +123,6 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("cannot listen on {}", cli.ops_listen))?;
     let agent = Agent::start(AgentParts {
-        agent_id,
         name,
         plane: Arc::new(plane),
         http: Arc::new(fetcher),

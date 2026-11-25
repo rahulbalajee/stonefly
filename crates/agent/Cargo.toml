@@ -15,7 +15,7 @@ stonefly-protocol.workspace = true
 stonefly-infra-http.workspace = true
 stonefly-infra-media.workspace = true
 async-trait.workspace = true
-# Jitter for retry backoff, and the agent's random id (already in the tree through aes-gcm).
+# Jitter for retry backoff (already in the tree through aes-gcm).
 getrandom.workspace = true
 jiff.workspace = true
 metrics.workspace = true

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jiff::SignedDuration;
-use stonefly_agent_core::agent::{Agent, AgentParts, AgentSettings, new_agent_id};
+use stonefly_agent_core::agent::{Agent, AgentParts, AgentSettings};
 use stonefly_agent_core::control::{ControlError, ControlPlane, PollQuery};
 use stonefly_agent_core::health::{Liveness, Readiness};
 use stonefly_agent_core::registry::Registries;
@@ -25,6 +25,9 @@ use uuid::Uuid;
 use support::{OriginHttp, PausedClock, assignment, origin, profile};
 
 const MASTER: &str = "http://origin.example/live/demo/master.m3u8";
+
+/// The id the fake control planes mint.
+const AGENT: Uuid = Uuid::from_u128(0xa1);
 
 /// Assigns one endpoint on the first poll, then holds each poll 25 s as the server does.
 /// Its clock runs 3 s behind the agent's.
@@ -49,7 +52,7 @@ impl ControlPlane for Plane {
     async fn register(&self, request: &RegisterRequest) -> Result<RegisterResponse, ControlError> {
         self.registered.lock().unwrap().push(request.clone());
         Ok(RegisterResponse {
-            agent_id: request.agent_id,
+            agent_id: AGENT,
             region: "home".to_owned(),
             protocol_version: 1,
             server_time: self.server_time(),
@@ -107,11 +110,7 @@ async fn the_agent_registers_polls_probes_uploads_and_stops_in_order() {
         polls: Mutex::new(Vec::new()),
         batches: Mutex::new(Vec::new()),
     });
-    let agent_id = new_agent_id();
-    assert_eq!(agent_id.get_version_num(), 4);
-    assert_ne!(agent_id, new_agent_id());
     let agent = Agent::start(AgentParts {
-        agent_id,
         name: "agent-in-test".to_owned(),
         plane: plane.clone(),
         http: http.clone(),
@@ -122,7 +121,7 @@ async fn the_agent_registers_polls_probes_uploads_and_stops_in_order() {
     assert!(matches!(agent.health().readiness(), Readiness::NotReady(_)));
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert_eq!(agent.health().readiness(), Readiness::Ready);
-    assert_eq!(agent.agent_id(), agent_id);
+    assert_eq!(agent.agent_id(), Some(AGENT), "the id the server minted");
 
     let registered = plane.registered.lock().unwrap().clone();
     assert_eq!(registered.len(), 1);
@@ -136,7 +135,7 @@ async fn the_agent_registers_polls_probes_uploads_and_stops_in_order() {
     let batches = plane.batches.lock().unwrap().clone();
     // A round every 4 s, each sent 2 s after it: 7 batches in 30 s.
     assert!(batches.len() >= 6, "{} batches", batches.len());
-    assert!(batches.iter().all(|batch| batch.agent_id == agent_id));
+    assert!(batches.iter().all(|batch| batch.agent_id == AGENT));
     let report = &batches[0].reports[0];
     assert_eq!(
         (report.endpoint_id, report.generation),
@@ -179,7 +178,6 @@ async fn a_poll_the_server_holds_longer_than_the_liveness_timeout_keeps_the_agen
         batches: Mutex::new(Vec::new()),
     });
     let agent = Agent::start(AgentParts {
-        agent_id: new_agent_id(),
         name: "agent-in-test".to_owned(),
         plane: plane.clone(),
         http: Arc::new(OriginHttp::new(&origin, clock.clone())),
@@ -205,9 +203,9 @@ struct Panicking;
 
 #[async_trait]
 impl ControlPlane for Panicking {
-    async fn register(&self, request: &RegisterRequest) -> Result<RegisterResponse, ControlError> {
+    async fn register(&self, _request: &RegisterRequest) -> Result<RegisterResponse, ControlError> {
         Ok(RegisterResponse {
-            agent_id: request.agent_id,
+            agent_id: AGENT,
             region: "home".to_owned(),
             protocol_version: 1,
             server_time: jiff::Timestamp::UNIX_EPOCH,
@@ -238,7 +236,6 @@ async fn a_part_that_ends_outside_shutdown_fails_the_agent() {
     let clock = PausedClock::new();
     let origin = origin(4, &clock);
     let agent = Agent::start(AgentParts {
-        agent_id: new_agent_id(),
         name: "agent-in-test".to_owned(),
         plane: Arc::new(Panicking),
         http: Arc::new(OriginHttp::new(&origin, clock.clone())),
@@ -269,7 +266,6 @@ async fn stopping_is_not_a_failure() {
         batches: Mutex::new(Vec::new()),
     });
     let agent = Agent::start(AgentParts {
-        agent_id: new_agent_id(),
         name: "agent-in-test".to_owned(),
         plane,
         http: Arc::new(OriginHttp::new(&origin, clock.clone())),

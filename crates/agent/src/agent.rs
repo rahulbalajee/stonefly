@@ -27,10 +27,9 @@ use crate::sink::ObservationSink;
 use crate::supervisor::{Supervisor, supervise};
 use crate::uploader::{UploadStats, Uploader, UploaderSettings};
 
-/// Everything an agent is made of.
+/// Everything an agent is made of. The agent's id is not one of them: the server mints it at
+/// registration, so a restarted process is a new agent (ADR 0013).
 pub struct AgentParts {
-    /// Chosen at start, so a restarted process is a new agent (ADR 0013).
-    pub agent_id: Uuid,
     /// For people: the pod or host name.
     pub name: String,
     pub plane: Arc<dyn ControlPlane>,
@@ -43,7 +42,6 @@ pub struct AgentParts {
 impl std::fmt::Debug for AgentParts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgentParts")
-            .field("agent_id", &self.agent_id)
             .field("name", &self.name)
             .field("settings", &self.settings)
             .finish_non_exhaustive()
@@ -77,20 +75,10 @@ impl Default for AgentSettings {
     }
 }
 
-/// A random agent id (version 4). A restarted process registers as a new agent.
-pub fn new_agent_id() -> Uuid {
-    let mut bytes = [0_u8; 16];
-    if getrandom::fill(&mut bytes).is_err() {
-        // No system randomness: a time-ordered id is still unique to this start.
-        return Uuid::now_v7();
-    }
-    uuid::Builder::from_random_bytes(bytes).into_uuid()
-}
-
 /// A running agent.
 #[derive(Debug)]
 pub struct Agent {
-    agent_id: Uuid,
+    link: Arc<Link>,
     health: Health,
     uploader: Uploader,
     stop: CancellationToken,
@@ -109,7 +97,6 @@ impl Agent {
             parts.plane,
             parts.clock.clone(),
             RegisterRequest {
-                agent_id: parts.agent_id,
                 name: parts.name,
                 agent_version: env!("CARGO_PKG_VERSION").to_owned(),
                 protocol_version: PROTOCOL_VERSION,
@@ -117,6 +104,7 @@ impl Agent {
             },
             offset.clone(),
         ));
+        let link_for_agent = link.clone();
         let settings = parts.settings;
         let (sink, observations) = ObservationSink::channel(settings.queue);
         // Each observation carries the offset measured when it was made (ADR 0013).
@@ -175,7 +163,7 @@ impl Agent {
             },
         ));
         Self {
-            agent_id: parts.agent_id,
+            link: link_for_agent,
             health,
             uploader,
             stop,
@@ -184,8 +172,10 @@ impl Agent {
         }
     }
 
-    pub fn agent_id(&self) -> Uuid {
-        self.agent_id
+    /// The id the server minted at the latest registration; `None` before the first.
+    pub fn agent_id(&self) -> Option<Uuid> {
+        let id = self.link.agent_id();
+        (!id.is_nil()).then_some(id)
     }
 
     /// Resolves when a part the agent cannot work without (the assignments poll, the
@@ -214,11 +204,12 @@ impl Agent {
     pub async fn stop(self) -> Option<String> {
         self.health.stopping();
         self.stop.cancel();
+        let agent_id = self.agent_id();
         let failure = match self.core.await {
             Ok(failure) => failure,
             Err(error) => Some(format!("watching the agent failed: {error}")),
         };
-        tracing::info!(agent_id = %self.agent_id, "the agent stopped");
+        tracing::info!(agent_id = ?agent_id, "the agent stopped");
         failure
     }
 }

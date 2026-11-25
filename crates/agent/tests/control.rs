@@ -100,7 +100,6 @@ fn problem(status: u16, code: &str) -> Value {
 
 fn registration() -> RegisterRequest {
     RegisterRequest {
-        agent_id: Uuid::from_u128(0xa1),
         name: "agent-1".to_owned(),
         agent_version: "0.1.0".to_owned(),
         protocol_version: 1,
