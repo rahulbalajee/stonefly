@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import type { ChannelStatus, CheckLevel, EndpointCurrentStatus } from "@/api/client";
 import { formatDateTime, formatMs, formatRatio, formatTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { NoData } from "./no-data";
 import { StatusBadge } from "./status-badge";
 import { Card, CardDescription, CardHeader, CardTitle } from "./ui/card";
 
@@ -109,14 +110,14 @@ export function EndpointHealth({ endpoint }: { endpoint: EndpointCurrentStatus }
         </Fact>
         <Fact term="Live-edge lag">
           {endpoint.live_edge_lag_ms === null || endpoint.live_edge_lag_ms === undefined ? (
-            <span className="text-muted">None</span>
+            <NoData />
           ) : (
             formatMs(endpoint.live_edge_lag_ms)
           )}
         </Fact>
         <Fact term="Speed">
           {endpoint.speed_ratio === null || endpoint.speed_ratio === undefined ? (
-            <span className="text-muted">None</span>
+            <NoData />
           ) : (
             formatRatio(endpoint.speed_ratio)
           )}

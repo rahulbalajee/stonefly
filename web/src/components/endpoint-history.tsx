@@ -21,6 +21,7 @@ import {
 import { formatBytes, formatDateTime, formatMs, formatRatio, formatTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { ErrorPanel } from "./error-panel";
+import { NoData } from "./no-data";
 import { STATUS_FILL, STATUS_WORD, StatusBadge } from "./status-badge";
 import { Button } from "./ui/button";
 import { Card, CardDescription, CardHeader, CardTitle } from "./ui/card";
@@ -469,7 +470,7 @@ function PollLog({ endpointId }: { endpointId: string }) {
             </td>
             <td className="px-3 py-2 whitespace-nowrap tabular-nums">
               {poll.max_lag_ms === null || poll.max_lag_ms === undefined ? (
-                <span className="text-muted">None</span>
+                <NoData />
               ) : (
                 formatMs(poll.max_lag_ms)
               )}

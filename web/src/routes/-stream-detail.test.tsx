@@ -76,6 +76,10 @@ describe("a stream's page", () => {
     expect(within(cdnB).getByText(FakeApi.AGENT_ID)).toBeInTheDocument();
     const primary = screen.getByRole("region", { name: "Endpoint primary" });
     expect(within(primary).getByText("8.2 s")).toBeInTheDocument();
+    // cdn-b has measured neither: said as the strip's legend says it, never "None".
+    const fact = (term: string) => within(cdnB).getByText(term).nextElementSibling;
+    expect(fact("Live-edge lag")).toHaveTextContent(/^No data$/);
+    expect(fact("Speed")).toHaveTextContent(/^No data$/);
   });
 
   it("gives the endpoint table a status column", async () => {

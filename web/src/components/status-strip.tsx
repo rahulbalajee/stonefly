@@ -17,8 +17,9 @@ interface StatusStripProps {
 /**
  * A row of cells, one per minute, oldest first. Screen readers get the strip as one image
  * with its runs in words, not sixty cells read one by one; each cell's title says its minute
- * for a pointer. Inside a region that is not live (`<NotLive>`) it is dimmed, with the moment
- * it is known as of written across it.
+ * for a pointer. Inside a region that is not live (`<NotLive>`) it is dimmed, and its name
+ * says the moment it is known as of. Nothing is written over the cells: the status badge
+ * beside it says "as of" in words, and a label across the middle hid the minutes it qualified.
  */
 export function StatusStrip({
   cells,
@@ -30,10 +31,11 @@ export function StatusStrip({
   const startMs = Date.parse(start);
   const asOf = useNotLiveAsOf();
   const summary = stripSummary(cells, provisionalFrom);
-  const strip = (
+  return (
     <div
       role="img"
       aria-label={asOf === undefined ? summary : `As of ${formatTime(asOf)}: ${summary}`}
+      data-not-live={asOf === undefined ? undefined : ""}
       className={cn(
         "flex h-5 min-w-40 items-stretch gap-px",
         asOf !== undefined && "opacity-40 grayscale",
@@ -59,18 +61,6 @@ export function StatusStrip({
           />
         );
       })}
-    </div>
-  );
-  if (asOf === undefined) return strip;
-  return (
-    <div data-not-live="" className="relative">
-      {strip}
-      {/* Said by the strip's own label; this is for the eye. */}
-      <span aria-hidden="true" className="absolute inset-0 flex items-center justify-center">
-        <span className="rounded-sm bg-surface/90 px-1.5 text-xs font-medium whitespace-nowrap">
-          as of {formatTime(asOf)}
-        </span>
-      </span>
     </div>
   );
 }

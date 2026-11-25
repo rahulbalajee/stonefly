@@ -17,6 +17,7 @@ import { ATTENTION_STATUSES, attentionQuery, STATUSES, statusOverviewQuery } fro
 import { ErrorPanel } from "@/components/error-panel";
 import { LabelChips } from "@/components/label-chips";
 import { LiveBanner } from "@/components/live-status";
+import { NoData } from "@/components/no-data";
 import { NotLive, shownAsOf } from "@/components/not-live";
 import { PageHeader } from "@/components/page-header";
 import { ReadFailed } from "@/components/read-failed";
@@ -225,9 +226,7 @@ function Measure({
   format: (value: number) => string;
 }) {
   const value = endpoint === undefined ? undefined : pick(endpoint);
-  if (endpoint === undefined || value === null || value === undefined) {
-    return <span className="text-muted">None</span>;
-  }
+  if (endpoint === undefined || value === null || value === undefined) return <NoData />;
   return <span title={`${endpoint.name}: ${format(value)}`}>{format(value)}</span>;
 }
 

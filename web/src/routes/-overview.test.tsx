@@ -90,7 +90,8 @@ describe("the overview", () => {
       "Last 60 minutes, oldest first: up for 56 min, degraded for 4 min. The last 5 min are still counting.",
     );
     expect(hour.querySelectorAll("[data-provisional]")).toHaveLength(5);
-    expect(within(rowOf("Example News")).getAllByRole("cell")[4]).toHaveTextContent("None");
+    // A measure the endpoint has not got reads as the strip's legend says it: no data.
+    expect(within(rowOf("Example News")).getAllByRole("cell")[4]).toHaveTextContent(/^No data$/);
     // One endpoint: nothing to say which, and nothing disagrees.
     expect(within(rowOf("Example News")).getAllByRole("cell")[3]).toHaveTextContent(/^$/);
     expect(within(rowOf("Example News")).getAllByRole("cell")[2]).toHaveTextContent(
@@ -311,6 +312,9 @@ describe("the overview", () => {
     expect(within(row).getAllByRole("cell")[0]).toHaveTextContent(/^Degradedas of \d/);
     expect(within(row).getByRole("img")).toHaveAccessibleName(/^As of \d.*: Last 60 minutes/);
     expect(within(row).getByText("Degraded").closest("[data-not-live]")).not.toBeNull();
+    // Written once, by the badge: nothing is drawn over the strip's cells.
+    expect(within(row).getAllByText(/as of \d/)).toHaveLength(1);
+    expect(within(row).getAllByRole("cell")[3]).not.toHaveTextContent(/as of/);
 
     held = undefined;
     release();
