@@ -94,6 +94,13 @@ pub(crate) struct Cli {
           value_parser = clap::value_parser!(u32).range(1_000..=10_000_000))]
     pub(crate) upload_buffer: u32,
 
+    /// The most bytes of observations held while the control plane cannot take them, counted
+    /// as the JSON they are sent as; past it the oldest are dropped and counted. A typical
+    /// observation is about 1 KB, so the default holds the default number of observations.
+    #[arg(long, env = "STONEFLY_AGENT_UPLOAD_BUFFER_BYTES", default_value_t = 128 * 1024 * 1024,
+          value_parser = clap::value_parser!(u64).range(16 * 1024 * 1024..=4 * 1024 * 1024 * 1024))]
+    pub(crate) upload_buffer_bytes: u64,
+
     /// The most renditions of one ladder the agent reads, in ladder order. A ladder that lists
     /// more is probed as far as this and its endpoint reads degraded, saying how many were
     /// left out. Real ladders list about 30 at most; raise it only for one that lists more.
@@ -293,6 +300,7 @@ mod tests {
         assert_eq!(cli.request_timeout, Duration::from_secs(10));
         assert_eq!(cli.poll_timeout, Duration::from_secs(40));
         assert_eq!(cli.upload_buffer, 100_000);
+        assert_eq!(cli.upload_buffer_bytes, 128 * 1024 * 1024);
         assert_eq!(cli.probe_tests_at_once, 4);
         assert_eq!(cli.max_renditions, 64);
         assert_eq!(cli.playlist_fetches_at_once, 256);
@@ -369,6 +377,7 @@ mod tests {
         assert!(parse(&["--request-timeout", "-5s"]).is_err());
         assert!(parse(&["--request-timeout", "soon"]).is_err());
         assert!(parse(&["--upload-buffer", "10"]).is_err());
+        assert!(parse(&["--upload-buffer-bytes", "1000"]).is_err());
         assert!(parse(&["--max-renditions", "4"]).is_err());
         assert!(parse(&["--max-renditions", "1000"]).is_err());
         assert!(parse(&["--playlist-fetches-at-once", "8"]).is_err());

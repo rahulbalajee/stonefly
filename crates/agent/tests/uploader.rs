@@ -20,8 +20,10 @@ use stonefly_agent_core::supervisor::Event;
 use stonefly_agent_core::uploader::{Uploader, UploaderSettings};
 use stonefly_application::ports::Clock;
 use stonefly_protocol::{
-    AssignmentsResponse, BatchReceipt, Capabilities, FencedEndpoint, ObservationBatch,
-    ProbeTestResult, RegisterRequest, RegisterResponse, Sample, SampleOutcome, StaleGeneration,
+    AssignmentsResponse, BatchReceipt, Capabilities, EndpointReport, Failure, FailureKind,
+    FencedEndpoint, LadderOutcome, LadderRead, ObservationBatch, Poll, ProbeTestResult,
+    ReadOutcome, RegisterRequest, RegisterResponse, RenditionRead, RequestRecord, Sample,
+    SampleOutcome, StaleGeneration,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -64,6 +66,8 @@ struct FakePlane {
     stored: Mutex<Vec<(Uuid, Uuid)>>,
     /// The sample sequence numbers stored, in the order stored.
     stored_samples: Mutex<Vec<u64>>,
+    /// Every report stored, in the order stored.
+    stored_reports: Mutex<Vec<EndpointReport>>,
 }
 
 impl FakePlane {
@@ -79,7 +83,12 @@ impl FakePlane {
             received: Mutex::new(Vec::new()),
             stored: Mutex::new(Vec::new()),
             stored_samples: Mutex::new(Vec::new()),
+            stored_reports: Mutex::new(Vec::new()),
         })
+    }
+
+    fn stored_reports(&self) -> Vec<EndpointReport> {
+        self.stored_reports.lock().unwrap().clone()
     }
 
     fn received(&self) -> Vec<Received> {
@@ -148,6 +157,7 @@ impl ControlPlane for FakePlane {
                         .lock()
                         .unwrap()
                         .extend(report.samples.iter().map(|sample| sample.sequence));
+                    self.stored_reports.lock().unwrap().push(report.clone());
                 }
             }
         }
@@ -192,6 +202,60 @@ fn sample(sequence: u64, at: Timestamp) -> Sample {
             bytes: 500_000,
         },
         request: None,
+    }
+}
+
+/// The request behind an observation, with a URL of `length` bytes.
+fn request(length: usize) -> RequestRecord {
+    RequestRecord {
+        url: format!("https://cdn.example.com/{}", "a".repeat(length)),
+        status: Some(200),
+        server_ip: None,
+        time_to_first_byte: None,
+        elapsed: SignedDuration::from_millis(40),
+        bytes: 1_000,
+        headers: Vec::new(),
+        redirects: Vec::new(),
+    }
+}
+
+/// A sample of endpoint 1 carrying a request whose URL is `length` bytes.
+fn heavy(sequence: u64, at: Timestamp, length: usize) -> Observed {
+    let mut sample = sample(sequence, at);
+    sample.request = Some(request(length));
+    Observed {
+        endpoint_id: Uuid::from_u128(1),
+        generation: 1,
+        item: Item::Sample(sample),
+    }
+}
+
+/// A round of endpoint 1: a ladder read and `renditions` failed rendition reads.
+fn round(renditions: usize, at: Timestamp) -> Observed {
+    let failure = Failure {
+        kind: FailureKind::Timeout,
+        status: None,
+        detail: String::new(),
+    };
+    Observed {
+        endpoint_id: Uuid::from_u128(1),
+        generation: 1,
+        item: Item::Poll(Poll {
+            ladder: Some(LadderRead {
+                started_at: at,
+                outcome: LadderOutcome::Failed(failure.clone()),
+                request: None,
+            }),
+            renditions: (0..renditions)
+                .map(|index| RenditionRead {
+                    rendition: format!("r{index}/index.m3u8"),
+                    started_at: at,
+                    elapsed: SignedDuration::from_millis(10),
+                    outcome: ReadOutcome::Failed(failure.clone()),
+                    request: Some(request(20)),
+                })
+                .collect(),
+        }),
     }
 }
 
@@ -528,4 +592,135 @@ async fn a_single_observation_too_large_is_dropped() {
     let (plane, uploader) = running.finish().await;
     assert_eq!(plane.stored_sequences(), [1]);
     assert_eq!(uploader.stats().dropped, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_buffer_is_bounded_in_bytes_and_drops_the_oldest() {
+    // Each sample carries a 2 KB request; 40 KB of buffer keeps about the newest 18.
+    let settings = UploaderSettings {
+        max_buffered_bytes: 40_000,
+        ..UploaderSettings::default()
+    };
+    let running = start(settings);
+    running.plane.down.store(true, Ordering::SeqCst);
+    for sequence in 0..100 {
+        assert!(
+            running
+                .sink
+                .emit(heavy(sequence, running.clock.now(), 2_000))
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    running.plane.down.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let (plane, uploader) = running.finish().await;
+    let stored = plane.stored_sequences();
+    let first = stored[0];
+    assert_eq!(
+        stored,
+        (first..100).collect::<Vec<_>>(),
+        "the newest, in order"
+    );
+    assert!((15..=22).contains(&stored.len()), "{} kept", stored.len());
+    let stats = uploader.stats();
+    assert_eq!((stats.dropped, stats.delivered), (first, 100 - first));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_is_bounded_in_bytes_as_well_as_in_observations() {
+    let settings = UploaderSettings {
+        batch_bytes: 10_000,
+        ..UploaderSettings::default()
+    };
+    let running = start(settings);
+    for sequence in 0..20 {
+        running
+            .sink
+            .emit(heavy(sequence, running.clock.now(), 2_000));
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (plane, uploader) = running.finish().await;
+    let sizes: Vec<usize> = plane
+        .received()
+        .iter()
+        .map(|received| serde_json::to_vec(&received.batch).unwrap().len())
+        .collect();
+    assert!(sizes.len() >= 4, "{sizes:?}");
+    assert!(sizes.iter().all(|size| *size <= 10_500), "{sizes:?}");
+    assert_eq!(plane.stored_sequences(), (0..20).collect::<Vec<_>>());
+    assert_eq!(uploader.stats().delivered, 20);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_over_the_batch_limit_goes_as_rounds_that_fit() {
+    let running = start(UploaderSettings::default());
+    running.sink.emit(round(450, running.clock.now()));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (plane, uploader) = running.finish().await;
+    let counts: Vec<usize> = plane
+        .received()
+        .iter()
+        .map(|received| received.batch.observation_count())
+        .collect();
+    assert!(counts.iter().all(|count| *count <= 200), "{counts:?}");
+    assert_eq!(counts.iter().sum::<usize>(), 451);
+    let reports = plane.stored_reports();
+    let polls: Vec<&Poll> = reports.iter().flat_map(|report| &report.polls).collect();
+    assert_eq!(polls.iter().filter(|poll| poll.ladder.is_some()).count(), 1);
+    let read: BTreeSet<&str> = polls
+        .iter()
+        .flat_map(|poll| poll.renditions.iter().map(|read| read.rendition.as_str()))
+        .collect();
+    assert_eq!(read.len(), 450, "every read delivered once");
+    assert_eq!(uploader.stats().delivered, 451);
+    assert_eq!(uploader.stats().dropped, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_single_round_or_observation_too_large_is_split_or_trimmed_never_lost() {
+    let running = start(UploaderSettings::default());
+    // A round of five observations alone in its batch: halved into two rounds, the ladder
+    // read with the first.
+    running
+        .plane
+        .refusals
+        .lock()
+        .unwrap()
+        .push(ControlError::TooLarge("over the body limit".to_owned()));
+    running.sink.emit(round(4, running.clock.now()));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let reports = running.plane.stored_reports();
+    let polls: Vec<usize> = reports
+        .iter()
+        .flat_map(|report| &report.polls)
+        .map(|poll| usize::from(poll.ladder.is_some()) + poll.renditions.len())
+        .collect();
+    assert_eq!(polls, [3, 2]);
+
+    // One observation too large: sent again without its request record, which is where a
+    // server's size goes; delivered, counted as trimmed rather than dropped.
+    running
+        .plane
+        .refusals
+        .lock()
+        .unwrap()
+        .push(ControlError::TooLarge("over the body limit".to_owned()));
+    running.sink.emit(heavy(7, running.clock.now(), 2_000));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let reports = running.plane.stored_reports();
+    let sample = &reports.last().unwrap().samples[0];
+    assert_eq!(sample.sequence, 7);
+    assert_eq!(sample.request, None);
+
+    // Still too large without it: dropped and counted.
+    running.plane.refusals.lock().unwrap().extend([
+        ControlError::TooLarge("over the body limit".to_owned()),
+        ControlError::TooLarge("over the body limit".to_owned()),
+    ]);
+    running.sink.emit(heavy(8, running.clock.now(), 2_000));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (plane, uploader) = running.finish().await;
+    assert_eq!(plane.stored_sequences(), [7]);
+    let stats = uploader.stats();
+    assert_eq!((stats.delivered, stats.dropped), (6, 1));
 }

@@ -106,6 +106,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         },
         uploader: UploaderSettings {
             max_buffered: usize::try_from(cli.upload_buffer).context("upload buffer too large")?,
+            max_buffered_bytes: usize::try_from(cli.upload_buffer_bytes)
+                .context("upload buffer bytes too large")?,
             ..UploaderSettings::default()
         },
         probe_tests_at_once: usize::try_from(cli.probe_tests_at_once)

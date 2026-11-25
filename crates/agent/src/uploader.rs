@@ -1,14 +1,20 @@
 //! The uploader: what sessions observe, sent to the control plane in batches.
 //!
-//! A batch goes when 200 observations are waiting or when the oldest has waited 2 s, so a busy
-//! agent sends full batches and a quiet one is never more than 2 s late. One batch is in
+//! A batch goes when 200 observations (or 4 MiB of them) are waiting or when the oldest has
+//! waited 2 s, so a busy agent sends full batches and a quiet one is never more than 2 s late.
+//! A round with more reads than a batch holds goes as several rounds. One batch is in
 //! flight at a time, so batches land in the order observed, and a batch that failed is sent
 //! again as it was, under the same batch id, so an answer lost on the way does not store it
 //! twice (ADR 0013). Waits between attempts back off with jitter.
 //!
 //! Through an outage the buffer keeps the last 5 minutes: older observations would be refused
 //! as too old by ingestion anyway (the staleness window has long passed), so the oldest go
-//! first, counted. A cap on the number buffered bounds memory on a busy agent the same way.
+//! first, counted. Caps on the number buffered and on their bytes bound memory on a busy agent
+//! the same way.
+//!
+//! A 413 is never the end of an observation: the batch goes again as two, a round alone as two
+//! rounds, an observation alone without its request record; only one still too large then is
+//! dropped, counted and logged.
 //!
 //! A 409 `stale_generation` lists sessions that no longer hold their assignment: the
 //! supervisor stops them, their buffered observations are dropped, and the rest of the batch,
@@ -21,6 +27,7 @@ use std::time::Duration;
 
 use stonefly_protocol::{
     BatchReceipt, EndpointReport, FencedEndpoint, MAX_OBSERVATIONS_PER_BATCH, ObservationBatch,
+    Poll,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -34,6 +41,11 @@ use crate::link::Link;
 use crate::sink::{Item, Observed};
 use crate::supervisor::Event;
 
+/// The default of `STONEFLY_AGENT_UPLOAD_BUFFER_BYTES`. A rendition read with its request
+/// record is about 0.9 KB of JSON, so the 100,000 observations the count allows take about
+/// 90 MB; this keeps them and bounds the buffer when observations are larger than that.
+pub const DEFAULT_BUFFER_BYTES: usize = 128 * 1024 * 1024;
+
 /// How the uploader batches and buffers. The defaults are plan 4.2's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UploaderSettings {
@@ -45,6 +57,13 @@ pub struct UploaderSettings {
     pub keep_for: Duration,
     /// The most observations buffered; past it the oldest are dropped.
     pub max_buffered: usize,
+    /// The most bytes buffered, counted as the JSON they are sent as; past it the oldest are
+    /// dropped. Observations differ in size (a request record can hold kilobytes of URLs and
+    /// headers), so a count alone does not bound memory.
+    pub max_buffered_bytes: usize,
+    /// A batch goes as soon as this many bytes wait; never more in one batch, unless one
+    /// observation alone is larger. Half the server's default body limit (8 MiB).
+    pub batch_bytes: usize,
     /// The first retry wait; it doubles on each failure up to `retry_max`.
     pub retry_min: Duration,
     pub retry_max: Duration,
@@ -59,6 +78,8 @@ impl Default for UploaderSettings {
             batch_observations: 200,
             keep_for: Duration::from_secs(5 * 60),
             max_buffered: 100_000,
+            max_buffered_bytes: DEFAULT_BUFFER_BYTES,
+            batch_bytes: 4 * 1024 * 1024,
             retry_min: Duration::from_secs(1),
             retry_max: Duration::from_secs(10),
             drain_for: Duration::from_secs(5),
@@ -183,33 +204,33 @@ impl Uploader {
     }
 
     fn push(&self, state: &mut State, observed: Observed) {
-        let count = observed.item.observation_count();
         if state
             .fenced
             .get(&observed.endpoint_id)
             .is_some_and(|refused| observed.generation <= *refused)
         {
-            self.fenced(count);
+            self.fenced(observed.item.observation_count());
             return;
         }
-        state.held_count += count;
-        state.buffer.push_back(Entry {
-            at: Instant::now(),
-            count,
-            observed,
-        });
+        let at = Instant::now();
+        for observed in fit(observed, batch_limit(&self.settings)) {
+            state.hold_back(Entry::new(observed, at));
+        }
         self.enforce_cap(state);
         self.prune(state, Instant::now());
     }
 
-    /// Drops the oldest observations past the cap. Not while a batch is in flight: its
-    /// observations are the oldest, and whether they are delivered is not known yet, so the
-    /// cap waits for the answer (the buffer may exceed it by what arrives meanwhile).
+    /// Drops the oldest observations past the caps, in count and in bytes. Not while a batch
+    /// is in flight: its observations are the oldest, and whether they are delivered is not
+    /// known yet, so the caps wait for the answer (the buffer may exceed them by what arrives
+    /// meanwhile).
     fn enforce_cap(&self, state: &mut State) {
         if state.in_flight {
             return;
         }
-        while state.held_count > self.settings.max_buffered {
+        while state.held.count > self.settings.max_buffered
+            || state.held.bytes > self.settings.max_buffered_bytes
+        {
             let Some(oldest) = state.pop_oldest() else {
                 break;
             };
@@ -220,31 +241,36 @@ impl Uploader {
     /// Drops what is too old to be judged: ingestion would refuse it.
     fn prune(&self, state: &mut State, now: Instant) {
         let old = |entry: &Entry| now.saturating_duration_since(entry.at) >= self.settings.keep_for;
-        let mut dropped = 0;
+        let mut gone: Vec<Entry> = Vec::new();
         // A batch in flight is left alone: it may be stored, and it is counted when answered.
-        if let Some(pending) = state.pending.as_mut().filter(|_| !state.in_flight) {
-            pending.entries.retain(|entry| {
-                let keep = !old(entry);
-                if !keep {
-                    dropped += entry.count;
-                }
-                keep
-            });
-            if pending.entries.is_empty() {
-                state.pending = None;
-                state.retry_at = None;
-            }
+        if !state.in_flight
+            && let Some(pending) = state.pending.as_mut()
+        {
+            let (expired, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut pending.entries)
+                .into_iter()
+                .partition(|entry| old(entry));
+            pending.entries = kept;
+            gone.extend(expired);
+        }
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.entries.is_empty())
+        {
+            state.pending = None;
+            state.retry_at = None;
         }
         while state.buffer.front().is_some_and(old) {
             if let Some(entry) = state.buffer.pop_front() {
-                dropped += entry.count;
+                gone.push(entry);
             }
         }
-        if dropped > 0 {
-            state.held_count = state.held_count.saturating_sub(dropped);
-            self.dropped(dropped, "too_old");
+        if !gone.is_empty() {
+            state.release(&gone);
+            self.dropped(gone.iter().map(|entry| entry.count).sum(), "too_old");
         }
-        metrics::gauge!("stonefly_agent_upload_buffered_observations").set(state.held_count as f64);
+        metrics::gauge!("stonefly_agent_upload_buffered_observations").set(state.held.count as f64);
+        metrics::gauge!("stonefly_agent_upload_buffered_bytes").set(state.held.bytes as f64);
     }
 
     /// Starts sending the pending batch, or a new one from the buffer.
@@ -255,7 +281,8 @@ impl Uploader {
         let now = Instant::now();
         self.prune(state, now);
         if state.pending.is_none() {
-            state.pending = state.take_batch(self.settings.batch_observations);
+            state.pending =
+                state.take_batch(batch_limit(&self.settings), self.settings.batch_bytes);
         }
         let pending = state.pending.as_ref()?;
         let batch = ObservationBatch {
@@ -285,6 +312,8 @@ impl Uploader {
         let Some(pending) = state.pending.take() else {
             return;
         };
+        // None of the batch is held any more, unless it is put back below.
+        state.release(&pending.entries);
         match result {
             Ok(receipt) => {
                 self.receipt(&receipt);
@@ -298,25 +327,7 @@ impl Uploader {
                 }
                 self.delivered(state, pending.count().saturating_sub(fenced_now));
             }
-            Err(ControlError::TooLarge(detail)) => {
-                state.held_count = state.held_count.saturating_sub(pending.count());
-                if pending.entries.len() > 1 {
-                    // Nothing was stored: send it as two batches, each under a new id.
-                    tracing::warn!(%detail, "the batch was too large: splitting it");
-                    let mut entries = pending.entries;
-                    let rest = entries.split_off(entries.len() / 2);
-                    for entry in rest.into_iter().rev() {
-                        state.held_count += entry.count;
-                        state.buffer.push_front(entry);
-                    }
-                    let pending = Pending::new(entries);
-                    state.held_count += pending.count();
-                    state.pending = Some(pending);
-                } else {
-                    tracing::error!(%detail, "one observation too large to send: dropped");
-                    self.dropped(pending.count(), "too_large");
-                }
-            }
+            Err(ControlError::TooLarge(detail)) => self.too_large(state, pending, &detail),
             Err(ControlError::Refused {
                 status,
                 code,
@@ -324,7 +335,6 @@ impl Uploader {
             }) => {
                 // Sending it again cannot help: a bug on one side. Dropped, loudly.
                 tracing::error!(status, %code, %detail, "the control plane refused a batch: dropped");
-                state.held_count = state.held_count.saturating_sub(pending.count());
                 self.dropped(pending.count(), "refused");
                 state.backoff.reset();
             }
@@ -340,10 +350,51 @@ impl Uploader {
                 metrics::counter!("stonefly_agent_upload_failures_total").increment(1);
                 let wait = state.backoff.next_wait();
                 state.retry_at = Some(Instant::now() + wait);
-                state.pending = Some(pending);
+                state.hold_pending(pending);
             }
         }
         self.enforce_cap(state);
+    }
+
+    /// A 413: nothing was stored. A batch of several entries goes again as two, each under a
+    /// new id; one round alone goes as two rounds; one observation alone goes again without
+    /// its request record, which is where a server's sizes go (URLs, redirects, headers). Only
+    /// an observation still too large without it is dropped, counted.
+    fn too_large(&self, state: &mut State, pending: Pending, detail: &str) {
+        let mut entries = pending.entries;
+        if entries.len() > 1 {
+            tracing::warn!(%detail, "the batch was too large: splitting it");
+            let rest = entries.split_off(entries.len() / 2);
+            for entry in rest.into_iter().rev() {
+                state.hold_front(entry);
+            }
+            state.hold_pending(Pending::new(entries));
+            return;
+        }
+        let Some(entry) = entries.pop() else {
+            return;
+        };
+        match shrink(entry) {
+            Shrunk::Halves(halves) => {
+                let (first, second) = *halves;
+                tracing::warn!(%detail, "one round too large to send: sending it as two");
+                metrics::counter!("stonefly_agent_polls_split_total").increment(1);
+                state.hold_front(second);
+                state.hold_pending(Pending::new(vec![first]));
+            }
+            Shrunk::Trimmed(entry) => {
+                tracing::warn!(
+                    %detail,
+                    "one observation too large to send: sending it without its request record"
+                );
+                metrics::counter!("stonefly_agent_observations_trimmed_total").increment(1);
+                state.hold_pending(Pending::new(vec![entry]));
+            }
+            Shrunk::Unchanged(entry) => {
+                tracing::error!(%detail, "one observation too large to send: dropped");
+                self.dropped(entry.count, "too_large");
+            }
+        }
     }
 
     /// Stops a fenced session and drops what it still has buffered: everything of a
@@ -365,28 +416,22 @@ impl Uploader {
         let Some(refused) = refused else {
             return;
         };
+        let stale = |entry: &Entry| {
+            entry.observed.endpoint_id == fenced.endpoint_id && entry.observed.generation <= refused
+        };
         let in_batch: usize = pending
             .entries
             .iter()
-            .filter(|entry| {
-                entry.observed.endpoint_id == fenced.endpoint_id
-                    && entry.observed.generation <= refused
-            })
+            .filter(|entry| stale(entry))
             .map(|entry| entry.count)
             .sum();
         *fenced_now += in_batch;
-        let before = state.buffer.len();
-        let mut buffered = 0;
-        state.buffer.retain(|entry| {
-            let stale = entry.observed.endpoint_id == fenced.endpoint_id
-                && entry.observed.generation <= refused;
-            if stale {
-                buffered += entry.count;
-            }
-            !stale
-        });
-        debug_assert!(state.buffer.len() <= before);
-        state.held_count = state.held_count.saturating_sub(in_batch + buffered);
+        let (dropped, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut state.buffer)
+            .into_iter()
+            .partition(stale);
+        state.buffer = kept.into();
+        state.release(&dropped);
+        let buffered: usize = dropped.iter().map(|entry| entry.count).sum();
         self.fenced(in_batch + buffered);
         let entry = state.fenced.entry(fenced.endpoint_id).or_insert(refused);
         *entry = (*entry).max(refused);
@@ -395,7 +440,6 @@ impl Uploader {
     }
 
     fn delivered(&self, state: &mut State, count: usize) {
-        state.held_count = state.held_count.saturating_sub(count);
         if state.failing {
             tracing::info!("observations are delivered again");
         }
@@ -437,12 +481,175 @@ impl Uploader {
     }
 }
 
-/// One buffered observation and when it arrived.
+/// The most observations one batch holds: the setting, within the protocol's limit.
+fn batch_limit(settings: &UploaderSettings) -> usize {
+    settings
+        .batch_observations
+        .clamp(1, MAX_OBSERVATIONS_PER_BATCH)
+}
+
+/// One observation as the buffer holds it: when it arrived, and its size in observations and
+/// in bytes of JSON.
 #[derive(Debug)]
 struct Entry {
     at: Instant,
     count: usize,
+    bytes: usize,
     observed: Observed,
+}
+
+impl Entry {
+    fn new(observed: Observed, at: Instant) -> Self {
+        Self {
+            at,
+            count: observed.item.observation_count(),
+            bytes: json_size(&observed.item),
+            observed,
+        }
+    }
+}
+
+/// The size of an item's JSON, counted without building it.
+fn json_size(item: &Item) -> usize {
+    let mut counter = Counter(0);
+    // Writing to a counter cannot fail, and the protocol's types always serialise.
+    let _ = match item {
+        Item::Poll(poll) => serde_json::to_writer(&mut counter, poll),
+        Item::Sample(sample) => serde_json::to_writer(&mut counter, sample),
+    };
+    counter.0
+}
+
+struct Counter(usize);
+
+impl std::io::Write for Counter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// An observation as batches can carry it: a round with more reads than one batch holds goes
+/// as several rounds, the ladder read with the first, never dropped for its size. Counted:
+/// the server stores a row per round, so it is visible as more rows. The checks judge each
+/// read on its own, in time order (ADR 0012), so how a round is cut changes no verdict.
+fn fit(observed: Observed, most: usize) -> Vec<Observed> {
+    let Item::Poll(poll) = observed.item else {
+        return vec![observed];
+    };
+    let mut parts = Vec::new();
+    let mut rest = poll;
+    while observation_count(&rest) > most {
+        let (first, second) = split_poll(rest, most);
+        parts.push(first);
+        rest = second;
+    }
+    parts.push(rest);
+    if parts.len() > 1 {
+        tracing::warn!(
+            endpoint_id = %observed.endpoint_id,
+            rounds = parts.len(),
+            "a round with more reads than a batch holds: sending it as several"
+        );
+        metrics::counter!("stonefly_agent_polls_split_total").increment(1);
+    }
+    parts
+        .into_iter()
+        .map(|poll| Observed {
+            endpoint_id: observed.endpoint_id,
+            generation: observed.generation,
+            item: Item::Poll(poll),
+        })
+        .collect()
+}
+
+fn observation_count(poll: &Poll) -> usize {
+    usize::from(poll.ladder.is_some()) + poll.renditions.len()
+}
+
+/// Splits a round so the first part holds `first` observations (at least one), the ladder
+/// read first when the round had one.
+fn split_poll(mut poll: Poll, first: usize) -> (Poll, Poll) {
+    let ladder = usize::from(poll.ladder.is_some());
+    let take = first
+        .max(1)
+        .saturating_sub(ladder)
+        .min(poll.renditions.len());
+    let rest = poll.renditions.split_off(take);
+    (
+        poll,
+        Poll {
+            ladder: None,
+            renditions: rest,
+        },
+    )
+}
+
+/// What a 413 makes of one entry.
+enum Shrunk {
+    /// A round of several observations, as two rounds.
+    Halves(Box<(Entry, Entry)>),
+    /// One observation without its request record.
+    Trimmed(Entry),
+    /// Nothing left to make smaller.
+    Unchanged(Entry),
+}
+
+fn shrink(entry: Entry) -> Shrunk {
+    let Entry { at, observed, .. } = entry;
+    let Observed {
+        endpoint_id,
+        generation,
+        mut item,
+    } = observed;
+    let part = |item: Item| {
+        Entry::new(
+            Observed {
+                endpoint_id,
+                generation,
+                item,
+            },
+            at,
+        )
+    };
+    match item {
+        Item::Poll(poll) if observation_count(&poll) > 1 => {
+            let half = observation_count(&poll).div_ceil(2);
+            let (first, second) = split_poll(poll, half);
+            Shrunk::Halves(Box::new((
+                part(Item::Poll(first)),
+                part(Item::Poll(second)),
+            )))
+        }
+        Item::Poll(_) | Item::Sample(_) => {
+            if trim(&mut item) {
+                Shrunk::Trimmed(part(item))
+            } else {
+                Shrunk::Unchanged(part(item))
+            }
+        }
+    }
+}
+
+/// Takes the request records out of an item; `true` when it had any.
+fn trim(item: &mut Item) -> bool {
+    match item {
+        Item::Sample(sample) => sample.request.take().is_some(),
+        Item::Poll(poll) => {
+            let mut trimmed = poll
+                .ladder
+                .as_mut()
+                .is_some_and(|ladder| ladder.request.take().is_some());
+            for read in &mut poll.renditions {
+                trimmed |= read.request.take().is_some();
+            }
+            trimmed
+        }
+    }
 }
 
 /// The batch being sent: its entries, under the id it keeps until it is delivered.
@@ -465,12 +672,18 @@ impl Pending {
     }
 }
 
+/// What the buffer and the pending batch hold together.
+#[derive(Debug, Default, Clone, Copy)]
+struct Held {
+    count: usize,
+    bytes: usize,
+}
+
 #[derive(Debug)]
 struct State {
     buffer: VecDeque<Entry>,
     pending: Option<Pending>,
-    /// Observations held, in the pending batch and the buffer.
-    held_count: usize,
+    held: Held,
     retry_at: Option<Instant>,
     /// Whether the pending batch is being sent: then nothing is dropped from it.
     in_flight: bool,
@@ -485,7 +698,7 @@ impl State {
         Self {
             buffer: VecDeque::new(),
             pending: None,
-            held_count: 0,
+            held: Held::default(),
             retry_at: None,
             in_flight: false,
             backoff: Backoff::new(settings.retry_min, settings.retry_max),
@@ -495,17 +708,47 @@ impl State {
     }
 
     fn held(&self) -> usize {
-        self.held_count
+        self.held.count
+    }
+
+    fn hold(&mut self, entry: &Entry) {
+        self.held.count = self.held.count.saturating_add(entry.count);
+        self.held.bytes = self.held.bytes.saturating_add(entry.bytes);
+    }
+
+    fn release(&mut self, entries: &[Entry]) {
+        for entry in entries {
+            self.held.count = self.held.count.saturating_sub(entry.count);
+            self.held.bytes = self.held.bytes.saturating_sub(entry.bytes);
+        }
+    }
+
+    fn hold_back(&mut self, entry: Entry) {
+        self.hold(&entry);
+        self.buffer.push_back(entry);
+    }
+
+    fn hold_front(&mut self, entry: Entry) {
+        self.hold(&entry);
+        self.buffer.push_front(entry);
+    }
+
+    fn hold_pending(&mut self, pending: Pending) {
+        for entry in &pending.entries {
+            self.hold(entry);
+        }
+        self.pending = Some(pending);
     }
 
     /// When the next batch goes: the retry of the pending one, at once when a full batch
-    /// waits, when the oldest has waited long enough, or never while nothing waits.
+    /// waits (in observations or in bytes), when the oldest has waited long enough, or never
+    /// while nothing waits.
     fn wake(&self, settings: &UploaderSettings) -> Option<Instant> {
         if self.pending.is_some() {
             return Some(self.retry_at.unwrap_or_else(Instant::now));
         }
-        let buffered = self.held_count;
-        if buffered >= settings.batch_observations {
+        if self.held.count >= settings.batch_observations || self.held.bytes >= settings.batch_bytes
+        {
             return Some(Instant::now());
         }
         self.buffer
@@ -513,16 +756,19 @@ impl State {
             .map(|oldest| oldest.at + settings.flush_after)
     }
 
-    /// Takes the oldest observations, up to `most` (at least one entry, however large).
-    fn take_batch(&mut self, most: usize) -> Option<Pending> {
-        let most = most.clamp(1, MAX_OBSERVATIONS_PER_BATCH);
+    /// Takes the oldest observations, up to `most` and `most_bytes` (at least one entry,
+    /// however large).
+    fn take_batch(&mut self, most: usize, most_bytes: usize) -> Option<Pending> {
         let mut entries = Vec::new();
-        let mut count = 0;
+        let (mut count, mut bytes) = (0_usize, 0_usize);
         while let Some(next) = self.buffer.front() {
-            if !entries.is_empty() && count + next.count > most {
+            if !entries.is_empty()
+                && (count + next.count > most || bytes.saturating_add(next.bytes) > most_bytes)
+            {
                 break;
             }
             count += next.count;
+            bytes = bytes.saturating_add(next.bytes);
             if let Some(entry) = self.buffer.pop_front() {
                 entries.push(entry);
             }
@@ -545,7 +791,7 @@ impl State {
             self.retry_at = None;
         }
         if let Some(entry) = &entry {
-            self.held_count = self.held_count.saturating_sub(entry.count);
+            self.release(std::slice::from_ref(entry));
         }
         entry
     }
