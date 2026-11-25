@@ -130,7 +130,9 @@ at the request midpoint minus the server's) and reports it with each report and 
 server stores it on the agent and judges live-edge lag only while the offset is within the
 profile's `clock_offset_max`. Wherever an observation's time meets the server's clock it is
 first corrected by the offset its report carries: observations more than 5 minutes old or
-more than 30 s in the future on the server's clock are dropped and counted in the receipt, and
+more than 30 s in the future on the server's clock are dropped and counted in the receipt (a
+rendition read by its start and by its completion, when the state machine judges it, so a
+long elapsed time cannot carry an endpoint's clock and status changes into the future), and
 staleness counts from the newest observation so corrected (ADR 0015). The checks themselves
 compare an agent's times only with each other.
 

@@ -718,7 +718,8 @@ pub struct BatchReceipt {
     #[serde(default)]
     pub refused_too_old: u32,
     /// Observations dropped for being more than 30 seconds in the future on the server's
-    /// clock: the agent's clock is wrong and its offset does not say so.
+    /// clock (a rendition read by when it completes, since it is judged then): the agent's
+    /// clock is wrong and its offset does not say so, or a read's elapsed time is.
     #[serde(default)]
     pub refused_too_new: u32,
 }

@@ -848,6 +848,75 @@ async fn the_time_window_corrects_each_report_by_its_clock_offset() {
     assert_eq!((outcome.refused_too_old, outcome.refused_too_new), (1, 0));
 }
 
+/// A rendition read is judged when it completes, so its completion must be inside the window as
+/// well as its start: a read that starts in the window but whose elapsed time (the protocol
+/// allows up to a day) carries its completion past the future bound is dropped and counted as
+/// too new, as an observation from the future is. Kept, it moved the endpoint's clock and its
+/// status changes to that future time, and every later observation was judged at it. A read
+/// that starts too long ago is still counted once, as too old, however long it took.
+#[tokio::test]
+async fn a_rendition_read_completing_past_the_window_is_dropped_as_too_new() {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service.register(&who, registration()).await.unwrap();
+    h.agents.assign(endpoint(20, None), Some(agent()), 1, None);
+    let endpoint_20 = EndpointId::from_uuid(Uuid::from_u128(20));
+    let took = |at: Timestamp, sequence: u64, seconds: f64| {
+        let mut read = ok_read(at, sequence);
+        read.read.elapsed = SignedDuration::from_secs_f64(seconds);
+        read
+    };
+    let send = |batch: u128, reads: Vec<ReadInput>| {
+        h.ingest.ingest(
+            &who,
+            BatchInput {
+                agent: agent(),
+                batch_id: Uuid::from_u128(batch),
+                reports: vec![report(20, 1, reads)],
+            },
+        )
+    };
+    let outcome = send(
+        1,
+        vec![
+            ok_read(plus(&h, -4.0), 1),
+            // Starts in the window and completes a day later.
+            took(plus(&h, -3.0), 2, 86_400.0),
+            // Completes 31 s ahead, one past the bound.
+            took(plus(&h, 28.0), 3, 3.0),
+            // Too old to start with: once, as too old, whether or not it completes in time.
+            took(plus(&h, -301.0), 4, 2.0),
+            took(plus(&h, -301.0), 5, 400.0),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!((outcome.refused_too_old, outcome.refused_too_new), (2, 2));
+    let stored = h.agents.stored(endpoint_20).unwrap();
+    assert_eq!(stored.polls, 1);
+    // Each read completes 50 ms after it starts.
+    let completed = |at: f64| {
+        plus(&h, at)
+            .checked_add(SignedDuration::from_millis(50))
+            .unwrap()
+    };
+    let first = completed(-4.0);
+    assert_eq!(stored.state.last_observation_at(), Some(first));
+    assert!(stored.changes.iter().all(|change| change.at == first));
+
+    // The next ordinary read is judged at its own time, not at a day ahead.
+    let outcome = send(2, vec![ok_read(plus(&h, -1.0), 2)]).await.unwrap();
+    assert_eq!((outcome.refused_too_old, outcome.refused_too_new), (0, 0));
+    let stored = h.agents.stored(endpoint_20).unwrap();
+    assert_eq!(stored.state.last_observation_at(), Some(completed(-1.0)));
+
+    // A completion right at the bound is in the window.
+    let outcome = send(3, vec![took(plus(&h, 28.0), 3, 2.0)]).await.unwrap();
+    assert_eq!((outcome.refused_too_old, outcome.refused_too_new), (0, 0));
+    let stored = h.agents.stored(endpoint_20).unwrap();
+    assert_eq!(stored.state.last_observation_at(), Some(plus(&h, 30.0)));
+}
+
 /// A failed download still read bytes (a timeout or a cap can cut a body short after much of
 /// it arrived): the probe's egress counts them. Byte sums saturate instead of wrapping.
 #[test]

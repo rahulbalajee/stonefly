@@ -319,11 +319,22 @@ struct Refused {
 }
 
 impl Refused {
-    fn count(&mut self, at: Timestamp, oldest: Timestamp, newest: Timestamp) -> bool {
-        if at < oldest {
+    /// Whether an observation that starts at `start` and is judged at `judged` (a rendition
+    /// read when it completes, anything else when it starts) lies within `[oldest, newest]`,
+    /// counting it once when it does not: too old when it starts too early, else too new when
+    /// it ends too late. The judged time is what moves the endpoint's clock and stamps its
+    /// status changes, so a start inside the window is not enough.
+    fn count(
+        &mut self,
+        start: Timestamp,
+        judged: Timestamp,
+        oldest: Timestamp,
+        newest: Timestamp,
+    ) -> bool {
+        if start.min(judged) < oldest {
             self.too_old += 1;
             false
-        } else if at > newest {
+        } else if start.max(judged) > newest {
             self.too_new += 1;
             false
         } else {
@@ -333,20 +344,30 @@ impl Refused {
 }
 
 /// The report without the observations outside `[oldest, newest]` (server times), and how
-/// many were dropped. A round left without reads is dropped with them.
+/// many were dropped. A rendition read must start and complete inside it. A round left without
+/// reads is dropped with them.
 fn within(report: ReportInput, oldest: Timestamp, newest: Timestamp) -> (ReportInput, Refused) {
     let mut refused = Refused::default();
     let offset = report.clock_offset;
-    let mut keep = |at: Timestamp| refused.count(on_server_clock(at, offset), oldest, newest);
+    let mut keep = |start: Timestamp, judged: Timestamp| {
+        refused.count(
+            on_server_clock(start, offset),
+            on_server_clock(judged, offset),
+            oldest,
+            newest,
+        )
+    };
     let polls = report
         .polls
         .into_iter()
         .filter_map(|poll| {
-            let ladder = poll.ladder.filter(|ladder| keep(ladder.read.started_at));
+            let ladder = poll
+                .ladder
+                .filter(|ladder| keep(ladder.read.started_at, ladder.read.started_at));
             let renditions: Vec<_> = poll
                 .renditions
                 .into_iter()
-                .filter(|read| keep(read.read.started_at))
+                .filter(|read| keep(read.read.started_at, read.read.completed_at()))
                 .collect();
             (ladder.is_some() || !renditions.is_empty()).then_some(PollInput { ladder, renditions })
         })
@@ -354,7 +375,7 @@ fn within(report: ReportInput, oldest: Timestamp, newest: Timestamp) -> (ReportI
     let samples = report
         .samples
         .into_iter()
-        .filter(|sample| keep(sample.sample.started_at))
+        .filter(|sample| keep(sample.sample.started_at, sample.sample.started_at))
         .collect();
     (
         ReportInput {
