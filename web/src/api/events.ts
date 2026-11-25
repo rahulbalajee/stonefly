@@ -80,6 +80,12 @@ export const RESYNC_OVERDUE_MS = 10_000;
  * never fires `error`, and the browser notices it only minutes later.
  */
 export const SILENT_RECONNECT_MS = 35_000;
+/**
+ * A stream that stayed open this long (a heartbeat's gap) resets the reconnect backoff when
+ * it drops. One that a server opens and ends at once (`slow_consumer` after a large replay,
+ * a hub that keeps going stale) must keep backing off, not be retried every second.
+ */
+export const STABLE_OPEN_MS = 15_000;
 /** Nothing at all for this long, a heartbeat's gap and some: the connection has gone quiet. */
 const QUIET_AFTER_MS = 20_000;
 /**
@@ -255,6 +261,8 @@ export class LiveEvents {
   private source: EventSourceLike | undefined;
   private cursor: string | undefined;
   private failures = 0;
+  /** When the open stream said `ready`; undefined while none is open. */
+  private openSince: number | undefined;
   private users = 0;
   /** When the current wait for proof of life began: a start, or the last proof. */
   private liveSince: number | undefined;
@@ -348,6 +356,7 @@ export class LiveEvents {
     this.resyncTimer = undefined;
     this.overdueTimer = undefined;
     this.liveSince = undefined;
+    this.openSince = undefined;
     this.set({ connection: "idle", stale: false, silent: false });
   }
 
@@ -426,6 +435,10 @@ export class LiveEvents {
       this.resyncGeneration += 1;
       clearTimeout(this.resyncTimer);
     }
+    if (this.openSince !== undefined && Date.now() - this.openSince >= STABLE_OPEN_MS) {
+      this.failures = 0;
+    }
+    this.openSince = undefined;
     const delay = this.backoff(this.failures);
     this.failures += 1;
     this.reconnectTimer = setTimeout(() => this.connect(), delay);
@@ -482,7 +495,8 @@ export class LiveEvents {
   // ---- events -------------------------------------------------------------------------------
 
   private ready(data: StreamReadyEvent, resuming: boolean): void {
-    this.failures = 0;
+    // The backoff is reset only once this stream has stayed open a while (`dropped`).
+    this.openSince = Date.now();
     this.set({ connection: "open" });
     // An open stream alone proves nothing: a replica whose own view stopped up to 30 s ago
     // still opens one. Only a view newer than any seen counts, as for a heartbeat.

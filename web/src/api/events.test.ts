@@ -13,7 +13,13 @@ import {
   type StatusChangePage,
   type StatusOverview,
 } from "./client";
-import { LiveEvents, RESYNC_OVERDUE_MS, SILENT_RECONNECT_MS, STALE_AFTER_MS } from "./events";
+import {
+  LiveEvents,
+  RESYNC_OVERDUE_MS,
+  SILENT_RECONNECT_MS,
+  STABLE_OPEN_MS,
+  STALE_AFTER_MS,
+} from "./events";
 import { monitoringKeys } from "./monitoring";
 import { HISTORY_PAGE_SIZE } from "./status";
 
@@ -380,10 +386,61 @@ describe("the live event stream", () => {
     fake.latest().emit("ready", { live_from: "2027-01-15T08:00:10Z", replayed: 1 });
     expect(live.getSnapshot().connection).toBe("open");
     fake.latest().fail();
-    // A stream that opened resets the backoff.
-    vi.advanceTimersByTime(1_000);
+    // A stream that opened and dropped at once does not reset the backoff: four seconds now.
+    vi.advanceTimersByTime(3_999);
+    expect(fake.sources).toHaveLength(3);
+    vi.advanceTimersByTime(1);
     expect(fake.sources).toHaveLength(4);
     expect(fake.latest().resumedFrom).toBe("c1");
+  });
+
+  it("resets the backoff once a stream has stayed open a while", () => {
+    live.acquire();
+    fake.latest().fail();
+    vi.advanceTimersByTime(1_000);
+    fake.latest().fail();
+    vi.advanceTimersByTime(2_000);
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:03Z", replayed: 0 }, "c0");
+    vi.advanceTimersByTime(STABLE_OPEN_MS - 1);
+    fake.latest().fail();
+    // Not yet stable: the backoff goes on growing, to four seconds.
+    vi.advanceTimersByTime(3_999);
+    expect(fake.sources).toHaveLength(3);
+    vi.advanceTimersByTime(1);
+    expect(fake.sources).toHaveLength(4);
+
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:30Z", replayed: 0 });
+    heartbeatsFor(STABLE_OPEN_MS);
+    fake.latest().fail();
+    vi.advanceTimersByTime(999);
+    expect(fake.sources).toHaveLength(4);
+    vi.advanceTimersByTime(1);
+    expect(fake.sources).toHaveLength(5);
+
+    // Refused from then on (503), with no stream opening: the old stream's time counts no more.
+    fake.latest().fail();
+    vi.advanceTimersByTime(1_999);
+    expect(fake.sources).toHaveLength(5);
+    vi.advanceTimersByTime(1);
+    expect(fake.sources).toHaveLength(6);
+  });
+
+  it("backs off from a server that opens the stream and ends it at once, up to the cap", () => {
+    live.acquire();
+    const waits: number[] = [];
+    for (let attempt = 0; attempt < 7; attempt += 1) {
+      // Every stream says ready, then is closed (a slow consumer after a large replay).
+      fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 2_000 });
+      fake.latest().emit("closed", { reason: "slow_consumer" });
+      const before = fake.sources.length;
+      let waited = 0;
+      while (fake.sources.length === before) {
+        vi.advanceTimersByTime(1_000);
+        waited += 1_000;
+      }
+      waits.push(waited);
+    }
+    expect(waits).toEqual([1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
   });
 
   it("caps the backoff and spreads reconnects over its range", () => {
