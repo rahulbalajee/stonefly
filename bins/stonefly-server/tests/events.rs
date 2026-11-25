@@ -485,25 +485,44 @@ async fn a_follower_hears_a_failing_batch_resumes_and_loses_nothing_to_a_dead_li
     let mut follower = Follower::open(&server.app, None).await;
     assert_eq!(follower.next().await.0, "ready");
     ingest(&pool, &report(60, 1, 11, 100)).await;
-    let changes = follower.until("down").await;
-    let transitions: Vec<_> = changes
+    let recorded: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "select id, from_status, to_status from status_changes
+          where endpoint_id = $1 order by id",
+    )
+    .bind(Uuid::from_u128(ENDPOINT))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let full: Vec<_> = recorded
         .iter()
         .map(|(_, from, to)| (from.as_str(), to.as_str()))
         .collect();
     assert_eq!(
-        transitions,
+        full,
         [("unknown", "up"), ("up", "degraded"), ("degraded", "down")]
     );
+    // A follower that falls behind holds only each endpoint's newest change (ADR 0017), so
+    // under load it may hear fewer of them; what it hears is in order and ends with the
+    // newest, and each event carries the status now.
+    let changes = follower.until("down").await;
+    let mut rest = recorded.iter();
+    for (id, from, to) in &changes {
+        assert!(
+            rest.any(|(r, f, t)| r.to_string() == *id && f == from && t == to),
+            "{changes:?} is not an ordered subset of {recorded:?}"
+        );
+    }
+    assert_eq!(changes.last().unwrap().0, recorded[2].0.to_string());
 
     // A follower that saw only the first resumes with its id and is replayed the endpoint's
     // newest change: it carries the status now, which is all the follower shows.
-    let mut resumed = Follower::open(&server.app, Some(&changes[0].0)).await;
+    let mut resumed = Follower::open(&server.app, Some(&recorded[0].0.to_string())).await;
     let (_, _, ready) = resumed.next().await;
     assert_eq!(ready["replayed"], 1);
     let replayed = resumed.until("down").await;
     assert_eq!(
         replayed.iter().map(|c| c.0.clone()).collect::<Vec<_>>(),
-        [changes[2].0.clone()]
+        [recorded[2].0.to_string()]
     );
 
     // The listening connection dies; the stream recovers before the hub listens again and
@@ -520,7 +539,8 @@ async fn a_follower_hears_a_failing_batch_resumes_and_loses_nothing_to_a_dead_li
     ingest(&pool, &report(30, 10, 10, 200)).await;
     // The catch-up may repeat changes the follower has (harmless: each carries the status
     // now); then comes the recovery it missed.
-    let known: Vec<_> = changes.iter().map(|c| c.0.clone()).collect();
+    // The known ids are every recorded change, so a catch-up that repeats one is skipped.
+    let known: Vec<_> = recorded.iter().map(|c| c.0.to_string()).collect();
     let recovery = tokio::time::timeout(PATIENCE, async {
         loop {
             let (name, id, data) = follower.next().await;

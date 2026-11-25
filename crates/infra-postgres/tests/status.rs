@@ -1417,9 +1417,12 @@ async fn the_hub_listens_and_reads_on_connections_requests_cannot_take(pool: PgP
     )
     .await;
     let options = pool.connect_options().as_ref().clone();
+    // Generous timeouts to connect: a loaded machine can take longer than any short bound,
+    // and the test is about who waits, not how long a connection takes to open.
+    let patience = Duration::from_secs(5);
     let config = DbConfig {
         max_connections: 1,
-        acquire_timeout: Duration::from_millis(300),
+        acquire_timeout: patience,
         statement_timeout: Duration::from_secs(5),
         application_name: "stonefly-test".to_owned(),
     };
@@ -1435,7 +1438,6 @@ async fn the_hub_listens_and_reads_on_connections_requests_cannot_take(pool: PgP
     // Every connection of the shared pool is busy, as under a flood of requests.
     let _held = shared.acquire().await.unwrap();
 
-    let patience = Duration::from_secs(5);
     let mut listener = tokio::time::timeout(patience, feed.listen())
         .await
         .unwrap()
@@ -1457,11 +1459,16 @@ async fn the_hub_listens_and_reads_on_connections_requests_cannot_take(pool: PgP
             .unwrap(),
         [Announcement::Alive]
     );
-    // A follower's resume is a request like any other: it waits for the shared pool.
+    // A follower's resume is a request like any other: it waits for the shared pool, held
+    // above, while the hub's own reads went through.
     assert!(
-        feed.events_since(FeedScope::Tenant(tenant(HOME)), Uuid::nil(), 10)
-            .await
-            .is_err()
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            feed.events_since(FeedScope::Tenant(tenant(HOME)), Uuid::nil(), 10),
+        )
+        .await
+        .is_err(),
+        "a resume read did not wait for the shared pool"
     );
 }
 
