@@ -6,12 +6,14 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use stonefly_application::agents::{AgentPrincipal, AgentService, AgentSettings};
 use stonefly_application::audit::{AuditActor, AuditEntry};
 use stonefly_application::engine::{
@@ -520,7 +522,7 @@ async fn a_tokens_live_agents_are_capped_even_when_registering_at_once(pool: PgP
         .await
         .unwrap();
     // A connection for each, so none waits for another to finish.
-    let wide = sqlx::postgres::PgPoolOptions::new()
+    let wide = PgPoolOptions::new()
         .max_connections(10)
         .connect_with((*pool.connect_options()).clone())
         .await
@@ -1493,6 +1495,7 @@ async fn staleness_skips_a_row_an_ingestion_holds_instead_of_waiting(pool: PgPoo
 /// Ingestion and the engine as the server runs them, over the pool, on a clock the test moves.
 struct Server {
     clock: Arc<FixedClock>,
+    agents: Arc<AgentService>,
     ingest: IngestService,
     engine: EngineService,
     who: AgentPrincipal,
@@ -1514,6 +1517,7 @@ fn server(pool: &PgPool, at: Timestamp) -> Server {
     ));
     let store = Arc::new(PgEngineStore::new(pool.clone()));
     Server {
+        agents: agents.clone(),
         ingest: IngestService::new(
             Arc::new(PgIngestStore::new(pool.clone())),
             agents,
@@ -1696,6 +1700,202 @@ async fn deleting_an_endpoint_brings_its_channel_status_in_step(pool: PgPool) {
         channel_state(&pool).await,
         Some(("up".to_owned(), plus(90.0)))
     );
+}
+
+// --- a batch's reports side by side ---------------------------------------------------------
+
+/// A pool with room for more connections than ingestion is given, on the test's database, so
+/// only ingestion's own limit holds it back.
+async fn roomy_pool(pool: &PgPool) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(8)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap()
+}
+
+/// Ingests `report` through `store` as batch `batch` of agent A.
+async fn ingest_through(
+    store: &PgIngestStore,
+    batch: u128,
+    report: &ReportInput,
+    ids: &SequentialIds,
+) -> Result<IngestOutcome, RepoError> {
+    store.ingest(unit(batch, report), &Judge(report), ids).await
+}
+
+/// Sessions of the test's database waiting for a row lock.
+async fn waiting_for_locks(conn: &mut sqlx::PgConnection) -> i64 {
+    sqlx::query_scalar(
+        "select count(*) from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock'",
+    )
+    .fetch_one(conn)
+    .await
+    .unwrap()
+}
+
+/// Ingestion never runs more transactions at once than the connections it is given, whatever
+/// the batches: three reports held up behind their rows take two connections, and the third
+/// waits for one of them before it begins.
+#[sqlx::test(migrations = "../../migrations")]
+async fn ingestion_runs_no_more_transactions_at_once_than_its_connections(pool: PgPool) {
+    seed_assigned(&pool, 3).await;
+    let ids = Arc::new(SequentialIds::default());
+    for i in 0..3 {
+        ingest(
+            &pool,
+            AGENT_A,
+            10 + i,
+            &report(ENDPOINT + i, 1, vec![ok(0.0, 1)]),
+            &ids,
+        )
+        .await;
+    }
+    let store = Arc::new(
+        PgIngestStore::new(roomy_pool(&pool).await)
+            .with_connections(NonZeroUsize::new(2).unwrap(), Duration::from_secs(30)),
+    );
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("select 1 from endpoint_state for update")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let mut writers = Vec::new();
+    for i in 0..3 {
+        let (store, ids) = (store.clone(), ids.clone());
+        writers.push(tokio::spawn(async move {
+            let report = report(ENDPOINT + i, 1, vec![ok(2.0, 2)]);
+            ingest_through(&store, 20 + i, &report, &ids).await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(waiting_for_locks(&mut gate).await, 2);
+    gate.commit().await.unwrap();
+    for writer in writers {
+        assert!(matches!(
+            writer.await.unwrap(),
+            Ok(IngestOutcome::Stored { .. })
+        ));
+    }
+}
+
+/// A report that cannot get a connection within the wait is answered unavailable, for its
+/// agent to send again, instead of queueing without end behind a burst.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_report_that_cannot_get_a_connection_in_time_is_answered_unavailable(pool: PgPool) {
+    seed_assigned(&pool, 2).await;
+    let ids = Arc::new(SequentialIds::default());
+    ingest(
+        &pool,
+        AGENT_A,
+        10,
+        &report(ENDPOINT, 1, vec![ok(0.0, 1)]),
+        &ids,
+    )
+    .await;
+    let store = Arc::new(
+        PgIngestStore::new(roomy_pool(&pool).await)
+            .with_connections(NonZeroUsize::MIN, Duration::from_millis(300)),
+    );
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("select 1 from endpoint_state where endpoint_id = $1 for update")
+        .bind(Uuid::from_u128(ENDPOINT))
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let held = {
+        let (store, ids) = (store.clone(), ids.clone());
+        tokio::spawn(async move {
+            let report = report(ENDPOINT, 1, vec![ok(2.0, 2)]);
+            ingest_through(&store, 20, &report, &ids).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let other = report(ENDPOINT + 1, 1, vec![ok(2.0, 2)]);
+    let refused = tokio::time::timeout(
+        Duration::from_secs(5),
+        ingest_through(&store, 21, &other, &ids),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the report waited for a connection without end"));
+    assert!(
+        matches!(refused, Err(RepoError::Unavailable(_))),
+        "{refused:?}"
+    );
+    gate.commit().await.unwrap();
+    assert!(matches!(
+        held.await.unwrap(),
+        Ok(IngestOutcome::Stored { .. })
+    ));
+    assert_eq!(
+        ingest_through(&store, 21, &other, &ids).await.unwrap(),
+        IngestOutcome::Stored {
+            changes: vec![stonefly_domain::probe::StatusChange {
+                from: Status::Unknown,
+                to: Status::Up,
+                at: plus(2.08),
+                reason: "all checks pass".to_owned(),
+            }],
+            memory_reset: None,
+        }
+    );
+}
+
+/// A batch whose reports run side by side, every endpoint of one channel changing status three
+/// times in it, records each endpoint's changes once and in order, takes turns on the channel's row
+/// without deadlocking, and leaves the channel's status right.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_batch_ingested_side_by_side_records_every_change_once_and_the_channel_right(
+    pool: PgPool,
+) {
+    seed_assigned(&pool, 6).await;
+    let server = server(&pool, plus(30.0));
+    let ingest = IngestService::new(
+        Arc::new(
+            PgIngestStore::new(roomy_pool(&pool).await)
+                .with_connections(NonZeroUsize::new(6).unwrap(), Duration::from_secs(30)),
+        ),
+        server.agents.clone(),
+        server.clock.clone(),
+        Arc::new(SequentialIds::default()),
+        IngestWindow::default(),
+    )
+    .with_batch_concurrency(NonZeroUsize::new(6).unwrap());
+    let outcome = ingest
+        .ingest(
+            &server.who,
+            BatchInput {
+                agent: agent_id(AGENT_A),
+                batch_id: Uuid::from_u128(1),
+                reports: (0..6).map(|i| up_then_down(ENDPOINT + i)).collect(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.stored,
+        (0..6)
+            .map(|i| endpoint_id(ENDPOINT + i))
+            .collect::<Vec<_>>()
+    );
+    for i in 0..6 {
+        let changes: Vec<(String, String)> = changes_of(&pool, ENDPOINT + i)
+            .await
+            .into_iter()
+            .map(|(from, to, _, _, _)| (from, to))
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                ("unknown".to_owned(), "up".to_owned()),
+                ("up".to_owned(), "degraded".to_owned()),
+                ("degraded".to_owned(), "down".to_owned())
+            ],
+            "endpoint {i}"
+        );
+    }
+    assert_eq!(channel_state(&pool).await.unwrap().0, "down");
 }
 
 // --- the time bound of a transaction that records status changes (ADR 0015) ------------------

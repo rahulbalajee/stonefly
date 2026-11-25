@@ -5,7 +5,9 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
-use std::sync::Arc;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use jiff::{SignedDuration, Timestamp};
 use secrecy::{ExposeSecret, SecretString};
@@ -18,8 +20,9 @@ use stonefly_application::agents::{
 use stonefly_application::ingest::{BatchInput, IngestService, IngestWindow, judge_report};
 use stonefly_application::monitoring::{AuthProfileService, CreateAuthProfile, ProbeSecrets};
 use stonefly_application::ports::{
-    AssignedProfile, Clock, MemoryReset, MemoryResetCause, PollInput, ProbeTestStatus, ReadInput,
-    ReportInput, SampleInput,
+    AssignedProfile, Clock, IdGenerator, IngestOutcome, IngestStore, IngestUnit, MemoryReset,
+    MemoryResetCause, PollInput, ProbeTestStatus, ReadInput, RepoError, ReportInput, ReportJudge,
+    SampleInput,
 };
 use stonefly_domain::agents::{AgentId, AgentName, Capabilities, Region};
 use stonefly_domain::identity::{Actor, Forbidden, Permission, Role, TenantId, UserId};
@@ -955,6 +958,128 @@ async fn ingestion_needs_a_registered_agent_of_the_token() {
         refused,
         Err(AppError::NotFound { entity: "agent" })
     ));
+}
+
+/// A store that takes its time over each report, the later ones in the batch less, so they
+/// finish first, and counts how many it holds at once. The endpoints in `failing` fail; the
+/// odd ones are duplicates and the even ones stored.
+#[derive(Default)]
+struct SlowStore {
+    running: AtomicUsize,
+    most: AtomicUsize,
+    started: Mutex<Vec<EndpointId>>,
+    failing: Vec<EndpointId>,
+}
+
+#[async_trait::async_trait]
+impl IngestStore for SlowStore {
+    async fn ingest(
+        &self,
+        unit: IngestUnit<'_>,
+        _judge: &dyn ReportJudge,
+        _ids: &dyn IdGenerator,
+    ) -> Result<IngestOutcome, RepoError> {
+        let endpoint = unit.report.endpoint_id;
+        let position = {
+            let mut started = self.started.lock().unwrap();
+            started.push(endpoint);
+            started.len()
+        };
+        let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        let delay = 40_u64.saturating_sub(4 * u64::try_from(position).unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        if self.failing.contains(&endpoint) {
+            return Err(RepoError::Unavailable("the database went away".into()));
+        }
+        // Odd endpoints were stored before, so each outcome tells whose it is.
+        if endpoint.as_uuid().as_u128() % 2 == 1 {
+            return Ok(IngestOutcome::Duplicate);
+        }
+        Ok(IngestOutcome::Stored {
+            changes: Vec::new(),
+            memory_reset: None,
+        })
+    }
+}
+
+fn endpoint_id(n: u128) -> EndpointId {
+    EndpointId::from_uuid(Uuid::from_u128(n))
+}
+
+/// Ingestion over `store`, `limit` reports of a batch at once, and a batch of one report for
+/// each of `endpoints` (registered, so the heartbeat passes).
+async fn slow_ingest(
+    store: Arc<SlowStore>,
+    limit: usize,
+    endpoints: std::ops::Range<u128>,
+) -> Result<stonefly_application::ingest::BatchOutcome, AppError> {
+    let h = harness();
+    let who = principal(&h).await;
+    h.service.register(&who, registration()).await.unwrap();
+    let ingest = IngestService::new(
+        store,
+        h.service.clone(),
+        h.clock.clone(),
+        Arc::new(SequentialIds::default()),
+        IngestWindow::default(),
+    )
+    .with_batch_concurrency(NonZeroUsize::new(limit).unwrap());
+    let reports = endpoints
+        .map(|n| report(n, 1, vec![ok_read(plus(&h, -1.0), 1)]))
+        .collect();
+    ingest
+        .ingest(
+            &who,
+            BatchInput {
+                agent: agent(),
+                batch_id: Uuid::from_u128(1),
+                reports,
+            },
+        )
+        .await
+}
+
+/// A batch's reports run side by side, never more of them than the limit, and each endpoint's
+/// outcome comes back in the batch's order, though the later reports finish first.
+#[tokio::test]
+async fn a_batchs_reports_run_side_by_side_up_to_the_limit_and_answer_in_order() {
+    for limit in [1, 3, 8] {
+        let store = Arc::new(SlowStore::default());
+        let outcome = slow_ingest(store.clone(), limit, 20..28).await.unwrap();
+        assert_eq!(
+            outcome.stored,
+            [20, 22, 24, 26].map(endpoint_id),
+            "limit {limit}"
+        );
+        assert_eq!(
+            outcome.duplicates,
+            [21, 23, 25, 27].map(endpoint_id),
+            "limit {limit}"
+        );
+        assert_eq!(store.most.load(Ordering::SeqCst), limit, "limit {limit}");
+    }
+}
+
+/// A report that fails does not stop the others: every report of the batch runs to its end,
+/// and the batch then answers the failure, so the agent sends it again and the reports stored
+/// meanwhile are recognised as duplicates.
+#[tokio::test]
+async fn a_failing_report_does_not_stop_the_rest_of_its_batch() {
+    let store = Arc::new(SlowStore {
+        failing: vec![endpoint_id(21)],
+        ..SlowStore::default()
+    });
+    let refused = slow_ingest(store.clone(), 2, 20..26).await;
+    assert!(
+        matches!(refused, Err(AppError::Unavailable(_))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        *store.started.lock().unwrap(),
+        (20..26).map(endpoint_id).collect::<Vec<_>>()
+    );
 }
 
 // --- probe tests and the console --------------------------------------------------------------

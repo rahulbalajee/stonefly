@@ -1,5 +1,6 @@
 //! `stonefly-server api`: the public API, the agent listener and the operations endpoints.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,7 +28,7 @@ use stonefly_infra_postgres::{
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{AgentListenerArgs, ApiArgs, AuthArg};
+use crate::config::{ApiArgs, AuthArg};
 
 pub(crate) async fn run(args: ApiArgs) -> anyhow::Result<()> {
     args.validate().map_err(anyhow::Error::msg)?;
@@ -60,7 +61,7 @@ pub(crate) async fn run(args: ApiArgs) -> anyhow::Result<()> {
     };
     let shutdown = CancellationToken::new();
     let agent = agent_router(
-        agent_state(&pool, cipher.clone(), &args.agent, shutdown.clone())?,
+        agent_state(&pool, cipher.clone(), &args, shutdown.clone())?,
         &HttpLimits {
             // A held poll plus room for the answer.
             request_timeout: args.agent.long_poll_hold() + Duration::from_secs(10),
@@ -143,9 +144,10 @@ pub(crate) async fn run(args: ApiArgs) -> anyhow::Result<()> {
 fn agent_state(
     pool: &PgPool,
     cipher: Arc<dyn Cipher>,
-    args: &AgentListenerArgs,
+    api: &ApiArgs,
     shutdown: CancellationToken,
 ) -> anyhow::Result<AgentState> {
+    let args = &api.agent;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let ids: Arc<dyn IdGenerator> = Arc::new(UuidV7Generator);
     let agents_repo = Arc::new(PgAgentRepository::new(pool.clone()));
@@ -173,13 +175,19 @@ fn agent_state(
             clock.clone(),
             ids.clone(),
         )),
-        ingest: Arc::new(IngestService::new(
-            Arc::new(PgIngestStore::new(pool.clone())),
-            agents.clone(),
-            clock,
-            ids,
-            IngestWindow::default(),
-        )),
+        ingest: Arc::new(
+            IngestService::new(
+                Arc::new(PgIngestStore::new(pool.clone()).with_connections(
+                    nonzero(api.ingest.ingest_connections)?,
+                    api.db.db_acquire_timeout,
+                )),
+                agents.clone(),
+                clock,
+                ids,
+                IngestWindow::default(),
+            )
+            .with_batch_concurrency(nonzero(api.ingest.ingest_batch_concurrency)?),
+        ),
         agents,
         long_poll: LongPoll {
             hold: args.long_poll_hold(),
@@ -187,6 +195,14 @@ fn agent_state(
         },
         shutdown,
     })
+}
+
+/// A count clap already held to at least 1.
+fn nonzero(count: u32) -> anyhow::Result<NonZeroUsize> {
+    usize::try_from(count)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .context("a count that must be at least 1 is not")
 }
 
 /// The public API's services over PostgreSQL.

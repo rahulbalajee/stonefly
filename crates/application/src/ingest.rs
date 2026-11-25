@@ -6,12 +6,16 @@
 //! on any API replica, two replicas ingesting for one endpoint at once take turns on the row
 //! and record each transition once, and nothing judged is lost between judging and writing.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use futures_util::StreamExt;
+use futures_util::stream::FuturesOrdered;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use stonefly_domain::ValidationError;
 use stonefly_domain::agents::AgentId;
+use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::EndpointId;
 use stonefly_domain::probe::{
     CheckSet, EndpointState, FailureKind, LadderOutcome, Observations, ProbeProfile, ProfileKind,
@@ -23,7 +27,7 @@ use crate::AppError;
 use crate::agents::{AgentPrincipal, AgentService};
 use crate::ports::{
     Clock, IdGenerator, IngestOutcome, IngestStore, IngestUnit, JudgedPoll, JudgedSample,
-    Judgement, MemoryReset, PollInput, ReportInput, ReportJudge, SampleInput,
+    Judgement, MemoryReset, PollInput, RepoError, ReportInput, ReportJudge, SampleInput,
 };
 
 /// How far an observation's time may be from the server's clock, once corrected by the clock
@@ -73,18 +77,27 @@ pub struct BatchOutcome {
     pub newer_format: Vec<(EndpointId, i64)>,
 }
 
+/// How many of one batch's reports are ingested at once unless set otherwise
+/// ([`IngestService::with_batch_concurrency`]).
+pub const DEFAULT_BATCH_CONCURRENCY: NonZeroUsize = match NonZeroUsize::new(4) {
+    Some(limit) => limit,
+    None => NonZeroUsize::MIN,
+};
+
 pub struct IngestService {
     store: Arc<dyn IngestStore>,
     agents: Arc<AgentService>,
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGenerator>,
     window: IngestWindow,
+    batch_concurrency: NonZeroUsize,
 }
 
 impl std::fmt::Debug for IngestService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IngestService")
             .field("window", &self.window)
+            .field("batch_concurrency", &self.batch_concurrency)
             .finish_non_exhaustive()
     }
 }
@@ -103,14 +116,30 @@ impl IngestService {
             clock,
             ids,
             window,
+            batch_concurrency: DEFAULT_BATCH_CONCURRENCY,
         }
     }
 
-    /// Judges and stores each endpoint's report in its own transaction. A report whose session
-    /// lost its assignment is fenced and nothing of it is written; the others are stored.
-    /// Observations outside the time window (on the server's clock) are dropped and counted.
-    /// The upload also counts as the agent's heartbeat, and it must come from an agent
-    /// registered under the token.
+    /// Ingests up to `limit` of one batch's reports at once. Each report is still its own
+    /// transaction on its own endpoint (one report per endpoint per batch), so running them side
+    /// by side changes no endpoint's order of observations; the store's own limit bounds how many
+    /// run across every batch in the process.
+    pub fn with_batch_concurrency(mut self, limit: NonZeroUsize) -> Self {
+        self.batch_concurrency = limit;
+        self
+    }
+
+    /// Judges and stores each endpoint's report in its own transaction, up to the batch
+    /// concurrency of them at once, and answers with every endpoint's outcome in the batch's
+    /// order. A report whose session lost its assignment is fenced and nothing of it is written;
+    /// the others are stored. Observations outside the time window (on the server's clock) are
+    /// dropped and counted. The upload also counts as the agent's heartbeat, and it must come
+    /// from an agent registered under the token.
+    ///
+    /// A report that fails (the database is unavailable, its transaction ran past its bound)
+    /// does not stop the others: every report runs to its end, and the batch then answers the
+    /// first failure in the batch's order, so the agent sends it again and the reports stored
+    /// meanwhile are recognised as duplicates.
     pub async fn ingest(
         &self,
         who: &AgentPrincipal,
@@ -142,24 +171,62 @@ impl IngestService {
             .checked_add(self.window.future)
             .unwrap_or(received_at);
         let mut outcome = BatchOutcome::default();
+        let mut reports = Vec::with_capacity(batch.reports.len());
         for report in batch.reports {
             let (report, refused) = within(report, oldest, newest);
             outcome.refused_too_old += refused.too_old;
             outcome.refused_too_new += refused.too_new;
-            let Some(heard_at) = heard_at(&report, received_at) else {
-                continue;
+            if let Some(heard_at) = heard_at(&report, received_at) {
+                reports.push((report, heard_at));
+            }
+        }
+        // In the batch's order, up to the limit at once, each run to its end: reports start in
+        // order as earlier ones finish, results are kept in order, and every one is awaited.
+        let limit = self.batch_concurrency.get();
+        let mut waiting = reports.into_iter();
+        let mut running = FuturesOrdered::new();
+        let mut endpoints = Vec::with_capacity(waiting.len());
+        let mut results = Vec::with_capacity(waiting.len());
+        loop {
+            while running.len() < limit {
+                let Some((report, heard_at)) = waiting.next() else {
+                    break;
+                };
+                endpoints.push(report.endpoint_id);
+                let task = ReportTask {
+                    store: self.store.clone(),
+                    ids: self.ids.clone(),
+                    tenant: who.tenant,
+                    agent: batch.agent,
+                    batch_id: batch.batch_id,
+                    received_at,
+                    heard_at,
+                    report,
+                };
+                // A task of its own: judging a report and decoding and encoding its endpoint's
+                // memory are most of a report's work in this process, and on their own tasks
+                // they spread over every runtime thread instead of taking turns on the one
+                // this request runs on. A report also runs to its end, committed or rolled
+                // back, if the request that brought it is dropped meanwhile.
+                running.push_back(tokio::spawn(task.run()));
+            }
+            match running.next().await {
+                Some(joined) => results.push(
+                    joined.unwrap_or_else(|panicked| Err(RepoError::Other(Box::new(panicked)))),
+                ),
+                None => break,
+            }
+        }
+        let mut failed = None;
+        for (endpoint, result) in endpoints.into_iter().zip(results) {
+            let stored = match result {
+                Ok(stored) => stored,
+                Err(err) => {
+                    failed.get_or_insert(err);
+                    continue;
+                }
             };
-            let endpoint = report.endpoint_id;
-            let judge = TransportJudge { report: &report };
-            let unit = IngestUnit {
-                tenant: who.tenant,
-                agent: batch.agent,
-                batch_id: batch.batch_id,
-                report: &report,
-                received_at,
-                heard_at,
-            };
-            match self.store.ingest(unit, &judge, self.ids.as_ref()).await? {
+            match stored {
                 IngestOutcome::Stored {
                     changes,
                     memory_reset,
@@ -179,7 +246,41 @@ impl IngestService {
                 }
             }
         }
-        Ok(outcome)
+        match failed {
+            Some(err) => Err(err.into()),
+            None => Ok(outcome),
+        }
+    }
+}
+
+/// One report of a batch, with what its transaction needs, owned, so it can run on a task of
+/// its own.
+struct ReportTask {
+    store: Arc<dyn IngestStore>,
+    ids: Arc<dyn IdGenerator>,
+    tenant: TenantId,
+    agent: AgentId,
+    batch_id: Uuid,
+    received_at: Timestamp,
+    heard_at: Timestamp,
+    report: ReportInput,
+}
+
+impl ReportTask {
+    /// Judges the report by the transport checks in its own transaction.
+    async fn run(self) -> Result<IngestOutcome, RepoError> {
+        let judge = TransportJudge {
+            report: &self.report,
+        };
+        let unit = IngestUnit {
+            tenant: self.tenant,
+            agent: self.agent,
+            batch_id: self.batch_id,
+            report: &self.report,
+            received_at: self.received_at,
+            heard_at: self.heard_at,
+        };
+        self.store.ingest(unit, &judge, self.ids.as_ref()).await
     }
 }
 

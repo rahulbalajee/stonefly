@@ -11,16 +11,17 @@ repository.workspace = true
 [dependencies]
 stonefly-domain.workspace = true
 async-trait.workspace = true
+futures-util = { workspace = true, features = ["alloc"] }
 jiff.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 stonefly-testkit.workspace = true
-tokio.workspace = true
 
 [lints]
 workspace = true

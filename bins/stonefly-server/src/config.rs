@@ -330,6 +330,53 @@ pub(crate) struct ApiArgs {
     pub(crate) shutdown_grace: Duration,
     #[command(flatten)]
     pub(crate) agent: AgentListenerArgs,
+    #[command(flatten)]
+    pub(crate) ingest: IngestArgs,
+}
+
+/// Connections ingestion leaves to everything else the API process does with the database
+/// (the public API, the agents' polls and heartbeats, probe tests), however busy it is.
+pub(crate) const INGEST_RESERVE: u32 = 2;
+
+/// How ingestion shares the database pool (ADR 0015, "Ingestion's throughput").
+#[derive(Debug, Args)]
+pub(crate) struct IngestArgs {
+    /// Database connections ingestion may hold at once, across every agent's batches: each
+    /// endpoint report is one transaction on one connection. At least 2 below
+    /// STONEFLY_DB_MAX_CONNECTIONS (refused otherwise), which keeps connections for the public
+    /// API and the agents' polls however large a backlog is; a report that waits longer than
+    /// STONEFLY_DB_ACQUIRE_TIMEOUT for one is refused with 503, and its agent sends it again.
+    #[arg(long, env = "STONEFLY_INGEST_CONNECTIONS", default_value_t = 6,
+          value_parser = clap::value_parser!(u32).range(1..=500))]
+    pub(crate) ingest_connections: u32,
+    /// Reports of one batch ingested at once, each on its own endpoint, in its own transaction.
+    /// At most STONEFLY_INGEST_CONNECTIONS (refused otherwise); below it, one agent's backlog
+    /// cannot take every connection from the others.
+    #[arg(long, env = "STONEFLY_INGEST_BATCH_CONCURRENCY", default_value_t = 6,
+          value_parser = clap::value_parser!(u32).range(1..=500))]
+    pub(crate) ingest_batch_concurrency: u32,
+}
+
+impl IngestArgs {
+    fn problems(&self, db: &DatabaseArgs) -> Vec<String> {
+        let mut problems = Vec::new();
+        if self.ingest_connections.saturating_add(INGEST_RESERVE) > db.db_max_connections {
+            problems.push(format!(
+                "STONEFLY_INGEST_CONNECTIONS ({}) must leave at least {INGEST_RESERVE} of \
+                 STONEFLY_DB_MAX_CONNECTIONS ({}) to the public API and the agents' polls: \
+                 lower it or raise the pool",
+                self.ingest_connections, db.db_max_connections
+            ));
+        }
+        if self.ingest_batch_concurrency > self.ingest_connections {
+            problems.push(format!(
+                "STONEFLY_INGEST_BATCH_CONCURRENCY ({}) must be at most \
+                 STONEFLY_INGEST_CONNECTIONS ({})",
+                self.ingest_batch_concurrency, self.ingest_connections
+            ));
+        }
+        problems
+    }
 }
 
 /// The agent listener (`/agent/v1`): probe agents only, never routed by the public gateway.
@@ -417,6 +464,7 @@ impl ApiArgs {
             ));
         }
         problems.extend(self.secrets.problems(self.environment));
+        problems.extend(self.ingest.problems(&self.db));
         if problems.is_empty() {
             Ok(())
         } else {
@@ -772,6 +820,51 @@ mod tests {
             "Not A Region",
         ]);
         assert!(bad_region.is_err());
+    }
+
+    /// Ingestion takes at most its share of the pool, leaving the reserve to the rest of the
+    /// API, and one batch never more than ingestion's share.
+    #[test]
+    fn ingestion_stays_below_the_pool_and_a_batch_within_ingestion() {
+        let with = |extra: &[&str]| {
+            let mut all = vec!["--environment", "local", "--auth", "dev"];
+            all.extend_from_slice(extra);
+            api_args(&all).unwrap()
+        };
+        let defaults = with(&[]);
+        defaults.validate().unwrap();
+        assert_eq!(defaults.ingest.ingest_connections, 6);
+        assert_eq!(defaults.ingest.ingest_batch_concurrency, 6);
+        assert!(
+            defaults.ingest.ingest_connections + INGEST_RESERVE <= defaults.db.db_max_connections
+        );
+        with(&["--db-max-connections", "20", "--ingest-connections", "18"])
+            .validate()
+            .unwrap();
+        let err = with(&["--db-max-connections", "20", "--ingest-connections", "19"])
+            .validate()
+            .unwrap_err();
+        assert!(err.contains("STONEFLY_INGEST_CONNECTIONS (19)"), "{err}");
+        let err = with(&[
+            "--ingest-connections",
+            "4",
+            "--ingest-batch-concurrency",
+            "5",
+        ])
+        .validate()
+        .unwrap_err();
+        assert!(
+            err.contains("STONEFLY_INGEST_BATCH_CONCURRENCY (5)"),
+            "{err}"
+        );
+        with(&[
+            "--ingest-connections",
+            "4",
+            "--ingest-batch-concurrency",
+            "4",
+        ])
+        .validate()
+        .unwrap();
     }
 
     // --- the secrets key ----------------------------------------------------------------

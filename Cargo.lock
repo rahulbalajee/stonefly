@@ -2808,6 +2808,7 @@ name = "stonefly-application"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures-util",
  "jiff",
  "secrecy",
  "serde",

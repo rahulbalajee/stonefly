@@ -1,5 +1,9 @@
 //! Ingestion's transaction (ADR 0015): fence, lock, judge, write, announce.
 
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::time::Duration;
+
 use async_trait::async_trait;
 use jiff_sqlx::ToSqlx;
 use sqlx::{PgConnection, PgPool};
@@ -10,6 +14,7 @@ use stonefly_application::ports::{
 use stonefly_domain::agents::AgentId;
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::EndpointId;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::error::map_sqlx;
 use crate::state::{self, ChangeSource, Lock};
@@ -17,7 +22,29 @@ use crate::state::{self, ChangeSource, Lock};
 #[derive(Debug, Clone)]
 pub struct PgIngestStore {
     pool: PgPool,
-    transaction_timeout: std::time::Duration,
+    transaction_timeout: Duration,
+    connections: Option<Arc<Connections>>,
+}
+
+/// How many ingestion transactions may hold a connection at once, across every batch of the
+/// process, and how long a report waits for one of them.
+#[derive(Debug)]
+struct Connections {
+    permits: Semaphore,
+    wait: Duration,
+}
+
+impl Connections {
+    /// A permit to run one report's transaction. A report that cannot get one within the wait
+    /// is answered as unavailable, so its agent sends the batch again later, instead of queueing
+    /// without end behind a burst (a backlog from every agent at once).
+    async fn acquire(&self) -> Result<SemaphorePermit<'_>, RepoError> {
+        match tokio::time::timeout(self.wait, self.permits.acquire()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(closed)) => Err(RepoError::Unavailable(Box::new(closed))),
+            Err(elapsed) => Err(RepoError::Unavailable(Box::new(elapsed))),
+        }
+    }
 }
 
 impl PgIngestStore {
@@ -25,14 +52,28 @@ impl PgIngestStore {
         Self {
             pool,
             transaction_timeout: state::STATUS_TRANSACTION_TIMEOUT,
+            connections: None,
         }
     }
 
     /// Bounds each ingestion transaction by `timeout` instead of
     /// [`STATUS_TRANSACTION_TIMEOUT`](crate::STATUS_TRANSACTION_TIMEOUT): for tests, which
     /// cannot wait out the real bound.
-    pub fn with_transaction_timeout(mut self, timeout: std::time::Duration) -> Self {
+    pub fn with_transaction_timeout(mut self, timeout: Duration) -> Self {
         self.transaction_timeout = timeout;
+        self
+    }
+
+    /// Runs at most `connections` ingestion transactions at once, whichever batches they come
+    /// from, a report waiting at most `wait` for its turn. Keep it below the pool's size: what
+    /// is left serves everything else the process does with the database (the public API, the
+    /// agents' polls and heartbeats), which ingestion would otherwise starve under a backlog.
+    /// Without it, ingestion is bounded by the pool alone.
+    pub fn with_connections(mut self, connections: NonZeroUsize, wait: Duration) -> Self {
+        self.connections = Some(Arc::new(Connections {
+            permits: Semaphore::new(connections.get()),
+            wait,
+        }));
         self
     }
 }
@@ -78,6 +119,11 @@ impl IngestStore for PgIngestStore {
         ids: &dyn IdGenerator,
     ) -> Result<IngestOutcome, RepoError> {
         let report = unit.report;
+        // Held until the transaction ends, so the bound counts connections in use.
+        let _permit = match &self.connections {
+            Some(connections) => Some(connections.acquire().await?),
+            None => None,
+        };
         // Bounded: a change minted here must commit within the bound or not at all, which the
         // event stream's resume relies on (ADR 0015).
         let mut tx = state::begin_bounded(&self.pool, self.transaction_timeout).await?;

@@ -32,8 +32,9 @@
 //!
 //! Settings (environment): `STONEFLY_BENCH_ENDPOINTS` (300), `STONEFLY_BENCH_SECONDS` of stream
 //! time per throughput phase (60), `STONEFLY_BENCH_DRAIN_SECONDS` of backlog to drain for real at
-//! the end (0: computed from the measured rate instead), `STONEFLY_BENCH_POOL` connections (10, the
-//! server's default), `STONEFLY_BENCH_WORKERS` runtime threads (4).
+//! the end (0: computed from the measured rate instead), `STONEFLY_BENCH_CONNECTIONS` ingestion may
+//! hold at once (8), `STONEFLY_BENCH_CONCURRENCY` reports of one batch at once (as many),
+//! `STONEFLY_BENCH_POOL` connections (two more), `STONEFLY_BENCH_WORKERS` runtime threads (4).
 
 #![allow(
     clippy::unwrap_used,
@@ -48,6 +49,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1072,7 +1074,11 @@ async fn measure(url: String, workers: usize) {
     let endpoints: usize = env_or("STONEFLY_BENCH_ENDPOINTS", 300);
     let seconds: f64 = env_or("STONEFLY_BENCH_SECONDS", 60.0);
     let drain: f64 = env_or("STONEFLY_BENCH_DRAIN_SECONDS", 0.0);
-    let pool_size: u32 = env_or("STONEFLY_BENCH_POOL", 10);
+    // Ingestion's share of the pool, and how many of one batch's reports run at once; the pool
+    // keeps two connections more, as the server keeps a reserve for everything else.
+    let connections: usize = env_or("STONEFLY_BENCH_CONNECTIONS", 8);
+    let concurrency: usize = env_or("STONEFLY_BENCH_CONCURRENCY", connections);
+    let pool_size: u32 = env_or("STONEFLY_BENCH_POOL", connections as u32 + 2);
     fresh_schema(&url).await;
     let pool = connect_lazy(
         &url,
@@ -1104,12 +1110,16 @@ async fn measure(url: String, workers: usize) {
         AgentSettings::default(),
     ));
     let ingest = IngestService::new(
-        Arc::new(PgIngestStore::new(pool.clone())),
+        Arc::new(PgIngestStore::new(pool.clone()).with_connections(
+            NonZeroUsize::new(connections).unwrap(),
+            Duration::from_secs(30),
+        )),
         agents,
         clock.clone(),
         ids,
         IngestWindow::default(),
-    );
+    )
+    .with_batch_concurrency(NonZeroUsize::new(concurrency).unwrap());
     let bench = Arc::new(Bench {
         clock,
         ingest: Arc::new(ingest),
@@ -1124,7 +1134,8 @@ async fn measure(url: String, workers: usize) {
     let load = PER_ENDPOINT_RATE * endpoints as f64;
     println!(
         "\n== ingestion with warm state: {endpoints} endpoints at TD 2 s, 8 renditions with PDT; \
-         load {load:.0} obs/s; pool {pool_size}, {workers} runtime threads"
+         load {load:.0} obs/s; pool {pool_size}, ingestion connections {connections}, \
+         {concurrency} reports of a batch at once, {workers} runtime threads"
     );
     println!("{}", round_trip(&pool).await);
     let took = warm_up(&bench, Phasing::AudioApart, warm_from, warm_to).await;
