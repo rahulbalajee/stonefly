@@ -276,39 +276,46 @@ pub struct SampleCursor {
     pub sequence: i64,
 }
 
+/// What the overview shows of the judged status, read as one snapshot so its parts agree: a
+/// change committed while they are read is in all of them or in none, never in the counts
+/// beside rows that predate it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverviewRows {
+    /// A page of the live channels the filter selects, in id order, with their status.
+    pub channels: Page<ChannelStatusRow>,
+    /// How many live channels matching the filter's labels are at each status, over all pages
+    /// (the status filter does not narrow them).
+    pub counts: StatusCounts,
+    /// The live endpoints of the page's channels, by channel and then id, without their
+    /// checks, which keeps the read small.
+    pub endpoints: Vec<EndpointDetailRow>,
+}
+
+/// A channel and its live endpoints, by id, with their checks, read as one snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelRows {
+    pub channel: ChannelStatusRow,
+    pub endpoints: Vec<EndpointDetailRow>,
+}
+
 /// Reads of the judged status and the observations behind it. Read only: the writes are
 /// ingestion's and the engine's.
 #[async_trait]
 pub trait StatusStore: Send + Sync {
-    /// Live channels in id order with their status.
-    async fn channels(
+    /// The overview's channels, counts and endpoints, as one snapshot.
+    async fn overview(
         &self,
         tenant: TenantId,
         filter: &OverviewFilter,
         page: PageRequest,
-    ) -> Result<Page<ChannelStatusRow>, RepoError>;
+    ) -> Result<OverviewRows, RepoError>;
 
-    /// How many live channels matching `labels` are at each status.
-    async fn channel_counts(
-        &self,
-        tenant: TenantId,
-        labels: &LabelSelector,
-    ) -> Result<StatusCounts, RepoError>;
-
+    /// A live channel and its endpoints, as one snapshot.
     async fn channel(
         &self,
         tenant: TenantId,
         id: ChannelId,
-    ) -> Result<Option<ChannelStatusRow>, RepoError>;
-
-    /// The live endpoints of these channels, by channel and then id, with their checks when
-    /// `with_checks` (left empty otherwise, to keep the overview's read small).
-    async fn endpoints(
-        &self,
-        tenant: TenantId,
-        channels: &[ChannelId],
-        with_checks: bool,
-    ) -> Result<Vec<EndpointDetailRow>, RepoError>;
+    ) -> Result<Option<ChannelRows>, RepoError>;
 
     /// A live endpoint with its checks.
     async fn endpoint(

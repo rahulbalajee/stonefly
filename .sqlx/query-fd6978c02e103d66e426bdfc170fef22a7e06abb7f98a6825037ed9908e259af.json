@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select c.id, c.name, c.labels,\n                    coalesce(cs.status, 'unknown') as \"status!\",\n                    cs.status_since as \"since?: Timestamp\",\n                    coalesce(cs.version, 0) as \"version!\"\n               from channels c\n               left join channel_state cs on cs.channel_id = c.id\n              where c.tenant_id = $1 and c.id = $2 and c.deleted_at is null",
+  "query": "select c.id, c.name, c.labels,\n                coalesce(cs.status, 'unknown') as \"status!\",\n                cs.status_since as \"since?: Timestamp\",\n                coalesce(cs.version, 0) as \"version!\"\n           from channels c\n           left join channel_state cs on cs.channel_id = c.id\n          where c.tenant_id = $1 and c.deleted_at is null\n            and ($2::uuid is null or c.id > $2)\n            and c.labels @> $3\n            and (cardinality($4::text[]) = 0 or coalesce(cs.status, 'unknown') = any($4))\n          order by c.id\n          limit $5",
   "describe": {
     "columns": [
       {
@@ -63,7 +63,10 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid"
+        "Uuid",
+        "Jsonb",
+        "TextArray",
+        "Int8"
       ]
     },
     "nullable": [
@@ -75,5 +78,5 @@
       null
     ]
   },
-  "hash": "533221a3e5db39cf42abbb67050c6febef15df41fb077202e1935c0cfbd35f31"
+  "hash": "fd6978c02e103d66e426bdfc170fef22a7e06abb7f98a6825037ed9908e259af"
 }

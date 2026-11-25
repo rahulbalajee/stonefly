@@ -67,9 +67,9 @@ clock difference between replicas. Every transaction that writes `status_changes
 delete) starts with `set local transaction_timeout` at `STATUS_TRANSACTION_TIMEOUT`, 15
 seconds (`crates/infra-postgres/src/state.rs`), so PostgreSQL ends one that would commit
 later; migration 0009 refuses a change written by a transaction without that bound or with a
-longer one. So a resume may repeat a few changes the client has, and never skips one. Every event carries the current status of its endpoint and channel, so
-applying one twice is harmless. The stream subscribes before it reads the replay, so nothing
-falls between them.
+longer one. So a resume may repeat a few changes the client has, and never skips one. Every
+event carries the current status of its endpoint and channel, so applying one twice is
+harmless. The stream subscribes before it reads the replay, so nothing falls between them.
 
 **Views carry versions.** An event's view of its endpoint and channel (status, since, and
 the endpoint's reason) is read when the event is read, and events read at different moments
@@ -80,6 +80,20 @@ only then (`endpoint_state.version`, `channel_state.version`, kept by triggers s
 can forget it, and exact because row locks serialise the writes of a row). The status reads
 carry the same numbers. A console applies a view only when its version is higher than the
 one it shows; a change's own fields (from, to, at, reason) are history and always apply.
+
+**A read is one snapshot.** The overview reads its page of channels, the counts over all pages
+and the page's endpoints, and a channel's detail reads the channel and its endpoints, in one
+read-only `REPEATABLE READ` transaction (`PgStatusStore`), so a change that commits while they
+are read is in all of them or in none. Read by separate statements, a change committed between
+them was in the counts and not in the rows ("Down 2" beside one down channel), and a console
+that then applied the change's event moved the counts once more. The snapshot is bounded as a
+whole by `STATUS_SNAPSHOT_TIMEOUT`, 10 seconds of `transaction_timeout`
+(`crates/infra-postgres/src/status.rs`; each statement keeps the pool's statement timeout), so
+a read held up behind a lock queue is ended and answered 503 instead of holding vacuum's
+horizon back. Tests hold the endpoints' read behind a lock while a change commits and find the
+change in none of the parts, and hold one past a short bound and see it ended. The newest
+measurements and strips are read after the snapshot: they are measurements, not the status the
+counts add up.
 
 **Never a silent gap.** A resume that cannot be complete is refused in favour of a `resync`
 event, which tells the client to reload what it shows: an id this API did not issue, an id

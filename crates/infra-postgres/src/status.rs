@@ -6,16 +6,18 @@
 //! minute|hour)` within the time range (`crates/infra-postgres/tests/status.rs` checks the
 //! plans on a seeded database).
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use jiff::SignedDuration;
 use jiff_sqlx::{Timestamp, ToSqlx};
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgConnection, PgPool, Postgres, Transaction};
 use stonefly_application::ports::{
-    Bucket, ChangeCursor, ChangeRow, ChangeSource, ChannelStatusRow, EndpointDetailRow,
-    EndpointStatusRow, LatestMeasures, OverviewFilter, Page, PageRequest, PollCursor, PollRow,
-    PollSummary, RepoError, Resolution, SampleCursor, SampleRow, StatusCounts, StatusStore,
-    StripCell, Strips, TimeRange,
+    Bucket, ChangeCursor, ChangeRow, ChangeSource, ChannelRows, ChannelStatusRow,
+    EndpointDetailRow, EndpointStatusRow, LatestMeasures, OverviewFilter, OverviewRows, Page,
+    PageRequest, PollCursor, PollRow, PollSummary, RepoError, Resolution, SampleCursor, SampleRow,
+    StatusCounts, StatusStore, StripCell, Strips, TimeRange,
 };
 use stonefly_domain::ValidationError;
 use stonefly_domain::agents::AgentId;
@@ -31,14 +33,50 @@ use crate::state::status_from;
 /// The reason an endpoint has before its first report: what a fresh state row says.
 const NO_READ_YET: &str = "no successful read yet";
 
+/// The longest the overview's or a channel's snapshot is held open, from its first statement
+/// to its end; each statement in it also has the pool's statement timeout. A snapshot holds
+/// back vacuum's horizon while it is open, and the reads in it take milliseconds
+/// (`overview_scale`), so a read held up past this (a lock queue, a stalled connection) is
+/// ended, its connection closed by the server, and answered as unavailable for the console to
+/// retry.
+pub const STATUS_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Clone)]
 pub struct PgStatusStore {
     pool: PgPool,
+    snapshot_timeout: Duration,
 }
 
 impl PgStatusStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            snapshot_timeout: STATUS_SNAPSHOT_TIMEOUT,
+        }
+    }
+
+    /// Bounds each snapshot read by `timeout` instead of [`STATUS_SNAPSHOT_TIMEOUT`]: for
+    /// tests, which cannot wait out the real bound.
+    pub fn with_snapshot_timeout(mut self, timeout: Duration) -> Self {
+        self.snapshot_timeout = timeout;
+        self
+    }
+
+    /// Begins a read-only `REPEATABLE READ` transaction, so every statement in it reads the
+    /// one snapshot its first statement takes: rows and counts read by separate statements
+    /// then describe the same moment, whatever commits between them. Bounded as a whole by
+    /// `transaction_timeout`.
+    async fn begin_snapshot(&self) -> Result<Transaction<'static, Postgres>, RepoError> {
+        // One simple query, one round trip, as ingestion's bounded begin. The bound is a whole
+        // number of milliseconds computed here, never input, and never 0 (no limit).
+        let millis = self.snapshot_timeout.as_nanos().div_ceil(1_000_000).max(1);
+        self.pool
+            .begin_with(AssertSqlSafe(format!(
+                "begin isolation level repeatable read, read only; \
+                 set local transaction_timeout = {millis}"
+            )))
+            .await
+            .map_err(map_sqlx)
     }
 }
 
@@ -500,128 +538,169 @@ impl PgStatusStore {
     }
 }
 
+/// A page of live channels in id order with their status.
+async fn channels_page(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    filter: &OverviewFilter,
+    request: PageRequest,
+) -> Result<Page<ChannelStatusRow>, RepoError> {
+    let statuses: Vec<&str> = filter.statuses.iter().map(|s| s.as_str()).collect();
+    let rows = sqlx::query_as!(
+        ChannelRecord,
+        "select c.id, c.name, c.labels,
+                coalesce(cs.status, 'unknown') as \"status!\",
+                cs.status_since as \"since?: Timestamp\",
+                coalesce(cs.version, 0) as \"version!\"
+           from channels c
+           left join channel_state cs on cs.channel_id = c.id
+          where c.tenant_id = $1 and c.deleted_at is null
+            and ($2::uuid is null or c.id > $2)
+            and c.labels @> $3
+            and (cardinality($4::text[]) = 0 or coalesce(cs.status, 'unknown') = any($4))
+          order by c.id
+          limit $5",
+        tenant.as_uuid(),
+        request.after,
+        selector_to_json(&filter.labels),
+        &statuses as _,
+        fetch_limit(request.limit),
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    let rows = rows
+        .into_iter()
+        .map(|row| Ok((row.id, ChannelStatusRow::try_from(row)?)))
+        .collect::<Result<Vec<_>, RepoError>>()?;
+    Ok(page(rows, request.limit))
+}
+
+/// How many live channels matching `labels` are at each status.
+async fn channel_counts(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    labels: &LabelSelector,
+) -> Result<StatusCounts, RepoError> {
+    let rows = sqlx::query!(
+        "select coalesce(cs.status, 'unknown') as \"status!\", count(*) as \"count!\"
+           from channels c
+           left join channel_state cs on cs.channel_id = c.id
+          where c.tenant_id = $1 and c.deleted_at is null and c.labels @> $2
+          group by 1",
+        tenant.as_uuid(),
+        selector_to_json(labels),
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    let mut counts = StatusCounts::default();
+    for row in rows {
+        counts.add(
+            status_from(&row.status)?,
+            u64::try_from(row.count).unwrap_or(0),
+        );
+    }
+    Ok(counts)
+}
+
+async fn channel_row(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    id: ChannelId,
+) -> Result<Option<ChannelStatusRow>, RepoError> {
+    sqlx::query_as!(
+        ChannelRecord,
+        "select c.id, c.name, c.labels,
+                coalesce(cs.status, 'unknown') as \"status!\",
+                cs.status_since as \"since?: Timestamp\",
+                coalesce(cs.version, 0) as \"version!\"
+           from channels c
+           left join channel_state cs on cs.channel_id = c.id
+          where c.tenant_id = $1 and c.id = $2 and c.deleted_at is null",
+        tenant.as_uuid(),
+        id.as_uuid(),
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)?
+    .map(ChannelStatusRow::try_from)
+    .transpose()
+}
+
+/// The live endpoints of these channels, by channel and then id, with their checks when
+/// `with_checks` (left empty otherwise, to keep the overview's read small).
+async fn endpoint_rows(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    channels: &[ChannelId],
+    with_checks: bool,
+) -> Result<Vec<EndpointDetailRow>, RepoError> {
+    let channels = uuids(channels.iter().map(ChannelId::as_uuid));
+    let rows = sqlx::query_as!(
+        EndpointRecord,
+        "select e.id, e.channel_id, e.name, e.enabled,
+                coalesce(s.status, 'unknown') as \"status!\",
+                s.status_since as \"since?: Timestamp\", s.reason as \"reason?\",
+                coalesce(s.version, 0) as \"version!\",
+                s.last_observation_at as \"last_observation_at?: Timestamp\",
+                s.stale_after as \"stale_after?: Timestamp\",
+                case when $3 then s.checks end as \"checks?\",
+                a.agent_id as \"agent_id?\", a.unassigned_reason as \"unassigned_reason?\",
+                a.generation as \"generation?\",
+                a.changed_at as \"assigned_at?: Timestamp\", e.auth_profile_id
+           from endpoints e
+           left join endpoint_state s on s.endpoint_id = e.id
+           left join assignments a on a.endpoint_id = e.id
+          where e.tenant_id = $1 and e.channel_id = any($2) and e.deleted_at is null
+          order by e.channel_id, e.id",
+        tenant.as_uuid(),
+        &channels,
+        with_checks,
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    rows.into_iter().map(EndpointDetailRow::try_from).collect()
+}
+
 #[async_trait]
 impl StatusStore for PgStatusStore {
-    async fn channels(
+    async fn overview(
         &self,
         tenant: TenantId,
         filter: &OverviewFilter,
         request: PageRequest,
-    ) -> Result<Page<ChannelStatusRow>, RepoError> {
-        let statuses: Vec<&str> = filter.statuses.iter().map(|s| s.as_str()).collect();
-        let rows = sqlx::query_as!(
-            ChannelRecord,
-            "select c.id, c.name, c.labels,
-                    coalesce(cs.status, 'unknown') as \"status!\",
-                    cs.status_since as \"since?: Timestamp\",
-                    coalesce(cs.version, 0) as \"version!\"
-               from channels c
-               left join channel_state cs on cs.channel_id = c.id
-              where c.tenant_id = $1 and c.deleted_at is null
-                and ($2::uuid is null or c.id > $2)
-                and c.labels @> $3
-                and (cardinality($4::text[]) = 0 or coalesce(cs.status, 'unknown') = any($4))
-              order by c.id
-              limit $5",
-            tenant.as_uuid(),
-            request.after,
-            selector_to_json(&filter.labels),
-            &statuses as _,
-            fetch_limit(request.limit),
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx)?;
-        let rows = rows
-            .into_iter()
-            .map(|row| Ok((row.id, ChannelStatusRow::try_from(row)?)))
-            .collect::<Result<Vec<_>, RepoError>>()?;
-        Ok(page(rows, request.limit))
-    }
-
-    async fn channel_counts(
-        &self,
-        tenant: TenantId,
-        labels: &LabelSelector,
-    ) -> Result<StatusCounts, RepoError> {
-        let rows = sqlx::query!(
-            "select coalesce(cs.status, 'unknown') as \"status!\", count(*) as \"count!\"
-               from channels c
-               left join channel_state cs on cs.channel_id = c.id
-              where c.tenant_id = $1 and c.deleted_at is null and c.labels @> $2
-              group by 1",
-            tenant.as_uuid(),
-            selector_to_json(labels),
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx)?;
-        let mut counts = StatusCounts::default();
-        for row in rows {
-            counts.add(
-                status_from(&row.status)?,
-                u64::try_from(row.count).unwrap_or(0),
-            );
-        }
-        Ok(counts)
+    ) -> Result<OverviewRows, RepoError> {
+        let mut tx = self.begin_snapshot().await?;
+        let channels = channels_page(&mut tx, tenant, filter, request).await?;
+        let counts = channel_counts(&mut tx, tenant, &filter.labels).await?;
+        let ids: Vec<ChannelId> = channels.items.iter().map(|channel| channel.id).collect();
+        let endpoints = if ids.is_empty() {
+            Vec::new()
+        } else {
+            endpoint_rows(&mut tx, tenant, &ids, false).await?
+        };
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(OverviewRows {
+            channels,
+            counts,
+            endpoints,
+        })
     }
 
     async fn channel(
         &self,
         tenant: TenantId,
         id: ChannelId,
-    ) -> Result<Option<ChannelStatusRow>, RepoError> {
-        sqlx::query_as!(
-            ChannelRecord,
-            "select c.id, c.name, c.labels,
-                    coalesce(cs.status, 'unknown') as \"status!\",
-                    cs.status_since as \"since?: Timestamp\",
-                    coalesce(cs.version, 0) as \"version!\"
-               from channels c
-               left join channel_state cs on cs.channel_id = c.id
-              where c.tenant_id = $1 and c.id = $2 and c.deleted_at is null",
-            tenant.as_uuid(),
-            id.as_uuid(),
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx)?
-        .map(ChannelStatusRow::try_from)
-        .transpose()
-    }
-
-    async fn endpoints(
-        &self,
-        tenant: TenantId,
-        channels: &[ChannelId],
-        with_checks: bool,
-    ) -> Result<Vec<EndpointDetailRow>, RepoError> {
-        let channels = uuids(channels.iter().map(ChannelId::as_uuid));
-        let rows = sqlx::query_as!(
-            EndpointRecord,
-            "select e.id, e.channel_id, e.name, e.enabled,
-                    coalesce(s.status, 'unknown') as \"status!\",
-                    s.status_since as \"since?: Timestamp\", s.reason as \"reason?\",
-                    coalesce(s.version, 0) as \"version!\",
-                    s.last_observation_at as \"last_observation_at?: Timestamp\",
-                    s.stale_after as \"stale_after?: Timestamp\",
-                    case when $3 then s.checks end as \"checks?\",
-                    a.agent_id as \"agent_id?\", a.unassigned_reason as \"unassigned_reason?\",
-                    a.generation as \"generation?\",
-                    a.changed_at as \"assigned_at?: Timestamp\", e.auth_profile_id
-               from endpoints e
-               left join endpoint_state s on s.endpoint_id = e.id
-               left join assignments a on a.endpoint_id = e.id
-              where e.tenant_id = $1 and e.channel_id = any($2) and e.deleted_at is null
-              order by e.channel_id, e.id",
-            tenant.as_uuid(),
-            &channels,
-            with_checks,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx)?;
-        rows.into_iter().map(EndpointDetailRow::try_from).collect()
+    ) -> Result<Option<ChannelRows>, RepoError> {
+        let mut tx = self.begin_snapshot().await?;
+        let Some(channel) = channel_row(&mut tx, tenant, id).await? else {
+            return Ok(None);
+        };
+        let endpoints = endpoint_rows(&mut tx, tenant, &[id], true).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(Some(ChannelRows { channel, endpoints }))
     }
 
     async fn endpoint(

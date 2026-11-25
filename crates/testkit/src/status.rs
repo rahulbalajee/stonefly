@@ -10,13 +10,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use jiff::Timestamp;
 use stonefly_application::ports::{
-    Announcement, Bucket, ChangeCursor, ChangeRow, ChannelStatusRow, EndpointDetailRow, FeedEvent,
-    FeedScope, LatestMeasures, OverviewFilter, Page, PageRequest, PollCursor, PollRow, PollSummary,
-    RepoError, Resolution, SampleCursor, SampleRow, StatusCounts, StatusFeed, StatusListener,
-    StatusStore, StripCell, Strips, TimeRange,
+    Announcement, Bucket, ChangeCursor, ChangeRow, ChannelRows, ChannelStatusRow,
+    EndpointDetailRow, FeedEvent, FeedScope, LatestMeasures, OverviewFilter, OverviewRows, Page,
+    PageRequest, PollCursor, PollRow, PollSummary, RepoError, Resolution, SampleCursor, SampleRow,
+    StatusCounts, StatusFeed, StatusListener, StatusStore, StripCell, Strips, TimeRange,
 };
 use stonefly_domain::identity::TenantId;
-use stonefly_domain::monitoring::{ChannelId, EndpointId, LabelSelector};
+use stonefly_domain::monitoring::{ChannelId, EndpointId};
 use stonefly_domain::probe::Status;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -136,6 +136,30 @@ fn page<T>(rows: impl Iterator<Item = (Uuid, T)>, request: PageRequest) -> Page<
     }
 }
 
+/// The tenant's endpoints of these channels, by channel and then id, with their checks when
+/// `with_checks`, as the PostgreSQL adapter reads them.
+fn endpoints_of(
+    data: &Data,
+    tenant: TenantId,
+    channels: &[ChannelId],
+    with_checks: bool,
+) -> Vec<EndpointDetailRow> {
+    let mut rows: Vec<EndpointDetailRow> = data
+        .endpoints
+        .values()
+        .filter(|(owner, row)| *owner == tenant && channels.contains(&row.status.channel_id))
+        .map(|(_, row)| {
+            let mut row = row.clone();
+            if !with_checks {
+                row.checks.clear();
+            }
+            row
+        })
+        .collect();
+    rows.sort_by_key(|row| (row.status.channel_id.as_uuid(), row.status.id.as_uuid()));
+    rows
+}
+
 fn within(range: TimeRange, at: Timestamp) -> bool {
     range.from <= at && at < range.to
 }
@@ -148,15 +172,16 @@ fn limited<T>(rows: Vec<T>, limit: u32) -> Vec<T> {
 
 #[async_trait]
 impl StatusStore for InMemoryStatusStore {
-    async fn channels(
+    /// One lock for every part, so they are one snapshot as PostgreSQL's are.
+    async fn overview(
         &self,
         tenant: TenantId,
         filter: &OverviewFilter,
         request: PageRequest,
-    ) -> Result<Page<ChannelStatusRow>, RepoError> {
+    ) -> Result<OverviewRows, RepoError> {
         self.check()?;
         let data = lock(&self.data);
-        Ok(page(
+        let channels = page(
             data.channels
                 .iter()
                 .filter(|(_, (owner, row))| {
@@ -166,58 +191,37 @@ impl StatusStore for InMemoryStatusStore {
                 })
                 .map(|(id, (_, row))| (*id, row.clone())),
             request,
-        ))
-    }
-
-    async fn channel_counts(
-        &self,
-        tenant: TenantId,
-        labels: &LabelSelector,
-    ) -> Result<StatusCounts, RepoError> {
-        self.check()?;
+        );
         let mut counts = StatusCounts::default();
-        for (owner, row) in lock(&self.data).channels.values() {
-            if *owner == tenant && row.labels.matches(labels) {
+        for (owner, row) in data.channels.values() {
+            if *owner == tenant && row.labels.matches(&filter.labels) {
                 counts.add(row.status, 1);
             }
         }
-        Ok(counts)
+        let ids: Vec<ChannelId> = channels.items.iter().map(|channel| channel.id).collect();
+        let endpoints = endpoints_of(&data, tenant, &ids, false);
+        Ok(OverviewRows {
+            channels,
+            counts,
+            endpoints,
+        })
     }
 
     async fn channel(
         &self,
         tenant: TenantId,
         id: ChannelId,
-    ) -> Result<Option<ChannelStatusRow>, RepoError> {
+    ) -> Result<Option<ChannelRows>, RepoError> {
         self.check()?;
-        Ok(lock(&self.data)
+        let data = lock(&self.data);
+        Ok(data
             .channels
             .get(&id.as_uuid())
             .filter(|(owner, _)| *owner == tenant)
-            .map(|(_, row)| row.clone()))
-    }
-
-    async fn endpoints(
-        &self,
-        tenant: TenantId,
-        channels: &[ChannelId],
-        with_checks: bool,
-    ) -> Result<Vec<EndpointDetailRow>, RepoError> {
-        self.check()?;
-        let mut rows: Vec<EndpointDetailRow> = lock(&self.data)
-            .endpoints
-            .values()
-            .filter(|(owner, row)| *owner == tenant && channels.contains(&row.status.channel_id))
-            .map(|(_, row)| {
-                let mut row = row.clone();
-                if !with_checks {
-                    row.checks.clear();
-                }
-                row
-            })
-            .collect();
-        rows.sort_by_key(|row| (row.status.channel_id.as_uuid(), row.status.id.as_uuid()));
-        Ok(rows)
+            .map(|(_, row)| ChannelRows {
+                channel: row.clone(),
+                endpoints: endpoints_of(&data, tenant, &[id], true),
+            }))
     }
 
     async fn endpoint(

@@ -1,5 +1,6 @@
 //! The status reads and the status feed against a real PostgreSQL (PR 1.4.7 and 1.4.8): the
-//! overview's channels and counts, endpoints with their checks and assignment, the newest
+//! overview's channels and counts, endpoints with their checks and assignment, the overview and
+//! a channel read as one bounded snapshot whatever commits meanwhile, the newest
 //! measurements, minute and hour buckets (rolled up or still provisional), the request log and
 //! the changes paged newest first without repeats, the reasons behind a timeline, a deleted
 //! endpoint leaving its channel's status, the listener hearing each change as it commits and
@@ -388,13 +389,17 @@ async fn the_overview_reads_channels_with_their_status_and_counts_across_pages(p
     let store = PgStatusStore::new(pool.clone());
     let all = OverviewFilter::default();
 
-    let first = store.channels(tenant(HOME), &all, page(1)).await.unwrap();
+    let first = store
+        .overview(tenant(HOME), &all, page(1))
+        .await
+        .unwrap()
+        .channels;
     assert_eq!(first.items.len(), 1);
     assert_eq!(first.items[0].id, channel_id(CHANNEL));
     assert_eq!(first.items[0].status, Status::Down);
     assert_eq!(first.items[0].since, Some(plus(18.08)));
     let second = store
-        .channels(
+        .overview(
             tenant(HOME),
             &all,
             PageRequest {
@@ -403,7 +408,8 @@ async fn the_overview_reads_channels_with_their_status_and_counts_across_pages(p
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .channels;
     // Never reported: unknown, with no time.
     assert_eq!(second.items[0].id, channel_id(PREMIUM));
     assert_eq!(
@@ -413,9 +419,10 @@ async fn the_overview_reads_channels_with_their_status_and_counts_across_pages(p
     assert_eq!(second.next_after, None);
 
     let counts = store
-        .channel_counts(tenant(HOME), &LabelSelector::default())
+        .overview(tenant(HOME), &all, page(1))
         .await
-        .unwrap();
+        .unwrap()
+        .counts;
     assert_eq!(
         (counts.up, counts.degraded, counts.down, counts.unknown),
         (0, 0, 1, 1)
@@ -424,33 +431,29 @@ async fn the_overview_reads_channels_with_their_status_and_counts_across_pages(p
         statuses: vec![Status::Down],
         ..OverviewFilter::default()
     };
-    let only_down = store.channels(tenant(HOME), &down, page(10)).await.unwrap();
-    assert_eq!(only_down.items.len(), 1);
+    let only_down = store.overview(tenant(HOME), &down, page(10)).await.unwrap();
+    assert_eq!(only_down.channels.items.len(), 1);
+    // The status filter narrows the page, not the counts.
+    assert_eq!(only_down.counts, counts);
     let premium = OverviewFilter {
         labels: LabelSelector::parse("tier=premium").unwrap(),
         ..OverviewFilter::default()
     };
     let only_premium = store
-        .channels(tenant(HOME), &premium, page(10))
+        .overview(tenant(HOME), &premium, page(10))
         .await
         .unwrap();
-    assert_eq!(only_premium.items[0].id, channel_id(PREMIUM));
-    let premium_counts = store
-        .channel_counts(tenant(HOME), &premium.labels)
-        .await
-        .unwrap();
+    assert_eq!(only_premium.channels.items[0].id, channel_id(PREMIUM));
+    let premium_counts = only_premium.counts;
     assert_eq!(premium_counts.unknown, 1);
     assert_eq!(premium_counts.down, 0);
 
     // The endpoints of a page, without checks; then one with them.
     let endpoints = store
-        .endpoints(
-            tenant(HOME),
-            &[channel_id(CHANNEL), channel_id(PREMIUM)],
-            false,
-        )
+        .overview(tenant(HOME), &all, page(10))
         .await
-        .unwrap();
+        .unwrap()
+        .endpoints;
     let seen: Vec<_> = endpoints
         .iter()
         .map(|e| (e.status.id, e.status.status, e.checks.len()))
@@ -514,10 +517,21 @@ async fn the_overview_reads_channels_with_their_status_and_counts_across_pages(p
         .unwrap();
     assert_eq!(detail.auth_profile_id, secured);
     let listed = store
-        .endpoints(tenant(HOME), &[channel_id(CHANNEL)], false)
+        .overview(tenant(HOME), &all, page(1))
         .await
-        .unwrap();
+        .unwrap()
+        .endpoints;
     assert_eq!(listed[1].auth_profile_id, secured);
+    let detailed = store
+        .channel(tenant(HOME), channel_id(CHANNEL))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detailed.endpoints[1].auth_profile_id, secured);
+    assert!(
+        !detailed.endpoints[1].checks.is_empty(),
+        "a channel's with checks"
+    );
     // Another tenant's channel and endpoint are not found.
     assert!(
         store
@@ -533,13 +547,173 @@ async fn the_overview_reads_channels_with_their_status_and_counts_across_pages(p
             .unwrap()
             .is_none()
     );
-    assert!(
-        store
-            .endpoints(tenant(HOME), &[channel_id(FOREIGN)], true)
+}
+
+// --- one snapshot -------------------------------------------------------------------------------
+
+/// Takes `assignments` ACCESS EXCLUSIVE in a transaction of its own and keeps it until the gate
+/// commits: a read of the endpoints, which joins their assignments, waits there, after the
+/// reads of channels and counts before it have run. Nothing the test's writer touches is held.
+async fn gate_at_assignments(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("lock table assignments in access exclusive mode")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    gate
+}
+
+/// Waits until a session of this test's database waits for a lock: the read, stopped at the
+/// gate with its first statements done.
+async fn until_a_read_waits_at_the_gate(pool: &PgPool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity
+                  where datname = current_database() and wait_event_type = 'Lock'",
+            )
+            .fetch_one(pool)
             .await
-            .unwrap()
-            .is_empty()
-    );
+            .unwrap();
+            if waiting > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// A change committed as ingestion would leave it: the endpoint and its channel down.
+async fn commit_a_change_to_down(pool: &PgPool) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "update endpoint_state set status = 'down', version = version + 1
+          where endpoint_id = $1",
+    )
+    .bind(Uuid::from_u128(ENDPOINT))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update channel_state set status = 'down', version = version + 1
+          where channel_id = $1",
+    )
+    .bind(Uuid::from_u128(CHANNEL))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// The overview's page, counts and endpoints are one snapshot: a change committed after the
+/// page and counts were read, while the endpoints' read waits, is in none of them. Read by
+/// separate statements, the endpoint showed down under a channel and counts still up.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_overview_reads_its_rows_and_counts_as_one_snapshot(pool: PgPool) {
+    seed(&pool).await;
+    ingest(
+        &pool,
+        HOME,
+        AGENT,
+        1,
+        &report(ENDPOINT, vec![ok(0.0, 100)], Vec::new()),
+    )
+    .await;
+    ingest(
+        &pool,
+        HOME,
+        AGENT,
+        2,
+        &report(ENDPOINT + 1, vec![ok(0.0, 100)], Vec::new()),
+    )
+    .await;
+    let store = PgStatusStore::new(pool.clone());
+    let all = OverviewFilter::default();
+    let before = store.overview(tenant(HOME), &all, page(10)).await.unwrap();
+    assert_eq!(before.channels.items[0].status, Status::Up);
+    assert_eq!(before.endpoints[0].status.status, Status::Up);
+
+    let gate = gate_at_assignments(&pool).await;
+    let reading = tokio::spawn({
+        let store = store.clone();
+        async move {
+            store
+                .overview(tenant(HOME), &OverviewFilter::default(), page(10))
+                .await
+        }
+    });
+    until_a_read_waits_at_the_gate(&pool).await;
+    commit_a_change_to_down(&pool).await;
+    gate.commit().await.unwrap();
+    let read = reading.await.unwrap().unwrap();
+    assert_eq!(read, before, "the snapshot taken before the change");
+
+    let after = store.overview(tenant(HOME), &all, page(10)).await.unwrap();
+    assert_eq!(after.channels.items[0].status, Status::Down);
+    assert_eq!(after.counts.down, before.counts.down + 1);
+    assert_eq!(after.endpoints[0].status.status, Status::Down);
+}
+
+/// A channel's status and its endpoints' are one snapshot too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_channel_reads_its_status_and_endpoints_as_one_snapshot(pool: PgPool) {
+    seed(&pool).await;
+    ingest(
+        &pool,
+        HOME,
+        AGENT,
+        1,
+        &report(ENDPOINT, vec![ok(0.0, 100)], Vec::new()),
+    )
+    .await;
+    let store = PgStatusStore::new(pool.clone());
+    let before = store
+        .channel(tenant(HOME), channel_id(CHANNEL))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.endpoints[0].status.status, Status::Up);
+
+    let gate = gate_at_assignments(&pool).await;
+    let reading = tokio::spawn({
+        let store = store.clone();
+        async move { store.channel(tenant(HOME), channel_id(CHANNEL)).await }
+    });
+    until_a_read_waits_at_the_gate(&pool).await;
+    commit_a_change_to_down(&pool).await;
+    gate.commit().await.unwrap();
+    assert_eq!(reading.await.unwrap().unwrap(), Some(before));
+}
+
+/// A snapshot is held open for at most its bound: a read held up past it (here behind the
+/// gate) is ended and answered as unavailable, never left holding its snapshot, and the next
+/// read is served.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_snapshot_read_held_past_its_bound_is_ended(pool: PgPool) {
+    seed(&pool).await;
+    let store = PgStatusStore::new(pool.clone()).with_snapshot_timeout(Duration::from_millis(300));
+    let gate = gate_at_assignments(&pool).await;
+    let held = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.overview(tenant(HOME), &OverviewFilter::default(), page(10)),
+    )
+    .await
+    .expect("ended at its bound, not left waiting");
+    assert!(matches!(held, Err(RepoError::Unavailable(_))), "{held:?}");
+    let held = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.channel(tenant(HOME), channel_id(CHANNEL)),
+    )
+    .await
+    .expect("ended at its bound, not left waiting");
+    assert!(matches!(held, Err(RepoError::Unavailable(_))), "{held:?}");
+    gate.commit().await.unwrap();
+    store
+        .overview(tenant(HOME), &OverviewFilter::default(), page(10))
+        .await
+        .unwrap();
 }
 
 /// A channel's status is the worst of its live endpoints': deleting the endpoint that made it
@@ -561,7 +735,8 @@ async fn deleting_an_endpoint_brings_its_channel_status_in_step(pool: PgPool) {
         .channel(tenant(HOME), channel_id(CHANNEL))
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .channel;
     assert_eq!(before.status, Status::Down);
     let feed = PgStatusFeed::new(pool.clone(), Duration::from_millis(500));
     let mut listener = feed.listen().await.unwrap();
@@ -582,7 +757,8 @@ async fn deleting_an_endpoint_brings_its_channel_status_in_step(pool: PgPool) {
         .channel(tenant(HOME), channel_id(CHANNEL))
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .channel;
     assert_eq!((after.status, after.since), (Status::Up, Some(plus(90.0))));
 
     // Announced like a status change, so every console hears of it; then read back as a
@@ -656,7 +832,8 @@ async fn deleting_an_endpoint_brings_its_channel_status_in_step(pool: PgPool) {
         .channel(tenant(HOME), channel_id(PREMIUM))
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .channel;
     assert_eq!((premium.status, premium.since), (Status::Unknown, None));
     assert_eq!(
         feed.events_since(FeedScope::Tenants(&both()), change, 10)
@@ -1033,7 +1210,8 @@ async fn versions(store: &PgStatusStore) -> (i64, i64) {
         .channel(tenant(HOME), channel_id(CHANNEL))
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .channel;
     (endpoint.status.version, channel.version)
 }
 
@@ -1088,15 +1266,11 @@ async fn versions_move_whenever_what_a_console_shows_moves_and_only_then(pool: P
     assert_eq!(newest.endpoint.status, Status::Down);
     assert_eq!((newest.endpoint.version, newest.channel.version), down);
     let overview = store
-        .channels(tenant(HOME), &OverviewFilter::default(), page(10))
+        .overview(tenant(HOME), &OverviewFilter::default(), page(10))
         .await
         .unwrap();
-    assert_eq!(overview.items[0].version, down.1);
-    let endpoints = store
-        .endpoints(tenant(HOME), &[channel_id(CHANNEL)], false)
-        .await
-        .unwrap();
-    assert_eq!(endpoints[0].status.version, down.0);
+    assert_eq!(overview.channels.items[0].version, down.1);
+    assert_eq!(overview.endpoints[0].status.version, down.0);
 }
 
 // --- the feed ---------------------------------------------------------------------------------
@@ -1532,19 +1706,11 @@ async fn every_status_query_is_served_by_an_index(pool: PgPool) {
         to: now(),
     };
     store
-        .channels(tenant(HOME), &OverviewFilter::default(), page(50))
-        .await
-        .unwrap();
-    store
-        .channel_counts(tenant(HOME), &LabelSelector::default())
+        .overview(tenant(HOME), &OverviewFilter::default(), page(50))
         .await
         .unwrap();
     store
         .channel(tenant(HOME), channel_id(CHANNEL))
-        .await
-        .unwrap();
-    store
-        .endpoints(tenant(HOME), &[channel_id(CHANNEL)], true)
         .await
         .unwrap();
     store.endpoint(tenant(HOME), endpoint).await.unwrap();

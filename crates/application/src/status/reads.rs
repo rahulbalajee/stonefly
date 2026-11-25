@@ -15,9 +15,10 @@ use super::timeline::{assign_reasons, worst_endpoint};
 use crate::AppError;
 use crate::monitoring::{RecordScrubber, Redactor};
 use crate::ports::{
-    Bucket, ChangeCursor, ChangeRow, ChannelStatusRow, Clock, EndpointDetailRow, EndpointStatusRow,
-    LatestMeasures, OverviewFilter, Page, PageRequest, PollCursor, PollRow, PollSummary,
-    Resolution, SampleCursor, SampleRow, StatusCounts, StatusStore, TimeRange,
+    Bucket, ChangeCursor, ChangeRow, ChannelRows, ChannelStatusRow, Clock, EndpointDetailRow,
+    EndpointStatusRow, LatestMeasures, OverviewFilter, OverviewRows, Page, PageRequest, PollCursor,
+    PollRow, PollSummary, Resolution, SampleCursor, SampleRow, StatusCounts, StatusStore,
+    TimeRange,
 };
 
 /// Sizes and windows of the status reads.
@@ -336,14 +337,14 @@ impl StatusService {
     ) -> Result<Overview, AppError> {
         let tenant = Self::tenant(actor)?;
         let now = self.clock.now();
-        let Page { items, next_after } = self.store.channels(tenant, filter, page).await?;
-        let counts = self.store.channel_counts(tenant, &filter.labels).await?;
-        let channel_ids: Vec<ChannelId> = items.iter().map(|channel| channel.id).collect();
-        let endpoints = if channel_ids.is_empty() {
-            Vec::new()
-        } else {
-            self.store.endpoints(tenant, &channel_ids, false).await?
-        };
+        // One snapshot: read apart, a change committed between the reads would be in the
+        // counts and not in the rows ("Down 2" beside one down channel), and the console's
+        // events would then move the counts once more.
+        let OverviewRows {
+            channels: Page { items, next_after },
+            counts,
+            endpoints,
+        } = self.store.overview(tenant, filter, page).await?;
         let endpoint_ids: Vec<EndpointId> = endpoints.iter().map(|e| e.status.id).collect();
         let measures = self.measures(tenant, &endpoint_ids, now).await?;
 
@@ -429,12 +430,12 @@ impl StatusService {
     pub async fn channel(&self, actor: &Actor, id: ChannelId) -> Result<ChannelDetail, AppError> {
         let tenant = Self::tenant(actor)?;
         let now = self.clock.now();
-        let channel = self
+        // One snapshot, so the channel's status and its endpoints' agree.
+        let ChannelRows { channel, endpoints } = self
             .store
             .channel(tenant, id)
             .await?
             .ok_or(AppError::NotFound { entity: "channel" })?;
-        let endpoints = self.store.endpoints(tenant, &[id], true).await?;
         let ids: Vec<EndpointId> = endpoints.iter().map(|e| e.status.id).collect();
         let mut measures = self.measures(tenant, &ids, now).await?;
         let rows: Vec<EndpointStatusRow> = endpoints.iter().map(|e| e.status.clone()).collect();
