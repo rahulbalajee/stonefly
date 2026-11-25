@@ -9,6 +9,7 @@ const OPEN: LiveSnapshot = {
   lastLiveAt: Date.parse("2027-01-15T08:00:00Z"),
   liveAsOf: "2027-01-15T08:00:00Z",
   resyncPending: false,
+  resyncOverdue: false,
   lastClosedReason: undefined,
 };
 
@@ -49,6 +50,36 @@ describe("the live status", () => {
     render(<LiveBanner live={{ ...OPEN, resyncPending: true }} />);
     expect(screen.getByRole("status")).toHaveTextContent(
       "Some live updates were missed; reloading.",
+    );
+  });
+
+  it("says it is reloading, never live, while a resync is pending", () => {
+    const live = { ...OPEN, resyncPending: true };
+    render(
+      <>
+        <LiveIndicator live={live} />
+        <LiveBanner live={live} />
+      </>,
+    );
+    expect(screen.getByText("Reloading")).toBeInTheDocument();
+    expect(screen.queryByText("Live")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Some live updates were missed; reloading.",
+    );
+  });
+
+  it("warns in full once a pending resync is overdue", () => {
+    const live = { ...OPEN, resyncPending: true, resyncOverdue: true };
+    render(
+      <>
+        <LiveIndicator live={live} />
+        <LiveBanner live={live} />
+      </>,
+    );
+    expect(screen.getByText("Not live")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Live updates are incomplete");
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Some updates were missed and reloading has not worked yet",
     );
   });
 

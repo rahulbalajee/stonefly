@@ -11,7 +11,9 @@
  *   the same way: close, wait a backoff, open a new stream with `?last_event_id=`.
  * - A `resync` means changes were lost: reload every status read, and keep the resync pending
  *   until a reload has succeeded. Its id moves the cursor past the loss, so a later event id
- *   proves nothing about the reload.
+ *   proves nothing about the reload. Reads no page shows are dropped instead of reloaded, so
+ *   none is shown later from before the loss. A resync whose reload failed, or has not landed
+ *   within 10 seconds, is shown as out of date rather than as reloading.
  * - The stream is stale when nothing has shown it live for 30 seconds: no event at all (the
  *   server sends a heartbeat after every 15 quiet seconds), or heartbeats whose `live_as_of`
  *   stands still (the server has stopped hearing changes). Comparing `live_as_of` with the
@@ -54,6 +56,12 @@ import { monitoringKeys } from "./monitoring";
 export const EVENTS_PATH = "/api/v1/events";
 /** Nothing has shown the stream live for this long: what is shown may be out of date. */
 export const STALE_AFTER_MS = 30_000;
+/**
+ * A resync still reloading after this long is shown as out of date, not as reloading: a
+ * reload that keeps failing (a database failover answering 503) backs off up to 30 s, and
+ * the page must not look merely busy all that time.
+ */
+export const RESYNC_OVERDUE_MS = 10_000;
 const BACKOFF_FIRST_MS = 1_000;
 const BACKOFF_MAX_MS = 30_000;
 /** Pages swap on navigation; keep the stream through that instead of reconnecting. */
@@ -87,6 +95,11 @@ export interface LiveSnapshot {
   liveAsOf: string | undefined;
   /** A `resync` came and no reload has succeeded since. */
   resyncPending: boolean;
+  /**
+   * The pending resync's reload has failed once, or has taken `RESYNC_OVERDUE_MS`: what is
+   * shown is known to miss changes, so the page warns as it does when stale.
+   */
+  resyncOverdue: boolean;
   /** Why the server last ended the stream. */
   lastClosedReason: StreamClosedReason | undefined;
 }
@@ -97,6 +110,7 @@ const IDLE: LiveSnapshot = {
   lastLiveAt: undefined,
   liveAsOf: undefined,
   resyncPending: false,
+  resyncOverdue: false,
   lastClosedReason: undefined,
 };
 
@@ -127,12 +141,15 @@ export class LiveEvents {
   /** Bumped by every resync and every drop while one is pending: a reload of an older one proves nothing. */
   private resyncGeneration = 0;
   private resyncFailures = 0;
+  /** When the pending resync began, for `resyncOverdue`. */
+  private resyncSince: number | undefined;
 
   private reconnectTimer: Timer | undefined;
   private idleTimer: Timer | undefined;
   private staleTimer: Timer | undefined;
   private overviewTimer: Timer | undefined;
   private resyncTimer: Timer | undefined;
+  private overdueTimer: Timer | undefined;
 
   private snapshot: LiveSnapshot = IDLE;
   private readonly listeners = new Set<() => void>();
@@ -186,6 +203,7 @@ export class LiveEvents {
       this.staleTimer,
       this.overviewTimer,
       this.resyncTimer,
+      this.overdueTimer,
     ]) {
       clearTimeout(timer);
     }
@@ -194,6 +212,7 @@ export class LiveEvents {
     this.staleTimer = undefined;
     this.overviewTimer = undefined;
     this.resyncTimer = undefined;
+    this.overdueTimer = undefined;
     this.liveSince = undefined;
     this.set({ connection: "idle", stale: false });
   }
@@ -223,6 +242,8 @@ export class LiveEvents {
       connection: this.snapshot.lastLiveAt === undefined ? "connecting" : "reconnecting",
     });
     this.watchStaleness();
+    // A resync left pending when the stream was last stopped still has to come due.
+    this.watchResync();
 
     const on = <T>(type: string, handle: (data: T) => void) =>
       source.addEventListener(type, (event) => {
@@ -408,13 +429,33 @@ export class LiveEvents {
     this.resyncGeneration += 1;
     this.resyncFailures = 0;
     clearTimeout(this.resyncTimer);
+    // The wait counts from the first resync of a run: a server that keeps sending them must
+    // not keep the page looking merely busy.
+    this.resyncSince ??= Date.now();
     this.set({ resyncPending: true });
+    this.watchResync();
     void this.reload(this.resyncGeneration);
+  }
+
+  /** Marks the pending resync overdue once it has waited `RESYNC_OVERDUE_MS`. */
+  private watchResync(): void {
+    clearTimeout(this.overdueTimer);
+    this.overdueTimer = undefined;
+    if (!this.snapshot.resyncPending || this.snapshot.resyncOverdue) return;
+    const left = (this.resyncSince ?? Date.now()) + RESYNC_OVERDUE_MS - Date.now();
+    if (left <= 0) {
+      this.set({ resyncOverdue: true });
+      return;
+    }
+    this.overdueTimer = setTimeout(() => this.watchResync(), left);
   }
 
   /** Reloads every status read; only a success of the newest generation ends the resync. */
   private async reload(generation: number): Promise<void> {
     try {
+      // A read no page shows now would be shown from before the loss when a page opens it
+      // later, with no reload pending for it. Dropping it makes that page read afresh.
+      this.client.removeQueries({ queryKey: monitoringKeys.status, type: "inactive" });
       await this.client.invalidateQueries({ queryKey: monitoringKeys.status, refetchType: "none" });
       await this.client.refetchQueries(
         { queryKey: monitoringKeys.status, type: "active" },
@@ -422,8 +463,14 @@ export class LiveEvents {
       );
       if (generation !== this.resyncGeneration) return;
       this.resyncFailures = 0;
-      this.set({ resyncPending: false });
+      this.resyncSince = undefined;
+      clearTimeout(this.overdueTimer);
+      this.overdueTimer = undefined;
+      this.set({ resyncPending: false, resyncOverdue: false });
     } catch {
+      // One failed reload is enough to say what is shown misses changes: the retry backs
+      // off up to 30 s.
+      if (this.snapshot.resyncPending) this.set({ resyncOverdue: true });
       if (generation !== this.resyncGeneration || this.source === undefined) return;
       const delay = this.backoff(this.resyncFailures);
       this.resyncFailures += 1;

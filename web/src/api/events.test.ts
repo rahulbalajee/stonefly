@@ -2,7 +2,7 @@ import { type InfiniteData, QueryClient, QueryObserver } from "@tanstack/react-q
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fakeSources } from "@/test/fake-event-source";
 import type { ChannelOverview, StatusChangePage, StatusOverview } from "./client";
-import { LiveEvents, STALE_AFTER_MS } from "./events";
+import { LiveEvents, RESYNC_OVERDUE_MS, STALE_AFTER_MS } from "./events";
 import { monitoringKeys } from "./monitoring";
 
 const CHANNEL = "0000000c-0000-4000-8000-000000000001";
@@ -317,6 +317,94 @@ describe("the live event stream", () => {
     expect(queryFn.mock.calls.length).toBe(calls + 1);
     release?.();
     await vi.advanceTimersByTimeAsync(10);
+    expect(live.getSnapshot().resyncPending).toBe(false);
+    unsubscribe();
+  });
+
+  it("shows a pending resync as overdue after 10 seconds without a successful reload", async () => {
+    // The reload never lands: a slow or stuck read after a database failover.
+    const queryFn = vi.fn(() => new Promise<InfiniteData<StatusOverview>>(() => {}));
+    client.setQueryData(OVERVIEW_KEY, overview([row("up", 5, 7)]));
+    const observer = new QueryObserver(client, {
+      queryKey: OVERVIEW_KEY,
+      queryFn,
+      staleTime: Infinity,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    fake.latest().emit("resync", { reason: "server_gap" }, "r1");
+    expect(live.getSnapshot()).toMatchObject({ resyncPending: true, resyncOverdue: false });
+    await vi.advanceTimersByTimeAsync(RESYNC_OVERDUE_MS - 1);
+    expect(live.getSnapshot().resyncOverdue).toBe(false);
+    // Another resync while the first is pending does not restart the wait.
+    fake.latest().emit("resync", { reason: "server_gap" }, "r2");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(live.getSnapshot()).toMatchObject({ resyncPending: true, resyncOverdue: true });
+    unsubscribe();
+  });
+
+  it("shows a pending resync as overdue as soon as a reload fails, until one succeeds", async () => {
+    let mode: "fail" | "ok" | "hang" = "fail";
+    const queryFn = vi.fn(async () => {
+      if (mode === "fail") throw new Error("unavailable");
+      if (mode === "hang") await new Promise(() => {});
+      return overview([row("up", 5, 7)]);
+    });
+    client.setQueryData(OVERVIEW_KEY, overview([row("up", 5, 7)]));
+    const observer = new QueryObserver(client, {
+      queryKey: OVERVIEW_KEY,
+      queryFn,
+      staleTime: Infinity,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    await vi.advanceTimersByTimeAsync(10);
+    fake.latest().emit("resync", { reason: "server_gap" }, "r1");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(live.getSnapshot()).toMatchObject({ resyncPending: true, resyncOverdue: true });
+
+    mode = "ok";
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(live.getSnapshot()).toMatchObject({ resyncPending: false, resyncOverdue: false });
+
+    // A later resync gets its own wait, not what is left of the last one's.
+    mode = "hang";
+    await vi.advanceTimersByTimeAsync(RESYNC_OVERDUE_MS);
+    fake.latest().emit("resync", { reason: "server_gap" }, "r2");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(live.getSnapshot()).toMatchObject({ resyncPending: true, resyncOverdue: false });
+    unsubscribe();
+  });
+
+  it("drops the status reads no page shows on a resync, so none is shown later from before it", async () => {
+    const queryFn = vi.fn(async () => overview([row("up", 5, 7)]));
+    client.setQueryData(OVERVIEW_KEY, overview([row("up", 5, 7)]));
+    const observer = new QueryObserver(client, {
+      queryKey: OVERVIEW_KEY,
+      queryFn,
+      staleTime: Infinity,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    // A stream's page the operator left: nothing shows it now.
+    const hidden = monitoringKeys.channelStatus(CHANNEL);
+    client.setQueryData(hidden, { id: CHANNEL });
+    // Not a status read: a resync has nothing to say about it.
+    client.setQueryData(monitoringKeys.channel(CHANNEL), { id: CHANNEL });
+
+    live.acquire();
+    fake.latest().emit("ready", { live_from: "2027-01-15T08:00:00Z", replayed: 0 }, "c0");
+    await vi.advanceTimersByTimeAsync(10);
+    fake.latest().emit("resync", { reason: "too_old" }, "r1");
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(client.getQueryState(hidden)).toBeUndefined();
+    expect(client.getQueryData(monitoringKeys.channel(CHANNEL))).toEqual({ id: CHANNEL });
+    // The page on screen keeps its data and reloads it.
+    expect(client.getQueryData(OVERVIEW_KEY)).toBeDefined();
     expect(live.getSnapshot().resyncPending).toBe(false);
     unsubscribe();
   });
