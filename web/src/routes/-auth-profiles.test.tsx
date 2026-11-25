@@ -3,26 +3,13 @@ import { userEvent } from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { FakeApi, fetchHandler } from "@/test/fake-api";
 import { renderApp } from "@/test/render";
+import { pageHolds } from "@/test/secrets";
 
 const SECRET_HEADER = "synthetic-header-secret-7f3a";
 const SECRET_BEARER = "synthetic-bearer-secret-91c2";
 
 function render(fake: FakeApi, path: string) {
   return renderApp(fetchHandler(fake), path);
-}
-
-/** Every value a secret could hide in: the markup, the text, and each control's live value. */
-function pageHolds(secret: string): boolean {
-  const controls = [...document.querySelectorAll("input, textarea, select")] as (
-    | HTMLInputElement
-    | HTMLTextAreaElement
-    | HTMLSelectElement
-  )[];
-  return (
-    document.documentElement.outerHTML.includes(secret) ||
-    (document.body.textContent ?? "").includes(secret) ||
-    controls.some((control) => control.value.includes(secret))
-  );
 }
 
 describe("adding an auth profile", () => {

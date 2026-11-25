@@ -5,6 +5,7 @@ import { monitoringKeys } from "@/api/monitoring";
 import { listen } from "@/test/announcements";
 import { EXAMPLE_EDGE, examplePoll, exampleSample, FakeApi, fetchHandler } from "@/test/fake-api";
 import { renderApp } from "@/test/render";
+import { pageHolds } from "@/test/secrets";
 
 function render(fake: FakeApi, path: string) {
   return renderApp(fetchHandler(fake), path);
@@ -176,14 +177,17 @@ describe("a stream's page", () => {
       within(first).getByText("the origin answered 404 Not Found", { exact: false }),
     ).toBeVisible();
     expect(within(first).getAllByText("Hit from cloudfront").length).toBeGreaterThan(0);
+    // Each request as the server stored it, its secret redacted; and nothing of the profile's.
+    expect(within(first).getAllByText(/token=REDACTED/).length).toBeGreaterThan(0);
+    expect(pageHolds("synthetic-secret-value-1234")).toBe(false);
 
     await userEvent.click(screen.getByRole("button", { name: "Segment downloads" }));
     const downloads = await screen.findByRole("table", { name: "Segment downloads, newest first" });
     expect(within(downloads).getAllByRole("row")[1]).toHaveTextContent("18451");
     expect(within(downloads).getAllByRole("row")[1]).toHaveTextContent("0.31x");
 
-    // The auth profile's secret is never part of what the page shows.
-    expect(document.body.textContent).not.toContain("synthetic-secret-value-1234");
+    // The auth profile's secret is never part of what the page shows, in text or in markup.
+    expect(pageHolds("synthetic-secret-value-1234")).toBe(false);
   });
 
   it("follows a status change live and reads the checks behind it again", async () => {

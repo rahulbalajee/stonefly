@@ -3,8 +3,11 @@ import { userEvent } from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { ALL_PERMISSIONS, DEV_USER, FakeApi, fetchHandler } from "@/test/fake-api";
 import { renderApp } from "@/test/render";
+import { pageHolds } from "@/test/secrets";
 
 const LIVE_URL = "https://cdn.example.com/live/master.m3u8";
+/** A signed URL's token, typed by the operator; the server stores and returns it redacted. */
+const QUERY_SECRET = "synthetic-query-secret-5e1d";
 /** The fake moves a test one step per read, a second apart: three reads to a result. */
 const RESULT_WITHIN = { timeout: 5_000 };
 
@@ -102,6 +105,27 @@ describe("testing an endpoint before saving", () => {
     );
     expect(within(first).getByText("The test could not read the URL.")).toBeInTheDocument();
     expect(within(first).getByText(/\(HTTP 404\)/)).toBeInTheDocument();
+  });
+
+  it("shows a secret typed into the URL nowhere but the field, only the requests as stored", async () => {
+    const fake = new FakeApi();
+    const { user, first } = await openForm(fake);
+    const field = within(first).getByRole("textbox", { name: /^URL/ });
+    await user.type(field, `${LIVE_URL}?token=${QUERY_SECRET}`);
+    await user.click(within(first).getByRole("button", { name: "Test this URL" }));
+    await waitFor(
+      () => expect(within(first).getByRole("status")).toHaveTextContent("Test passed"),
+      RESULT_WITHIN,
+    );
+    // The console holds the secret (the field, and the test it started), so this can fail on
+    // what the console itself draws, not only on what the server sends back.
+    expect(field).toHaveValue(`${LIVE_URL}?token=${QUERY_SECRET}`);
+    expect(fake.requests.find((r) => r.method === "POST")?.body).toMatchObject({
+      source: { url: `${LIVE_URL}?token=${QUERY_SECRET}` },
+    });
+    const timings = within(first).getByRole("table", { name: "Timings" });
+    expect(within(timings).getAllByText(/token=REDACTED/).length).toBeGreaterThan(0);
+    expect(pageHolds(QUERY_SECRET, field)).toBe(false);
   });
 
   it("says when no agent picked the test up", async () => {
