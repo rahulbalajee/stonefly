@@ -170,27 +170,77 @@ struct Parts {
     slots: PlaylistSlots,
 }
 
+/// The first wait before preparing an unusable assignment again; it doubles on each failure.
+const UNUSABLE_RETRY_FIRST: Duration = Duration::from_secs(2);
+
+/// The longest wait between attempts at an unusable assignment. Each attempt reports a failed
+/// read saying why, and 10 s (5 to 10 with jitter) keeps those reports inside the server's
+/// 15 s staleness window, so the endpoint shows the reason instead of turning unknown between
+/// them; a resolver behind a service is still asked at most every few seconds per endpoint.
+const UNUSABLE_RETRY_MOST: Duration = Duration::from_secs(10);
+
 /// Runs one session until `stop`; `Some` with why when it failed and must start again.
+///
+/// An assignment this agent cannot probe (a source its resolver cannot give now, a format or
+/// a credential it cannot use) is reported as a failed read of the endpoint's URL with the
+/// reason, kind invalid, and tried again with backoff: the server then shows why the endpoint
+/// is not probed, and a resolver that was briefly unavailable is asked again.
 async fn run(parts: Parts, assignment: Assignment, stop: CancellationToken) -> Option<String> {
-    let endpoint_id = assignment.endpoint_id;
-    let session = tokio::select! {
-        biased;
-        () = stop.cancelled() => return None,
-        session = Session::prepare(parts, assignment) => session,
-    };
-    match session {
-        Ok(session) => session.run(stop).await,
-        Err(unusable) => {
-            // The endpoint turns unknown once its reports stop; this says why.
+    let mut backoff = Backoff::new(UNUSABLE_RETRY_FIRST, UNUSABLE_RETRY_MOST);
+    let mut reported: Option<String> = None;
+    let session = loop {
+        let prepared = tokio::select! {
+            biased;
+            () = stop.cancelled() => return None,
+            prepared = Session::prepare(parts.clone(), assignment.clone()) => prepared,
+        };
+        let unusable = match prepared {
+            Ok(session) => break session,
+            Err(unusable) => unusable,
+        };
+        // Logged when the reason first shows or changes, not at every attempt.
+        if reported.as_deref() != Some(unusable.0.as_str()) {
             tracing::error!(
-                endpoint_id = %endpoint_id,
+                endpoint_id = %assignment.endpoint_id,
                 reason = %unusable,
-                "this agent cannot probe the assignment"
+                "this agent cannot probe the assignment; trying again"
             );
-            metrics::counter!("stonefly_agent_sessions_unusable_total").increment(1);
-            None
         }
+        metrics::counter!("stonefly_agent_sessions_unusable_total").increment(1);
+        report_unusable(&parts, &assignment, &unusable);
+        reported = Some(unusable.0);
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return None,
+            () = tokio::time::sleep(backoff.next_wait()) => {}
+        }
+    };
+    if reported.is_some() {
+        tracing::info!(
+            endpoint_id = %assignment.endpoint_id,
+            "the assignment can be probed now"
+        );
     }
+    session.run(stop).await
+}
+
+/// A failed read of the endpoint's URL saying why it is not probed. Nothing was requested.
+fn report_unusable(parts: &Parts, assignment: &Assignment, unusable: &Unusable) {
+    let read = domain::LadderRead {
+        started_at: parts.clock.now(),
+        outcome: domain::LadderOutcome::Failed(domain::FetchFailure::new(
+            domain::FailureKind::Invalid,
+            format!("not probed: this agent cannot use the assignment: {unusable}"),
+        )),
+    };
+    parts.sink.emit(Observed {
+        endpoint_id: assignment.endpoint_id,
+        generation: assignment.generation,
+        item: Item::Poll(Poll {
+            ladder: Some(LadderRead::from_domain(&read, None)),
+            renditions: Vec::new(),
+        }),
+    });
 }
 
 /// A playlist read that answered.

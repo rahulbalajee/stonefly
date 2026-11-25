@@ -519,6 +519,107 @@ async fn a_source_that_expires_is_resolved_again_and_kept_when_that_fails() {
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
 }
 
+/// A `static` resolver whose service is down for its first two calls.
+#[derive(Default)]
+struct DownThenUp {
+    calls: AtomicU32,
+}
+
+#[async_trait]
+impl SourceResolver for DownThenUp {
+    fn kind(&self) -> &'static str {
+        "static"
+    }
+
+    async fn resolve(&self, _source: &Source) -> Result<Resolved, Unusable> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) < 2 {
+            return Err(Unusable("the playback API is unavailable".to_owned()));
+        }
+        Ok(Resolved {
+            url: Url::parse(MASTER).unwrap(),
+            refresh_after: None,
+        })
+    }
+}
+
+/// The ladder reads among what a session reported: when (seconds since the start) and the
+/// failure's detail, `None` for one that read well.
+fn ladder_reads(observed: &[Observed]) -> Vec<(f64, Option<String>)> {
+    let (polls, _) = split(observed);
+    polls
+        .iter()
+        .filter_map(|poll| poll.ladder.as_ref())
+        .map(|ladder| {
+            let detail = match &ladder.outcome {
+                LadderOutcome::Failed(failure) => {
+                    assert_eq!(failure.kind, stonefly_protocol::FailureKind::Invalid);
+                    Some(failure.detail.clone())
+                }
+                LadderOutcome::Ok { .. } => None,
+            };
+            (seconds_since_start(ladder.started_at), detail)
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_assignment_that_cannot_be_probed_says_why_and_is_tried_again() {
+    let clock = PausedClock::new();
+    let origin = origin(4, &clock);
+    // A source the resolver cannot give for now: reported, retried with backoff, then probed.
+    let resolver = Arc::new(DownThenUp::default());
+    let probe = Probe::with(
+        &origin,
+        &clock,
+        assignment(MASTER, profile("standard"), None, &[]),
+        Registries::builtin().with_source(resolver.clone()),
+    );
+    sleep(20.0).await;
+    let (observed, served) = probe.finish().await;
+    let reads = ladder_reads(&observed);
+    let failed: Vec<f64> = reads
+        .iter()
+        .filter(|(_, detail)| detail.is_some())
+        .map(|(at, _)| *at)
+        .collect();
+    assert_eq!(failed.len(), 2, "{reads:?}");
+    assert_eq!(failed[0], 0.0);
+    // The first wait is between half of 2 s and 2 s, the second between 2 and 4 s.
+    assert!((1.0..=2.0).contains(&failed[1]), "{failed:?}");
+    for (_, detail) in reads.iter().filter(|(_, detail)| detail.is_some()) {
+        let detail = detail.as_deref().unwrap_or_default();
+        assert!(
+            detail.contains("the playback API is unavailable"),
+            "{detail}"
+        );
+    }
+    assert!(
+        reads.iter().any(|(_, detail)| detail.is_none()),
+        "{reads:?}"
+    );
+    assert!(served.iter().any(|served| served.path.contains("/720p/")));
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
+
+    // One that can never be probed by this agent keeps saying so, at most 10 s apart, inside
+    // the 15 s after which the server would forget the endpoint's state.
+    let mut dash = assignment(MASTER, profile("standard"), None, &[]);
+    dash.format = "dash".to_owned();
+    let probe = Probe::start(&origin, &clock, dash);
+    sleep(60.0).await;
+    let (observed, served) = probe.finish().await;
+    let reads = ladder_reads(&observed);
+    assert!(reads.len() >= 6, "{reads:?}");
+    assert!(
+        reads.windows(2).all(|pair| pair[1].0 - pair[0].0 <= 10.0),
+        "{reads:?}"
+    );
+    for (_, detail) in &reads {
+        let detail = detail.as_deref().unwrap_or_default();
+        assert!(detail.contains("cannot read the format"), "{detail}");
+    }
+    assert!(served.is_empty(), "nothing is fetched");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_ladder_over_the_limit_is_read_as_far_as_the_limit_and_says_so() {
     let clock = PausedClock::new();
