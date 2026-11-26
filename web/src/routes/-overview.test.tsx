@@ -290,6 +290,96 @@ describe("the overview", () => {
     });
   });
 
+  /** `count` streams, each with one endpoint the fake judges `status`. */
+  function streams(
+    fake: FakeApi,
+    count: number,
+    status: Status,
+    name: (i: number) => string | number = (i) => i,
+  ) {
+    return Array.from({ length: count }, (_, i) => {
+      const label = `Example ${String(name(i)).padStart(3, "0")}`;
+      const [endpoint] = fake.addChannel(label, {}, [
+        { name: "primary", url: `https://origin.example.com/${i}/master.m3u8` },
+      ]).endpoints;
+      if (endpoint === undefined) throw new Error();
+      fake.setStatus(endpoint.id, status, `${status} for the test`);
+      return endpoint;
+    });
+  }
+
+  it("says nothing of a long-down stream that comes into a full section as another leaves it", {
+    timeout: 10_000,
+  }, async () => {
+    const fake = new FakeApi();
+    // One more down stream than the section holds, all down before the page opens.
+    const [recovers] = streams(fake, ATTENTION_CAP + 1, "down");
+    if (recovers === undefined) throw new Error();
+    fake.heartbeat();
+    const { queryClient } = render(fake);
+    await waitFor(() => expect(needingAttention()).toHaveLength(ATTENTION_CAP));
+    const leftOut = `Example ${ATTENTION_CAP}`;
+    expect(needingAttention()).not.toContain(leftOut);
+    const heard = listen(screen.getByRole("status", { name: "Status changes" }));
+
+    // One recovers, and the next read has room for the stream the cap left out.
+    fake.setStatus(recovers.id, "up", "all checks pass");
+    await queryClient.invalidateQueries({ queryKey: monitoringKeys.statusOverviews });
+    await waitFor(() => expect(needingAttention()).toContain(leftOut));
+    await new Promise((resolve) => setTimeout(resolve, ANNOUNCE_AFTER_MS + 500));
+    // The list's first page holds the one that recovered; the other has not moved.
+    expect(heard).toEqual(["Example 000 is now up."]);
+  });
+
+  it("says a stream that goes down while unknown streams fill the section", {
+    timeout: 10_000,
+  }, async () => {
+    const fake = new FakeApi();
+    streams(fake, ATTENTION_CAP + 20, "unknown");
+    // Past the list's first page, and up.
+    const [outage] = streams(fake, 1, "up", () => "Outage");
+    if (outage === undefined) throw new Error();
+    fake.heartbeat();
+    const { queryClient } = render(fake);
+    await waitFor(() => expect(needingAttention()).toHaveLength(ATTENTION_CAP));
+    const heard = listen(screen.getByRole("status", { name: "Status changes" }));
+
+    fake.setStatus(outage.id, "down", "manifest_unreachable: 404");
+    await queryClient.invalidateQueries({ queryKey: monitoringKeys.statusOverviews });
+    await waitFor(() => expect(needingAttention()[0]).toBe("Example Outage"));
+    await waitFor(() => expect(heard).toEqual(["Example Outage is now down."]), {
+      timeout: 3_000,
+    });
+  });
+
+  it("says a stream that goes down into a status the cap cut short", {
+    timeout: 10_000,
+  }, async () => {
+    const fake = new FakeApi();
+    // Pages of two: the list's first page holds two streams that stay up.
+    fake.pageSize = 2;
+    streams(fake, 2, "up", (i) => `Up ${i}`);
+    // Older than the down streams, so it comes into the section ahead of them.
+    const [outage] = streams(fake, 1, "up", () => "Outage");
+    if (outage === undefined) throw new Error();
+    streams(fake, ATTENTION_CAP + 1, "down");
+    fake.heartbeat();
+    const { queryClient } = render(fake);
+    await waitFor(() => expect(needingAttention()).toHaveLength(ATTENTION_CAP), {
+      timeout: 4_000,
+    });
+    const heard = listen(screen.getByRole("status", { name: "Status changes" }));
+
+    fake.setStatus(outage.id, "down", "manifest_unreachable: 404");
+    await queryClient.invalidateQueries({ queryKey: monitoringKeys.statusOverviews });
+    await waitFor(() => expect(needingAttention()[0]).toBe("Example Outage"), {
+      timeout: 4_000,
+    });
+    await waitFor(() => expect(heard).toEqual(["Example Outage is now down."]), {
+      timeout: 3_000,
+    });
+  });
+
   it("keeps the live state in the sticky header, and dims what may be out of date", async () => {
     const { fake } = seed();
     // Holds the overview's reads, to see the page while a resync's reload is on its way.

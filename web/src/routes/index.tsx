@@ -97,7 +97,16 @@ function Overview() {
           list.data?.pages.flatMap((page) => page.items),
           attentionRows,
         )}
-        attention={attentionRows}
+        attention={
+          attention.data === undefined || attentionRows === undefined
+            ? undefined
+            : {
+                streams: attentionRows,
+                complete: attention.data.complete,
+                // The first page's: the earliest of the read's moments.
+                asOf: attention.data.pages[0]?.as_of,
+              }
+        }
       />
       <NeedsAttention live={live} />
       <StreamList live={live} />
