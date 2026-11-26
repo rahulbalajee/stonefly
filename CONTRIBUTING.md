@@ -27,6 +27,10 @@ A change is ready to merge when:
 4. A decision with lasting effect has an ADR in `docs/adr/`.
 5. The pull request says what to look at and how to run it.
 
+A second, automated review is available on request: comment `@claude review` on the pull request
+(`.github/workflows/claude-review.yml`). It posts inline findings ranked P0 to P2 and cannot push
+or approve. It needs the repository secret `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`).
+
 ## Conventions
 
 ### Rust
