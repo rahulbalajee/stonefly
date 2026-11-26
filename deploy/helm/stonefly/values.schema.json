@@ -99,6 +99,25 @@
       "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$",
       "description": "One IPv4 address, such as 10.96.0.240: no prefix length, so never a range."
     },
+    "ipv4Cidr": {
+      "type": "string",
+      "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/([1-9]|[12][0-9]|3[0-2])$",
+      "description": "An IPv4 network of /1 to /32, such as 52.0.0.0/16. Never /0: Kubernetes takes an exception only strictly inside its block (0.0.0.0/0)."
+    },
+    "ipv6GlobalCidr": {
+      "type": "string",
+      "allOf": [
+        {
+          "$comment": "Eight groups of lower-case hexadecimal digits, at most one :: standing for one or more zero groups, the first group written out; then /4 to /128.",
+          "pattern": "^([0-9a-f]{1,4}(:[0-9a-f]{1,4}){7}|[0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,6}::|[0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,5}::[0-9a-f]{1,4}|[0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,4}::[0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,1}|[0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,3}::[0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,2}|[0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,2}::[0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,3}|[0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,1}::[0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,4}|[0-9a-f]{1,4}::[0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,5})/([4-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$"
+        },
+        {
+          "$comment": "Inside global unicast, 2000::/3: a first group of four digits starting with 2 or 3.",
+          "pattern": "^[23][0-9a-f]{3}:"
+        }
+      ],
+      "description": "An IPv6 network of /4 to /128 inside global unicast (2000::/3), in lower case, such as 2600:1f18:aaaa::/56: the only IPv6 space the agents reach, and Kubernetes takes an exception only strictly inside its block."
+    },
     "peers": {
       "type": "array",
       "minItems": 1,
@@ -289,6 +308,7 @@
         "image",
         "replicas",
         "token",
+        "fetch",
         "log",
         "shutdownGraceSeconds",
         "terminationGracePeriodSeconds",
@@ -311,6 +331,24 @@
           "properties": {
             "existingSecret": { "type": "string", "minLength": 1 },
             "key": { "$ref": "#/$defs/secretKeyName" }
+          }
+        },
+        "fetch": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["denyCIDRs", "allowNat64"],
+          "description": "What the agents may fetch beyond the fixed rules of the fetch policy (ADR 0016) and their NetworkPolicy, which both refuse private and special-purpose addresses.",
+          "properties": {
+            "denyCIDRs": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "anyOf": [{ "$ref": "#/$defs/ipv4Cidr" }, { "$ref": "#/$defs/ipv6GlobalCidr" }] },
+              "description": "Networks both layers refuse although the rules admit them: the cluster's own globally routable addresses. Required in practice on an IPv6 cluster, whose pods, nodes, Services and database have global unicast addresses."
+            },
+            "allowNat64": {
+              "type": "boolean",
+              "description": "Admits NAT64's well-known prefix 64:ff9b::/96 in both layers, judged by the IPv4 address each address embeds. False refuses the prefix in both."
+            }
           }
         },
         "log": { "$ref": "#/$defs/log" },

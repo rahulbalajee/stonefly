@@ -235,39 +235,135 @@ Service in it).
 {{- end -}}
 
 {{/*
+The agents' fetch deny list (agent.fetch.denyCIDRs), checked. Refuses what the schema refuses,
+in case it was bypassed or loosened: each entry is an IPv4 network of /1 to /32, or an IPv6
+network of /4 to /128 inside global unicast (2000::/3), the only IPv6 space the agents reach,
+in lower case. Kubernetes takes an exception only strictly inside its block, so an entry
+outside both blocks could not reach the NetworkPolicy. With the fake origin, no IPv4 entry may
+cover its address: deny wins over allow in the fetch policy, so the one private address kind
+admits would be refused. The schema cannot compare two values; this does.
+*/}}
+{{- define "stonefly.agentFetch.check" -}}
+{{- $octet := "(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])" -}}
+{{- $v4 := printf "^(%s\\.){3}%s/([1-9]|[12][0-9]|3[0-2])$" $octet $octet -}}
+{{- /* Every way to write eight groups with at most one ::, the first group written out. */ -}}
+{{- $v6 := replace "H" "[0-9a-f]{1,4}" "^(H(:H){7}|H(:H){0,6}::|H(:H){0,5}::H|H(:H){0,4}::H(:H){0,1}|H(:H){0,3}::H(:H){0,2}|H(:H){0,2}::H(:H){0,3}|H(:H){0,1}::H(:H){0,4}|H::H(:H){0,5})/([4-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$" -}}
+{{- range $entry := .Values.agent.fetch.denyCIDRs -}}
+{{- $raw := toString $entry -}}
+{{- $isV4 := regexMatch $v4 $raw -}}
+{{- $isV6 := and (regexMatch $v6 $raw) (regexMatch "^[23][0-9a-f]{3}:" $raw) -}}
+{{- if not (or $isV4 $isV6) -}}
+{{- fail (printf "agent.fetch.denyCIDRs: %q is not an IPv4 network of /1 to /32 or an IPv6 network of /4 to /128 inside global unicast (2000::/3) in lower case: the agents reach no other IPv6 address, and Kubernetes takes an exception only inside its block" $raw) -}}
+{{- end -}}
+{{- if and $isV4 $.Values.testorigin.enabled -}}
+{{- $parts := splitList "/" $raw -}}
+{{- $size := 1 -}}
+{{- range until (sub 32 (atoi (index $parts 1)) | int) -}}
+{{- $size = mul $size 2 -}}
+{{- end -}}
+{{- $address := include "stonefly.testorigin.address" $ -}}
+{{- $network := include "stonefly.ipv4.number" (index $parts 0) | atoi -}}
+{{- $origin := include "stonefly.ipv4.number" $address | atoi -}}
+{{- if eq (div $network $size) (div $origin $size) -}}
+{{- fail (printf "agent.fetch.denyCIDRs: %s covers the fake origin's address %s (testorigin.clusterIP), which the fetch policy would then refuse: deny wins over allow" $raw $address) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* An IPv4 address (a.b.c.d) as one number, to compare networks. */}}
+{{- define "stonefly.ipv4.number" -}}
+{{- $o := splitList "." . -}}
+{{- add (mul (atoi (index $o 0)) 16777216) (mul (atoi (index $o 1)) 65536) (mul (atoi (index $o 2)) 256) (atoi (index $o 3)) -}}
+{{- end -}}
+
+{{/*
+An IPv4 network (a.b.c.d/n) in its NAT64 form under the well-known prefix: the IPv4 address
+in the last 32 bits (RFC 6052), the prefix 96 bits longer, written as RFC 5952 writes it.
+*/}}
+{{- define "stonefly.nat64" -}}
+{{- $parts := splitList "/" . -}}
+{{- $o := splitList "." (index $parts 0) -}}
+{{- $high := add (mul (atoi (index $o 0)) 256) (atoi (index $o 1)) | int -}}
+{{- $low := add (mul (atoi (index $o 2)) 256) (atoi (index $o 3)) | int -}}
+{{- $length := add 96 (atoi (index $parts 1)) | int -}}
+{{- if and (eq $high 0) (eq $low 0) -}}
+{{- printf "64:ff9b::/%d" $length -}}
+{{- else if eq $high 0 -}}
+{{- printf "64:ff9b::%x/%d" $low $length -}}
+{{- else -}}
+{{- printf "64:ff9b::%x:%x/%d" $high $low $length -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+STONEFLY_AGENT_FETCH_DENY_CIDR: agent.fetch.denyCIDRs, and NAT64's well-known prefix unless
+agent.fetch.allowNat64, so the fetch policy refuses what the NetworkPolicy refuses. Empty when
+there is nothing to deny.
+*/}}
+{{- define "stonefly.agentFetch.deny" -}}
+{{- $deny := list -}}
+{{- range .Values.agent.fetch.denyCIDRs -}}
+{{- $deny = append $deny (toString .) -}}
+{{- end -}}
+{{- if not .Values.agent.fetch.allowNat64 -}}
+{{- $deny = append $deny "64:ff9b::/96" -}}
+{{- end -}}
+{{- join "," $deny -}}
+{{- end -}}
+
+{{/*
 The agents' internet (phase plan 4.10): every IPv4 address but those the IANA special-purpose
 registry marks as not globally reachable, and multicast, as the agent's fetch policy refuses
 them (ADR 0016); and IPv6 global unicast only, minus its reserved blocks and 6to4, whose
-embedded IPv4 address a NetworkPolicy cannot judge. So no pod, Service, node, database or
-cloud metadata address, whatever a stream URL resolves to. Fixed, not values: these ranges
-are what the internet is not, everywhere.
+embedded IPv4 address a NetworkPolicy cannot judge. These ranges are what the internet is not,
+everywhere, so they are fixed. What they cannot know is the cluster's own globally routable
+addresses: on an IPv4 cluster pods, nodes, Services and the database are private and refused
+here, but on an IPv6 cluster they are global unicast, and only agent.fetch.denyCIDRs keeps
+the agents from them. Each deny entry joins its own family's block. With
+agent.fetch.allowNat64, NAT64's well-known prefix is a third block, minus every refused IPv4
+range and IPv4 deny entry in NAT64 form, as the fetch policy judges such an address by the
+IPv4 address it embeds.
 */}}
 {{- define "stonefly.agentInternet" -}}
+{{- $private := list "0.0.0.0/8" "10.0.0.0/8" "100.64.0.0/10" "127.0.0.0/8" "169.254.0.0/16" "172.16.0.0/12" "192.168.0.0/16" -}}
+{{- $special := list "192.0.0.0/24" "192.0.2.0/24" "192.88.99.0/24" "198.18.0.0/15" "198.51.100.0/24" "203.0.113.0/24" -}}
+{{- $multicast := list "224.0.0.0/4" "240.0.0.0/4" -}}
+{{- $denyV4 := list -}}
+{{- $denyV6 := list -}}
+{{- range .Values.agent.fetch.denyCIDRs -}}
+{{- if contains ":" (toString .) -}}
+{{- $denyV6 = append $denyV6 (toString .) -}}
+{{- else -}}
+{{- $denyV4 = append $denyV4 (toString .) -}}
+{{- end -}}
+{{- end -}}
 - ipBlock:
     cidr: 0.0.0.0/0
     except:
       # This network, RFC 1918, carrier-grade NAT, loopback and link-local (the cloud
       # metadata address 169.254.169.254 among them).
-      - 0.0.0.0/8
-      - 10.0.0.0/8
-      - 100.64.0.0/10
-      - 127.0.0.0/8
-      - 169.254.0.0/16
-      - 172.16.0.0/12
-      - 192.168.0.0/16
+      {{- range $private }}
+      - {{ . }}
+      {{- end }}
       # Protocol assignments, documentation, the deprecated 6to4 relay and benchmarking.
-      - 192.0.0.0/24
-      - 192.0.2.0/24
-      - 192.88.99.0/24
-      - 198.18.0.0/15
-      - 198.51.100.0/24
-      - 203.0.113.0/24
+      {{- range $special }}
+      - {{ . }}
+      {{- end }}
       # Multicast, reserved and broadcast.
-      - 224.0.0.0/4
-      - 240.0.0.0/4
+      {{- range $multicast }}
+      - {{ . }}
+      {{- end }}
+      {{- if $denyV4 }}
+      # agent.fetch.denyCIDRs: the cluster's own globally routable IPv4 addresses.
+      {{- range $denyV4 }}
+      - {{ . }}
+      {{- end }}
+      {{- end }}
 - ipBlock:
     # Global unicast: unique local (fc00::/7), link-local (fe80::/10), loopback and the
-    # IPv4-mapped and NAT64 forms all lie outside it.
+    # IPv4-mapped and NAT64 forms all lie outside it. An IPv6 cluster's own pods, nodes,
+    # Services and database lie inside it, hence agent.fetch.denyCIDRs.
     cidr: 2000::/3
     except:
       # Protocol assignments (Teredo among them), 6to4, documentation.
@@ -275,4 +371,21 @@ are what the internet is not, everywhere.
       - 2001:db8::/32
       - 2002::/16
       - 3fff::/20
+      {{- if $denyV6 }}
+      # agent.fetch.denyCIDRs: the cluster's own IPv6 ranges.
+      {{- range $denyV6 }}
+      - {{ . }}
+      {{- end }}
+      {{- end }}
+{{- if .Values.agent.fetch.allowNat64 }}
+- ipBlock:
+    # NAT64's well-known prefix (agent.fetch.allowNat64): IPv4-only origins behind the VPC's
+    # DNS64 and NAT64. Each address embeds an IPv4 one in its last 32 bits, so every range
+    # refused above in IPv4 is refused here in NAT64 form, the IPv4 deny entries too.
+    cidr: 64:ff9b::/96
+    except:
+      {{- range concat $private $special $multicast $denyV4 }}
+      - {{ include "stonefly.nat64" . }}
+      {{- end }}
+{{- end }}
 {{- end -}}

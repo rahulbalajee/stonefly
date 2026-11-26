@@ -44,7 +44,10 @@ gateway:
 # Two probe agents, as kind-smoke's E4 needs: it kills one and checks its streams move to the
 # other. Their token is in the chart's default Secret, stonefly-agent-token, which up.sh creates
 # with `stonefly-server agent-token create` (region home) and pipes straight in. Their fetch
-# allowance is the fake origin's address alone (testorigin.clusterIP, as a /32).
+# allowance is the fake origin's address alone (testorigin.clusterIP, as a /32). agent.fetch
+# keeps the chart's defaults: kind is IPv4, so the cluster's own addresses are private and
+# refused already, and NAT64 stays refused in both layers (kind-smoke checks the agents' deny
+# list).
 agent:
   replicas: 2
 

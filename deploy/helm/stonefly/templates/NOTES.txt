@@ -16,6 +16,11 @@ Probe agents: {{ .Values.agent.replicas }}, presenting the token in Secret {{ .V
 {{- if eq (int .Values.agent.replicas) 0 }}
 WARNING: agent.replicas is 0, so no stream is probed.
 {{- end }}
+{{- if and (eq .Values.server.environment "production") (not .Values.agent.fetch.denyCIDRs) }}
+agent.fetch.denyCIDRs is empty. On an IPv6 cluster, list the cluster's own ranges there (the
+VPC's IPv6 range, the Service range, its public addresses): pods, nodes and the database have
+global unicast addresses, which the agents can otherwise reach. An IPv4 cluster needs none.
+{{- end }}
 {{- if .Values.testorigin.enabled }}
 The fake live origin (kind and CI only): http://{{ include "stonefly.component" (dict "root" . "component" "testorigin") }}.{{ .Release.Namespace }}.svc.cluster.local:8080/live/demo/master.m3u8
 Its control API admits only the peers in networkPolicy.testorigin.controlFrom.

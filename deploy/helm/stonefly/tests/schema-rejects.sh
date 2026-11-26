@@ -498,6 +498,115 @@ policy_case "the agent's internet rule is the only ipBlock" \
   "$( [ "$(printf '%s\n' "$agent_egress" | grep -c 'ipBlock:' || true)" = 2 ] && echo yes || echo no)" \
   "$agent_egress"
 
+# --- the agents' fetch deny list and NAT64 (agent.fetch) ---------------------------------------
+# On an IPv6 cluster the pods, nodes, Services, load balancers and RDS have global unicast
+# addresses, inside the agents' 2000::/3: agent.fetch.denyCIDRs names them, and every entry
+# reaches both layers, the fetch policy (STONEFLY_AGENT_FETCH_DENY_CIDR, ADR 0016) and the
+# except list of its own family's block in the agents' NetworkPolicy. NAT64 (64:ff9b::/96) is
+# refused by both layers unless agent.fetch.allowNat64 admits it, and then both judge it by the
+# IPv4 address it embeds: the NetworkPolicy refuses the NAT64 form of every IPv4 range the
+# agents never reach, deny entries included.
+# The except list of the agents' ipBlock whose cidr is `$2`, one entry a line, from policy `$1`.
+except_of() {
+  printf '%s\n' "$1" | awk -v cidr="$2" '
+    $1 == "cidr:" { inside = ($2 == cidr); next }
+    $1 == "-" && $2 == "ipBlock:" { inside = 0 }
+    inside && $1 == "-" && $2 ~ /^[0-9a-f.:]+\/[0-9]+$/ { print $2 }'
+}
+# Empty when the render fails, so the cases below fail one by one instead of ending the script.
+agent_policy_with() {
+  { helm template stonefly "$chart" --show-only templates/networkpolicy.yaml "$@" 2>/dev/null || true; } \
+    | document_named stonefly-agent
+}
+in_list() { if printf '%s\n' "$1" | grep -qxF -- "$2"; then echo yes; else echo no; fi; }
+not_in_list() { if printf '%s\n' "$1" | grep -qxF -- "$2"; then echo no; else echo yes; fi; }
+deny_both='["2600:1f18:aaaa::/56","52.0.0.0/16"]'
+expect_env "the defaults refuse NAT64 in the fetch policy, as the NetworkPolicy does" \
+  STONEFLY_AGENT_FETCH_DENY_CIDR '64:ff9b::/96' 1 "${agent[@]}"
+expect_env "the deny list reaches the fetch policy, NAT64 still refused" STONEFLY_AGENT_FETCH_DENY_CIDR \
+  '2600:1f18:aaaa::/56,52.0.0.0/16,64:ff9b::/96' 1 "${agent[@]}" --set-json "agent.fetch.denyCIDRs=${deny_both}"
+expect_rendered "with NAT64 admitted and no deny entry, the fetch policy gets no deny list" no \
+  'STONEFLY_AGENT_FETCH_DENY_CIDR' "${agent[@]}" --set agent.fetch.allowNat64=true
+expect_env "with NAT64 admitted, the fetch policy denies the deny list alone" STONEFLY_AGENT_FETCH_DENY_CIDR \
+  '2600:1f18:aaaa::/56,52.0.0.0/16' 1 "${agent[@]}" --set-json "agent.fetch.denyCIDRs=${deny_both}" \
+  --set agent.fetch.allowNat64=true
+denied_policy="$(agent_policy_with --set-json "agent.fetch.denyCIDRs=${deny_both}")"
+policy_case "an IPv4 deny entry joins the IPv4 block's except list" \
+  "$(in_list "$(except_of "$denied_policy" 0.0.0.0/0)" 52.0.0.0/16)" "$denied_policy"
+policy_case "an IPv6 deny entry joins the IPv6 block's except list" \
+  "$(in_list "$(except_of "$denied_policy" 2000::/3)" 2600:1f18:aaaa::/56)" "$denied_policy"
+policy_case "an IPv6 deny entry stays out of the IPv4 block, which could not hold it" \
+  "$(not_in_list "$(except_of "$denied_policy" 0.0.0.0/0)" 2600:1f18:aaaa::/56)" "$denied_policy"
+policy_case "an IPv4 deny entry stays out of the IPv6 block, which could not hold it" \
+  "$(not_in_list "$(except_of "$denied_policy" 2000::/3)" 52.0.0.0/16)" "$denied_policy"
+policy_case "the deny list keeps every fixed exception of both blocks" \
+  "$( [ "$(except_of "$denied_policy" 0.0.0.0/0 | grep -c .)" = 16 ] \
+    && [ "$(except_of "$denied_policy" 2000::/3 | grep -c .)" = 5 ] && echo yes || echo no)" "$denied_policy"
+policy_case "the defaults admit no NAT64 address" \
+  "$(lacks "$default_agent_policy" '64:ff9b')" "$default_agent_policy"
+nat64_policy="$(agent_policy_with --set agent.fetch.allowNat64=true --set-json "agent.fetch.denyCIDRs=${deny_both}")"
+nat64_except="$(except_of "$nat64_policy" 64:ff9b::/96)"
+policy_case "agent.fetch.allowNat64 admits the well-known NAT64 prefix" \
+  "$(has "$nat64_policy" '^            cidr: 64:ff9b::/96$')" "$nat64_policy"
+# Each refused IPv4 range in its NAT64 form, the IPv4 address in the last 32 bits (RFC 6052).
+for mapped in 64:ff9b::/104 64:ff9b::a00:0/104 64:ff9b::6440:0/106 64:ff9b::7f00:0/104 \
+  64:ff9b::a9fe:0/112 64:ff9b::ac10:0/108 64:ff9b::c0a8:0/112 64:ff9b::c000:0/120 \
+  64:ff9b::c000:200/120 64:ff9b::c058:6300/120 64:ff9b::c612:0/111 64:ff9b::c633:6400/120 \
+  64:ff9b::cb00:7100/120 64:ff9b::e000:0/100 64:ff9b::f000:0/100 64:ff9b::3400:0/112; do
+  policy_case "NAT64 excludes ${mapped}" "$(in_list "$nat64_except" "$mapped")" "$nat64_policy"
+done
+policy_case "NAT64 excludes the refused IPv4 ranges and the IPv4 deny entry, nothing else" \
+  "$( [ "$(printf '%s\n' "$nat64_except" | grep -c .)" = 16 ] && echo yes || echo no)" "$nat64_policy"
+expect_accepted "deny entries of both families with NAT64 admitted" \
+  --set-json "agent.fetch.denyCIDRs=${deny_both}" --set agent.fetch.allowNat64=true
+expect_accepted "a deny entry of one IPv6 address" \
+  --set-json 'agent.fetch.denyCIDRs=["2600:1f18:aaaa:bbbb:cccc:dddd:eeee:ffff/128"]'
+expect_schema_rejected "a deny entry that is no CIDR" --set-json 'agent.fetch.denyCIDRs=["52.0.0.1"]'
+expect_schema_rejected "an IPv4 deny entry of /0, every address" \
+  --set-json 'agent.fetch.denyCIDRs=["0.0.0.0/0"]'
+expect_schema_rejected "an IPv4 deny entry longer than /32" --set-json 'agent.fetch.denyCIDRs=["52.0.0.0/33"]'
+expect_schema_rejected "an IPv4 deny entry with a leading zero" \
+  --set-json 'agent.fetch.denyCIDRs=["52.01.0.0/16"]'
+expect_schema_rejected "an IPv6 deny entry outside global unicast, which the agents never reach" \
+  --set-json 'agent.fetch.denyCIDRs=["fd00:ec2::/32"]'
+expect_schema_rejected "an IPv6 deny entry as wide as global unicast" \
+  --set-json 'agent.fetch.denyCIDRs=["2000::/3"]'
+expect_schema_rejected "an IPv6 deny entry with two ::" --set-json 'agent.fetch.denyCIDRs=["2600:1f18::1::/64"]'
+expect_schema_rejected "an IPv6 deny entry with nine groups" \
+  --set-json 'agent.fetch.denyCIDRs=["2600:1:2:3:4:5:6:7:8/128"]'
+expect_schema_rejected "an IPv6 deny entry in upper case" --set-json 'agent.fetch.denyCIDRs=["2600:1F18::/32"]'
+expect_schema_rejected "the same deny entry twice" \
+  --set-json 'agent.fetch.denyCIDRs=["52.0.0.0/16","52.0.0.0/16"]'
+expect_schema_rejected "a deny list that is not a list" --set agent.fetch.denyCIDRs=52.0.0.0/16
+expect_schema_rejected "allowNat64 that is not a boolean" --set-string agent.fetch.allowNat64=yes
+expect_schema_rejected "a misspelt fetch key" --set-json 'agent.fetch.denyCidrs=["52.0.0.0/16"]'
+expect_rejected_saying "a deny entry that is no CIDR (template guard)" \
+  'agent.fetch.denyCIDRs: "52.0.0.1" is not' --skip-schema-validation \
+  --set-json 'agent.fetch.denyCIDRs=["52.0.0.1"]'
+expect_rejected_saying "an IPv4 deny entry of /0 (template guard)" \
+  'agent.fetch.denyCIDRs: "0.0.0.0/0" is not' --skip-schema-validation \
+  --set-json 'agent.fetch.denyCIDRs=["0.0.0.0/0"]'
+expect_rejected_saying "an IPv6 deny entry outside global unicast (template guard)" \
+  'agent.fetch.denyCIDRs: "fd00:ec2::/32" is not' --skip-schema-validation \
+  --set-json 'agent.fetch.denyCIDRs=["fd00:ec2::/32"]'
+expect_rejected_saying "an IPv6 deny entry as wide as global unicast (template guard)" \
+  'agent.fetch.denyCIDRs: "2000::/3" is not' --skip-schema-validation \
+  --set-json 'agent.fetch.denyCIDRs=["2000::/3"]'
+# Deny wins over allow in the fetch policy, so an entry over the fake origin's address would
+# refuse the one address kind admits. The schema cannot compare two values.
+expect_rejected_saying "a deny entry over the fake origin's address" 'covers the fake origin' \
+  -f "$kind_values" --set-json 'agent.fetch.denyCIDRs=["10.96.0.0/16"]'
+expect_rejected_saying "a deny entry of exactly the fake origin's address" 'covers the fake origin' \
+  -f "$kind_values" --set-json 'agent.fetch.denyCIDRs=["10.96.0.240/32"]'
+expect_rejected_saying "a deny entry whose last 16 addresses hold the fake origin's" \
+  'covers the fake origin' -f "$kind_values" --set-json 'agent.fetch.denyCIDRs=["10.96.0.240/28"]'
+expect_accepted "a deny entry ending just before the fake origin's address" -f "$kind_values" \
+  --set-json 'agent.fetch.denyCIDRs=["10.96.0.224/28"]'
+expect_accepted "a deny entry starting just after the fake origin's address" -f "$kind_values" \
+  --set-json 'agent.fetch.denyCIDRs=["10.96.0.241/32"]'
+expect_accepted "without a fake origin, a deny entry over its usual address" \
+  --set-json 'agent.fetch.denyCIDRs=["10.96.0.0/16"]'
+
 # --- the live events route (Server-Sent Events) --------------------------------------------------
 # Envoy's default route timeout of 15 s would cut every event stream; Gateway API reads a
 # request timeout of 0s as none.

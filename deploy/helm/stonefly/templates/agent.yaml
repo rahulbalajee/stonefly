@@ -6,6 +6,7 @@
 {{- if not $a.token.existingSecret -}}
 {{- fail "agent.token.existingSecret is required: the agent cannot register without its token, which only a Secret created outside the chart holds" -}}
 {{- end -}}
+{{- include "stonefly.agentFetch.check" . -}}
 # The probe agent (stonefly-agent, phase plan 4.2): probes the live streams the control plane
 # assigns it and reports what it sees. It talks to the control plane only through the server's
 # agent Service, never the database, so it gets neither the database Secret nor the secrets
@@ -88,6 +89,13 @@ spec:
             # fake origin, so a deployed one admits nothing.
             - name: STONEFLY_AGENT_FETCH_ALLOW_CIDR
               value: {{ printf "%s/32" (include "stonefly.testorigin.address" .) | quote }}
+            {{- end }}
+            {{- with include "stonefly.agentFetch.deny" . }}
+            # The fetch policy's deny list (ADR 0016): agent.fetch.denyCIDRs, and NAT64's
+            # well-known prefix unless agent.fetch.allowNat64, as the NetworkPolicy refuses the
+            # same. Deny wins over allow.
+            - name: STONEFLY_AGENT_FETCH_DENY_CIDR
+              value: {{ . | quote }}
             {{- end }}
             {{- with $a.extraEnv }}
             {{- toYaml . | nindent 12 }}

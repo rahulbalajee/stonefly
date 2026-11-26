@@ -101,9 +101,12 @@ spec:
     {{- include "stonefly.serverEgress" . | nindent 4 }}
 ---
 # The probe agents accept connections on their operations port only. They reach DNS, the
-# server's agent port, the fake origin's media port when it runs, and the internet: never
-# PostgreSQL, another pod or a node, whatever a stream URL resolves to. The fetch policy
-# (ADR 0016) refuses the same addresses in the agent itself; this holds should it ever fail.
+# server's agent port, the fake origin's media port when it runs, and the internet minus the
+# private and special-purpose ranges. On an IPv4 cluster that keeps them from PostgreSQL, other
+# pods and the nodes whatever a stream URL resolves to; on an IPv6 cluster those have global
+# unicast addresses, and only agent.fetch.denyCIDRs, which must name the cluster's own ranges,
+# keeps the agents from them. The fetch policy (ADR 0016) refuses the same addresses in the
+# agent itself; this holds should it ever fail.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

@@ -148,6 +148,30 @@ agent:
     existingSecret: stonefly-agent-token
     # Entry of that Secret holding the token: sfa_ and 64 hexadecimal characters.
     key: token
+  # What the agents may fetch beyond the fixed rules (ADR 0016). Two layers refuse the private
+  # and special-purpose ranges: the fetch policy inside the agent, and the agents'
+  # NetworkPolicy should the first ever fail. Neither can know the cluster's own addresses.
+  fetch:
+    # Networks both layers refuse although the rules admit them: the cluster's own globally
+    # routable addresses. On an IPv4 cluster pods, nodes, Services and the database are
+    # private, refused already, and this can stay empty. On an IPv6 cluster (EKS with IPv6)
+    # they have global unicast addresses from the VPC's /56, inside the 2000::/3 the agents
+    # reach, so this MUST name them, or an agent can fetch from PostgreSQL, another pod or a
+    # node: the VPC's IPv6 range (pods, nodes, internal load balancers, RDS), the Service
+    # range, and the cluster's own public addresses (NAT gateways, load balancers). IPv4
+    # networks of /1 to /32, or IPv6 networks of /4 to /128 inside 2000::/3, in lower case.
+    # Each reaches STONEFLY_AGENT_FETCH_DENY_CIDR and the except list of its own family's
+    # block in the NetworkPolicy; an IPv4 entry covers its NAT64 form too.
+    denyCIDRs: []
+    # NAT64: behind a VPC's DNS64 and NAT64, a name with only an A record resolves to an
+    # address under the well-known prefix 64:ff9b::/96 (ADR 0016). Both layers refuse that
+    # prefix unless this is true; then both judge such an address by the IPv4 address it
+    # embeds, refusing the same ranges as in IPv4, the IPv4 deny entries included. Set it on
+    # an IPv6 cluster whose agents reach IPv4-only origins that way. Leave it false on IPv4
+    # clusters and where pods reach IPv4 themselves (EKS gives IPv6 pods the node's IPv4 for
+    # egress): a refused NAT64 address is dropped from a name's answer, and the agent
+    # connects to the others.
+    allowNat64: false
   log:
     format: json
     filter: info
@@ -279,11 +303,13 @@ networkPolicy:
   #
   # The agents' own egress is fixed by the chart, not by these lists: DNS (dnsTo), the
   # server's agent port, the fake origin's media port when it is enabled, and the internet:
-  # every IPv4 address but the private and special-purpose ranges (RFC 1918, carrier-grade NAT,
-  # loopback, link-local with the cloud metadata address, documentation, multicast, reserved)
-  # and IPv6 global unicast (2000::/3, so no unique local, link-local or loopback) minus its
-  # reserved blocks. So an agent never reaches PostgreSQL or another pod, whatever a stream
-  # URL resolves to.
+  # every IPv4 address but the private and special-purpose ranges (RFC 1918,
+  # carrier-grade NAT, loopback, link-local with the cloud metadata address, documentation,
+  # multicast, reserved) and IPv6 global unicast (2000::/3, so no unique local, link-local or
+  # loopback) minus its reserved blocks, and minus agent.fetch.denyCIDRs in both. On an IPv4
+  # cluster an agent so never reaches PostgreSQL or another pod, whatever a stream URL
+  # resolves to; on an IPv6 cluster that holds only once agent.fetch.denyCIDRs names the
+  # cluster's own ranges, which are global unicast there.
   agentFrom:
     - podSelector:
         matchLabels:

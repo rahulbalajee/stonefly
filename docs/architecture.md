@@ -79,7 +79,9 @@ Port 9090 serves `/livez`, `/readyz` and `/metrics` and is never routed through 
 - **Agents to streams.** Through one guarded fetcher (ADR 0016) that refuses private and
   special-purpose addresses after DNS and on every redirect. On kind it admits exactly one
   private address, the fake origin's Service (`testorigin.clusterIP`, `10.96.0.240/32`), through
-  `STONEFLY_AGENT_FETCH_ALLOW_CIDR`.
+  `STONEFLY_AGENT_FETCH_ALLOW_CIDR`. It also refuses what `STONEFLY_AGENT_FETCH_DENY_CIDR`
+  lists: the chart's `agent.fetch.denyCIDRs`, and NAT64's well-known prefix `64:ff9b::/96`
+  unless `agent.fetch.allowNat64`, as the agents' NetworkPolicy does.
 - **Test runners to the fake origin.** Faults are injected through the fake origin's control
   API on port 8081, which only pods labelled `app.kubernetes.io/component=test-runner` may
   reach; `deploy/kind/smoke.sh` reaches it through a port-forward.
@@ -97,12 +99,20 @@ negative checks mean something there.
 | `stonefly-engine` | 9090 from `metricsFrom` | DNS and PostgreSQL |
 | `stonefly-migrate` | none | DNS and PostgreSQL |
 | `stonefly-web` | 8080 from `ingressFrom` | not limited (it connects nowhere) |
-| `stonefly-agent` | 9090 from `metricsFrom` | DNS; the server pods' port 8081; the fake origin pods' port 8080 when it runs; the internet on any port: `0.0.0.0/0` except the private and special-purpose ranges, and IPv6 global unicast (`2000::/3`) except its reserved blocks. Never PostgreSQL, another pod or a node. |
+| `stonefly-agent` | 9090 from `metricsFrom` | DNS; the server pods' port 8081; the fake origin pods' port 8080 when it runs; the internet on any port: `0.0.0.0/0` except the private and special-purpose ranges, and IPv6 global unicast (`2000::/3`) except its reserved blocks, both minus `agent.fetch.denyCIDRs`; NAT64 (`64:ff9b::/96`) only with `agent.fetch.allowNat64`. Never PostgreSQL, another pod or a node on an IPv4 cluster; on an IPv6 cluster only once `agent.fetch.denyCIDRs` names the cluster's own ranges (below). |
 | `stonefly-testorigin` | 8080 from `networkPolicy.testorigin.mediaFrom`; 8081 from `controlFrom` (test-runner pods) | none |
 
 The agents' fetch policy refuses the same addresses inside the process; the NetworkPolicy holds
-should it ever fail. Kubelet probes come from the node, which no policy lists: kindnet and the
-AWS VPC CNI let them through.
+should it ever fail. Neither layer knows the cluster's own addresses. On an IPv4 cluster the
+pods, nodes, Services and the database are private, and both refuse them whatever a stream URL
+resolves to. On an IPv6 cluster (EKS with IPv6) they have global unicast addresses from the
+VPC, inside `2000::/3`, so that holds only once `agent.fetch.denyCIDRs` names the VPC's IPv6
+range, the Service range and the cluster's public addresses (NAT gateways, load balancers).
+The chart gives each entry to both layers: `STONEFLY_AGENT_FETCH_DENY_CIDR`, and the except
+list of the entry's own family in the NetworkPolicy. NAT64's well-known prefix, which a VPC's
+DNS64 and NAT64 give IPv4-only origins, is refused by both unless `agent.fetch.allowNat64`
+admits it in both, judged by the IPv4 address each such address embeds. Kubelet probes come
+from the node, which no policy lists: kindnet and the AWS VPC CNI let them through.
 
 ## Why this shape
 
@@ -210,7 +220,9 @@ each stream.
   default seccomp profile, under the restricted Pod Security level. NetworkPolicies close
   ingress by default and admit named peers per port; the server, the engine and the migration
   job reach only DNS and PostgreSQL, the agents DNS, the agent API and the internet minus
-  private ranges, and the fake origin (kind and CI only) nothing ("Network policies" above).
+  private ranges (and, on an IPv6 cluster, minus the cluster's own ranges only once
+  `agent.fetch.denyCIDRs` names them), and the fake origin (kind and CI only) nothing
+  ("Network policies" above).
 - The agent listener hands out opened credentials, so it is never on the Gateway: it has a
   ClusterIP Service of its own that no HTTPRoute names, and its port admits only pods labelled
   `app.kubernetes.io/component=agent` in the release's namespace. It is plain HTTP inside the

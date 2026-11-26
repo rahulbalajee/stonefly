@@ -13,8 +13,12 @@ Phase 1, the probe core, is built: Stonefly probes live HLS streams and shows th
 - Streams are saved in the console (one form per stream, one endpoint per place it is watched
   at), tested first through an agent, and grouped by labels.
 - Probe agents (`stonefly-agent`) read every rendition at target-duration cadence and sample
-  segments, through a fetcher that refuses private addresses (ADR 0016). Endpoints are shared
-  among the live agents and move when one stops (ADR 0013).
+  segments, through a fetcher that refuses private addresses (ADR 0016), behind a
+  NetworkPolicy that refuses them again. Neither knows the cluster's own addresses: on an IPv6
+  cluster pods, nodes and the database have global unicast addresses, which the agents reach
+  unless the chart's `agent.fetch.denyCIDRs` names the cluster's ranges ("Network policies" in
+  [docs/architecture.md](docs/architecture.md)). Endpoints are shared among the live agents
+  and move when one stops (ADR 0013).
 - The server judges each report as it arrives against ten checks, into up, degraded, down or
   unknown with the reason (ADR 0012, ADR 0015). A monitor that cannot see a stream says
   unknown, never down.

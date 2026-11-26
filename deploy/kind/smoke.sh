@@ -508,10 +508,17 @@ if [ "$agents_ok" = yes ] && [ "$live_count" = "$agents_ready" ] && [ "$regions"
 else
   fail "live agents: ${live_count:-none}, regions '${regions}' (want ${agents_ready:-2} in home)"
 fi
-# The fetch policy admits exactly the fake origin's Service address, as a /32; each agent logs
-# its lists at start (ADR 0016).
+# The fetch policy admits exactly the fake origin's Service address, as a /32, and refuses the
+# deny list the chart renders (agent.fetch: NAT64's prefix while the NetworkPolicy refuses it,
+# and the cluster's own ranges an IPv6 cluster lists); each agent logs both lists at start
+# (ADR 0016).
 origin_ip="$(kubectl --context "$CONTEXT" -n stonefly get service stonefly-testorigin \
   -o jsonpath='{.spec.clusterIP}' 2>/dev/null || true)"
+deny_env="$(kubectl --context "$CONTEXT" -n stonefly get deployment/stonefly-agent \
+  -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="STONEFLY_AGENT_FETCH_DENY_CIDR")].value}' \
+  2>/dev/null || true)"
+# The agent logs a list as Rust's Debug writes it: [a, b].
+deny_want="[${deny_env//,/, }]"
 [ -n "$(agent_pods)" ] || fail "no running agent pod to read the fetch allowance of"
 for pod in $(agent_pods); do
   policy_line="$(kubectl --context "$CONTEXT" -n stonefly logs "$pod" -c agent 2>/dev/null \
@@ -521,6 +528,12 @@ for pod in $(agent_pods); do
     pass "${pod} admits only the fake origin's address (${allowed})"
   else
     fail "${pod}: fetch allowance '${allowed:-not logged}', want [${origin_ip:-?}/32]"
+  fi
+  denied="$(printf '%s' "$policy_line" | jq -r '.denied // .fields.denied // empty' 2>/dev/null || true)"
+  if [ -n "$deny_env" ] && [ "$denied" = "$deny_want" ]; then
+    pass "${pod} refuses the chart's deny list, as its NetworkPolicy does (${denied})"
+  else
+    fail "${pod}: fetch deny list '${denied:-not logged}', want ${deny_want} (the chart's STONEFLY_AGENT_FETCH_DENY_CIDR '${deny_env:-unset}')"
   fi
 done
 
