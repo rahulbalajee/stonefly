@@ -72,6 +72,7 @@ use stonefly_protocol::{
 };
 use stonefly_testkit::origin::{Fault, Origin, OriginConfig, RunningOrigin, SyntheticSegments};
 use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
@@ -153,7 +154,8 @@ async fn seed_endpoints(pool: &PgPool, url: &str, count: u128) {
 }
 
 /// The agent listener of `stonefly-server api`, over the pool, on a loopback port.
-async fn serve_agent_listener(pool: &PgPool, stop: CancellationToken) -> (Url, String) {
+async fn serve_agent_listener(pool: &PgPool) -> AgentListener {
+    let stop = CancellationToken::new();
     let clock = Arc::new(SystemClock);
     let ids = Arc::new(UuidV7Generator);
     let tokens = Arc::new(AgentTokenService::new(
@@ -215,41 +217,162 @@ async fn serve_agent_listener(pool: &PgPool, stop: CancellationToken) -> (Url, S
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(stop.cancelled_owned())
-            .await
-    });
-    (url, created.secret.expose_secret().to_owned())
-}
-
-/// The engine's assignment and staleness loops, every 500 ms.
-fn run_engine(pool: &PgPool, stop: CancellationToken) -> Arc<EngineService> {
-    let store = Arc::new(PgEngineStore::new(pool.clone()));
-    let engine = Arc::new(EngineService::new(
-        EngineStores {
-            assignments: store.clone(),
-            staleness: store.clone(),
-            rollups: store.clone(),
-            partitions: store,
-            probe_tests: Arc::new(PgProbeTestRepository::new(pool.clone())),
-        },
-        Arc::new(SystemClock),
-        Arc::new(UuidV7Generator),
-        EngineSettings::default(),
-        RetentionPlan::default(),
-    ));
-    tokio::spawn({
-        let engine = engine.clone();
+    let running = Arc::new(AtomicBool::new(true));
+    let task = tokio::spawn({
+        let stop = stop.clone();
+        let running = Running(running.clone());
         async move {
-            while !stop.is_cancelled() {
-                engine.rebalance().await.unwrap();
-                engine.expire_stale().await.unwrap();
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
+            let _running = running;
+            axum::serve(listener, router)
+                .with_graceful_shutdown(stop.cancelled_owned())
+                .await
         }
     });
-    engine
+    AgentListener {
+        url,
+        token: created.secret.expose_secret().to_owned(),
+        stop,
+        task: Some(task),
+        running,
+    }
+}
+
+/// The agent listener's task and the switch that shuts it down gracefully. A test ends it with
+/// [`AgentListener::stop`] before it returns, as it ends the engine loops: a request still in
+/// flight (a held poll answers at shutdown) would otherwise reach the pool after `sqlx::test`
+/// has closed it. Dropped without that, because the test failed first or left it out, it
+/// shuts down and its task is aborted, so it never serves past the test.
+struct AgentListener {
+    url: Url,
+    token: String,
+    stop: CancellationToken,
+    task: Option<JoinHandle<std::io::Result<()>>>,
+    /// Up while the task runs: the teardown test reads it.
+    running: Arc<AtomicBool>,
+}
+
+impl AgentListener {
+    /// Shuts the listener down and waits until the requests in flight have been answered and
+    /// its task has ended, for at most 10 s. A panic or an error of the task fails the test.
+    async fn stop(mut self) {
+        self.stop.cancel();
+        if let Some(task) = self.task.as_mut() {
+            let ended = tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .unwrap_or_else(|_| panic!("the agent listener did not shut down within 10 s"));
+            self.task = None;
+            match ended {
+                Ok(served) => served.unwrap(),
+                Err(error) => match error.try_into_panic() {
+                    Ok(panic) => std::panic::resume_unwind(panic),
+                    Err(error) => panic!("the agent listener did not finish: {error}"),
+                },
+            }
+        }
+    }
+}
+
+impl Drop for AgentListener {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+/// The engine's assignment and staleness loops, every 500 ms, as one task. A test ends them
+/// with [`EngineLoops::stop`] before it returns, since `sqlx::test` then closes the pool.
+/// Dropped without that, because the test failed first or left it out, they are cancelled and
+/// their task aborted, the pass in flight with it, so no pass meets the closed pool.
+struct EngineLoops {
+    engine: Arc<EngineService>,
+    stop: CancellationToken,
+    task: Option<JoinHandle<()>>,
+    /// Up while the task runs: the teardown test reads it.
+    running: Arc<AtomicBool>,
+}
+
+/// Lowers `running` when the loops' task ends, however it ends.
+struct Running(Arc<AtomicBool>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+impl EngineLoops {
+    fn start(pool: &PgPool) -> Self {
+        let store = Arc::new(PgEngineStore::new(pool.clone()));
+        let engine = Arc::new(EngineService::new(
+            EngineStores {
+                assignments: store.clone(),
+                staleness: store.clone(),
+                rollups: store.clone(),
+                partitions: store,
+                probe_tests: Arc::new(PgProbeTestRepository::new(pool.clone())),
+            },
+            Arc::new(SystemClock),
+            Arc::new(UuidV7Generator),
+            EngineSettings::default(),
+            RetentionPlan::default(),
+        ));
+        let stop = CancellationToken::new();
+        let running = Arc::new(AtomicBool::new(true));
+        let task = tokio::spawn({
+            let engine = engine.clone();
+            let stop = stop.clone();
+            let running = Running(running.clone());
+            async move {
+                let _running = running;
+                while !stop.is_cancelled() {
+                    engine.rebalance().await.unwrap();
+                    engine.expire_stale().await.unwrap();
+                    tokio::select! {
+                        () = stop.cancelled() => {}
+                        () = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    }
+                }
+            }
+        });
+        Self {
+            engine,
+            stop,
+            task: Some(task),
+            running,
+        }
+    }
+
+    async fn maintain_partitions(&self) {
+        self.engine.maintain_partitions().await.unwrap();
+    }
+
+    /// Stops the loops and waits for the pass in flight to finish, as the engine does before it
+    /// closes its pool at shutdown, so the test's pool closes only after. A panic in the loops
+    /// fails the test here instead of going unseen in a detached task.
+    async fn stop(mut self) {
+        self.stop.cancel();
+        if let Some(task) = self.task.as_mut() {
+            let ended = task.await;
+            self.task = None;
+            if let Err(error) = ended {
+                match error.try_into_panic() {
+                    Ok(panic) => std::panic::resume_unwind(panic),
+                    Err(error) => panic!("the engine loops did not finish: {error}"),
+                }
+            }
+        }
+    }
+}
+
+impl Drop for EngineLoops {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
 }
 
 async fn status(pool: &PgPool) -> Option<String> {
@@ -345,8 +468,7 @@ impl ControlPlane for Severable {
 /// An agent on the listener with the real fetcher (loopback allowed for the fake origin),
 /// its plane severable, and its clock `clock`.
 fn start_agent(
-    listener: &Url,
-    token: &str,
+    listener: &AgentListener,
     name: &str,
     clock: Arc<dyn Clock>,
 ) -> (Agent, Arc<Severable>) {
@@ -357,8 +479,8 @@ fn start_agent(
             .unwrap();
     let plane = Arc::new(Severable {
         inner: HttpControlPlane::new(
-            listener.clone(),
-            AgentToken::parse(&token.to_owned().into()).unwrap(),
+            listener.url.clone(),
+            AgentToken::parse(&listener.token.clone().into()).unwrap(),
             Duration::from_secs(10),
         )
         .unwrap(),
@@ -417,19 +539,17 @@ async fn changes_since(pool: &PgPool, since: Timestamp) -> Vec<(String, String)>
 async fn an_endpoint_goes_up_down_up_moves_on_a_graceful_stop_and_turns_unknown_after_a_crash(
     pool: PgPool,
 ) {
-    let stop = CancellationToken::new();
     let origin = demo_origin();
     let running = RunningOrigin::start(origin.clone()).await.unwrap();
     seed(&pool, &running.media_url("/live/demo/master.m3u8")).await;
-    let engine = run_engine(&pool, stop.clone());
-    engine.maintain_partitions().await.unwrap();
-    let (listener, token) = serve_agent_listener(&pool, stop.clone()).await;
+    let engine = EngineLoops::start(&pool);
+    engine.maintain_partitions().await;
+    let listener = serve_agent_listener(&pool).await;
 
     // Two agents of one token: the endpoint goes to one of them by rendezvous.
     let started = Instant::now();
-    let (first, first_plane) = start_agent(&listener, &token, "e2e-agent-1", Arc::new(SystemClock));
-    let (second, second_plane) =
-        start_agent(&listener, &token, "e2e-agent-2", Arc::new(SystemClock));
+    let (first, first_plane) = start_agent(&listener, "e2e-agent-1", Arc::new(SystemClock));
+    let (second, second_plane) = start_agent(&listener, "e2e-agent-2", Arc::new(SystemClock));
 
     let up = wait_for(&pool, "up", Duration::from_secs(30)).await;
     eprintln!("E2E up {:.1} s after the agents started", up.as_secs_f64());
@@ -543,8 +663,139 @@ async fn an_endpoint_goes_up_down_up_moves_on_a_graceful_stop_and_turns_unknown_
         .collect();
     assert_eq!(path, ["up", "down", "up", "unknown"], "{changes:?}");
     eprintln!("E2E total {:.1} s", started.elapsed().as_secs_f64());
-    stop.cancel();
+    engine.stop().await;
+    listener.stop().await;
     running.stop().await.unwrap();
+}
+
+/// The harness's own teardown. `sqlx::test` closes the test's pool once the test returns, and
+/// an engine pass still running then failed with PoolClosed (in about 1 run of 6 in PR 1.5): a
+/// panic in a detached task, which no test saw. The engine itself ends its loops before it
+/// closes its pool, and so must the harness. A gate transaction holds the agents table, so a
+/// pass is certainly in flight when the loops are told to stop.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_engine_loops_end_before_the_test_closes_the_pool(pool: PgPool) {
+    let engine = EngineLoops::start(&pool);
+    let running = engine.running.clone();
+    let gate = hold_a_pass(&pool).await;
+    // The gate opens while the stop waits, as a pass in flight finishes on its own.
+    let opened = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        gate.commit().await.unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(10), engine.stop())
+        .await
+        .expect("the loops did not stop within 10 s of the gate opening");
+    assert!(
+        !running.load(Ordering::SeqCst),
+        "the engine loops still run after stop: their pass would meet a closed pool"
+    );
+    opened.await.unwrap();
+}
+
+/// Locks the agents table in a transaction and returns once an engine pass waits for it, so
+/// a pass is certainly in flight; it goes on when the transaction ends.
+async fn hold_a_pass(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("lock table agents in access exclusive mode")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    wait_until(
+        Duration::from_secs(10),
+        "a pass waiting at the gate",
+        || async {
+            sqlx::query_scalar::<_, i64>(
+                "select count(*) from pg_stat_activity
+              where datname = current_database() and wait_event_type = 'Lock'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap()
+                > 0
+        },
+    )
+    .await;
+    gate
+}
+
+/// A test that never reaches [`EngineLoops::stop`], because it failed first or left it out,
+/// must not leave the loops running into the pool `sqlx::test` closes once it returns. Dropping
+/// them ends them: the gate holds a pass in flight and stays closed, so only cancelling and
+/// aborting the task can end it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_engine_loops_end_when_dropped_without_stop(pool: PgPool) {
+    let engine = EngineLoops::start(&pool);
+    let running = engine.running.clone();
+    let gate = hold_a_pass(&pool).await;
+    drop(engine);
+    wait_until(
+        Duration::from_secs(5),
+        "the engine loops ending once dropped",
+        || async { !running.load(Ordering::SeqCst) },
+    )
+    .await;
+    gate.rollback().await.unwrap();
+}
+
+/// The agent listener's own teardown. A held assignments poll is in flight when the listener
+/// is told to stop, and the server answers it at shutdown, which reads the pool; when
+/// [`AgentListener::stop`] returns, the listener's task, that answer included, has ended.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_agent_listener_ends_before_the_test_closes_the_pool(pool: PgPool) {
+    seed(&pool, "https://cdn.example.com/live/master.m3u8").await;
+    let listener = serve_agent_listener(&pool).await;
+    let running = listener.running.clone();
+    let plane = HttpControlPlane::new(
+        listener.url.clone(),
+        AgentToken::parse(&listener.token.clone().into()).unwrap(),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let agent_id = plane
+        .register(&RegisterRequest {
+            name: "teardown-agent".to_owned(),
+            agent_version: "0.1.0".to_owned(),
+            protocol_version: 1,
+            capabilities: Registries::builtin().capabilities(),
+        })
+        .await
+        .unwrap()
+        .agent_id;
+    let first = plane
+        .assignments(&PollQuery {
+            agent_id,
+            version: None,
+            clock_offset_ms: Some(0),
+            timeout: Duration::from_secs(40),
+        })
+        .await
+        .unwrap();
+    // No engine runs, so the set cannot change and the server holds the next poll.
+    let held = tokio::spawn(async move {
+        plane
+            .assignments(&PollQuery {
+                agent_id,
+                version: Some(first.version),
+                clock_offset_ms: Some(0),
+                timeout: Duration::from_secs(40),
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!held.is_finished(), "the second poll was not held");
+    tokio::time::timeout(Duration::from_secs(10), listener.stop())
+        .await
+        .unwrap_or_else(|_| panic!("the listener did not stop within 10 s"));
+    assert!(
+        !running.load(Ordering::SeqCst),
+        "the agent listener still runs after stop: a request it serves would meet a closed pool"
+    );
+    let answer = held.await.unwrap();
+    assert!(
+        answer.is_ok(),
+        "the held poll was not answered at shutdown: {answer:?}"
+    );
 }
 
 /// The system clock running `ahead` of the server's, as on a host whose clock is wrong.
@@ -565,16 +816,14 @@ async fn an_agent_whose_clock_runs_ahead_is_judged_on_the_servers_clock(pool: Pg
     // subtracts it. An agent 40 s ahead stamps its observations 40 s in the future, past the
     // 30 s ingestion takes: only the right sign, end to end, gets them stored, and at the
     // server's time.
-    let stop = CancellationToken::new();
     let origin = demo_origin();
     let running = RunningOrigin::start(origin).await.unwrap();
     seed(&pool, &running.media_url("/live/demo/master.m3u8")).await;
-    let engine = run_engine(&pool, stop.clone());
-    engine.maintain_partitions().await.unwrap();
-    let (listener, token) = serve_agent_listener(&pool, stop.clone()).await;
+    let engine = EngineLoops::start(&pool);
+    engine.maintain_partitions().await;
+    let listener = serve_agent_listener(&pool).await;
     let (agent, _plane) = start_agent(
         &listener,
-        &token,
         "e2e-agent-ahead",
         Arc::new(SkewedClock {
             ahead: SignedDuration::from_secs(40),
@@ -616,7 +865,8 @@ async fn an_agent_whose_clock_runs_ahead_is_judged_on_the_servers_clock(pool: Pg
     );
     assert!((-1.0..=5.0).contains(&behind), "last heard {behind} s ago");
     assert_eq!(stats.dropped, 0, "{stats:?}");
-    stop.cancel();
+    engine.stop().await;
+    listener.stop().await;
     running.stop().await.unwrap();
 }
 
@@ -671,15 +921,14 @@ fn observation(report: &mut EndpointReport, index: u64, at: Timestamp) {
 #[sqlx::test(migrations = "../../migrations")]
 #[ignore = "a measurement: prints what batches cost, asserts nothing about it"]
 async fn what_a_batch_costs_ingestion(pool: PgPool) {
-    let stop = CancellationToken::new();
     let endpoints: u128 = 50;
     seed_endpoints(&pool, "https://cdn.example.com/live/master.m3u8", endpoints).await;
-    let engine = run_engine(&pool, stop.clone());
-    engine.maintain_partitions().await.unwrap();
-    let (listener, token) = serve_agent_listener(&pool, stop.clone()).await;
+    let engine = EngineLoops::start(&pool);
+    engine.maintain_partitions().await;
+    let listener = serve_agent_listener(&pool).await;
     let plane = HttpControlPlane::new(
-        listener,
-        AgentToken::parse(&token.into()).unwrap(),
+        listener.url.clone(),
+        AgentToken::parse(&listener.token.clone().into()).unwrap(),
         Duration::from_secs(10),
     )
     .unwrap();
@@ -759,5 +1008,7 @@ async fn what_a_batch_costs_ingestion(pool: PgPool) {
             kept[kept.len() - 1].as_secs_f64() * 1_000.0,
         );
     }
-    stop.cancel();
+    engine.stop().await;
+    drop(plane);
+    listener.stop().await;
 }

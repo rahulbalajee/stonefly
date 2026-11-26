@@ -126,6 +126,95 @@ engine:
   tolerations: []
   affinity: {}
 
+# The probe agent (`stonefly-agent`, phase plan 4.2 and ADR 0013): reads the live streams the
+# control plane assigns it, like a careful player, and reports what it sees. It reaches the
+# control plane only through the server's agent Service (stonefly-server-agent, port 8081),
+# never the database, and the internet through its fetch policy (ADR 0016). Endpoints are
+# shared among the live agents by rendezvous hashing; one that stops is replaced at the
+# engine's next pass (at once after a graceful stop, after server.agents.livenessTimeout after a
+# crash). Its region is the agent token's: the server names it at registration and an agent
+# cannot choose it, so there is no region setting here; run one Deployment per token.
+agent:
+  image:
+    repository: stonefly-agent
+  # 0 runs no agent, and nothing is probed. At most 15: one token fields at most 16 live agents
+  # (STONEFLY_AGENT_MAX_PER_TOKEN, ADR 0013), and a rollout starts one pod beyond the replicas
+  # (maxSurge 1), which registers before an old agent stops. With 16 the token would refuse that
+  # pod, it would never become Ready, and the rollout would stay stuck. More agents need another
+  # token and another Deployment.
+  replicas: 2
+  # The agent token, mounted as a file from a Secret created outside the chart, so the chart
+  # never sees it: `stonefly-server agent-token create --tenant <slug> --name <name> --region
+  # <region>` prints it once, and deploy/kind/up.sh pipes it straight into this Secret on kind
+  # (External Secrets in AWS). Every replica presents the same token; one token may field
+  # STONEFLY_AGENT_MAX_PER_TOKEN live agents (16), restarts included.
+  token:
+    existingSecret: stonefly-agent-token
+    # Entry of that Secret holding the token: sfa_ and 64 hexadecimal characters.
+    key: token
+  # What the agents may fetch beyond the fixed rules (ADR 0016). Two layers refuse the private
+  # and special-purpose ranges: the fetch policy inside the agent, and the agents'
+  # NetworkPolicy should the first ever fail. Neither can know the cluster's own addresses.
+  fetch:
+    # Networks both layers refuse although the rules admit them: the cluster's own globally
+    # routable addresses. On an IPv4 cluster pods, nodes, Services and the database are
+    # private, refused already, and this can stay empty. On an IPv6 cluster (EKS with IPv6)
+    # they have global unicast addresses from the VPC's /56, inside the 2000::/3 the agents
+    # reach, so this MUST name them, or an agent can fetch from PostgreSQL, another pod or a
+    # node: the VPC's IPv6 range (pods, nodes, internal load balancers, RDS), the Service
+    # range, and the cluster's own public addresses (NAT gateways, load balancers). IPv4
+    # networks of /1 to /32, or IPv6 networks of /4 to /128 inside 2000::/3, in lower case.
+    # Each reaches STONEFLY_AGENT_FETCH_DENY_CIDR and the except list of its own family's
+    # block in the NetworkPolicy; an IPv4 entry covers its NAT64 form too.
+    denyCIDRs: []
+    # NAT64: behind a VPC's DNS64 and NAT64, a name with only an A record resolves to an
+    # address under the well-known prefix 64:ff9b::/96 (ADR 0016). Both layers refuse that
+    # prefix unless this is true; then both judge such an address by the IPv4 address it
+    # embeds, refusing the same ranges as in IPv4, the IPv4 deny entries included. Set it on
+    # an IPv6 cluster whose agents reach IPv4-only origins that way. Leave it false on IPv4
+    # clusters and where pods reach IPv4 themselves (EKS gives IPv6 pods the node's IPv4 for
+    # egress): a refused NAT64 address is dropped from a name's answer, and the agent
+    # connects to the others.
+    allowNat64: false
+  log:
+    format: json
+    filter: info
+  # Seconds after SIGTERM to stop the sessions, send the observations held and deregister, so
+  # the agent's endpoints move to the others at once instead of after the liveness timeout.
+  # Must stay below terminationGracePeriodSeconds.
+  shutdownGraceSeconds: 10
+  terminationGracePeriodSeconds: 20
+  # E5 (deploy/kind/load.sh, 2026-11-25) measured one agent holding 300 streams (3 renditions
+  # at 4 s, standard profile) on kind: 0.06 cores mean, 0.09 at peak, 150 MiB working set, about
+  # 0.4 MiB a stream (29 MiB with 20 streams). While the control plane is unreachable the upload
+  # buffer adds up to about 190 MiB of resident memory: its defaults hold 100,000 observations
+  # (STONEFLY_AGENT_UPLOAD_BUFFER) or 128 MiB of their JSON
+  # (STONEFLY_AGENT_UPLOAD_BUFFER_BYTES), whichever fills first, and the heap holds about 1.2 KB
+  # an observation (measured at 300 busy streams by the agent's buffer_memory test). Size the
+  # memory request for the streams one agent is expected to hold: 192Mi covers the 300 streams
+  # Phase 1 plans per agent with headroom; the 512Mi limit covers those streams plus a full
+  # buffer (about 150 + 190 MiB). Raise it with the buffer if the buffer settings are raised.
+  resources:
+    requests:
+      cpu: 100m
+      memory: 192Mi
+    limits:
+      memory: 512Mi
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+  # Extra agent settings (STONEFLY_ names), such as STONEFLY_AGENT_MAX_RENDITIONS. Refused: any
+  # variable the chart sets above (it would be set twice, and which value wins depends on how
+  # the release is applied), the token (it would sit in the release, the Deployment and
+  # `kubectl describe`), and a fetch allowance or deny list (agent.fetch sets the deny list for
+  # both layers, checked). STONEFLY_AGENT_FETCH_NAT64_PREFIX stays allowed: it narrows the fetch
+  # policy.
+  extraEnv: []
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
 web:
   image:
     repository: stonefly-web
@@ -156,6 +245,20 @@ testorigin:
   # Where segment bytes come from: `media` serves the 64 s loop of real MPEG-TS rendered into
   # the image; `synthetic` serves null packets of the right size, for any segment duration.
   segments: media
+  # The media Service's cluster IP, required when enabled. Pinned so the agents' fetch policy
+  # (ADR 0016), which refuses private addresses, can admit this one address as a /32 before
+  # the Service exists: never the Service range, which would open every Service in the
+  # cluster. Pick a free address in the static band (the lowest /24 here) of the cluster's
+  # Service range; deploy/kind/values.yaml does.
+  clusterIP: ""
+  # The streams to serve, as the origin's own JSON configuration
+  # (crates/testkit/src/origin/config.rs): `{streams: [{name, renditions, segment_duration,
+  # window, epoch}]}`. Empty serves the built-in `demo` stream. Rendered into a ConfigMap (at
+  # most 1 MiB, a few thousand streams), which the origin reads at start; a change restarts
+  # it. With `segments: media` every stream must match the rendered media (4 s segments,
+  # renditions 720p, 540p and 360p) or the origin refuses to start. deploy/kind/load.sh sets
+  # 300 streams for the E5 measurement and restores the release after.
+  config: {}
   log:
     format: json
     filter: info
@@ -187,6 +290,10 @@ gateway:
   hostnames: []
 
 networkPolicy:
+  # Required when server.environment is production: the agents' egress policy is what keeps a
+  # stream URL from the database, the other pods and the metadata address should the fetch
+  # policy ever fail, and the agent listener's admits only agent pods. Only a local release
+  # may turn them off (and not with the fake origin, whose control port needs its own).
   enabled: true
   # Who may connect, as NetworkPolicy peers. Every list must name at least one peer: an empty
   # list in a NetworkPolicy means every source, including addresses outside the cluster, so
@@ -211,6 +318,16 @@ networkPolicy:
   # app.kubernetes.io/component=agent in the release's namespace (the agent workload carries
   # that label). A podSelector without a namespaceSelector matches in the policy's own
   # namespace only. Agents in other regions get their own peers with TLS (Phase 7).
+  #
+  # The agents' own egress is fixed by the chart, not by these lists: DNS (dnsTo), the
+  # server's agent port, the fake origin's media port when it is enabled, and the internet over
+  # TCP: every IPv4 address but the private and special-purpose ranges (RFC 1918,
+  # carrier-grade NAT, loopback, link-local with the cloud metadata address, documentation,
+  # multicast, reserved) and IPv6 global unicast (2000::/3, so no unique local, link-local or
+  # loopback) minus its reserved blocks, and minus agent.fetch.denyCIDRs in both. On an IPv4
+  # cluster an agent so never reaches PostgreSQL or another pod, whatever a stream URL
+  # resolves to; on an IPv6 cluster that holds only once agent.fetch.denyCIDRs names the
+  # cluster's own ranges, which are global unicast there.
   agentFrom:
     - podSelector:
         matchLabels:

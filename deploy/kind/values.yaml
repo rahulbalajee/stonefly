@@ -27,6 +27,11 @@ web:
 # kind-smoke checks that a pod without the label is refused on the control port.
 testorigin:
   enabled: true
+  # The agents' fetch policy admits this one address (as a /32) and nothing else private. It
+  # sits in the static band (the lowest /24) of the Service range cluster.yaml sets,
+  # 10.96.0.0/16, which Kubernetes hands out dynamically only once the rest is used up;
+  # kube-dns has 10.96.0.10 there.
+  clusterIP: 10.96.0.240
 
 gateway:
   enabled: true
@@ -35,6 +40,16 @@ gateway:
 
 # The engine keeps the chart's two replicas, so kind runs two engines side by side with no
 # leader, as every deployed environment does; kind-smoke checks both are ready.
+
+# Two probe agents, as kind-smoke's E4 needs: it kills one and checks its streams move to the
+# other. Their token is in the chart's default Secret, stonefly-agent-token, which up.sh creates
+# with `stonefly-server agent-token create` (region home) and pipes straight in. Their fetch
+# allowance is the fake origin's address alone (testorigin.clusterIP, as a /32). agent.fetch
+# keeps the chart's defaults: kind is IPv4, so the cluster's own addresses are private and
+# refused already, and NAT64 stays refused in both layers (kind-smoke checks the agents' deny
+# list).
+agent:
+  replicas: 2
 
 networkPolicy:
   enabled: true

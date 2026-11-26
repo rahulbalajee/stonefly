@@ -27,6 +27,18 @@ doctor:
             printf '  %-16s MISSING\n' "$name"; missing=1
         fi
     }
+    echo "Shell"
+    # deploy/kind/smoke.sh and load.sh need bash 5 (EPOCHREALTIME). They run the first bash on
+    # PATH ('#!/usr/bin/env bash'), which is what `bash` finds here; macOS's /bin/bash is 3.2.
+    bash_major="$(bash -c 'echo "${BASH_VERSINFO[0]}"' 2>/dev/null)"
+    bash_text="$(bash -c 'echo "${BASH_VERSION} (${BASH})"' 2>/dev/null)"
+    if [ "${bash_major:-0}" -ge 5 ] 2>/dev/null; then
+        printf '  %-16s %s\n' bash "$bash_text"
+    else
+        printf '  %-16s %s: need 5 or newer (brew install bash; Homebrew before /bin on PATH)\n' \
+            bash "${bash_text:-MISSING}"
+        missing=1
+    fi
     echo "Rust"
     check rustc           rustc --version
     check cargo           cargo --version
@@ -44,6 +56,7 @@ doctor:
     check kubectl         kubectl version --client
     check helm            helm version --short
     check kubeconform     kubeconform -v
+    check jq              jq --version
     echo "Database client"
     check psql            psql --version
     if [ "$missing" -ne 0 ]; then
@@ -223,13 +236,13 @@ web-dev:
 
 revision := `git rev-parse --short=12 HEAD 2>/dev/null || echo dev`
 
-# Build the images for the local architecture: server, console, and the fake origin.
-images: testorigin-image
+# Build the images for the local architecture: server, console, probe agent and the fake
+# origin.
+images: testorigin-image agent-image
     docker build -f Dockerfile.server --build-arg STONEFLY_BUILD_REVISION={{ revision }} -t stonefly-server:dev .
     docker build -f Dockerfile.web -t stonefly-web:dev .
 
-# Build the probe agent's image for the local architecture. Not part of `images` until the
-# chart deploys agents.
+# Build the probe agent's image for the local architecture.
 agent-image:
     docker build -f Dockerfile.agent --build-arg STONEFLY_BUILD_REVISION={{ revision }} -t stonefly-agent:dev .
 
@@ -360,6 +373,7 @@ helm-check:
 
 # STONEFLY_KIND_CLUSTER and STONEFLY_KIND_HOST_PORT (defaults stonefly and 8088) run a second
 # cluster beside the usual one; kind-smoke and kind-down read them too.
+# The agents' token comes from `stonefly-server agent-token create`, piped into its Secret.
 # Create the kind cluster, build and load the images, create the secrets key, install the chart.
 kind-up: images
     deploy/kind/up.sh
@@ -367,6 +381,11 @@ kind-up: images
 # End-to-end smoke test against the kind cluster.
 kind-smoke:
     deploy/kind/smoke.sh
+
+# STONEFLY_LOAD_STREAMS and STONEFLY_LOAD_SECONDS change the size; the release is restored after.
+# E5, a measurement: one agent probes 300 fake origin streams for 15 minutes; prints the cost.
+kind-load:
+    deploy/kind/load.sh
 
 # Delete the kind cluster.
 kind-down:

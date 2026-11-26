@@ -14,6 +14,20 @@ spec:
     {{- toYaml . | nindent 4 }}
   {{- end }}
   rules:
+    # The live status events (GET /api/v1/events, ADR 0017): Server-Sent Events, one endless
+    # response kept alive by a heartbeat every 15 s. A request timeout of 0s means none in
+    # Gateway API, and Envoy Gateway turns it into a route without a timeout; without it, Envoy's
+    # default route timeout of 15 s cuts every stream. An exact match outranks the /api prefix
+    # below whatever the order, so this one path alone goes without a timeout.
+    - matches:
+        - path:
+            type: Exact
+            value: /api/v1/events
+      timeouts:
+        request: 0s
+      backendRefs:
+        - name: {{ include "stonefly.component" (dict "root" . "component" "server") }}
+          port: 8080
     # The API, its OpenAPI document and the API reference page.
     - matches:
         - path:

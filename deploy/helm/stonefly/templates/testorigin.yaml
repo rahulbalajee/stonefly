@@ -28,9 +28,15 @@ spec:
     metadata:
       labels:
         {{- include "stonefly.labels" $ctx | nindent 8 }}
-      {{- with $t.podAnnotations }}
+      {{- if or $t.podAnnotations $t.config }}
       annotations:
+        {{- with $t.podAnnotations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- with $t.config }}
+        # The origin reads its configuration only at start: a new one must restart it.
+        checksum/config: {{ toJson . | sha256sum }}
+        {{- end }}
       {{- end }}
     spec:
       serviceAccountName: {{ include "stonefly.component" $ctx }}
@@ -58,6 +64,11 @@ spec:
               value: "0.0.0.0:8081"
             - name: STONEFLY_TESTORIGIN_SEGMENTS
               value: {{ $t.segments | quote }}
+            {{- if $t.config }}
+            # The streams of testorigin.config instead of the built-in demo stream.
+            - name: STONEFLY_TESTORIGIN_CONFIG
+              value: "/etc/stonefly-testorigin/config.json"
+            {{- end }}
             - name: STONEFLY_LOG_FORMAT
               value: {{ $t.log.format | quote }}
             - name: STONEFLY_LOG
@@ -95,6 +106,18 @@ spec:
             {{- toYaml $t.resources | nindent 12 }}
           securityContext:
             {{- include "stonefly.containerSecurityContext" . | nindent 12 }}
+          {{- if $t.config }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/stonefly-testorigin
+              readOnly: true
+          {{- end }}
+      {{- if $t.config }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "stonefly.component" $ctx }}-config
+      {{- end }}
       {{- with $t.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -108,7 +131,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
 ---
-# Playlists, segments and /healthz.
+# Playlists, segments and /healthz, at the pinned address the agents' fetch policy admits.
 apiVersion: v1
 kind: Service
 metadata:
@@ -117,6 +140,7 @@ metadata:
     {{- include "stonefly.labels" $ctx | nindent 4 }}
 spec:
   type: ClusterIP
+  clusterIP: {{ include "stonefly.testorigin.address" . }}
   selector:
     {{- include "stonefly.selectorLabels" $ctx | nindent 4 }}
   ports:
@@ -150,4 +174,18 @@ metadata:
   labels:
     {{- include "stonefly.labels" $ctx | nindent 4 }}
 automountServiceAccountToken: false
+{{- with $t.config }}
+---
+# The streams the origin serves (testorigin.config), as the JSON file it reads at start (its
+# --config), on one line.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "stonefly.component" $ctx }}-config
+  labels:
+    {{- include "stonefly.labels" $ctx | nindent 4 }}
+data:
+  config.json: |
+    {{ toJson . }}
+{{- end }}
 {{- end }}

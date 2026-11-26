@@ -1,17 +1,21 @@
+{{- if and (eq .Values.server.environment "production") (not .Values.networkPolicy.enabled) -}}
+{{- fail "networkPolicy.enabled must be true when server.environment is production: the agents' egress policy keeps a stream URL from the database, the other pods and the metadata address should the fetch policy fail, and the agent listener's admits only agent pods" -}}
+{{- end -}}
 {{- if .Values.networkPolicy.enabled -}}
 {{- $server := dict "root" . "component" "server" -}}
 {{- $engine := dict "root" . "component" "engine" -}}
 {{- $web := dict "root" . "component" "web" -}}
 {{- $migrate := dict "root" . "component" "migrate" -}}
 {{- $testorigin := dict "root" . "component" "testorigin" -}}
+{{- $agent := dict "root" . "component" "agent" -}}
 # Ingress is closed by default and opened per port, and egress per destination, always to an
 # explicit peer list: a rule without `from` admits every source and one without `to` every
 # destination, inside or outside the cluster.
 #
 # The server, the engine and the migration job reach DNS and PostgreSQL only; the fake origin
-# reaches nothing. The console's egress stays open (it serves static files and connects
-# nowhere), and the agents' egress (the internet minus private ranges, the server's agent port)
-# comes with the agent.
+# reaches nothing; the agents reach DNS, the server's agent port, the fake origin and the
+# internet over TCP minus private and special ranges. The console's egress stays open (it serves static
+# files and connects nowhere).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -98,6 +102,65 @@ spec:
   policyTypes: ["Ingress", "Egress"]
   egress:
     {{- include "stonefly.serverEgress" . | nindent 4 }}
+---
+# The probe agents accept connections on their operations port only. They reach DNS, the
+# server's agent port, the fake origin's media port when it runs, and the internet over TCP
+# minus the private and special-purpose ranges. On an IPv4 cluster that keeps them from
+# PostgreSQL, other pods and the nodes whatever a stream URL resolves to; on an IPv6 cluster
+# those have global unicast addresses, and only agent.fetch.denyCIDRs, which must name the
+# cluster's own ranges, keeps the agents from them. The fetch policy (ADR 0016) refuses the
+# same addresses in the agent itself; this holds should it ever fail.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "stonefly.component" $agent }}
+  labels:
+    {{- include "stonefly.labels" $agent | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "stonefly.selectorLabels" $agent | nindent 6 }}
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - ports:
+        - port: ops
+          protocol: TCP
+      from:
+        {{- include "stonefly.networkPeers" (dict "peers" .Values.networkPolicy.metricsFrom "name" "metricsFrom") | nindent 8 }}
+  egress:
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+      to:
+        {{- include "stonefly.networkPeers" (dict "peers" .Values.networkPolicy.dnsTo "name" "dnsTo") | nindent 8 }}
+    # The control plane: the server's agent listener, through the stonefly-server-agent
+    # Service.
+    - ports:
+        - port: 8081
+          protocol: TCP
+      to:
+        - podSelector:
+            matchLabels:
+              {{- include "stonefly.selectorLabels" $server | nindent 14 }}
+    {{- if .Values.testorigin.enabled }}
+    # The fake origin's playlists and segments, never its control port.
+    - ports:
+        - port: 8080
+          protocol: TCP
+      to:
+        - podSelector:
+            matchLabels:
+              {{- include "stonefly.selectorLabels" $testorigin | nindent 14 }}
+    {{- end }}
+    # Stream origins and CDNs, on any port a stream URL names, over TCP only: streams are
+    # HTTP and HTTPS. UDP would let an agent ask a public resolver past the cluster's DNS,
+    # which keeps the rule above.
+    - ports:
+        - protocol: TCP
+      to:
+        {{- include "stonefly.agentInternet" . | nindent 8 }}
 {{- if .Values.testorigin.enabled }}
 ---
 # The fake origin: playlists for readers, the control API for test runners only, and no
