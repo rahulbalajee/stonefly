@@ -23,6 +23,7 @@ axum.workspace = true
 clap.workspace = true
 ipnet.workspace = true
 jiff.workspace = true
+metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 secrecy.workspace = true
 serde.workspace = true
@@ -41,6 +42,7 @@ stonefly-testkit = { workspace = true, features = ["origin"] }
 async-trait.workspace = true
 http-body-util.workspace = true
 sqlx.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 uuid.workspace = true
 

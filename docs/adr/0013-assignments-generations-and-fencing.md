@@ -77,7 +77,13 @@ after its last batch is delivered it sends `POST /agent/v1/deregister` with its 
 token and bound to it as every call is (owner decision, 2026-11-25). It keeps the last 3 s of
 its shutdown grace (10 s by default) for this call: stopping its sessions and sending its last
 batches are cut short to leave them, because the endpoints of an agent that does not
-deregister wait out the liveness timeout. The server only marks the
+deregister wait out the liveness timeout. The binary bounds the whole stop at the grace plus
+2 s, not the grace itself: the agent's grace starts when its stop begins, a moment after the
+binary's bound, so an equal bound would end first and drop a deregistration still retrying
+with no log or count of it. A stop past that bound is logged, counted
+(`stonefly_agent_deregistrations_total{outcome="cut_short"}`) and fails the process. The pod's
+termination grace (20 s in the chart) must exceed the shutdown grace plus those 2 s (12 s with
+the defaults). The server only marks the
 agent gone (`agents.deregistered_at`, set once: a repeat is answered 204 and changes nothing,
 so a lost answer may be retried). From then on the agent is not live for the engine, its own
 requests are answered `unknown_agent`, and it no longer counts against its token's cap, so the

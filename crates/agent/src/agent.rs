@@ -72,9 +72,11 @@ pub struct AgentSettings {
     /// sessions, the final flush) share the rest and are cut short at its end, whatever they
     /// wait for. With the defaults the stop takes at most 10 s: polls end at once, sessions
     /// get up to 5 s (the supervisor's wait), the final flush up to 5 s (`drain_for`) but
-    /// never past 7 s, and deregistration the last 3 s. The chart gives the pod 20 s
-    /// (`agent.terminationGracePeriodSeconds`, which must exceed `agent.shutdownGraceSeconds`,
-    /// 10), and the rest is for the operations server and the exit.
+    /// never past 7 s, and deregistration the last 3 s. The binary waits 2 s past the grace
+    /// before it counts the stop as cut short (its `STOP_OVERRUN`), so 12 s, and the chart
+    /// gives the pod 20 s (`agent.terminationGracePeriodSeconds`, which must exceed
+    /// `agent.shutdownGraceSeconds` plus those 2 s); the rest is for the operations server and
+    /// the exit.
     pub shutdown_grace: Duration,
 }
 

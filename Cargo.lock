@@ -2783,6 +2783,7 @@ dependencies = [
  "http-body-util",
  "ipnet",
  "jiff",
+ "metrics",
  "metrics-exporter-prometheus",
  "secrecy",
  "serde",

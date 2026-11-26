@@ -125,7 +125,9 @@ pub(crate) struct Cli {
 
     /// After a shutdown signal, how long the agent may take to stop its sessions, send the
     /// observations it holds and deregister (so its streams move to other agents at once). The
-    /// last 3 s are kept for deregistration; the earlier stages are cut short to leave them.
+    /// last 3 s are kept for deregistration; the earlier stages are cut short to leave them. A
+    /// stop still running 2 s after the grace is cut short and logged, and the process exits as
+    /// failed: give the process at least this plus 2 s before it is killed.
     #[arg(long, env = "STONEFLY_AGENT_SHUTDOWN_GRACE", default_value = "10s", value_parser = parse_duration)]
     pub(crate) shutdown_grace: Duration,
 }
