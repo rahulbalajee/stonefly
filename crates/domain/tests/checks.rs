@@ -1584,6 +1584,43 @@ mod renditions {
             Level::Fail
         );
     }
+
+    #[test]
+    fn a_rendition_the_ladder_never_listed_does_not_hold_its_renditions_from_down() {
+        // A URL first read as one rendition, `index.m3u8`, turned out to be a ladder of `a`
+        // and `b`, which the agent reads from then on. `index.m3u8`, last read well, is kept
+        // until it has not been read for two minutes; meanwhile it must not count as a
+        // rendition that plays, or every rendition the ladder lists failing reads degraded.
+        let mut probe = Probe::default();
+        steady(&mut probe, "index.m3u8", 0.0, 3, 1);
+        probe.ladder(ladder(at(18.0), &["a.m3u8", "b.m3u8"]));
+        steady(&mut probe, "a.m3u8", 18.0, 2, 1);
+        steady(&mut probe, "b.m3u8", 18.0, 2, 1);
+        assert_eq!(probe.status(), Status::Up);
+        for offset in [30.0, 36.0, 42.0, 48.0] {
+            for rendition in ["a.m3u8", "b.m3u8"] {
+                probe.read(failed_read(
+                    rendition,
+                    at(offset),
+                    FailureKind::HttpStatus(404),
+                ));
+            }
+        }
+        assert!(
+            probe
+                .state
+                .history()
+                .rendition(&support::key("index.m3u8"))
+                .is_some(),
+            "still kept"
+        );
+        assert_verdict(
+            probe.verdict(CheckKind::ManifestUnreachable),
+            Level::Fail,
+            "failing for 18 s",
+        );
+        assert_eq!(probe.status(), Status::Down);
+    }
 }
 
 mod validity {

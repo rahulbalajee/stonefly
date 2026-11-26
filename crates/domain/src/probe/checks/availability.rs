@@ -163,8 +163,17 @@ struct FailingRenditions<'a> {
 
 impl<'a> FailingRenditions<'a> {
     fn find(history: &'a EndpointHistory, thresholds: &Thresholds) -> Self {
-        let probed = history.renditions().count();
         let ladder = history.ladder();
+        // Once a ladder is known, a rendition it never listed is one the agent no longer reads:
+        // the URL's own playlist before the URL turned out to be a ladder, kept until it has
+        // not been read for a while. Its last good read must not stand for a rendition that
+        // plays while every one the ladder lists fails.
+        let listed = |key: &RenditionKey| {
+            ladder
+                .baseline()
+                .is_none_or(|baseline| baseline.contains(key))
+        };
+        let probed = history.renditions().filter(|(key, _)| listed(key)).count();
         let unprobed = ladder.baseline().map_or(0, |baseline| {
             baseline
                 .iter()
@@ -178,6 +187,7 @@ impl<'a> FailingRenditions<'a> {
         });
         let failing = history
             .renditions()
+            .filter(|(key, _)| listed(key))
             .filter_map(|(key, rendition)| {
                 let run = rendition.failures()?;
                 let verdict = judge_run("playlist", run, thresholds).on(key);

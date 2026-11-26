@@ -252,6 +252,8 @@ pub(crate) struct LadderHttp {
     failing: usize,
     /// What `/master.m3u8` answers from each second of the test on, in order.
     master: Vec<(u64, MasterAnswer)>,
+    /// Every media playlist answers 404 from this second of the test on.
+    media_fails_from: Option<u64>,
     in_flight: AtomicUsize,
     peak: AtomicUsize,
     served: Mutex<Vec<String>>,
@@ -268,6 +270,7 @@ impl LadderHttp {
             unresolvable: None,
             failing: 0,
             master: vec![(0, MasterAnswer::Ladder)],
+            media_fails_from: None,
             in_flight: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             served: Mutex::new(Vec::new()),
@@ -292,6 +295,13 @@ impl LadderHttp {
     /// before the first).
     pub(crate) fn master(mut self, answers: &[(u64, MasterAnswer)]) -> Self {
         self.master.extend_from_slice(answers);
+        self
+    }
+
+    /// Every media playlist answers 404 from second `from` of the test on, as when the
+    /// packager stops.
+    pub(crate) fn media_fails_from(mut self, from: u64) -> Self {
+        self.media_fails_from = Some(from);
         self
     }
 
@@ -354,6 +364,12 @@ impl LadderHttp {
 
     /// The media playlist of rendition `index`, `None` when it fails or is not listed.
     fn media(&self, index: usize) -> Option<String> {
+        if self
+            .media_fails_from
+            .is_some_and(|from| self.clock.elapsed().as_secs() >= from)
+        {
+            return None;
+        }
         let newest = if self.live {
             3 + self.clock.elapsed().as_secs() / 4
         } else {

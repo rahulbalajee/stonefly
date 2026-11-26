@@ -19,7 +19,8 @@ use stonefly_agent_core::session::{ProbeSessions, SessionSettings};
 use stonefly_agent_core::sink::{Item, ObservationSink, Observed};
 use stonefly_agent_core::supervisor::SessionFactory;
 use stonefly_domain::probe::{
-    CheckKind, CheckSet, EndpointState, Level, ProbeProfile, ProfileKind, Status, StatusChange,
+    CheckKind, CheckSet, EndpointState, Level, ProbeProfile, ProfileKind, RenditionKey, Status,
+    StatusChange,
 };
 use stonefly_infra_http::{Fetch, FetchRequest, Limits};
 use stonefly_protocol::{
@@ -829,6 +830,40 @@ async fn a_url_first_read_as_a_media_playlist_is_read_as_the_ladder_it_turns_out
     assert_eq!(
         read_after,
         BTreeSet::from(["r0/index.m3u8", "r1/index.m3u8", "r2/index.m3u8"].map(str::to_owned))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_url_that_turned_out_to_be_a_ladder_goes_down_when_its_renditions_fail() {
+    // As above, the URL is read as one rendition, `master.m3u8`, until it serves its ladder at
+    // 20 s; at 40 s every rendition fails. The server keeps `master.m3u8`, last read well, for
+    // two minutes after its last read, and it must not stand for a rendition that plays:
+    // down follows the failures' 15 s span, not the end of those two minutes.
+    let clock = PausedClock::new();
+    let http = Arc::new(
+        LadderHttp::new(&clock, 3, Duration::from_millis(10))
+            .live()
+            .master(&[(0, MasterAnswer::Media), (20, MasterAnswer::Ladder)])
+            .media_fails_from(40),
+    );
+    let observed = session_over(http, &clock, profile("standard"), 75.0).await;
+
+    let (state, changes) = judged(&observed);
+    assert_eq!(state.status(), Status::Down, "{}", state.reason());
+    let down = changes
+        .iter()
+        .find(|change| change.to == Status::Down)
+        .map(|change| seconds_since_start(change.at));
+    assert!(
+        down.is_some_and(|at| (55.0..=62.0).contains(&at)),
+        "down at {down:?}: {changes:?}"
+    );
+    assert!(
+        state
+            .history()
+            .rendition(&RenditionKey::parse("master.m3u8").unwrap())
+            .is_some(),
+        "the URL's own playlist is still kept"
     );
 }
 

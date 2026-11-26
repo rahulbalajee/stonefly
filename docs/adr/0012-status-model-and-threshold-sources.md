@@ -48,15 +48,18 @@ every stream.
   multivariant playlist at two reads in a row (a packager that served one rendition while it
   built its ladder, a failover origin), it is read as that ladder from then on, and the second
   answer is the ladder's read: a healthy ladder never reads down for having once looked like a
-  single rendition. The first such answer alone is one failed read, which never warns, so a
-  stream of one rendition whose origin once serves a ladder stays as it is. There is no way
-  back: a ladder's URL that answers with a media playlist is an invalid multivariant playlist,
-  down after 15 s and up again at its next good read. Read as one rendition instead, the
-  server would keep the ladder's renditions listed and, once forgotten, unread, where down is
-  impossible. Failed reads of the URL before the agent knows what it is (a stream not started
-  yet) count as the multivariant playlist's; when the URL then reads as one rendition's own
-  playlist and no ladder was ever read, the rendition's first good read after them ends them,
-  as a good ladder read would, since that URL has no multivariant playlist to fail.
+  single rendition. Its own playlist from before, kept until it has not been read for two
+  minutes, does not count among the renditions read, or its last good read would hold a ladder
+  whose renditions all fail at degraded meanwhile. The first such answer alone is one failed
+  read, which never warns, so a stream of one rendition whose origin once serves a ladder
+  stays as it is. There is no way back: a ladder's URL that answers with a media playlist is
+  an invalid multivariant playlist, down after 15 s and up again at its next good read. Read
+  as one rendition instead, the server would keep the ladder's renditions listed and, once
+  forgotten, unread, where down is impossible. Failed reads of the URL before the agent knows
+  what it is (a stream not started yet) count as the multivariant playlist's; when the URL then
+  reads as one rendition's own playlist and no ladder was ever read, the rendition's first good
+  read after them ends them, as a good ladder read would, since that URL has no multivariant
+  playlist to fail.
 - A channel takes the worst known status of its endpoints, and is unknown only when all of
   them are.
 - The endpoint is judged after every observation in a report, in time order, and each change
