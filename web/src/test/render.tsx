@@ -1,9 +1,11 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { render } from "@testing-library/react";
 import { createApiClient } from "@/api/client";
+import { LiveEvents } from "@/api/events";
 import { createQueryClient } from "@/api/queries";
 import { App } from "@/app";
 import { createAppRouter } from "@/router";
+import { fakeSources } from "./fake-event-source";
 
 type Handler = (request: Request) => Response | Promise<Response>;
 
@@ -46,6 +48,9 @@ export function renderApp(handler: Handler, path = "/") {
     { api, queryClient },
     createMemoryHistory({ initialEntries: [path] }),
   );
-  const result = render(<App api={api} queryClient={queryClient} router={router} />);
-  return { ...result, requests, router };
+  // The test plays the event stream's server through `events`.
+  const events = fakeSources();
+  const live = new LiveEvents({ queryClient, createSource: events.create });
+  const result = render(<App api={api} queryClient={queryClient} router={router} live={live} />);
+  return { ...result, requests, router, events, live, queryClient };
 }

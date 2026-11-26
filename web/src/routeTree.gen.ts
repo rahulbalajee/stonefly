@@ -12,6 +12,7 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as SettingsIndexRouteImport } from './routes/settings.index'
+import { Route as SettingsAgentsRouteImport } from './routes/settings.agents'
 import { Route as StreamsIdRouteImport } from './routes/streams.$id'
 import { Route as StreamsNewRouteImport } from './routes/streams.new'
 import { Route as SettingsAuthProfilesIndexRouteImport } from './routes/settings.auth-profiles.index'
@@ -32,6 +33,11 @@ const SettingsRoute = SettingsRouteImport.update({
 const SettingsIndexRoute = SettingsIndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => SettingsRoute,
+} as any)
+const SettingsAgentsRoute = SettingsAgentsRouteImport.update({
+  id: '/agents',
+  path: '/agents',
   getParentRoute: () => SettingsRoute,
 } as any)
 const StreamsIdRoute = StreamsIdRouteImport.update({
@@ -69,6 +75,7 @@ const StreamsIdEditRoute = StreamsIdEditRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/settings': typeof SettingsRouteWithChildren
+  '/settings/agents': typeof SettingsAgentsRoute
   '/streams/$id': typeof StreamsIdRoute
   '/streams/new': typeof StreamsNewRoute
   '/settings/': typeof SettingsIndexRoute
@@ -79,6 +86,7 @@ export interface FileRoutesByFullPath {
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/settings/agents': typeof SettingsAgentsRoute
   '/streams/$id': typeof StreamsIdRoute
   '/streams/new': typeof StreamsNewRoute
   '/settings': typeof SettingsIndexRoute
@@ -91,6 +99,7 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/settings': typeof SettingsRouteWithChildren
+  '/settings/agents': typeof SettingsAgentsRoute
   '/streams/$id': typeof StreamsIdRoute
   '/streams/new': typeof StreamsNewRoute
   '/settings/': typeof SettingsIndexRoute
@@ -104,6 +113,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/settings'
+    | '/settings/agents'
     | '/streams/$id'
     | '/streams/new'
     | '/settings/'
@@ -114,6 +124,7 @@ export interface FileRouteTypes {
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
+    | '/settings/agents'
     | '/streams/$id'
     | '/streams/new'
     | '/settings'
@@ -125,6 +136,7 @@ export interface FileRouteTypes {
     | '__root__'
     | '/'
     | '/settings'
+    | '/settings/agents'
     | '/streams/$id'
     | '/streams/new'
     | '/settings/'
@@ -163,6 +175,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/settings/'
       preLoaderRoute: typeof SettingsIndexRouteImport
+      parentRoute: typeof SettingsRoute
+    }
+    '/settings/agents': {
+      id: '/settings/agents'
+      path: '/agents'
+      fullPath: '/settings/agents'
+      preLoaderRoute: typeof SettingsAgentsRouteImport
       parentRoute: typeof SettingsRoute
     }
     '/streams/$id': {
@@ -211,6 +230,7 @@ declare module '@tanstack/react-router' {
 }
 
 interface SettingsRouteChildren {
+  SettingsAgentsRoute: typeof SettingsAgentsRoute
   SettingsIndexRoute: typeof SettingsIndexRoute
   SettingsAuthProfilesIdRoute: typeof SettingsAuthProfilesIdRoute
   SettingsAuthProfilesNewRoute: typeof SettingsAuthProfilesNewRoute
@@ -218,6 +238,7 @@ interface SettingsRouteChildren {
 }
 
 const SettingsRouteChildren: SettingsRouteChildren = {
+  SettingsAgentsRoute: SettingsAgentsRoute,
   SettingsIndexRoute: SettingsIndexRoute,
   SettingsAuthProfilesIdRoute: SettingsAuthProfilesIdRoute,
   SettingsAuthProfilesNewRoute: SettingsAuthProfilesNewRoute,

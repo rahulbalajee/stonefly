@@ -62,11 +62,11 @@ describe("the overview's stream list", () => {
         .getAllByRole("link")
         .map((l) => l.textContent),
     ).toEqual(["Example Sports 1", "Example Sports 2"]);
-    expect(screen.getByRole("status")).toHaveTextContent("Showing 2 streams, more to load");
+    expect(screen.getByText("Showing 2 streams, more to load")).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: "Show more" }));
     await waitFor(() => expect(within(table).getAllByRole("link")).toHaveLength(3));
-    expect(screen.getByRole("status")).toHaveTextContent("Showing 3 streams");
+    expect(screen.getByText("Showing 3 streams")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Show more" })).not.toBeInTheDocument();
   });
 
@@ -89,7 +89,7 @@ describe("the overview's stream list", () => {
           .map((l) => l.textContent),
       ).toEqual(["Example Sports 1"]),
     );
-    const last = sent(fake, "GET", "/api/v1/channels").at(-1);
+    const last = sent(fake, "GET", "/api/v1/status").at(-1);
     expect(new URL(last?.url ?? "", "http://x").searchParams.get("labels")).toBe("tier=premium");
   });
 
@@ -101,6 +101,9 @@ describe("the overview's stream list", () => {
     await waitFor(() => expect(field).toHaveAttribute("aria-invalid", "true"));
     expect(field).toHaveAccessibleDescription(/every selector term must be key=value/);
     expect(screen.queryByText("Could not load the streams")).not.toBeInTheDocument();
+    // Nor in the section pinned above the list, which reads with the same selector.
+    expect(screen.queryByText(/Could not load the streams that need attention/)).toBeNull();
+    expect(screen.queryByRole("region", { name: /Needs attention/ })).toBeNull();
   });
 
   it("invites adding the first stream", async () => {

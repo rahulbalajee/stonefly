@@ -6,7 +6,7 @@
  * event stream of PR 1.6b) invalidates or updates exactly the entries that hold it.
  */
 
-import { infiniteQueryOptions, queryOptions, useQuery } from "@tanstack/react-query";
+import { infiniteQueryOptions, type QueryKey, queryOptions, useQuery } from "@tanstack/react-query";
 import type { ApiClient, AuthProfile, Endpoint, Permission } from "./client";
 import { unwrap } from "./client";
 import { useApiClient } from "./context";
@@ -32,7 +32,42 @@ export const monitoringKeys = {
   authProfileAll: ["auth-profiles", "all"] as const,
   authProfile: (id: string) => ["auth-profiles", "detail", id] as const,
   probeProfiles: ["probe-profiles"] as const,
+
+  /**
+   * Status reads. Everything under `status` is what the live event stream keeps current, and
+   * what a `resync` reloads.
+   */
+  status: ["status"] as const,
+  statusOverviews: ["status", "overview"] as const,
+  /** `statuses` is the status filter as the API takes it, comma-separated. */
+  statusOverview: (labels: string, statuses: string) =>
+    ["status", "overview", { labels, statuses }] as const,
+  /** Every stream that needs attention, all its pages: its own entry, kept like any overview. */
+  attentionOverview: (labels: string) =>
+    ["status", "overview", { labels, statuses: "down,degraded,unknown", attention: true }] as const,
+  channelStatus: (channelId: string) => ["status", "channel", channelId] as const,
+  statusChanges: (endpointId: string) => ["status", "changes", endpointId] as const,
+  endpointHistory: (endpointId: string) => ["status", "history", endpointId] as const,
+  timeline: (endpointId: string, resolution: string) =>
+    ["status", "history", endpointId, "timeline", resolution] as const,
+  polls: (endpointId: string) => ["status", "history", endpointId, "polls"] as const,
+  samples: (endpointId: string) => ["status", "history", endpointId, "samples"] as const,
+
+  agents: ["agents"] as const,
+  agentList: (live: string) => ["agents", "list", { live }] as const,
+  probeTest: (id: string) => ["probe-tests", id] as const,
 };
+
+/**
+ * The statuses an overview's key filters on (`statusOverview`, `attentionOverview`), or
+ * undefined when it shows every status: a row that moves to another status leaves it.
+ */
+export function statusFilterOf(key: QueryKey): string[] | undefined {
+  const params = key[2];
+  if (typeof params !== "object" || params === null || !("statuses" in params)) return undefined;
+  const { statuses } = params;
+  return typeof statuses === "string" && statuses !== "" ? statuses.split(",") : undefined;
+}
 
 /** Follows `next_cursor` until the last page. */
 async function allPages<T>(
@@ -172,6 +207,29 @@ export const probeProfilesQuery = (api: ApiClient) =>
 export function useProbeProfiles() {
   return useQuery(probeProfilesQuery(useApiClient()));
 }
+
+/** `live`: "true" only agents seen within the liveness timeout, "false" only the others, "" all. */
+export const agentListQuery = (api: ApiClient, live: "" | "true" | "false") =>
+  infiniteQueryOptions({
+    queryKey: monitoringKeys.agentList(live),
+    queryFn: async ({ pageParam, signal }) =>
+      unwrap(
+        await api.GET("/api/v1/agents", {
+          params: {
+            query: {
+              limit: LIST_PAGE_SIZE,
+              ...(live === "" ? {} : { live: live === "true" }),
+              ...(pageParam === undefined ? {} : { cursor: pageParam }),
+            },
+          },
+          signal,
+        }),
+      ),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (page) => page.next_cursor ?? undefined,
+    // Liveness and last-seen move with every agent poll.
+    refetchInterval: 15_000,
+  });
 
 export function useAuthProfilesAll(enabled = true) {
   return useQuery({ ...authProfilesAllQuery(useApiClient()), enabled });

@@ -1,5 +1,6 @@
 import { test as base, expect } from "@playwright/test";
 import { FakeApi } from "../src/test/fake-api";
+import { installFakeEventSource, liveEvents } from "./fake-events";
 
 /** Set when the tests run against a deployed stack instead of the in-test fake API. */
 export const realApi = process.env["STONEFLY_E2E_BASE_URL"] !== undefined;
@@ -9,6 +10,8 @@ const FAILED_RESOURCE = "Failed to load resource: the server responded with a st
 interface Fixtures {
   /** The fake API behind the page, to seed data and play another operator's changes. */
   api: FakeApi;
+  /** The page's live event stream, played by the test (fake API only). */
+  live: ReturnType<typeof liveEvents>;
   noBrowserErrors: undefined;
 }
 
@@ -19,6 +22,10 @@ export const test = base.extend<Fixtures>({
     async ({ page }, use) => {
       const fake = new FakeApi();
       if (!realApi) {
+        // The event stream is played in the page itself: see fake-events.ts. Its `ready`
+        // reads the fake's clock, so it and the fake's heartbeats share one timeline.
+        await page.exposeFunction("__stoneflyServerTime", () => fake.serverTime());
+        await page.addInitScript(installFakeEventSource);
         await page.route("**/api/v1/**", async (route) => {
           const request = route.request();
           const text = request.postData();
@@ -44,6 +51,9 @@ export const test = base.extend<Fixtures>({
     },
     { auto: true },
   ],
+  live: async ({ page }, use) => {
+    await use(liveEvents(page));
+  },
   // Any script error or console error fails the test, including Content Security Policy
   // violations when running against the real web server. The browser logs every 4xx answer
   // as a console error; against the fake those are the answers a test asked for (a refused

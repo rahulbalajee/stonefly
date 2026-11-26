@@ -14,14 +14,27 @@
  */
 
 import type {
+  Agent,
   AuthProfile,
   Channel,
+  ChannelOverview,
+  Check,
   CredentialInput,
   Endpoint,
   FieldError,
   Me,
   Permission,
+  Poll,
   ProbeProfile,
+  ProbeTest,
+  ProbeTestResult,
+  RequestRecord,
+  Sample,
+  Status,
+  StatusChange,
+  StatusChangeEvent,
+  TimelineCell,
+  TimelineResolution,
 } from "../api/client";
 
 export interface FakeRequest {
@@ -35,6 +48,41 @@ export interface FakeResponse {
   body?: unknown;
 }
 
+/** An event of the live stream, as the server would send it. */
+export interface FakeEvent {
+  type: "ready" | "status" | "channel" | "heartbeat" | "resync" | "closed";
+  /** The SSE id; none on a resumed stream's `ready` and on `closed`. */
+  id?: string;
+  data: unknown;
+}
+
+/** What the fake knows of an endpoint's health, as ingestion would have judged it. */
+export interface FakeEndpointHealth {
+  status: Status;
+  reason: string;
+  since: string | null;
+  version: number;
+  checks: Check[];
+  lagMs: number | null;
+  speedRatio: number | null;
+  /** The last hour, a status per minute, oldest first. */
+  strip: (Status | null)[];
+}
+
+const STRIP_MINUTES = 60;
+/** The newest minutes of a strip, counted from raw rounds and still open. */
+const PROVISIONAL_MINUTES = 5;
+/** The server sends a heartbeat after every 15 quiet seconds (ADR 0017). */
+const HEARTBEAT_MS = 15_000;
+/**
+ * Where the fake's own clock starts. It only moves forward, a second per write and a
+ * heartbeat's gap per heartbeat, so a browser test that sets the page's clock here sees the
+ * same moments the fake reports.
+ */
+export const FAKE_EPOCH = "2027-01-15T08:00:00Z";
+const RANK: Readonly<Record<Status, number>> = { unknown: 0, up: 1, degraded: 2, down: 3 };
+export const STATUS_NAMES: readonly Status[] = ["up", "degraded", "down", "unknown"];
+
 export const ALL_PERMISSIONS: Permission[] = [
   "view_monitoring",
   "manage_monitoring",
@@ -44,6 +92,8 @@ export const ALL_PERMISSIONS: Permission[] = [
   "channels:write",
   "auth_profiles:read",
   "auth_profiles:write",
+  "probe_tests:run",
+  "agents:read",
 ];
 
 export const DEV_USER: Me = {
@@ -169,9 +219,33 @@ export class FakeApi {
   me: Me = DEV_USER;
   /** The most items a page holds. */
   pageSize = 200;
+  /** Each endpoint's health; a new endpoint starts unknown, as on the server. */
+  readonly health = new Map<string, FakeEndpointHealth>();
+  readonly channelHealth = new Map<
+    string,
+    { status: Status; since: string | null; version: number }
+  >();
+  /** Every recorded status change, oldest first. */
+  readonly changes: StatusChange[] = [];
+  /** Each endpoint's reload rounds and segment downloads, oldest first. */
+  readonly polls = new Map<string, Poll[]>();
+  readonly samples = new Map<string, Sample[]>();
+  /** Timeline cells a test sets, by endpoint and resolution; minutes default to the strip. */
+  readonly timelines = new Map<string, Partial<Record<TimelineResolution, TimelineCell[]>>>();
+  /** Registered agents, in registration order. */
+  readonly agents: Agent[] = [];
+  /** Probe tests by id; each read moves one along: pending, running, completed. */
+  readonly probeTests = new Map<string, ProbeTest>();
+  /** Tests a tenant may have waiting or running at once, as on the server. */
+  openProbeTestLimit = 10;
+  /** What an agent finds at a URL, or "expire" when no agent picks the test up. */
+  probeTestOutcome: (url: string) => ProbeTestResult | "expire" = exampleProbeTestResult;
+  /** How far the minute rollup is behind, in ms (normally 2 to 3.5 min); null before its first pass. */
+  rollupLagMs: number | null = 200_000;
 
   private lastId = 0;
-  private now = Date.parse("2027-01-15T08:00:00Z");
+  private lastEventId = 0;
+  private now = Date.parse(FAKE_EPOCH);
   private overrides: Override[] = [];
 
   /** Answers the next request matching `method` and `path` with `response`, once. */
@@ -186,7 +260,142 @@ export class FakeApi {
 
   private tick(): string {
     this.now += 1000;
-    return new Date(this.now).toISOString().replace(".000Z", "Z");
+    return this.stamp();
+  }
+
+  private stamp(at = this.now): string {
+    return new Date(at).toISOString().replace(".000Z", "Z");
+  }
+
+  private nextEventId(): string {
+    this.lastEventId += 1;
+    return `01950000-0000-7000-8000-${String(this.lastEventId).padStart(12, "0")}`;
+  }
+
+  // ---- health, as ingestion judges it --------------------------------------------------------
+
+  healthOf(endpointId: string): FakeEndpointHealth {
+    let health = this.health.get(endpointId);
+    if (health === undefined) {
+      health = {
+        status: "unknown",
+        reason: "no read yet",
+        since: null,
+        version: 1,
+        checks: [],
+        lagMs: null,
+        speedRatio: null,
+        strip: new Array<Status | null>(STRIP_MINUTES).fill(null),
+      };
+      this.health.set(endpointId, health);
+    }
+    return health;
+  }
+
+  private channelHealthOf(channelId: string) {
+    let health = this.channelHealth.get(channelId);
+    if (health === undefined) {
+      health = { status: "unknown" as Status, since: null, version: 1 };
+      this.channelHealth.set(channelId, health);
+    }
+    return health;
+  }
+
+  private channelEndpoints(channelId: string): Endpoint[] {
+    return [...this.endpoints.values()].filter((e) => e.channel_id === channelId);
+  }
+
+  /** The worst endpoint explains the channel; the first of equals wins, as on the server. */
+  private worst(channelId: string): Endpoint | undefined {
+    let worst: Endpoint | undefined;
+    for (const endpoint of this.channelEndpoints(channelId)) {
+      if (
+        worst === undefined ||
+        RANK[this.healthOf(endpoint.id).status] > RANK[this.healthOf(worst.id).status]
+      ) {
+        worst = endpoint;
+      }
+    }
+    return worst;
+  }
+
+  /** A channel takes its worst endpoint's status; its version moves when that moves. */
+  private judgeChannel(channelId: string) {
+    const current = this.channelHealthOf(channelId);
+    const worst = this.worst(channelId);
+    const status = worst === undefined ? "unknown" : this.healthOf(worst.id).status;
+    if (status === current.status) return current;
+    const next = { status, since: this.stamp(), version: current.version + 1 };
+    this.channelHealth.set(channelId, next);
+    return next;
+  }
+
+  /**
+   * Ingestion judges an endpoint: its health moves on, the change is recorded, and the
+   * returned event is what the live stream sends about it.
+   */
+  setStatus(
+    endpointId: string,
+    status: Status,
+    reason: string,
+    extra: Partial<Pick<FakeEndpointHealth, "checks" | "lagMs" | "speedRatio" | "strip">> = {},
+  ): FakeEvent {
+    const endpoint = this.endpoints.get(endpointId);
+    if (endpoint === undefined) throw new Error(`no endpoint ${endpointId}`);
+    const before = this.healthOf(endpointId);
+    const at = this.tick();
+    const next: FakeEndpointHealth = {
+      ...before,
+      ...extra,
+      status,
+      reason,
+      since: before.status === status ? before.since : at,
+      version: before.version + 1,
+    };
+    this.health.set(endpointId, next);
+    const channel = this.judgeChannel(endpoint.channel_id);
+    const change: StatusChange = {
+      id: this.nextEventId(),
+      endpoint_id: endpointId,
+      channel_id: endpoint.channel_id,
+      from: before.status,
+      to: status,
+      at,
+      reason,
+      source: "ingest",
+      recorded_at: at,
+    };
+    this.changes.push(change);
+    const data: StatusChangeEvent = {
+      ...change,
+      endpoint: { status, reason, since: next.since, version: next.version },
+      channel: { status: channel.status, since: channel.since, version: channel.version },
+    };
+    return { type: "status", id: change.id, data };
+  }
+
+  /** What reads show that moves without a status change: strips, lag, speed, checks. */
+  setHealth(
+    endpointId: string,
+    changes: Partial<Pick<FakeEndpointHealth, "checks" | "lagMs" | "speedRatio" | "strip">>,
+  ): void {
+    this.health.set(endpointId, { ...this.healthOf(endpointId), ...changes });
+  }
+
+  /**
+   * A heartbeat, a heartbeat's gap after the fake's last moment: the server has heard every
+   * change up to then. Each is newer than the last and than any stream's `ready`, which
+   * takes the fake's clock too (`serverTime`), so a heartbeat always proves the page live,
+   * whatever date the test runs on.
+   */
+  heartbeat(): FakeEvent {
+    this.now += HEARTBEAT_MS;
+    return { type: "heartbeat", id: this.nextEventId(), data: { live_as_of: this.stamp() } };
+  }
+
+  /** The fake server's clock now, RFC 3339: what a new stream's `ready` says as `live_from`. */
+  serverTime(): string {
+    return this.stamp();
   }
 
   // ---- seeding and other operators' changes, for tests -------------------------------------
@@ -314,6 +523,21 @@ export class FakeApi {
     if (method === "GET" && path === `${API}/probe-profiles`) {
       return { status: 200, body: PROBE_PROFILES };
     }
+    if (method === "GET" && path === `${API}/status`) return this.statusOverview(query);
+    const channelStatus = new RegExp(`^${API}/channels/([^/]+)/status$`).exec(path)?.[1];
+    if (method === "GET" && channelStatus !== undefined) return this.channelStatus(channelStatus);
+    const history = new RegExp(
+      `^${API}/endpoints/([^/]+)/(status|timeline|status-changes|polls|samples)$`,
+    ).exec(path);
+    if (method === "GET" && history?.[1] !== undefined) {
+      return this.endpointHistory(history[1], history[2] ?? "", query);
+    }
+
+    if (method === "GET" && path === `${API}/agents`) return this.listAgents(query);
+    if (method === "POST" && path === `${API}/probe-tests`)
+      return this.startProbeTest(asRecord(body));
+    const probeTest = new RegExp(`^${API}/probe-tests/([^/]+)$`).exec(path)?.[1];
+    if (method === "GET" && probeTest !== undefined) return this.readProbeTest(probeTest);
 
     if (path === `${API}/channels`) {
       if (method === "GET") return this.listChannels(query);
@@ -398,6 +622,306 @@ export class FakeApi {
       Object.entries(selected.terms).every(([k, v]) => c.labels[k] === v),
     );
     return this.page(items, query);
+  }
+
+  private channelOverview(channel: Channel): ChannelOverview {
+    const health = this.judgeChannel(channel.id);
+    const endpoints = this.channelEndpoints(channel.id).map((endpoint) => {
+      const h = this.healthOf(endpoint.id);
+      return {
+        id: endpoint.id,
+        name: endpoint.name,
+        enabled: endpoint.enabled,
+        status: h.status,
+        reason: h.reason,
+        since: h.since,
+        version: h.version,
+        strip: h.strip,
+        live_edge_lag_ms: h.lagMs,
+        speed_ratio: h.speedRatio,
+      };
+    });
+    const worst = this.worst(channel.id);
+    return {
+      id: channel.id,
+      name: channel.name,
+      labels: channel.labels,
+      status: health.status,
+      since: health.since,
+      version: health.version,
+      reason:
+        worst === undefined ? "no endpoints" : `${worst.name}: ${this.healthOf(worst.id).reason}`,
+      endpoints,
+    };
+  }
+
+  /** `GET /status`: counts over the label filter only, so they can serve as status filters. */
+  private statusOverview(query: URLSearchParams): FakeResponse {
+    const selected = this.selector(query.get("labels"));
+    if ("refused" in selected) return selected.refused;
+    const raw = query.get("status") ?? "";
+    const wanted = raw === "" ? [] : raw.split(",").map((s) => s.trim());
+    const unknown = wanted.find((s) => !(STATUS_NAMES as readonly string[]).includes(s));
+    if (unknown !== undefined) {
+      return validation([
+        {
+          field: "status",
+          reason: `unknown status ${JSON.stringify(unknown)}: use up, degraded, down or unknown`,
+        },
+      ]);
+    }
+    const labelled = [...this.channels.values()].filter((c) =>
+      Object.entries(selected.terms).every(([k, v]) => c.labels[k] === v),
+    );
+    const counts = { up: 0, degraded: 0, down: 0, unknown: 0 };
+    for (const channel of labelled) counts[this.judgeChannel(channel.id).status] += 1;
+    const matching = labelled.filter(
+      (c) => wanted.length === 0 || wanted.includes(this.judgeChannel(c.id).status),
+    );
+    const limit = Math.min(Number(query.get("limit") ?? this.pageSize), this.pageSize);
+    const start = Number(query.get("cursor") ?? 0);
+    const stripEnd = Math.floor(this.now / 60_000) * 60_000 + 60_000;
+    const rawFrom = stripEnd - PROVISIONAL_MINUTES * 60_000;
+    // The rollup finishes whole minutes, so what it has reached ends on a minute.
+    const rolledUpTo =
+      this.rollupLagMs === null
+        ? null
+        : Math.floor((this.now - this.rollupLagMs) / 60_000) * 60_000;
+    const provisionalFrom = rolledUpTo === null ? rawFrom : Math.max(rolledUpTo, rawFrom);
+    return {
+      status: 200,
+      body: {
+        as_of: this.stamp(),
+        counts,
+        strip_start: this.stamp(stripEnd - STRIP_MINUTES * 60_000),
+        strip_provisional_from: this.stamp(provisionalFrom),
+        rollup_lag_ms: this.rollupLagMs,
+        items: matching.slice(start, start + limit).map((c) => this.channelOverview(c)),
+        next_cursor: start + limit < matching.length ? String(start + limit) : null,
+      },
+    };
+  }
+
+  /** Every endpoint is probed by the one fake agent. */
+  static readonly AGENT_ID = "agent-eu-west-1-a";
+
+  private currentStatus(endpoint: Endpoint) {
+    const h = this.healthOf(endpoint.id);
+    return {
+      id: endpoint.id,
+      channel_id: endpoint.channel_id,
+      name: endpoint.name,
+      enabled: endpoint.enabled,
+      status: h.status,
+      reason: h.reason,
+      since: h.since,
+      version: h.version,
+      checks: h.checks,
+      assignment: endpoint.enabled
+        ? { agent_id: FakeApi.AGENT_ID, generation: 3, since: h.since, unassigned_reason: null }
+        : { agent_id: null, generation: null, since: null, unassigned_reason: "endpoint disabled" },
+      last_observation_at: h.since === null ? null : this.stamp(),
+      stale_after: h.since === null ? null : this.stamp(this.now + 30_000),
+      live_edge_lag_ms: h.lagMs,
+      speed_ratio: h.speedRatio,
+    };
+  }
+
+  private channelStatus(id: string): FakeResponse {
+    const channel = this.channels.get(id);
+    if (channel === undefined) return problem(404, "not_found", "channel not found");
+    const overview = this.channelOverview(channel);
+    return {
+      status: 200,
+      body: {
+        id: channel.id,
+        name: channel.name,
+        labels: channel.labels,
+        status: overview.status,
+        since: overview.since,
+        version: overview.version,
+        reason: overview.reason,
+        endpoints: this.channelEndpoints(id).map((e) => this.currentStatus(e)),
+      },
+    };
+  }
+
+  /** Newest first, paged by index like every other list of the fake. */
+  private newestFirst<T>(items: readonly T[], query: URLSearchParams): FakeResponse {
+    return this.page([...items].reverse(), query);
+  }
+
+  private endpointHistory(id: string, what: string, query: URLSearchParams): FakeResponse {
+    const endpoint = this.endpoints.get(id);
+    if (endpoint === undefined) return problem(404, "not_found", "endpoint not found");
+    const polls = this.polls.get(id) ?? [];
+    switch (what) {
+      case "status":
+        return {
+          status: 200,
+          body: {
+            ...this.currentStatus(endpoint),
+            newest_poll: polls.at(-1) ?? null,
+            newest_ladder:
+              polls.findLast((p) => p.ladder !== null && p.ladder !== undefined) ?? null,
+          },
+        };
+      case "status-changes":
+        return this.newestFirst(
+          this.changes.filter((c) => c.endpoint_id === id),
+          query,
+        );
+      case "polls":
+        return this.newestFirst(polls, query);
+      case "samples":
+        return this.newestFirst(this.samples.get(id) ?? [], query);
+      default:
+        return this.timeline(id, query);
+    }
+  }
+
+  /** Cells a test set, or, at minute resolution, the endpoint's strip as minute cells. */
+  private timeline(id: string, query: URLSearchParams): FakeResponse {
+    const resolution = (query.get("resolution") ?? "minute") as TimelineResolution;
+    if (!["poll", "minute", "hour"].includes(resolution)) {
+      return validation([{ field: "resolution", reason: "must be poll, minute or hour" }]);
+    }
+    const span = { poll: 30 * 60_000, minute: 24 * 3_600_000, hour: 7 * 86_400_000 }[resolution];
+    const to = this.now;
+    const from = to - span;
+    const set = this.timelines.get(id)?.[resolution];
+    const health = this.healthOf(id);
+    const stripStart = Math.floor(to / 60_000) * 60_000 + 60_000 - STRIP_MINUTES * 60_000;
+    const cells =
+      set ??
+      (resolution === "minute"
+        ? health.strip.flatMap((status, index) =>
+            status === null
+              ? []
+              : [
+                  {
+                    start: this.stamp(stripStart + index * 60_000),
+                    status,
+                    reason: status === health.status ? health.reason : null,
+                    polls_up: status === "up" ? 12 : 0,
+                    polls_degraded: status === "degraded" ? 12 : 0,
+                    polls_down: status === "down" ? 12 : 0,
+                    polls_unknown: status === "unknown" ? 12 : 0,
+                    failed_reads: status === "down" ? 12 : 0,
+                    samples: 2,
+                    failed_samples: 0,
+                    bytes: 1_200_000,
+                    max_lag_ms: health.lagMs,
+                    max_speed_ratio: health.speedRatio,
+                    provisional: index >= STRIP_MINUTES - PROVISIONAL_MINUTES,
+                  },
+                ],
+          )
+        : []);
+    return {
+      status: 200,
+      body: { resolution, from: this.stamp(from), to: this.stamp(to), cells, truncated: false },
+    };
+  }
+
+  /** An agent registers: live, seen `secondsAgo` before now. */
+  addAgent(
+    name: string,
+    region: string,
+    options: {
+      live?: boolean;
+      secondsAgo?: number;
+      assigned?: number;
+      clockOffsetMs?: number | null;
+    } = {},
+  ): Agent {
+    const agent: Agent = {
+      id: `agent-${region}-${String(this.agents.length + 1).padStart(2, "0")}`,
+      name,
+      region,
+      version: "0.1.0+1c62f5e",
+      protocol_version: 1,
+      capabilities: { source_kinds: ["static"], credential_kinds: ["static"], formats: ["hls"] },
+      registered_at: this.stamp(this.now - 86_400_000),
+      last_seen_at: this.stamp(this.now - (options.secondsAgo ?? 2) * 1_000),
+      live: options.live ?? true,
+      assigned_endpoints: options.assigned ?? 0,
+      clock_offset_ms: options.clockOffsetMs === undefined ? 12 : options.clockOffsetMs,
+    };
+    this.agents.push(agent);
+    return agent;
+  }
+
+  private listAgents(query: URLSearchParams): FakeResponse {
+    if (!this.me.permissions.includes("agents:read")) {
+      return {
+        status: 403,
+        body: {
+          type: "about:blank",
+          title: "Forbidden",
+          status: 403,
+          code: "forbidden",
+          detail: "this needs the agents:read permission",
+        },
+      };
+    }
+    const live = query.get("live");
+    const items = this.agents.filter((a) => live === null || String(a.live) === live);
+    const page = this.page(items, query);
+    return { ...page, body: { as_of: this.stamp(), ...(page.body as object) } };
+  }
+
+  private startProbeTest(body: Record<string, unknown>): FakeResponse {
+    const errors = this.endpointProblems({ source: {}, ...body });
+    if (errors.length > 0) return validation(errors);
+    const url = String(asRecord(body["source"])["url"] ?? "").trim();
+    if (!this.hostAllowed(url, body["auth_profile_id"])) {
+      return validation([{ field: "source.url", reason: HOST_NOT_ALLOWED }]);
+    }
+    const open = [...this.probeTests.values()].filter(
+      (t) => t.status === "pending" || t.status === "running",
+    ).length;
+    if (open >= this.openProbeTestLimit) {
+      return {
+        status: 429,
+        body: {
+          type: "about:blank",
+          title: "Too Many Requests",
+          status: 429,
+          code: "too_many_probe_tests",
+          detail: `the tenant already has ${open} probe tests waiting or running; retry when one finishes`,
+        },
+      };
+    }
+    const at = this.tick();
+    const test: ProbeTest = {
+      id: this.id("0000000f"),
+      status: "pending",
+      format: "hls",
+      source: { kind: "static", url },
+      auth_profile_id: typeof body["auth_profile_id"] === "string" ? body["auth_profile_id"] : null,
+      created_at: at,
+      expires_at: this.stamp(this.now + 30_000),
+    };
+    this.probeTests.set(test.id, test);
+    return { status: 202, body: test };
+  }
+
+  private readProbeTest(id: string): FakeResponse {
+    const test = this.probeTests.get(id);
+    if (test === undefined) return problem(404, "not_found", "probe test not found");
+    let next: ProbeTest = test;
+    if (test.status === "pending") {
+      next = { ...test, status: "running", agent_id: FakeApi.AGENT_ID, claimed_at: this.tick() };
+    } else if (test.status === "running") {
+      const outcome = this.probeTestOutcome(test.source.url);
+      next =
+        outcome === "expire"
+          ? { ...test, status: "expired" }
+          : { ...test, status: "completed", completed_at: this.tick(), result: outcome };
+    }
+    this.probeTests.set(id, next);
+    return { status: 200, body: next };
   }
 
   private listEndpoints(query: URLSearchParams): FakeResponse {
@@ -631,6 +1155,9 @@ export class FakeApi {
     const conflict = this.stale(current, query.get("version"), "endpoint");
     if (conflict !== undefined) return conflict;
     this.endpoints.delete(id);
+    this.health.delete(id);
+    // The channel's status follows its remaining endpoints (a `channel` event on the server).
+    this.judgeChannel(current.channel_id);
     return { status: 204 };
   }
 
@@ -766,6 +1293,148 @@ export class FakeApi {
     this.storedSecrets.delete(id);
     return { status: 204 };
   }
+}
+
+/**
+ * What an agent finds at a URL: a live ladder of three renditions, or, for a path with
+ * "missing" in it, a 404 at the first request.
+ */
+export function exampleProbeTestResult(url: string): ProbeTestResult {
+  const started = "2027-01-15T08:00:02Z";
+  if (url.includes("missing")) {
+    return {
+      started_at: started,
+      requests: [exampleRequest("missing/master.m3u8", 404, 61.3)],
+      failure: { kind: "http_status", status: 404, detail: "the origin answered 404 Not Found" },
+      findings: null,
+    };
+  }
+  return {
+    started_at: started,
+    requests: [
+      exampleRequest("master.m3u8", 200, 92.4),
+      exampleRequest("1080p/index.m3u8", 200, 71.8),
+      exampleRequest("720p/index.m3u8", 200, 66.1),
+      exampleRequest("360p/index.m3u8", 200, 64.9),
+    ],
+    failure: null,
+    findings: {
+      manifest: "ladder",
+      live: true,
+      target_duration_ms: 4_000,
+      program_date_time: true,
+      encryption: "none",
+      renditions: [
+        {
+          key: "1080p/index.m3u8",
+          bandwidth: 6_000_000,
+          resolution: "1920x1080",
+          codecs: "avc1.640028,mp4a.40.2",
+        },
+        {
+          key: "720p/index.m3u8",
+          bandwidth: 3_000_000,
+          resolution: "1280x720",
+          codecs: "avc1.4d401f,mp4a.40.2",
+        },
+        {
+          key: "360p/index.m3u8",
+          bandwidth: 800_000,
+          resolution: "640x360",
+          codecs: "avc1.42c01e,mp4a.40.2",
+        },
+      ],
+      diagnostics: [
+        { line: 7, message: "EXT-X-PROGRAM-DATE-TIME jumps back 0.2 s between segments" },
+      ],
+      notes: [],
+    },
+  };
+}
+
+/** A documentation address (TEST-NET-3), never a real edge. */
+export const EXAMPLE_EDGE = "203.0.113.24";
+
+/**
+ * A request as the server records it: secret query values already `REDACTED`, request headers
+ * never kept, only the response headers the request log shows.
+ */
+export function exampleRequest(
+  path: string,
+  status: number | null,
+  elapsedMs = 84.2,
+): RequestRecord {
+  return {
+    url: `https://cdn.example.net/live/${path}?token=REDACTED`,
+    elapsed_ms: elapsedMs,
+    bytes: status === 200 ? 2_310 : 0,
+    status,
+    time_to_first_byte_ms: elapsedMs / 2,
+    server_ip: EXAMPLE_EDGE,
+    headers: [
+      { name: "x-cache", value: "Hit from cloudfront" },
+      { name: "age", value: "1" },
+    ],
+    redirects: [],
+  };
+}
+
+/** A reload round of two renditions; `failed` makes the first one a 404. */
+export function examplePoll(observedAt: string, status: Status, failed = false): Poll {
+  const read = (rendition: string, broken: boolean) => ({
+    rendition,
+    started_at: observedAt,
+    elapsed_ms: 84.2,
+    request: exampleRequest(rendition, broken ? 404 : 200),
+    failure: broken
+      ? { kind: "http_status" as const, status: 404, detail: "the origin answered 404 Not Found" }
+      : null,
+    playlist: broken
+      ? null
+      : {
+          target_duration_ms: 4_000,
+          newest_sequence: 18_452,
+          segment_count: 6,
+          newest_segment_duration_ms: 4_000,
+          mean_segment_duration_ms: 4_000,
+          newest_segment_start: observedAt,
+          cadence_spread_ms: 0,
+          ended: false,
+          gaps: null,
+          timeline_breaks: [],
+          timeline_breaks_known_from: 18_447,
+          spec_warnings: [],
+        },
+  });
+  return {
+    observed_at: observedAt,
+    agent_id: FakeApi.AGENT_ID,
+    generation: 3,
+    status,
+    failed_reads: failed ? 1 : 0,
+    bytes: failed ? 2_310 : 4_620,
+    max_lag_ms: 8_200,
+    ladder: null,
+    renditions: [read("720p/index.m3u8", failed), read("360p/index.m3u8", false)],
+  };
+}
+
+/** A timed segment download. */
+export function exampleSample(observedAt: string, sequence: number, speedRatio = 0.31): Sample {
+  return {
+    observed_at: observedAt,
+    agent_id: FakeApi.AGENT_ID,
+    generation: 3,
+    rendition: "360p/index.m3u8",
+    sequence,
+    segment_duration_ms: 4_000,
+    bytes: 412_000,
+    speed_ratio: speedRatio,
+    time_to_first_byte_ms: 38.5,
+    total_ms: 4_000 * speedRatio,
+    failure: null,
+    request: exampleRequest(`360p/segment_${sequence}.ts`, 200, 4_000 * speedRatio),
+  };
 }
 
 /** What a credential sets, without any value: the only form the API ever returns. */

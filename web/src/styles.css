@@ -23,7 +23,8 @@
   --danger: oklch(0.55 0.2 27);
 
   --status-up: oklch(0.62 0.16 150);
-  --status-degraded: oklch(0.74 0.15 75);
+  /* Darker than a bright amber: a cell or icon needs 3:1 on every surface (3.4:1 on white). */
+  --status-degraded: oklch(0.64 0.15 75);
   --status-down: oklch(0.57 0.21 27);
   --status-unknown: oklch(0.62 0.02 260);
 }
@@ -65,6 +66,14 @@
   --color-status-degraded: var(--status-degraded);
   --color-status-down: var(--status-down);
   --color-status-unknown: var(--status-unknown);
+}
+
+/*
+ * A strip cell still counting (its minute is open, or the rollup has not reached it): striped
+ * with the page background, so it reads as "not final" in either theme and without colour.
+ */
+@utility strip-provisional {
+  background-image: repeating-linear-gradient(135deg, transparent 0 2px, var(--background) 2px 4px);
 }
 
 @layer base {

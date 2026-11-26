@@ -1,9 +1,17 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { Pencil, Trash2 } from "lucide-react";
+import { Pause, Pencil, Play, Trash2 } from "lucide-react";
 import { useState } from "react";
-import { ApiError, type Channel, type Endpoint, unwrap } from "@/api/client";
+import {
+  ApiError,
+  type Channel,
+  type ChannelStatus,
+  type Endpoint,
+  type TimelineResolution,
+  unwrap,
+} from "@/api/client";
 import { useApiClient } from "@/api/context";
+import { useLiveEvents } from "@/api/events";
 import {
   channelEndpointsQuery,
   channelQuery,
@@ -12,31 +20,62 @@ import {
   useCan,
   useProbeProfiles,
 } from "@/api/monitoring";
+import { channelStatusQuery } from "@/api/status";
 import { useVersionedDelete } from "@/api/versioned-delete";
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import { EndpointHistory, type RequestLogKind } from "@/components/endpoint-history";
 import { ErrorPanel } from "@/components/error-panel";
 import { LabelChips } from "@/components/label-chips";
+import { LiveBanner } from "@/components/live-status";
+import { NotLive, shownAsOf } from "@/components/not-live";
 import { Crumb, PageHeader } from "@/components/page-header";
+import { ReadFailed } from "@/components/read-failed";
+import { StatusAnnouncer } from "@/components/status-announcer";
+import { StatusBadge } from "@/components/status-badge";
 import { StreamGone } from "@/components/stream-gone";
+import { EndpointHealth, StreamStatusCard } from "@/components/stream-status";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatDateTime } from "@/lib/format";
 
+interface DetailSearch {
+  /** The endpoint whose history is shown; the first one when absent. */
+  endpoint?: string;
+  resolution?: TimelineResolution;
+  log?: RequestLogKind;
+}
+
+const RESOLUTION_VALUES: readonly TimelineResolution[] = ["poll", "minute", "hour"];
+
 export const Route = createFileRoute("/streams/$id")({
+  // What the history shows lives in the address, so a view of an incident can be shared.
+  validateSearch: (search: Record<string, unknown>): DetailSearch => {
+    const { endpoint, resolution, log } = search;
+    return {
+      ...(typeof endpoint === "string" && endpoint !== "" ? { endpoint } : {}),
+      ...(RESOLUTION_VALUES.includes(resolution as TimelineResolution)
+        ? { resolution: resolution as TimelineResolution }
+        : {}),
+      ...(log === "polls" || log === "samples" ? { log } : {}),
+    };
+  },
   component: StreamDetail,
 });
 
 /**
- * One stream: its configuration and the endpoints it is watched at. PR 1.6b adds the status,
- * the checks behind it, the strips, charts and request log above the endpoints, and a status
- * column to the endpoint table.
+ * One stream: its status and the checks behind it, each endpoint's history and request log,
+ * then its configuration and the endpoints it is watched at. Statuses move live.
  */
 function StreamDetail() {
   const { id } = Route.useParams();
   const api = useApiClient();
   const channel = useQuery(channelQuery(api, id));
   const endpoints = useQuery(channelEndpointsQuery(api, id));
+  const status = useQuery(channelStatusQuery(api, id));
+  // The live state itself is in the app header, where a scrolled wall still shows it.
+  const live = useLiveEvents(useCan("channels:read"));
+  const asOf = shownAsOf(live, status.dataUpdatedAt);
 
   if (channel.isPending) {
     return (
@@ -60,6 +99,30 @@ function StreamDetail() {
   return (
     <div className="flex flex-col gap-6">
       <StreamHeader channel={channel.data} />
+      <LiveBanner live={live} />
+      <StatusAnnouncer channels={status.data === undefined ? undefined : [status.data]} />
+      {status.isPending ? (
+        <Skeleton className="h-28 w-full" />
+      ) : status.data === undefined ? (
+        <ErrorPanel
+          title="Could not load this stream's status"
+          error={status.error}
+          onRetry={() => void status.refetch()}
+        />
+      ) : (
+        <>
+          {/* One failed read in the background takes nothing away from what is shown. */}
+          {status.isRefetchError && (
+            <ReadFailed
+              subject="This stream's status"
+              shown="The checks below are"
+              error={status.error}
+              readAt={status.dataUpdatedAt}
+            />
+          )}
+          <StreamHealth status={status.data} asOf={asOf} />
+        </>
+      )}
       <Card aria-labelledby="endpoints-heading">
         <CardHeader className="pb-3">
           <CardTitle id="endpoints-heading">Endpoints</CardTitle>
@@ -80,7 +143,9 @@ function StreamDetail() {
         ) : endpoints.data.length === 0 ? (
           <p className="px-5 pb-5 text-sm text-muted">This stream has no endpoints yet.</p>
         ) : (
-          <EndpointTable endpoints={endpoints.data} />
+          <NotLive asOf={asOf}>
+            <EndpointTable endpoints={endpoints.data} status={status.data} />
+          </NotLive>
         )}
       </Card>
       <p className="text-sm text-muted">
@@ -88,6 +153,35 @@ function StreamDetail() {
         <time dateTime={channel.data.updated_at}>{formatDateTime(channel.data.updated_at)}</time>
       </p>
     </div>
+  );
+}
+
+function StreamHealth({ status, asOf }: { status: ChannelStatus; asOf: number | undefined }) {
+  const search = Route.useSearch();
+  const navigate = Route.useNavigate();
+  const selected =
+    status.endpoints.find((e) => e.id === search.endpoint)?.id ?? status.endpoints[0]?.id;
+  return (
+    <>
+      <NotLive asOf={asOf}>
+        <StreamStatusCard status={status} />
+        {status.endpoints.map((endpoint) => (
+          <EndpointHealth key={endpoint.id} endpoint={endpoint} />
+        ))}
+      </NotLive>
+      {/* History is what happened, so it is never shown as out of date. */}
+      {selected !== undefined && (
+        <EndpointHistory
+          endpoints={status.endpoints}
+          endpointId={selected}
+          resolution={search.resolution ?? "poll"}
+          log={search.log ?? "polls"}
+          onChange={(next) =>
+            void navigate({ search: (current) => ({ ...current, ...next }), replace: true })
+          }
+        />
+      )}
+    </>
   );
 }
 
@@ -177,8 +271,15 @@ function DeleteStream({ channel }: { channel: Channel }) {
   );
 }
 
-function EndpointTable({ endpoints }: { endpoints: readonly Endpoint[] }) {
+function EndpointTable({
+  endpoints,
+  status,
+}: {
+  endpoints: readonly Endpoint[];
+  status: ChannelStatus | undefined;
+}) {
   const canReadProfiles = useCan("auth_profiles:read");
+  const canWrite = useCan("channels:write");
   const authProfiles = useAuthProfilesAll(canReadProfiles);
   const probeProfiles = useProbeProfiles();
   const profileName = (id: string | null | undefined) => {
@@ -186,6 +287,7 @@ function EndpointTable({ endpoints }: { endpoints: readonly Endpoint[] }) {
     return authProfiles.data?.find((p) => p.id === id)?.name ?? "Set";
   };
   const probeName = (id: string) => probeProfiles.data?.find((p) => p.id === id)?.name ?? "";
+  const statusOf = (id: string) => status?.endpoints.find((e) => e.id === id)?.status;
 
   return (
     <div className="overflow-x-auto">
@@ -195,6 +297,9 @@ function EndpointTable({ endpoints }: { endpoints: readonly Endpoint[] }) {
           <tr className="border-y border-line text-xs text-muted">
             <th scope="col" className="px-5 py-2.5 font-medium">
               Name
+            </th>
+            <th scope="col" className="px-5 py-2.5 font-medium">
+              Status
             </th>
             <th scope="col" className="px-5 py-2.5 font-medium">
               URL
@@ -211,26 +316,98 @@ function EndpointTable({ endpoints }: { endpoints: readonly Endpoint[] }) {
           </tr>
         </thead>
         <tbody>
-          {endpoints.map((endpoint) => (
-            <tr key={endpoint.id} className="border-b border-line last:border-b-0">
-              <th scope="row" className="px-5 py-3 align-top font-medium">
-                {endpoint.name}
-                {Object.keys(endpoint.labels).length > 0 && (
-                  <LabelChips labels={endpoint.labels} className="mt-1.5 font-normal" />
-                )}
-              </th>
-              <td className="max-w-md px-5 py-3 align-top font-mono text-xs break-all">
-                {endpoint.source.url}
-              </td>
-              <td className="px-5 py-3 align-top">{profileName(endpoint.auth_profile_id)}</td>
-              <td className="px-5 py-3 align-top capitalize">
-                {probeName(endpoint.probe_profile_id)}
-              </td>
-              <td className="px-5 py-3 align-top">{endpoint.enabled ? "On" : "Paused"}</td>
-            </tr>
-          ))}
+          {endpoints.map((endpoint) => {
+            const shown = statusOf(endpoint.id);
+            return (
+              <tr key={endpoint.id} className="border-b border-line last:border-b-0">
+                <th scope="row" className="px-5 py-3 align-top font-medium">
+                  {endpoint.name}
+                  {Object.keys(endpoint.labels).length > 0 && (
+                    <LabelChips labels={endpoint.labels} className="mt-1.5 font-normal" />
+                  )}
+                </th>
+                <td className="px-5 py-3 align-top">
+                  {shown === undefined ? (
+                    <span className="text-muted">Loading</span>
+                  ) : (
+                    <StatusBadge status={shown} />
+                  )}
+                </td>
+                <td className="max-w-md px-5 py-3 align-top font-mono text-xs break-all">
+                  {endpoint.source.url}
+                </td>
+                <td className="px-5 py-3 align-top">{profileName(endpoint.auth_profile_id)}</td>
+                <td className="px-5 py-3 align-top capitalize">
+                  {probeName(endpoint.probe_profile_id)}
+                </td>
+                <td className="px-5 py-3 align-top">
+                  {canWrite ? (
+                    <PauseToggle endpoint={endpoint} />
+                  ) : endpoint.enabled ? (
+                    "On"
+                  ) : (
+                    "Paused"
+                  )}
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+/**
+ * Pausing is the endpoint's `enabled` flag. The version sent is the one of the latest read of
+ * the endpoints; after a conflict that read is refreshed, and the toggle waits for it, so the
+ * retry carries a version read after the conflict and the operator sees what changed first.
+ */
+function PauseToggle({ endpoint }: { endpoint: Endpoint }) {
+  const api = useApiClient();
+  const queryClient = useQueryClient();
+  const endpoints = useQuery(channelEndpointsQuery(api, endpoint.channel_id));
+  const toggle = useMutation({
+    mutationFn: async (enabled: boolean) =>
+      unwrap(
+        await api.PATCH("/api/v1/endpoints/{id}", {
+          params: { path: { id: endpoint.id } },
+          body: { enabled, version: endpoint.version },
+        }),
+      ),
+    // Not awaited: the conflict shows at once, while the latest version loads.
+    onSettled: () => {
+      void queryClient.invalidateQueries({
+        queryKey: monitoringKeys.channelEndpoints(endpoint.channel_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: monitoringKeys.channelStatus(endpoint.channel_id),
+      });
+      void queryClient.invalidateQueries({ queryKey: monitoringKeys.statusOverviews });
+    },
+  });
+  const conflict = toggle.error instanceof ApiError && toggle.error.isVersionConflict;
+  const refreshing = endpoints.isFetching;
+  return (
+    <div className="flex flex-col items-start gap-1.5">
+      <span>{endpoint.enabled ? "On" : "Paused"}</span>
+      <Button
+        size="sm"
+        disabled={toggle.isPending || refreshing}
+        onClick={() => toggle.mutate(!endpoint.enabled)}
+      >
+        {endpoint.enabled ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
+        {endpoint.enabled ? `Pause ${endpoint.name}` : `Resume ${endpoint.name}`}
+      </Button>
+      {toggle.isError && (
+        <p role="alert" className="max-w-56 text-sm text-danger">
+          {conflict
+            ? refreshing
+              ? "Someone changed this endpoint. Loading the latest version."
+              : "Someone changed this endpoint; the latest version is shown. Try again if you still want to."
+            : toggle.error.message}
+        </p>
+      )}
     </div>
   );
 }

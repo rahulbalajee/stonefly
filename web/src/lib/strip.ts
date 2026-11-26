@@ -1,0 +1,56 @@
+/**
+ * Status strips: one cell per minute (or per round, or hour), oldest first, as the API gives
+ * them. Pure helpers, so what a strip says to a screen reader is tested without rendering.
+ */
+
+import type { Status } from "@/api/client";
+
+export type StripCell = Status | null;
+
+/**
+ * Each status's cell height, in percent of the strip: the worse, the taller. With colour this
+ * is a second sign (WCAG 1.4.1), so a strip reads for an operator who cannot tell the red from
+ * the green. Unknown (the monitor cannot see) sits between up and degraded: not an outage, but
+ * not to be read as healthy. A minute without data is a low mark, nothing to see.
+ */
+export const CELL_HEIGHT: Readonly<Record<Status | "none", number>> = {
+  none: 15,
+  up: 35,
+  unknown: 55,
+  degraded: 75,
+  down: 100,
+};
+
+export interface StripRun {
+  status: StripCell;
+  length: number;
+}
+
+/** Consecutive cells of the same status. */
+export function stripRuns(cells: readonly StripCell[]): StripRun[] {
+  const runs: StripRun[] = [];
+  for (const cell of cells) {
+    const last = runs.at(-1);
+    if (last !== undefined && last.status === cell) last.length += 1;
+    else runs.push({ status: cell, length: 1 });
+  }
+  return runs;
+}
+
+/** The first cell that is still counting, as an index into the strip. */
+export function provisionalIndex(start: string, provisionalFrom: string, cellMs = 60_000): number {
+  const index = Math.round((Date.parse(provisionalFrom) - Date.parse(start)) / cellMs);
+  return Number.isFinite(index) ? Math.max(0, index) : Number.POSITIVE_INFINITY;
+}
+
+/** What a strip shows, in words: runs of a status, oldest first, and what is still open. */
+export function stripSummary(cells: readonly StripCell[], provisionalFrom: number): string {
+  if (cells.length === 0) return "No history yet.";
+  const runs = stripRuns(cells)
+    .map((run) => `${run.status ?? "no data"} for ${run.length} min`)
+    .join(", ");
+  const open = cells.length - Math.min(provisionalFrom, cells.length);
+  return `Last ${cells.length} minutes, oldest first: ${runs}.${
+    open > 0 ? ` The last ${open} min are still counting.` : ""
+  }`;
+}
