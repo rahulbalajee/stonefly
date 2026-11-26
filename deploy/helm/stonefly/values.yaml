@@ -312,8 +312,8 @@ networkPolicy:
   # namespace only. Agents in other regions get their own peers with TLS (Phase 7).
   #
   # The agents' own egress is fixed by the chart, not by these lists: DNS (dnsTo), the
-  # server's agent port, the fake origin's media port when it is enabled, and the internet:
-  # every IPv4 address but the private and special-purpose ranges (RFC 1918,
+  # server's agent port, the fake origin's media port when it is enabled, and the internet over
+  # TCP: every IPv4 address but the private and special-purpose ranges (RFC 1918,
   # carrier-grade NAT, loopback, link-local with the cloud metadata address, documentation,
   # multicast, reserved) and IPv6 global unicast (2000::/3, so no unique local, link-local or
   # loopback) minus its reserved blocks, and minus agent.fetch.denyCIDRs in both. On an IPv4

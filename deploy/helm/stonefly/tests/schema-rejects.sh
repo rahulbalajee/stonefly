@@ -545,6 +545,40 @@ done
 policy_case "the agent's internet rule is the only ipBlock" \
   "$( [ "$(printf '%s\n' "$agent_egress" | grep -c 'ipBlock:' || true)" = 2 ] && echo yes || echo no)" \
   "$agent_egress"
+# Empty when the render fails, so the cases that use it fail one by one instead of ending the script.
+agent_policy_with() {
+  { helm template stonefly "$chart" --show-only templates/networkpolicy.yaml "$@" 2>/dev/null || true; } \
+    | document_named stonefly-agent
+}
+# The egress rule of policy `$1` holding the text `$2`, from its `- ` line to the next rule's.
+rule_with() {
+  printf '%s\n' "$1" | sed -n '/^  egress:$/,$p' | awk -v want="$2" '
+    function flush() { if (index(rule, want)) printf "%s", rule; rule = "" }
+    /^    - / { flush() }
+    /^  egress:$/ { next }
+    { rule = rule $0 "\n" }
+    END { flush() }'
+}
+# Its ports, from the rule's first line to its `to:`.
+ports_of() { printf '%s\n' "$1" | sed -n '/^    - ports:$/,/^      to:$/p'; }
+tcp_only="$(printf '    - ports:\n        - protocol: TCP\n      to:')"
+internet_rule="$(rule_with "$agent_policy" 'cidr: 0.0.0.0/0')"
+# Stream URLs are HTTP and HTTPS over TCP, on any port they name. Without a protocol the rule
+# would let UDP and SCTP out too: DNS to a public resolver, bypassing the cluster's.
+policy_case "the agents' internet rule admits TCP only, on any port" \
+  "$( [ "$(ports_of "$internet_rule")" = "$tcp_only" ] && echo yes || echo no)" "${internet_rule:-none}"
+policy_case "the agents' internet rule holds both families" \
+  "$(has "$internet_rule" '^            cidr: 2000::/3$')" "${internet_rule:-none}"
+nat64_rule="$(rule_with "$(agent_policy_with --set agent.fetch.allowNat64=true)" 'cidr: 64:ff9b::/96')"
+policy_case "NAT64, when admitted, is in the same TCP-only rule" \
+  "$( [ "$(ports_of "$nat64_rule")" = "$tcp_only" ] \
+    && printf '%s\n' "$nat64_rule" | grep -q '^            cidr: 0\.0\.0\.0/0$' && echo yes || echo no)" \
+  "${nat64_rule:-none}"
+dns_rule="$(rule_with "$agent_policy" 'port: 53')"
+policy_case "DNS keeps its own rule: port 53 over UDP and TCP, to dnsTo only" \
+  "$( [ "$(ports_of "$dns_rule")" = "$(printf '    - ports:\n        - port: 53\n          protocol: UDP\n        - port: 53\n          protocol: TCP\n      to:')" ] \
+    && printf '%s\n' "$dns_rule" | grep -q '^              k8s-app: kube-dns$' \
+    && ! printf '%s\n' "$dns_rule" | grep -q 'ipBlock' && echo yes || echo no)" "${dns_rule:-none}"
 
 # --- the agents' fetch deny list and NAT64 (agent.fetch) ---------------------------------------
 # On an IPv6 cluster the pods, nodes, Services, load balancers and RDS have global unicast
@@ -560,11 +594,6 @@ except_of() {
     $1 == "cidr:" { inside = ($2 == cidr); next }
     $1 == "-" && $2 == "ipBlock:" { inside = 0 }
     inside && $1 == "-" && $2 ~ /^[0-9a-f.:]+\/[0-9]+$/ { print $2 }'
-}
-# Empty when the render fails, so the cases below fail one by one instead of ending the script.
-agent_policy_with() {
-  { helm template stonefly "$chart" --show-only templates/networkpolicy.yaml "$@" 2>/dev/null || true; } \
-    | document_named stonefly-agent
 }
 in_list() { if printf '%s\n' "$1" | grep -qxF -- "$2"; then echo yes; else echo no; fi; }
 not_in_list() { if printf '%s\n' "$1" | grep -qxF -- "$2"; then echo no; else echo yes; fi; }

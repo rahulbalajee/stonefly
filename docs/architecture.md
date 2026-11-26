@@ -99,7 +99,7 @@ negative checks mean something there.
 | `stonefly-engine` | 9090 from `metricsFrom` | DNS and PostgreSQL |
 | `stonefly-migrate` | none | DNS and PostgreSQL |
 | `stonefly-web` | 8080 from `ingressFrom` | not limited (it connects nowhere) |
-| `stonefly-agent` | 9090 from `metricsFrom` | DNS; the server pods' port 8081; the fake origin pods' port 8080 when it runs; the internet on any port: `0.0.0.0/0` except the private and special-purpose ranges, and IPv6 global unicast (`2000::/3`) except its reserved blocks, both minus `agent.fetch.denyCIDRs`; NAT64 (`64:ff9b::/96`) only with `agent.fetch.allowNat64`. Never PostgreSQL, another pod or a node on an IPv4 cluster; on an IPv6 cluster only once `agent.fetch.denyCIDRs` names the cluster's own ranges (below). |
+| `stonefly-agent` | 9090 from `metricsFrom` | DNS; the server pods' port 8081; the fake origin pods' port 8080 when it runs; the internet over TCP, on any port: `0.0.0.0/0` except the private and special-purpose ranges, and IPv6 global unicast (`2000::/3`) except its reserved blocks, both minus `agent.fetch.denyCIDRs`; NAT64 (`64:ff9b::/96`) only with `agent.fetch.allowNat64`. Never PostgreSQL, another pod or a node on an IPv4 cluster; on an IPv6 cluster only once `agent.fetch.denyCIDRs` names the cluster's own ranges (below). |
 | `stonefly-testorigin` | 8080 from `networkPolicy.testorigin.mediaFrom`; 8081 from `controlFrom` (test-runner pods) | none |
 
 The agents' fetch policy refuses the same addresses inside the process; the NetworkPolicy holds
@@ -219,8 +219,8 @@ each stream.
 - Containers run as non-root with a read-only root filesystem, no capabilities and the
   default seccomp profile, under the restricted Pod Security level. NetworkPolicies close
   ingress by default and admit named peers per port; the server, the engine and the migration
-  job reach only DNS and PostgreSQL, the agents DNS, the agent API and the internet minus
-  private ranges (and, on an IPv6 cluster, minus the cluster's own ranges only once
+  job reach only DNS and PostgreSQL, the agents DNS, the agent API and the internet over TCP
+  minus private ranges (and, on an IPv6 cluster, minus the cluster's own ranges only once
   `agent.fetch.denyCIDRs` names them), and the fake origin (kind and CI only) nothing
   ("Network policies" above). The chart refuses a production release without them, and
   refuses agent settings in `agent.extraEnv` that it sets itself, that carry the agent token

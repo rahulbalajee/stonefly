@@ -14,7 +14,7 @@
 #
 # The server, the engine and the migration job reach DNS and PostgreSQL only; the fake origin
 # reaches nothing; the agents reach DNS, the server's agent port, the fake origin and the
-# internet minus private and special ranges. The console's egress stays open (it serves static
+# internet over TCP minus private and special ranges. The console's egress stays open (it serves static
 # files and connects nowhere).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -104,12 +104,12 @@ spec:
     {{- include "stonefly.serverEgress" . | nindent 4 }}
 ---
 # The probe agents accept connections on their operations port only. They reach DNS, the
-# server's agent port, the fake origin's media port when it runs, and the internet minus the
-# private and special-purpose ranges. On an IPv4 cluster that keeps them from PostgreSQL, other
-# pods and the nodes whatever a stream URL resolves to; on an IPv6 cluster those have global
-# unicast addresses, and only agent.fetch.denyCIDRs, which must name the cluster's own ranges,
-# keeps the agents from them. The fetch policy (ADR 0016) refuses the same addresses in the
-# agent itself; this holds should it ever fail.
+# server's agent port, the fake origin's media port when it runs, and the internet over TCP
+# minus the private and special-purpose ranges. On an IPv4 cluster that keeps them from
+# PostgreSQL, other pods and the nodes whatever a stream URL resolves to; on an IPv6 cluster
+# those have global unicast addresses, and only agent.fetch.denyCIDRs, which must name the
+# cluster's own ranges, keeps the agents from them. The fetch policy (ADR 0016) refuses the
+# same addresses in the agent itself; this holds should it ever fail.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -154,8 +154,12 @@ spec:
             matchLabels:
               {{- include "stonefly.selectorLabels" $testorigin | nindent 14 }}
     {{- end }}
-    # Stream origins and CDNs, on any port a stream URL names.
-    - to:
+    # Stream origins and CDNs, on any port a stream URL names, over TCP only: streams are
+    # HTTP and HTTPS. UDP would let an agent ask a public resolver past the cluster's DNS,
+    # which keeps the rule above.
+    - ports:
+        - protocol: TCP
+      to:
         {{- include "stonefly.agentInternet" . | nindent 8 }}
 {{- if .Values.testorigin.enabled }}
 ---
