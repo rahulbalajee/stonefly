@@ -5,14 +5,15 @@
 //! * The server mints the agent's id at each registration (ADR 0013), and every request carries
 //!   the id of the latest one, read when the request is built: a poll query or a batch built
 //!   under an older registration is built again with the newer id before it goes again.
-//! * An answer `unknown_agent` (the server forgot this agent, or it deregistered) is followed by
-//!   a registration and the call once more, under the new id.
+//! * An answer `unknown_agent` (the server forgot this agent) is followed by a registration
+//!   and the call once more, under the new id; never once the agent has deregistered.
 //! * Registration is single-flight. Each registration is a new agent that counts against the
 //!   token's cap (`too_many_agents`), so a poll and an upload refused together must not mint
 //!   two. Each registration has an epoch; a call answered `unknown_agent` registers only if no
 //!   registration has replaced the one it was sent under, and otherwise takes the newer id.
 //! * Every answer that carries the server's clock updates the agent's clock offset.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -76,6 +77,8 @@ pub struct Link {
     /// One registration at a time, so a second caller sees the first's result before it
     /// decides whether to register.
     registering: tokio::sync::Mutex<()>,
+    /// Set once the agent starts deregistering; it registers no more.
+    deregistering: AtomicBool,
 }
 
 impl std::fmt::Debug for Link {
@@ -104,6 +107,7 @@ impl Link {
             configured_poll_timeout: None,
             current: Mutex::new(None),
             registering: tokio::sync::Mutex::new(()),
+            deregistering: AtomicBool::new(false),
         }
     }
 
@@ -147,9 +151,15 @@ impl Link {
     /// Registers again because a call sent under the registration of epoch `replacing` (0 for
     /// none) was answered `unknown_agent`; unless another call has registered since, whose
     /// registration is then the answer. Single-flight: callers take turns, and the second
-    /// finds the first's registration.
+    /// finds the first's registration. Once the agent deregisters it is refused with
+    /// `unknown_agent`: the server answers so because the agent said it stops, and a new
+    /// registration would be a live agent the engine hands endpoints to while the process
+    /// exits, which then wait out the liveness timeout deregistering was meant to spare them.
     pub async fn register_replacing(&self, replacing: u64) -> Result<Registered, ControlError> {
         let _turn = self.registering.lock().await;
+        if self.deregistering.load(Ordering::SeqCst) {
+            return Err(ControlError::UnknownAgent);
+        }
         let epoch = self.registered().map_or(0, |current| current.epoch);
         if epoch != replacing
             && let Some(current) = self.registered()
@@ -281,8 +291,12 @@ impl Link {
 
     /// Tells the server this agent stops, so its endpoints move at the engine's next pass
     /// instead of one liveness timeout after its last request. The id deregistered, `None`
-    /// when the agent never registered (nothing to hand over).
+    /// when the agent never registered (nothing to hand over). From the first attempt on, the
+    /// link registers no more ([`Self::register_replacing`]).
     pub async fn deregister(&self) -> Result<Option<Uuid>, ControlError> {
+        self.deregistering.store(true, Ordering::SeqCst);
+        // A registration under way ends first, so the id deregistered is the newest.
+        let _turn = self.registering.lock().await;
         let Some(current) = self.registered() else {
             return Ok(None);
         };

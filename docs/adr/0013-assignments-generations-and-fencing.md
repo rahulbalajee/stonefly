@@ -78,7 +78,10 @@ token and bound to it as every call is (owner decision, 2026-11-25). The server 
 agent gone (`agents.deregistered_at`, set once: a repeat is answered 204 and changes nothing,
 so a lost answer may be retried). From then on the agent is not live for the engine, its own
 requests are answered `unknown_agent`, and it no longer counts against its token's cap, so the
-replica that replaces it always fits. The engine's next pass moves its endpoints through the
+replica that replaces it always fits. The agent registers no more once it has begun to
+deregister: a batch or a probe-test result still on its way, answered `unknown_agent`, is lost
+rather than followed by a registration, which would be a live agent for the engine to hand
+endpoints to while the process exits. The engine's next pass moves its endpoints through the
 same rendezvous code as for a dead agent, each with a new generation, so anything the old agent
 still sends is fenced. Their stored state is untouched: the new owner's reports resume judging
 from it, and a handover of about 3 s (at most one 2 s pass, then the new owner's held poll sees
