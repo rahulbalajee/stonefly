@@ -453,10 +453,17 @@ wait_moved_off() {
   done
 }
 
-# Changes of this run's endpoints to status `$1` recorded since `$2` (db_now).
-changes_to() {
+# Changes of this run's endpoints to status `$1` recorded from `$2` to `$3` (db_now marks).
+changes_between() {
   sql "select count(*) from status_changes where endpoint_id in (${endpoint_list})
-         and to_status = '$1' and recorded_at >= to_timestamp($2)"
+         and to_status = '$1' and recorded_at >= to_timestamp($2) and recorded_at <= to_timestamp($3)"
+}
+# A window on the database's clock, from `$1` to `$2` (db_now marks), as
+# "HH:MM:SS.mmm to HH:MM:SS.mmm UTC (N s)".
+window_text() {
+  sql "select to_char(to_timestamp($1) at time zone 'utc', 'HH24:MI:SS.MS') || ' to '
+         || to_char(to_timestamp($2) at time zone 'utc', 'HH24:MI:SS.MS') || ' UTC ('
+         || round(($2 - $1)::numeric, 1) || ' s)'"
 }
 
 # The agent (its id) holding most of this run's endpoints, and its pod.
@@ -473,6 +480,33 @@ settle() {
       return 0
     fi
     within "$(since "$start")" 90 || return 1
+    sleep 1
+  done
+}
+
+# A window over status changes closes this long after the last endpoint changed agent: the
+# staleness window (max(3 target durations, 15 s) = 15 s here) plus 2 s. An endpoint that has
+# just moved, or resumed on a new agent, has that long to show a wrong down (4 target
+# durations without a new segment: 16 s) or a wrong unknown before the window is counted.
+QUIET=17
+# Waits until two agents are live, every endpoint of this run is up and held by a live agent,
+# and no endpoint has changed agent for QUIET seconds; fails after 120 s.
+settle_moves() {
+  local start="$EPOCHREALTIME" moved_at="$EPOCHREALTIME" last="" held live up
+  while :; do
+    held="$(owners 2>/dev/null | paste -sd ' ' - || true)"
+    if [ "$held" != "$last" ]; then
+      last="$held"
+      moved_at="$EPOCHREALTIME"
+    fi
+    live="$(live_agents 2>/dev/null || true)"
+    up="$(endpoint_states 2>/dev/null | awk -F '\t' '$2 == "up"' | grep -c . || true)"
+    if [ "$(printf '%s\n' "$live" | grep -c . || true)" = 2 ] && [ "$up" = "$endpoint_count" ] \
+      && [ -n "$held" ] && ! printf '%s\n' $held | grep -qxv -F -f <(printf '%s\n' "$live") \
+      && ! within "$(since "$moved_at")" "$QUIET"; then
+      return 0
+    fi
+    within "$(since "$start")" 120 || return 1
     sleep 1
   done
 }
@@ -724,10 +758,12 @@ if [ "$e1_ok" = yes ]; then
 fi
 
 # E3: scale the agents to zero: every endpoint unknown within 30 s and none down; scale back
-# and they recover.
+# and they recover. The count of changes to down covers the whole of it, from before the scale
+# to zero until every endpoint is up again on the agents that came back and has stayed on its
+# agent for QUIET seconds: resuming on a new agent is where a wrongly judged state would show.
 if [ "$e1_ok" = yes ] && [ "$agents_ok" = yes ]; then
   settle || true
-  mark="$(db_now)"
+  e3_from="$(db_now)"
   agents_scaled_from="$agents_wanted"
   kubectl --context "$CONTEXT" -n stonefly scale deployment/stonefly-agent --replicas=0 >/dev/null \
     || fail "E3: could not scale the agents to zero"
@@ -739,13 +775,6 @@ if [ "$e1_ok" = yes ] && [ "$agents_ok" = yes ]; then
     fail "E3: not all unknown within 30 s (${took:-over 45} s): $(endpoint_states | tr '\t\n' ' ;')"
     record "E3 unknown after scaling to zero: ${took:-over 45} s (budget 30 s) FAIL"
   fi
-  downs="$(changes_to down "$mark")"
-  if [ "$downs" = 0 ]; then
-    pass "E3: no endpoint went down while no agent ran"
-  else
-    fail "E3: ${downs} change(s) to down while no agent ran"
-  fi
-  record "E3 changes to down: ${downs} (budget 0)"
   kubectl --context "$CONTEXT" -n stonefly scale deployment/stonefly-agent \
     --replicas="$agents_scaled_from" >/dev/null || fail "E3: could not scale the agents back"
   agents_scaled_from=""
@@ -757,10 +786,24 @@ if [ "$e1_ok" = yes ] && [ "$agents_ok" = yes ]; then
     fail "E3: not up again within 90 s of scaling back: $(endpoint_states | tr '\t\n' ' ;')"
     record "E3 up again after scaling back: over 90 s FAIL"
   fi
+  # The agents start at their own moments: endpoints placed on the first to register move when
+  # the second does. The window stays open until that has settled.
+  settle_moves || fail "E3: the endpoints did not settle on two live agents within 120 s of being up again"
+  e3_to="$(db_now)"
+  downs="$(changes_between down "$e3_from" "$e3_to")"
+  window="$(window_text "$e3_from" "$e3_to")"
+  if [ "$downs" = 0 ]; then
+    pass "E3: no endpoint went down from before the scale to zero until it was up again and settled (${window})"
+  else
+    fail "E3: ${downs} change(s) to down between the scale to zero and the settled recovery (${window})"
+  fi
+  record "E3 changes to down: ${downs} (budget 0) over ${window}, from before the scale to zero to ${QUIET} s after the last move once every endpoint was up again"
 fi
 
 # E4: with two agents, one fails hard: its endpoints move to the other within 20 s, none goes
-# down. Then a graceful delete: they move at once.
+# down. Then a graceful delete: they move at once. Each count of changes covers its part until
+# the agents are back and the endpoints have stayed put for QUIET seconds, moves back included,
+# and the two windows meet, so no change falls between them.
 if [ "$e1_ok" = yes ] && [ "$agents_ok" = yes ]; then
   if ! settle; then
     fail "E4: two live agents with every endpoint up did not come back within 90 s"
@@ -771,7 +814,7 @@ if [ "$e1_ok" = yes ] && [ "$agents_ok" = yes ]; then
     held="$(owners | grep -cx -- "$victim" || true)"
     node="$(kubectl --context "$CONTEXT" -n stonefly get pod "$victim_pod" -o jsonpath='{.spec.nodeName}' || true)"
     pod_uid="$(kubectl --context "$CONTEXT" -n stonefly get pod "$victim_pod" -o jsonpath='{.metadata.uid}' || true)"
-    mark="$(db_now)"
+    hard_from="$(db_now)"
     # Timed from before the helper pod starts, so its start counts against the budget.
     killed_at="$EPOCHREALTIME"
     # A pod in the node's process namespace finds the agent process of that pod by the pod's
@@ -836,13 +879,6 @@ EOF
       fail "E4: the failed agent's endpoints did not move within 20 s (${took:-over 40} s)"
       record "E4 moved after a hard failure: ${took:-over 40} s (budget 20 s) FAIL"
     fi
-    downs="$(changes_to down "$mark")"
-    if [ "$downs" = 0 ]; then
-      pass "E4: no endpoint went down after the hard failure"
-    else
-      fail "E4: ${downs} change(s) to down after the hard failure"
-    fi
-    record "E4 changes to down after the hard failure: ${downs} (budget 0)"
     for _ in $(seq 1 80); do
       phase="$(kubectl --context "$CONTEXT" -n default get pod "$killer" -o jsonpath='{.status.phase}' || true)"
       case "$phase" in Succeeded | Failed) break ;; esac
@@ -853,44 +889,61 @@ EOF
     fi
     kubectl --context "$CONTEXT" -n default delete pod "$killer" --wait=false >/dev/null || true
     killer=""
+    # After the SIGKILL the kubelet restarts the agent in its pod: it registers with a new id,
+    # and rendezvous moves some endpoints back to it. The hard failure's window stays open
+    # until that has settled.
+    settle_moves || fail "E4: after the hard failure the endpoints did not settle on two live agents within 120 s"
+    hard_to="$(db_now)"
+    downs="$(changes_between down "$hard_from" "$hard_to")"
+    window="$(window_text "$hard_from" "$hard_to")"
+    if [ "$downs" = 0 ]; then
+      pass "E4: no endpoint went down from before the hard failure until its agent was back and the endpoints had settled (${window})"
+    else
+      fail "E4: ${downs} change(s) to down between the hard failure and the settled return (${window})"
+    fi
+    record "E4 changes to down after the hard failure: ${downs} (budget 0) over ${window}, from before the freeze to ${QUIET} s after the last move once the restarted agent took its share"
 
     # A graceful delete: SIGTERM, the agent sends what it holds and deregisters, and its
-    # endpoints move at the engine's next pass, never turning unknown.
-    if ! settle; then
-      fail "E4: two live agents with every endpoint up did not come back after the hard failure"
+    # endpoints move at the engine's next pass, never turning unknown. Its window opens where
+    # the hard failure's closed and stays open until the replacement has taken endpoints back
+    # and the hard-failed pod, whose container restarted, is replaced as well (gracefully too),
+    # so the stack is left as a fresh install leaves it: the probe check above counts restarts.
+    graceful_from="$hard_to"
+    victim="$(busiest_agent || true)"
+    victim_pod="$(pod_of_agent "$victim" || true)"
+    held="$(owners | grep -cx -- "$victim" || true)"
+    deleted_at="$EPOCHREALTIME"
+    if ! kubectl --context "$CONTEXT" -n stonefly delete pod "$victim_pod" --wait=false >/dev/null; then
+      fail "E4: could not delete the agent pod '${victim_pod}'"
+    elif took="$(wait_moved_off "$victim" 40 "$deleted_at")" && within "$took" 20; then
+      pass "E4: ${held} endpoint(s) of the deleted agent moved ${took} s after a graceful delete (budget 20 s)"
+      record "E4 moved after a graceful delete: ${took} s (budget 20 s; ${held} endpoint(s))"
     else
-      victim="$(busiest_agent || true)"
-      victim_pod="$(pod_of_agent "$victim" || true)"
-      held="$(owners | grep -cx -- "$victim" || true)"
-      mark="$(db_now)"
-      deleted_at="$EPOCHREALTIME"
-      if ! kubectl --context "$CONTEXT" -n stonefly delete pod "$victim_pod" --wait=false >/dev/null; then
-        fail "E4: could not delete the agent pod '${victim_pod}'"
-      elif took="$(wait_moved_off "$victim" 40 "$deleted_at")" && within "$took" 20; then
-        pass "E4: ${held} endpoint(s) of the deleted agent moved ${took} s after a graceful delete (budget 20 s)"
-        record "E4 moved after a graceful delete: ${took} s (budget 20 s; ${held} endpoint(s))"
-      else
-        fail "E4: the deleted agent's endpoints did not move within 20 s (${took:-over 40} s)"
-        record "E4 moved after a graceful delete: ${took:-over 40} s (budget 20 s) FAIL"
-      fi
-      # Past the staleness window (15 s) from the delete before counting.
-      sleep "$(awk -v t="$(since "$deleted_at")" 'BEGIN { w = 17 - t; print (w > 0 ? w : 0) }')"
-      downs="$(changes_to down "$mark")"
-      unknowns="$(changes_to unknown "$mark")"
-      if [ "$downs" = 0 ] && [ "$unknowns" = 0 ]; then
-        pass "E4: after the graceful delete no endpoint went down or unknown"
-      else
-        fail "E4: after the graceful delete, ${downs} change(s) to down and ${unknowns} to unknown"
-      fi
-      record "E4 changes after the graceful delete: ${downs} to down, ${unknowns} to unknown (budget 0)"
+      fail "E4: the deleted agent's endpoints did not move within 20 s (${took:-over 40} s)"
+      record "E4 moved after a graceful delete: ${took:-over 40} s (budget 20 s) FAIL"
     fi
-    # The failed agent's container restarted in its pod after the SIGKILL. Replace the pod, so
-    # the stack is left as a fresh install leaves it: the probe check above counts restarts.
+    # The replacement must be live before the other agent goes, or no agent would hold them.
+    settle || fail "E4: two live agents with every endpoint up did not come back after the graceful delete"
+  fi
+  if [ -n "${killed_pod:-}" ]; then
     kubectl --context "$CONTEXT" -n stonefly delete pod "$killed_pod" --ignore-not-found \
       --wait=false >/dev/null || true
     if ! wait_agents_fresh; then
       fail "E4: the agents did not come back as ${agents_wanted} fresh ready pods"
     fi
+  fi
+  if [ -n "${graceful_from:-}" ]; then
+    settle_moves || fail "E4: after the graceful deletes the endpoints did not settle on two live agents within 120 s"
+    graceful_to="$(db_now)"
+    downs="$(changes_between down "$graceful_from" "$graceful_to")"
+    unknowns="$(changes_between unknown "$graceful_from" "$graceful_to")"
+    window="$(window_text "$graceful_from" "$graceful_to")"
+    if [ "$downs" = 0 ] && [ "$unknowns" = 0 ]; then
+      pass "E4: through the graceful deletes no endpoint went down or unknown (${window})"
+    else
+      fail "E4: through the graceful deletes, ${downs} change(s) to down and ${unknowns} to unknown (${window})"
+    fi
+    record "E4 changes through the graceful deletes: ${downs} to down, ${unknowns} to unknown (budget 0) over ${window}, from the hard failure's end to ${QUIET} s after the last move once both pods were replaced"
   fi
 fi
 
