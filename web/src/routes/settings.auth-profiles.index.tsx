@@ -6,6 +6,7 @@ import { authProfileListQuery, useCan } from "@/api/monitoring";
 import { credentialSummaryText } from "@/components/auth-profile-form";
 import { ErrorPanel } from "@/components/error-panel";
 import { PageHeader } from "@/components/page-header";
+import { ReadFailed } from "@/components/read-failed";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -39,6 +40,15 @@ function AuthProfiles() {
           ) : undefined
         }
       />
+      {/* A failed read in the background keeps the list; say it is the last read's. */}
+      {list.isRefetchError && (
+        <ReadFailed
+          subject="The auth profiles"
+          shown="The list is"
+          error={list.error}
+          readAt={list.dataUpdatedAt}
+        />
+      )}
       <Card>
         {list.isPending ? (
           <div className="flex flex-col gap-2 p-5">

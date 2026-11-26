@@ -23,6 +23,7 @@ import { CELL_HEIGHT } from "@/lib/strip";
 import { cn } from "@/lib/utils";
 import { ErrorPanel } from "./error-panel";
 import { NoData } from "./no-data";
+import { ReadFailed } from "./read-failed";
 import { STATUS_FILL, STATUS_WORD, StatusBadge } from "./status-badge";
 import { NO_DATA_FILL } from "./status-strip";
 import { Button } from "./ui/button";
@@ -440,15 +441,26 @@ function PollLog({ endpointId }: { endpointId: string }) {
       />
     );
   }
+  // The log has no events: a failed read on its beat leaves the hour before it, so say so.
+  const failed = polls.isRefetchError && (
+    <ReadFailed
+      subject="The reload rounds"
+      shown="The rounds below are"
+      error={polls.error}
+      readAt={polls.dataUpdatedAt}
+    />
+  );
   if (items.length === 0)
     return (
       <>
+        {failed}
         <LogNote readAt={polls.dataUpdatedAt} />
         <p className="text-sm text-muted">No reload rounds in the last hour.</p>
       </>
     );
   return (
     <>
+      {failed}
       <LogNote readAt={polls.dataUpdatedAt} />
       <LogTable
         caption="Reload rounds, newest first"
@@ -586,15 +598,26 @@ function SampleLog({ endpointId }: { endpointId: string }) {
       />
     );
   }
+  // As for the reload rounds: no events, so a failed read on the beat is said.
+  const failed = samples.isRefetchError && (
+    <ReadFailed
+      subject="The segment downloads"
+      shown="The downloads below are"
+      error={samples.error}
+      readAt={samples.dataUpdatedAt}
+    />
+  );
   if (items.length === 0)
     return (
       <>
+        {failed}
         <LogNote readAt={samples.dataUpdatedAt} />
         <p className="text-sm text-muted">No segment downloads in the last hour.</p>
       </>
     );
   return (
     <>
+      {failed}
       <LogNote readAt={samples.dataUpdatedAt} />
       <LogTable
         caption="Segment downloads, newest first"

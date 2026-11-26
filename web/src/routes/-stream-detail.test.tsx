@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { monitoringKeys } from "@/api/monitoring";
 import { listen } from "@/test/announcements";
 import { EXAMPLE_EDGE, examplePoll, exampleSample, FakeApi, fetchHandler } from "@/test/fake-api";
-import { renderApp } from "@/test/render";
+import { problem, renderApp } from "@/test/render";
 import { pageHolds } from "@/test/secrets";
 
 function render(fake: FakeApi, path: string) {
@@ -318,6 +318,51 @@ describe("a stream's page", () => {
 
     failing = false;
     await queryClient.invalidateQueries({ queryKey: monitoringKeys.channelStatus(channel.id) });
+    await waitFor(() =>
+      expect(screen.queryByText(/could not be read again/)).not.toBeInTheDocument(),
+    );
+  });
+
+  it("keeps showing the request log when reading it again fails, and says when it was read", async () => {
+    const { fake, channel, cdnB } = seed();
+    fake.polls.set(cdnB.id, [examplePoll("2027-01-15T07:59:40Z", "down", true)]);
+    fake.samples.set(cdnB.id, [exampleSample("2027-01-15T07:59:30Z", 18_451)]);
+    const answer = fetchHandler(fake);
+    let failing = false;
+    const { queryClient } = renderApp(async (request) => {
+      // The log has no events: its read on the beat is all that brings a newer hour.
+      if (failing && /\/endpoints\/[^/]+\/(polls|samples)$/.test(new URL(request.url).pathname)) {
+        return problem(503, "unavailable", "the database is failing over");
+      }
+      return answer(request);
+    }, `/streams/${channel.id}?endpoint=${cdnB.id}`);
+    const rounds = await screen.findByRole("table", { name: "Reload rounds, newest first" });
+    expect(screen.queryByText(/could not be read again/)).not.toBeInTheDocument();
+
+    failing = true;
+    await queryClient.invalidateQueries({ queryKey: monitoringKeys.polls(cdnB.id) });
+    expect(
+      await screen.findByText(
+        /^The reload rounds could not be read again: the database is failing over\. The rounds below are as read at \d/,
+      ),
+    ).toBeVisible();
+    // Nothing is taken away: the rounds stay.
+    expect(within(rounds).getAllByRole("row")).toHaveLength(2);
+
+    failing = false;
+    await userEvent.click(screen.getByRole("button", { name: "Segment downloads" }));
+    const downloads = await screen.findByRole("table", { name: "Segment downloads, newest first" });
+    failing = true;
+    await queryClient.invalidateQueries({ queryKey: monitoringKeys.samples(cdnB.id) });
+    expect(
+      await screen.findByText(
+        /^The segment downloads could not be read again: the database is failing over\. The downloads below are as read at \d/,
+      ),
+    ).toBeVisible();
+    expect(within(downloads).getAllByRole("row")).toHaveLength(2);
+
+    failing = false;
+    await queryClient.invalidateQueries({ queryKey: monitoringKeys.samples(cdnB.id) });
     await waitFor(() =>
       expect(screen.queryByText(/could not be read again/)).not.toBeInTheDocument(),
     );

@@ -6,6 +6,7 @@ import { useApiClient } from "@/api/context";
 import { agentListQuery } from "@/api/monitoring";
 import { ErrorPanel } from "@/components/error-panel";
 import { PageHeader } from "@/components/page-header";
+import { ReadFailed } from "@/components/read-failed";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -47,6 +48,8 @@ function Agents() {
   const agents =
     list.data?.pages.flatMap((page) => page.items.map((agent) => ({ agent, asOf: page.as_of }))) ??
     [];
+  // The earliest moment of the last good read: a re-read starts again from the first page.
+  const first = list.data?.pages[0];
   const forbidden = list.error instanceof ApiError && list.error.status === 403;
 
   return (
@@ -74,6 +77,19 @@ function Agents() {
           </Button>
         ))}
       </fieldset>
+      {/*
+        Agents have no live events: the read every 15 s is all that moves "Live" and "last
+        seen". One that fails keeps the rows, so say they are the last read's, or a dead agent
+        stays Live, seconds ago, on the wall.
+      */}
+      {list.isRefetchError && first !== undefined && !forbidden && (
+        <ReadFailed
+          subject="The agents"
+          shown="The list is"
+          error={list.error}
+          readAt={first.as_of}
+        />
+      )}
       <Card>
         {list.isPending ? (
           <div className="flex flex-col gap-2 p-5">
