@@ -7,6 +7,16 @@
 {{- fail "agent.token.existingSecret is required: the agent cannot register without its token, which only a Secret created outside the chart holds" -}}
 {{- end -}}
 {{- include "stonefly.agentFetch.check" . -}}
+{{- /* One token fields at most 16 live agents (STONEFLY_AGENT_MAX_PER_TOKEN, ADR 0013; the
+server's default, which the chart does not change), and a rollout runs $surge pods beyond the
+replicas, each registering before an old agent stops. Replicas plus the surge must fit the cap,
+or the surge pod is refused, never Ready, and the rollout stays stuck. The schema's maximum for
+agent.replicas is this bound; schema-rejects fails when the two part. */ -}}
+{{- $surge := 1 -}}
+{{- $tokenCap := 16 -}}
+{{- if gt (add (int $a.replicas) $surge) $tokenCap -}}
+{{- fail (printf "agent.replicas must be at most %d: one token fields at most %d live agents and a rollout starts %d more pod(s) beside the replicas; run more agents under another token and Deployment" (sub $tokenCap $surge) $tokenCap $surge) -}}
+{{- end -}}
 {{- $env := include "stonefly.agent.env" . -}}
 {{- include "stonefly.agent.extraEnv.check" (dict "root" . "env" $env) -}}
 # The probe agent (stonefly-agent, phase plan 4.2): probes the live streams the control plane
@@ -28,7 +38,7 @@ spec:
     type: RollingUpdate
     rollingUpdate:
       maxUnavailable: 0
-      maxSurge: 1
+      maxSurge: {{ $surge }}
   selector:
     matchLabels:
       {{- include "stonefly.selectorLabels" $ctx | nindent 6 }}

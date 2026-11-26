@@ -376,6 +376,17 @@ expect_rendered "the kind values run two agents, which E4 needs" yes '^  replica
   -f "$kind_values" "${agent[@]}"
 expect_accepted "no agents at all (0 replicas)" --set agent.replicas=0
 expect_schema_rejected "a negative agent replica count" --set agent.replicas=-1
+# One token fields at most 16 live agents (ADR 0013), and a rollout surges one pod beside the
+# replicas, which registers before an old one stops: 16 replicas would leave the surge pod
+# refused (too_many_agents), never Ready, and the rollout stuck. The template guard takes the
+# surge from the value it renders, so a changed surge fails the 15 case until the schema's
+# maximum follows it.
+expect_accepted "15 agents, the token's 16 less the rollout's surge pod" --set agent.replicas=15
+expect_schema_rejected "16 agents, whose rollout's surge pod the token would refuse" --set agent.replicas=16
+expect_rejected_saying "16 agents (template guard)" 'agent.replicas must be at most 15' \
+  --skip-schema-validation --set agent.replicas=16
+expect_rendered "the agents' rollout surges one pod, which the cap above allows for" yes \
+  '^      maxSurge: 1$' "${agent[@]}"
 expect_schema_rejected "a misspelled agent key" --set agent.replica=3
 expect_env "the agent reaches the control plane through the agent Service" \
   STONEFLY_AGENT_CONTROL_PLANE_URL 'http://stonefly-server-agent:8081' 1 "${agent[@]}"

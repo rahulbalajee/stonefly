@@ -348,7 +348,8 @@
         "replicas": {
           "type": "integer",
           "minimum": 0,
-          "description": "0 runs no agent: nothing is probed."
+          "maximum": 15,
+          "description": "0 runs no agent: nothing is probed. At most 15: one token fields at most 16 live agents (ADR 0013, STONEFLY_AGENT_MAX_PER_TOKEN), and a rollout starts one more pod (maxSurge 1 in templates/agent.yaml) that registers before an old agent stops, so 16 replicas would leave it refused, never Ready, and the rollout stuck. More agents need another token and Deployment. The template checks the same bound against the surge it renders."
         },
         "token": {
           "type": "object",

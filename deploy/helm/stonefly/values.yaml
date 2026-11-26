@@ -137,7 +137,11 @@ engine:
 agent:
   image:
     repository: stonefly-agent
-  # 0 runs no agent, and nothing is probed.
+  # 0 runs no agent, and nothing is probed. At most 15: one token fields at most 16 live agents
+  # (STONEFLY_AGENT_MAX_PER_TOKEN, ADR 0013), and a rollout starts one pod beyond the replicas
+  # (maxSurge 1), which registers before an old agent stops. With 16 the token would refuse that
+  # pod, it would never become Ready, and the rollout would stay stuck. More agents need another
+  # token and another Deployment.
   replicas: 2
   # The agent token, mounted as a file from a Secret created outside the chart, so the chart
   # never sees it: `stonefly-server agent-token create --tenant <slug> --name <name> --region
