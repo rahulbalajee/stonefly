@@ -72,14 +72,20 @@ export function EndpointTest({
   const gaveUp = timedOut && result !== undefined && !isFinished(result);
   const changed =
     tested !== undefined && (tested.url !== url || tested.authProfileId !== authProfileId);
+  // An outcome is the URL and auth profile's as tested. Once either is edited it says nothing
+  // of what would be saved, so neither the status line nor the details pass it off as theirs:
+  // a pass for URL A must not stand for a broken URL B. Back to what was tested, it holds again.
+  const stale = changed && (isFinished(result) || gaveUp);
   const empty = url.trim() === "";
   const line = start.isPending
     ? "Starting the test."
     : result === undefined
       ? ""
-      : gaveUp
-        ? "No result came back. Test again."
-        : progress(result);
+      : stale
+        ? "The URL or auth profile changed since the last test. Test again."
+        : gaveUp
+          ? "No result came back. Test again."
+          : progress(result);
   const helpId = `endpoint-${position}-test-help`;
 
   return (
@@ -125,10 +131,7 @@ export function EndpointTest({
           Could not read the test's result: {test.error.message}
         </p>
       )}
-      {changed && isFinished(result) && (
-        <p className="text-sm text-muted">The URL or auth profile changed since this test.</p>
-      )}
-      {result !== undefined && isFinished(result) && <ProbeTestOutcome test={result} />}
+      {result !== undefined && isFinished(result) && !stale && <ProbeTestOutcome test={result} />}
     </div>
   );
 }

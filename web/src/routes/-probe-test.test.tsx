@@ -83,9 +83,43 @@ describe("testing an endpoint before saving", () => {
     });
 
     await user.type(within(first).getByRole("textbox", { name: /^URL/ }), "?b=2");
-    expect(
-      within(first).getByText("The URL or auth profile changed since this test."),
-    ).toBeInTheDocument();
+    expect(within(first).getByRole("status")).toHaveTextContent(
+      "The URL or auth profile changed since the last test. Test again.",
+    );
+  });
+
+  it("stops saying the test passed once the URL or auth profile is edited", async () => {
+    const fake = new FakeApi();
+    const profile = fake.addAuthProfile("Example CDN token", ["*.example.com"]);
+    const { user, first } = await openForm(fake);
+    const url = within(first).getByRole("textbox", { name: /^URL/ });
+    await user.type(url, LIVE_URL);
+    await user.click(within(first).getByRole("button", { name: "Test this URL" }));
+    const status = within(first).getByRole("status");
+    await waitFor(() => expect(status).toHaveTextContent("Test passed"), RESULT_WITHIN);
+
+    // Another URL, maybe a broken one: the pass was the old URL's.
+    await user.type(url, "?b=2");
+    expect(status).not.toHaveTextContent(/passed/);
+    expect(status).toHaveTextContent(
+      "The URL or auth profile changed since the last test. Test again.",
+    );
+    // Nor is what the old URL turned out to be shown as this one's.
+    expect(within(first).queryByRole("table", { name: "Ladder" })).not.toBeInTheDocument();
+
+    // Back to the URL tested, the result is its own again.
+    await user.clear(url);
+    await user.type(url, LIVE_URL);
+    expect(status).toHaveTextContent("Test passed: a live ladder of 3 renditions.");
+    expect(within(first).getByRole("table", { name: "Ladder" })).toBeInTheDocument();
+
+    // Another auth profile is another test too.
+    await user.selectOptions(
+      within(first).getByRole("combobox", { name: "Auth profile" }),
+      profile.name,
+    );
+    expect(status).not.toHaveTextContent(/passed/);
+    expect(status).toHaveTextContent("changed since the last test");
   });
 
   it("shows why the agent could not read the URL", async () => {
