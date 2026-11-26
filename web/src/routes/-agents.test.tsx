@@ -115,6 +115,33 @@ describe("settings: agents", () => {
     );
   });
 
+  it("dims each agent's liveness while the list is the last read's, and says as of when", async () => {
+    const fake = seed();
+    const answer = fetchHandler(fake);
+    let failing = false;
+    const { queryClient } = renderApp(async (request) => {
+      if (failing && new URL(request.url).pathname === "/api/v1/agents") {
+        return problem(503, "unavailable", "the database is failing over");
+      }
+      return answer(request);
+    }, "/settings/agents");
+    await screen.findByRole("table", { name: "Agents" });
+    expect(document.querySelector("[data-not-live]")).toBeNull();
+
+    failing = true;
+    await queryClient.invalidateQueries({ queryKey: monitoringKeys.agents });
+    // On every row, in words, as a stream's status says it: a wall zoomed past the sentence
+    // above the table still reads Live as the last read's.
+    await waitFor(() => expect(row("probe-eu-1")).toHaveTextContent(/Liveas of \d/));
+    expect(within(row("probe-eu-1")).getByText("Live").closest("[data-not-live]")).not.toBeNull();
+    expect(row("probe-eu-old")).toHaveTextContent(/Not seen latelyas of \d/);
+
+    failing = false;
+    await queryClient.invalidateQueries({ queryKey: monitoringKeys.agents });
+    await waitFor(() => expect(document.querySelector("[data-not-live]")).toBeNull());
+    expect(row("probe-eu-1")).not.toHaveTextContent(/as of/);
+  });
+
   it("is not offered without agents:read, and says why when opened anyway", async () => {
     const fake = seed();
     fake.me = { ...DEV_USER, permissions: ALL_PERMISSIONS.filter((p) => p !== "agents:read") };
