@@ -165,6 +165,23 @@ and rolls it back after, however the run ends. `STONEFLY_LOAD_STREAMS` and
 `STONEFLY_LOAD_SECONDS` change the size; the script's header says where each number comes
 from.
 
+Watch real streams on a cluster of their own, never the one `kind-smoke` or `kind-load` runs
+against. The smoke turns every endpoint unknown for a while (E3 scales the agents to zero) and
+freezes and kills an agent (E4); `kind-load` puts every stream on one agent for about 18
+minutes, and its closing `helm rollback` undoes any upgrade made meanwhile; and the smoke's
+live events check needs 15 quiet seconds across the whole tenant, which one flapping real
+stream breaks. Keep `stonefly` on 8088 for real streams and run the checks on a second
+cluster, naming both variables on every command (the scripts stop when the API on the port is
+not the named cluster's own):
+
+```sh
+STONEFLY_KIND_CLUSTER=stonefly-checks STONEFLY_KIND_HOST_PORT=8098 just kind-up
+STONEFLY_KIND_CLUSTER=stonefly-checks STONEFLY_KIND_HOST_PORT=8098 just kind-smoke
+STONEFLY_KIND_CLUSTER=stonefly-checks STONEFLY_KIND_HOST_PORT=8098 just kind-load
+STONEFLY_KIND_CLUSTER=stonefly-checks just kind-down
+kubectl config use-context kind-stonefly   # kind-up made kind-stonefly-checks the current one
+```
+
 ### Troubleshooting
 
 - **Port 8088 is taken.** Run a cluster with another `STONEFLY_KIND_HOST_PORT`. An existing
