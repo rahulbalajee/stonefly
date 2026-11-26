@@ -67,14 +67,22 @@ pub struct AgentSettings {
     /// How long an assignments poll may take; `None` derives it from the liveness timeout the
     /// server states at registration ([`crate::link::poll_timeout_for`]).
     pub poll_timeout: Option<Duration>,
-    /// How long a stop may take, from the moment it begins: deregistration retries end with
-    /// it (`STONEFLY_AGENT_SHUTDOWN_GRACE`).
+    /// How long a stop may take, from the moment it begins (`STONEFLY_AGENT_SHUTDOWN_GRACE`).
+    /// Its last [`DEREGISTER_FOR`] is kept for deregistration: the stages before it (polls,
+    /// sessions, the final flush) share the rest and are cut short at its end, whatever they
+    /// wait for. With the defaults the stop takes at most 10 s: polls end at once, sessions
+    /// get up to 5 s (the supervisor's wait), the final flush up to 5 s (`drain_for`) but
+    /// never past 7 s, and deregistration the last 3 s. The chart gives the pod 20 s
+    /// (`agent.terminationGracePeriodSeconds`, which must exceed `agent.shutdownGraceSeconds`,
+    /// 10), and the rest is for the operations server and the exit.
     pub shutdown_grace: Duration,
 }
 
-/// The most a stopping agent spends deregistering, within its shutdown grace: a few quick
-/// retries of a 5xx or a lost connection. Past it the server moves the endpoints one liveness
-/// timeout after the agent's last request anyway.
+/// The most a stopping agent spends deregistering: a few quick retries of a 5xx or a lost
+/// connection. It is the end of the shutdown grace, kept for it (see
+/// [`AgentSettings::shutdown_grace`]): without deregistration the agent's endpoints move one
+/// liveness timeout after its last request, and read unknown meanwhile, which costs more than
+/// the last seconds of observations a longer flush would have sent.
 pub const DEREGISTER_FOR: Duration = Duration::from_secs(3);
 
 impl Default for AgentSettings {
@@ -179,7 +187,7 @@ impl Agent {
                 upload_stop,
                 failed: failed.clone(),
                 health: health.clone(),
-                drain_for: settings.uploader.drain_for,
+                stages_for: settings.shutdown_grace.saturating_sub(DEREGISTER_FOR),
             },
         ));
         Self {
@@ -220,19 +228,21 @@ impl Agent {
 
     /// Stops in order: not ready, no more polls, sessions stopped, what is buffered sent for a
     /// few seconds, then deregistered, so the endpoints move to other agents at once. Returns
-    /// once everything has ended, with why the agent failed when a part of it had ended before
+    /// within the shutdown grace, with why the agent failed when a part of it had ended before
     /// (the process must then exit as failed); a failed agent deregisters too, as its
     /// replacement is a new agent anyway.
     pub async fn stop(self) -> Option<String> {
         let until = tokio::time::Instant::now() + self.shutdown_grace;
         self.health.stopping();
+        // The watcher ends every stage by the grace less DEREGISTER_FOR.
         self.stop.cancel();
         let failure = match self.core.await {
             Ok(failure) => failure,
             Err(error) => Some(format!("watching the agent failed: {error}")),
         };
         // Only now: from the server's answer on, every request of this agent is refused as
-        // unknown, so a batch still to send would be lost.
+        // unknown, so a batch still to send would be lost. The stages have left it at least
+        // DEREGISTER_FOR of the grace (all of a shorter one).
         deregister(
             &self.link,
             until.min(tokio::time::Instant::now() + DEREGISTER_FOR),
@@ -305,7 +315,9 @@ struct Watch {
     upload_stop: CancellationToken,
     failed: CancellationToken,
     health: Health,
-    drain_for: Duration,
+    /// How long the stages of a stop may take together: the shutdown grace less
+    /// [`DEREGISTER_FOR`].
+    stages_for: Duration,
 }
 
 /// Waits for the agent to stop, or for one of its parts to end first: without the assignments
@@ -313,7 +325,9 @@ struct Watch {
 /// without the uploader every report is dropped while it still polls, so its endpoints stay on
 /// it and go unknown, all while it looks healthy. A part ending outside shutdown marks the
 /// agent broken (`/livez` fails) and stops the rest. Then stops in order: polls, sessions, and
-/// the uploader after it has sent what it holds. Returns why it failed, if it did.
+/// the uploader after it has sent what it holds, each cut short once the stages have taken
+/// `stages_for`, so the deregistration after them keeps the rest of the grace. Returns why it
+/// failed, if it did.
 async fn watch(mut core: Core, watch: Watch) -> Option<String> {
     let failure = tokio::select! {
         biased;
@@ -328,25 +342,34 @@ async fn watch(mut core: Core, watch: Watch) -> Option<String> {
         watch.health.broken(why.clone());
         watch.failed.cancel();
     }
+    let deadline = tokio::time::Instant::now() + watch.stages_for;
     watch.stop.cancel();
     if let Some(polling) = core.polling.take() {
-        let _ = polling.await;
+        end_by(polling, deadline).await;
     }
-    // The supervisor stops every session, which closes the uploader's queue.
+    // The supervisor stops every session, waiting a few seconds for them, which closes the
+    // uploader's queue.
     if let Some(supervising) = core.supervising.take() {
-        let _ = supervising.await;
+        end_by(supervising, deadline).await;
     }
-    if let Some(mut upload) = core.upload.take() {
-        // The uploader drains for `drain_for` once its queue closes; a little more, then cut.
-        if tokio::time::timeout(watch.drain_for + Duration::from_secs(1), &mut upload)
-            .await
-            .is_err()
-        {
-            watch.upload_stop.cancel();
-            let _ = upload.await;
-        }
+    if let Some(upload) = core.upload.take() {
+        // The sessions have ended or been given up on, and what they saw is queued: the
+        // uploader sends it now (for up to its `drain_for`) rather than wait on a queue that a
+        // session stuck past the supervisor's wait still holds open.
+        watch.upload_stop.cancel();
+        end_by(upload, deadline).await;
     }
     failure
+}
+
+/// Waits for a stage of the stop until `deadline`, then aborts it. A batch the uploader is
+/// sending when it is aborted may still reach the server after the deregistration; it is
+/// refused then, and the agent does not register again for it (see [`Link::deregister`]).
+async fn end_by(mut part: JoinHandle<()>, deadline: tokio::time::Instant) {
+    if tokio::time::timeout_at(deadline, &mut part).await.is_err() {
+        part.abort();
+        let _ = part.await;
+    }
 }
 
 /// Waits for a part to end; never, once it has.
@@ -382,7 +405,9 @@ mod tests {
                 upload_stop: CancellationToken::new(),
                 failed: CancellationToken::new(),
                 health: health.clone(),
-                drain_for: Duration::from_secs(5),
+                stages_for: AgentSettings::default()
+                    .shutdown_grace
+                    .saturating_sub(DEREGISTER_FOR),
             },
             stop,
             health,
@@ -445,6 +470,36 @@ mod tests {
         let stopped = tokio::time::timeout(Duration::from_secs(60), watching).await;
         assert!(matches!(stopped, Ok(Ok(None))), "{stopped:?}");
         assert!(!failed.is_cancelled());
+        assert_eq!(health.liveness(), Liveness::Alive);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_stage_of_a_stop_ends_by_the_grace_less_the_deregistration() {
+        // A supervisor that never ends (sessions deaf to the stop) and an uploader that never
+        // ends (a control plane that never answers): the stop still ends when the stages have
+        // used the grace less DEREGISTER_FOR, the uploader cut and then aborted.
+        let (watch_with, stop, health) = watching();
+        let upload_stop = watch_with.upload_stop.clone();
+        let deaf = || Some(tokio::spawn(std::future::pending::<()>()));
+        let core = Core {
+            polling: until(&stop),
+            supervising: deaf(),
+            upload: deaf(),
+        };
+        let watching = tokio::spawn(watch(core, watch_with));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let stopping = tokio::time::Instant::now();
+        stop.cancel();
+        let stopped = tokio::time::timeout(Duration::from_secs(60), watching).await;
+        assert!(matches!(stopped, Ok(Ok(None))), "{stopped:?}");
+        assert_eq!(
+            stopping.elapsed(),
+            AgentSettings::default().shutdown_grace - DEREGISTER_FOR
+        );
+        assert!(
+            upload_stop.is_cancelled(),
+            "the uploader was told to send what it holds"
+        );
         assert_eq!(health.liveness(), Liveness::Alive);
     }
 }

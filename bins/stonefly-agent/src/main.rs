@@ -157,8 +157,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
     };
     // `/readyz` turns not ready at once (and `/livez` fails when the agent failed); the
-    // operations port stays up while the agent stops. The agent ends its deregistration
-    // retries within the grace itself; this bounds the whole stop.
+    // operations port stays up while the agent stops. The agent fits every stage of its stop,
+    // deregistration included, within the grace itself; this bounds the whole stop should one
+    // overrun.
     let stopped = match tokio::time::timeout(cli.shutdown_grace, agent.stop()).await {
         Ok(failure) => failure,
         Err(_) => {

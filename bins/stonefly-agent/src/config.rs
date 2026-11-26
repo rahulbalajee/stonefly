@@ -124,7 +124,8 @@ pub(crate) struct Cli {
     pub(crate) probe_tests_at_once: u32,
 
     /// After a shutdown signal, how long the agent may take to stop its sessions, send the
-    /// observations it holds and deregister (so its streams move to other agents at once).
+    /// observations it holds and deregister (so its streams move to other agents at once). The
+    /// last 3 s are kept for deregistration; the earlier stages are cut short to leave them.
     #[arg(long, env = "STONEFLY_AGENT_SHUTDOWN_GRACE", default_value = "10s", value_parser = parse_duration)]
     pub(crate) shutdown_grace: Duration,
 }
