@@ -1,8 +1,9 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
+import { monitoringKeys } from "@/api/monitoring";
 import { FakeApi, fetchHandler } from "@/test/fake-api";
-import { renderApp } from "@/test/render";
+import { problem, renderApp } from "@/test/render";
 import { pageHolds } from "@/test/secrets";
 
 const SECRET_HEADER = "synthetic-header-secret-7f3a";
@@ -227,5 +228,36 @@ describe("an existing auth profile", () => {
       "the auth profile is used by 1 endpoint",
     );
     expect(fake.authProfiles.has(profile.id)).toBe(true);
+  });
+});
+
+describe("the auth profiles list", () => {
+  it("keeps showing the profiles when reading them again fails, and says when they were read", async () => {
+    const fake = new FakeApi();
+    fake.addAuthProfile("CDN token", ["cdn.example.com"]);
+    const answer = fetchHandler(fake);
+    let failing = false;
+    const { queryClient } = renderApp(async (request) => {
+      if (failing && new URL(request.url).pathname === "/api/v1/auth-profiles") {
+        return problem(503, "unavailable", "the database is failing over");
+      }
+      return answer(request);
+    }, "/settings/auth-profiles");
+    const table = await screen.findByRole("table", { name: "Auth profiles" });
+
+    failing = true;
+    await queryClient.invalidateQueries({ queryKey: monitoringKeys.authProfileList });
+    expect(
+      await screen.findByText(
+        /^The auth profiles could not be read again: the database is failing over\. The list is as read at \d/,
+      ),
+    ).toBeVisible();
+    expect(within(table).getByRole("link", { name: "CDN token" })).toBeInTheDocument();
+
+    failing = false;
+    await queryClient.invalidateQueries({ queryKey: monitoringKeys.authProfileList });
+    await waitFor(() =>
+      expect(screen.queryByText(/could not be read again/)).not.toBeInTheDocument(),
+    );
   });
 });

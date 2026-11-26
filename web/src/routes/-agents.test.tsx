@@ -1,8 +1,9 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
+import { monitoringKeys } from "@/api/monitoring";
 import { ALL_PERMISSIONS, DEV_USER, FakeApi, fetchHandler } from "@/test/fake-api";
-import { renderApp } from "@/test/render";
+import { problem, renderApp } from "@/test/render";
 
 function seed() {
   const fake = new FakeApi();
@@ -80,6 +81,65 @@ describe("settings: agents", () => {
     await waitFor(() => expect(within(table).getAllByRole("rowheader")).toHaveLength(3));
     expect(row("probe-eu-old")).toHaveTextContent("60 min 15 s ago");
     expect(row("probe-eu-1")).toHaveTextContent("3.0 s ago");
+  });
+
+  it("keeps showing the agents when reading them again fails, and says when they were read", async () => {
+    const fake = seed();
+    const answer = fetchHandler(fake);
+    let failing = false;
+    const { queryClient } = renderApp(async (request) => {
+      if (failing && new URL(request.url).pathname === "/api/v1/agents") {
+        return problem(503, "unavailable", "the database is failing over");
+      }
+      return answer(request);
+    }, "/settings/agents");
+    await screen.findByRole("table", { name: "Agents" });
+    expect(screen.queryByText(/could not be read again/)).not.toBeInTheDocument();
+
+    // The 15 s read fails (a failover, a network drop) while an agent may be dying.
+    failing = true;
+    await queryClient.invalidateQueries({ queryKey: monitoringKeys.agents });
+    expect(
+      await screen.findByText(
+        /^The agents could not be read again: the database is failing over\. The list is as read at \d/,
+      ),
+    ).toBeVisible();
+    // Nothing is taken away: the rows stay, with what the last read said of them.
+    expect(row("probe-eu-1")).toHaveTextContent("3.0 s ago");
+    expect(screen.queryByText("Could not load the agents")).not.toBeInTheDocument();
+
+    failing = false;
+    await queryClient.invalidateQueries({ queryKey: monitoringKeys.agents });
+    await waitFor(() =>
+      expect(screen.queryByText(/could not be read again/)).not.toBeInTheDocument(),
+    );
+  });
+
+  it("dims each agent's liveness while the list is the last read's, and says as of when", async () => {
+    const fake = seed();
+    const answer = fetchHandler(fake);
+    let failing = false;
+    const { queryClient } = renderApp(async (request) => {
+      if (failing && new URL(request.url).pathname === "/api/v1/agents") {
+        return problem(503, "unavailable", "the database is failing over");
+      }
+      return answer(request);
+    }, "/settings/agents");
+    await screen.findByRole("table", { name: "Agents" });
+    expect(document.querySelector("[data-not-live]")).toBeNull();
+
+    failing = true;
+    await queryClient.invalidateQueries({ queryKey: monitoringKeys.agents });
+    // On every row, in words, as a stream's status says it: a wall zoomed past the sentence
+    // above the table still reads Live as the last read's.
+    await waitFor(() => expect(row("probe-eu-1")).toHaveTextContent(/Liveas of \d/));
+    expect(within(row("probe-eu-1")).getByText("Live").closest("[data-not-live]")).not.toBeNull();
+    expect(row("probe-eu-old")).toHaveTextContent(/Not seen latelyas of \d/);
+
+    failing = false;
+    await queryClient.invalidateQueries({ queryKey: monitoringKeys.agents });
+    await waitFor(() => expect(document.querySelector("[data-not-live]")).toBeNull());
+    expect(row("probe-eu-1")).not.toHaveTextContent(/as of/);
   });
 
   it("is not offered without agents:read, and says why when opened anyway", async () => {

@@ -13,6 +13,31 @@ export interface ShownStatus {
   status: Status;
   /** The view's version: a newer view of the same stream has a higher one. */
   version: number;
+  /** Since when it has had its status, RFC 3339; null before its first judgement. */
+  since?: string | null;
+}
+
+/**
+ * The streams that need attention as a page shows them, with what their read vouches for. The
+ * read is capped, so a stream not in it may have been left out rather than up.
+ */
+export interface AttentionShown {
+  streams: readonly ShownStatus[];
+  /** The statuses the read held every stream of; at any other, the cap may have cut some. */
+  complete: readonly Status[];
+  /** When the read was taken, RFC 3339. */
+  asOf: string | undefined;
+}
+
+interface AttentionBefore {
+  ids: ReadonlySet<string>;
+  complete: ReadonlySet<Status>;
+  /** Milliseconds; NaN when unknown, which no time is after. */
+  asOf: number;
+}
+
+function millis(at: string | null | undefined): number {
+  return at === null || at === undefined ? Number.NaN : Date.parse(at);
 }
 
 export function describeMoves(moves: readonly ChannelMove[]): string {
@@ -58,19 +83,22 @@ export function shownStatuses(
  * It compares what the page shows with what it showed before, so a change is said however it
  * arrived: an event, the periodic read, or the reload after a resync that brings back changes
  * the events missed. What a page shows first, and a stream that merely appears (a filter, a
- * new page), are not changes. Except in `attention`, a list of every stream that is not up:
- * one that comes into it after it first loaded has just stopped being up, even when no other
- * list held it (past the overview's first page).
+ * new page), are not changes. Except in `attention`, the streams that are not up: one that
+ * comes into it after it first loaded has just stopped being up, even when no other list held
+ * it (past the overview's first page). That list is capped, though, so a stream left out of
+ * one read can come into the next without moving at all (another recovered and made room): it
+ * is said only when the read before held every stream at its status, or when its status began
+ * after that read.
  */
 export function StatusAnnouncer({
   channels,
   attention,
 }: {
   channels: readonly ShownStatus[] | undefined;
-  attention?: readonly ShownStatus[] | undefined;
+  attention?: AttentionShown | undefined;
 }) {
   const known = useRef<Map<string, Status> | undefined>(undefined);
-  const inAttention = useRef<Set<string> | undefined>(undefined);
+  const inAttention = useRef<AttentionBefore | undefined>(undefined);
   const pending = useRef(new Map<string, ChannelMove>());
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [said, setSaid] = useState({ text: "", count: 0 });
@@ -97,18 +125,27 @@ export function StatusAnnouncer({
     }
     if (attention !== undefined) {
       const before = inAttention.current;
-      for (const channel of attention) {
+      for (const channel of attention.streams) {
         if (
-          before !== undefined &&
-          !before.has(channel.id) &&
+          before === undefined ||
+          before.ids.has(channel.id) ||
           // A stream another list showed is said by its own move, once.
-          shownBefore?.has(channel.id) !== true
+          shownBefore?.has(channel.id) === true
         ) {
-          // Not in it before means up before (reads leave up streams out), or added since.
+          continue;
+        }
+        // Not in it before. Where that read held every stream at this status, it was up then
+        // (reads leave up streams out) or added since. Where the cap cut this status short,
+        // it may have been left out, down for hours: only a status begun since is a change.
+        if (before.complete.has(channel.status) || millis(channel.since) > before.asOf) {
           move(channel, "up");
         }
       }
-      inAttention.current = new Set(attention.map((channel) => channel.id));
+      inAttention.current = {
+        ids: new Set(attention.streams.map((channel) => channel.id)),
+        complete: new Set(attention.complete),
+        asOf: millis(attention.asOf),
+      };
     }
     if (pending.current.size === 0 || timer.current !== undefined) return;
     timer.current = setTimeout(() => {

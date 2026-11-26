@@ -83,9 +83,100 @@ describe("testing an endpoint before saving", () => {
     });
 
     await user.type(within(first).getByRole("textbox", { name: /^URL/ }), "?b=2");
-    expect(
-      within(first).getByText("The URL or auth profile changed since this test."),
-    ).toBeInTheDocument();
+    expect(within(first).getByRole("status")).toHaveTextContent(
+      "The URL or auth profile changed since the last test. Test again.",
+    );
+  });
+
+  it("stops saying the test passed once the URL or auth profile is edited", async () => {
+    const fake = new FakeApi();
+    const profile = fake.addAuthProfile("Example CDN token", ["*.example.com"]);
+    const { user, first } = await openForm(fake);
+    const url = within(first).getByRole("textbox", { name: /^URL/ });
+    await user.type(url, LIVE_URL);
+    await user.click(within(first).getByRole("button", { name: "Test this URL" }));
+    const status = within(first).getByRole("status");
+    await waitFor(() => expect(status).toHaveTextContent("Test passed"), RESULT_WITHIN);
+
+    // Another URL, maybe a broken one: the pass was the old URL's.
+    await user.type(url, "?b=2");
+    expect(status).not.toHaveTextContent(/passed/);
+    expect(status).toHaveTextContent(
+      "The URL or auth profile changed since the last test. Test again.",
+    );
+    // Nor is what the old URL turned out to be shown as this one's.
+    expect(within(first).queryByRole("table", { name: "Ladder" })).not.toBeInTheDocument();
+
+    // Back to the URL tested, the result is its own again.
+    await user.clear(url);
+    await user.type(url, LIVE_URL);
+    expect(status).toHaveTextContent("Test passed: a live ladder of 3 renditions.");
+    expect(within(first).getByRole("table", { name: "Ladder" })).toBeInTheDocument();
+
+    // Another auth profile is another test too.
+    await user.selectOptions(
+      within(first).getByRole("combobox", { name: "Auth profile" }),
+      profile.name,
+    );
+    expect(status).not.toHaveTextContent(/passed/);
+    expect(status).toHaveTextContent("changed since the last test");
+  });
+
+  it("keeps a result with the URL it tested when the URL is edited while the test starts", {
+    timeout: 10_000,
+  }, async () => {
+    const fake = new FakeApi();
+    const answer = fetchHandler(fake);
+    // Holds the request that starts the test, so the operator can type while it is out.
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const user = userEvent.setup();
+    renderApp(async (request) => {
+      if (request.method === "POST" && new URL(request.url).pathname === "/api/v1/probe-tests") {
+        await held;
+      }
+      return answer(request);
+    }, "/streams/new");
+    const first = await screen.findByRole("group", { name: "Endpoint 1" });
+    const url = within(first).getByRole("textbox", { name: /^URL/ });
+    await user.type(url, LIVE_URL);
+    await user.click(within(first).getByRole("button", { name: "Test this URL" }));
+    const status = within(first).getByRole("status");
+    expect(status).toHaveTextContent("Starting the test.");
+
+    // URL A was sent; the operator corrects it to URL B before the answer comes back.
+    await user.type(url, "?b=2");
+    release();
+    await waitFor(
+      () =>
+        expect(status).toHaveTextContent(
+          "The URL or auth profile changed since the last test. Test again.",
+        ),
+      RESULT_WITHIN,
+    );
+    expect(status).not.toHaveTextContent(/passed/);
+    expect(within(first).queryByRole("table", { name: "Ladder" })).not.toBeInTheDocument();
+
+    // The one test started was of URL A, and the reads followed that test, by its id.
+    const posts = fake.requests.filter((r) => r.method === "POST");
+    expect(posts).toHaveLength(1);
+    expect(posts[0]?.body).toMatchObject({ source: { url: LIVE_URL } });
+    const [started] = [...fake.probeTests.keys()];
+    const reads = fake.requests.filter(
+      (r) => r.method === "GET" && r.url.includes("/probe-tests/"),
+    );
+    expect(reads.length).toBeGreaterThan(0);
+    expect(reads.map((r) => new URL(r.url).pathname)).toEqual(
+      reads.map(() => `/api/v1/probe-tests/${started}`),
+    );
+
+    // Back to URL A, the pass is shown as its own.
+    await user.clear(url);
+    await user.type(url, LIVE_URL);
+    expect(status).toHaveTextContent("Test passed: a live ladder of 3 renditions.");
+    expect(within(first).getByRole("table", { name: "Ladder" })).toBeInTheDocument();
   });
 
   it("shows why the agent could not read the URL", async () => {

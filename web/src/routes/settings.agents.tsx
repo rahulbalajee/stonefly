@@ -5,7 +5,9 @@ import { type Agent, ApiError } from "@/api/client";
 import { useApiClient } from "@/api/context";
 import { agentListQuery } from "@/api/monitoring";
 import { ErrorPanel } from "@/components/error-panel";
+import { NotLive, useNotLiveAsOf } from "@/components/not-live";
 import { PageHeader } from "@/components/page-header";
+import { ReadFailed } from "@/components/read-failed";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -47,6 +49,8 @@ function Agents() {
   const agents =
     list.data?.pages.flatMap((page) => page.items.map((agent) => ({ agent, asOf: page.as_of }))) ??
     [];
+  // The earliest moment of the last good read: a re-read starts again from the first page.
+  const first = list.data?.pages[0];
   const forbidden = list.error instanceof ApiError && list.error.status === 403;
 
   return (
@@ -74,6 +78,19 @@ function Agents() {
           </Button>
         ))}
       </fieldset>
+      {/*
+        Agents have no live events: the read every 15 s is all that moves "Live" and "last
+        seen". One that fails keeps the rows, so say they are the last read's, or a dead agent
+        stays Live, seconds ago, on the wall.
+      */}
+      {list.isRefetchError && first !== undefined && !forbidden && (
+        <ReadFailed
+          subject="The agents"
+          shown="The list is"
+          error={list.error}
+          readAt={first.as_of}
+        />
+      )}
       <Card>
         {list.isPending ? (
           <div className="flex flex-col gap-2 p-5">
@@ -111,35 +128,46 @@ function Agents() {
         ) : (
           <>
             <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-left text-sm">
-                <caption className="sr-only">Agents</caption>
-                <thead>
-                  <tr className="border-b border-line text-xs text-muted">
-                    {[
-                      "Agent",
-                      "Region",
-                      "Live",
-                      "Last seen",
-                      "Endpoints assigned",
-                      "Clock offset",
-                      "Version",
-                    ].map((header) => (
-                      <th
-                        key={header}
-                        scope="col"
-                        className="px-5 py-2.5 font-medium whitespace-nowrap"
-                      >
-                        {header}
-                      </th>
+              {/*
+                After a failed read the rows are the last read's: each agent's liveness is
+                dimmed and says as of when, as a stream's status does while the page is not
+                live, so a wall zoomed past the sentence above still shows it on every row.
+              */}
+              <NotLive
+                asOf={
+                  list.isRefetchError && first !== undefined ? Date.parse(first.as_of) : undefined
+                }
+              >
+                <table className="w-full border-collapse text-left text-sm">
+                  <caption className="sr-only">Agents</caption>
+                  <thead>
+                    <tr className="border-b border-line text-xs text-muted">
+                      {[
+                        "Agent",
+                        "Region",
+                        "Live",
+                        "Last seen",
+                        "Endpoints assigned",
+                        "Clock offset",
+                        "Version",
+                      ].map((header) => (
+                        <th
+                          key={header}
+                          scope="col"
+                          className="px-5 py-2.5 font-medium whitespace-nowrap"
+                        >
+                          {header}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {agents.map(({ agent, asOf }) => (
+                      <AgentRow key={agent.id} agent={agent} asOf={asOf} />
                     ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {agents.map(({ agent, asOf }) => (
-                    <AgentRow key={agent.id} agent={agent} asOf={asOf} />
-                  ))}
-                </tbody>
-              </table>
+                  </tbody>
+                </table>
+              </NotLive>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-5 py-3">
               <p className="text-sm text-muted">
@@ -172,6 +200,23 @@ function seenAgo(lastSeen: string, asOf: string): string {
 function AgentRow({ agent, asOf }: { agent: Agent; asOf: string }) {
   const offset = agent.clock_offset_ms;
   const large = offset !== null && offset !== undefined && Math.abs(offset) > LARGE_OFFSET_MS;
+  const notLiveAsOf = useNotLiveAsOf();
+  // Drawn as a status badge is (`StatusBadge`), dimmed with its moment the same way.
+  const liveness = (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1.5 whitespace-nowrap",
+        notLiveAsOf !== undefined && "opacity-60 grayscale",
+      )}
+    >
+      {agent.live ? (
+        <CircleCheck aria-hidden="true" className="size-4 text-status-up" />
+      ) : (
+        <CircleMinus aria-hidden="true" className="size-4 text-status-unknown" />
+      )}
+      {agent.live ? "Live" : "Not seen lately"}
+    </span>
+  );
   return (
     <tr className="border-b border-line align-top last:border-b-0">
       <th scope="row" className="px-5 py-3 font-medium">
@@ -180,14 +225,16 @@ function AgentRow({ agent, asOf }: { agent: Agent; asOf: string }) {
       </th>
       <td className="px-5 py-3 font-mono text-xs">{agent.region}</td>
       <td className="px-5 py-3">
-        <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-          {agent.live ? (
-            <CircleCheck aria-hidden="true" className="size-4 text-status-up" />
-          ) : (
-            <CircleMinus aria-hidden="true" className="size-4 text-status-unknown" />
-          )}
-          {agent.live ? "Live" : "Not seen lately"}
-        </span>
+        {notLiveAsOf === undefined ? (
+          liveness
+        ) : (
+          <span data-not-live="" className="inline-flex flex-col items-start gap-0.5">
+            {liveness}
+            <span className="text-xs whitespace-nowrap text-muted">
+              as of {formatTime(notLiveAsOf)}
+            </span>
+          </span>
+        )}
       </td>
       <td className="px-5 py-3 whitespace-nowrap">
         <time dateTime={agent.last_seen_at} title={formatDateTime(agent.last_seen_at)}>

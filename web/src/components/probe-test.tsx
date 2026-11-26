@@ -57,10 +57,19 @@ export function EndpointTest({
     return () => clearTimeout(timer);
   }, [tested]);
   const start = useMutation({
-    mutationFn: () => startProbeTest(api, url, authProfileId),
-    onSuccess: (test) => {
+    // What was sent travels as the mutation's variables. A pending mutation takes each new
+    // render's options, so `url` and `authProfileId` read in `onSuccess` would be what is typed
+    // when the answer lands, and a test of URL A would be filed as URL B's.
+    mutationFn: (sent: { url: string; authProfileId: string }) =>
+      startProbeTest(api, sent.url, sent.authProfileId),
+    onSuccess: (test, sent) => {
       queryClient.setQueryData(monitoringKeys.probeTest(test.id), test);
-      setTested({ id: test.id, deadline: giveUpAt(test, Date.now()), url, authProfileId });
+      setTested({
+        id: test.id,
+        deadline: giveUpAt(test, Date.now()),
+        url: sent.url,
+        authProfileId: sent.authProfileId,
+      });
     },
   });
   const test = useQuery({
@@ -72,14 +81,20 @@ export function EndpointTest({
   const gaveUp = timedOut && result !== undefined && !isFinished(result);
   const changed =
     tested !== undefined && (tested.url !== url || tested.authProfileId !== authProfileId);
+  // An outcome is the URL and auth profile's as tested. Once either is edited it says nothing
+  // of what would be saved, so neither the status line nor the details pass it off as theirs:
+  // a pass for URL A must not stand for a broken URL B. Back to what was tested, it holds again.
+  const stale = changed && (isFinished(result) || gaveUp);
   const empty = url.trim() === "";
   const line = start.isPending
     ? "Starting the test."
     : result === undefined
       ? ""
-      : gaveUp
-        ? "No result came back. Test again."
-        : progress(result);
+      : stale
+        ? "The URL or auth profile changed since the last test. Test again."
+        : gaveUp
+          ? "No result came back. Test again."
+          : progress(result);
   const helpId = `endpoint-${position}-test-help`;
 
   return (
@@ -92,7 +107,7 @@ export function EndpointTest({
             start.reset();
             setTested(undefined);
             setTimedOut(false);
-            start.mutate();
+            start.mutate({ url, authProfileId });
           }}
         >
           {running && !gaveUp ? (
@@ -125,10 +140,7 @@ export function EndpointTest({
           Could not read the test's result: {test.error.message}
         </p>
       )}
-      {changed && isFinished(result) && (
-        <p className="text-sm text-muted">The URL or auth profile changed since this test.</p>
-      )}
-      {result !== undefined && isFinished(result) && <ProbeTestOutcome test={result} />}
+      {result !== undefined && isFinished(result) && !stale && <ProbeTestOutcome test={result} />}
     </div>
   );
 }
