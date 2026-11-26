@@ -42,7 +42,57 @@ channel_id=""
 agents_scaled_from=""
 killer=""
 killed_pod=""
+# The port-forward to the fake origin's control API and the demo stream's faults URL through
+# it, and whether the stream may be stalled by this run: from just before E2's stall until its
+# clear succeeds. Faults live in the origin's memory until cleared or the pod restarts, so a
+# stall left in force would meet the next run.
+control_forward=""
+control=""
+stall_pending=""
+
+# Opens the port-forward to the fake origin's control API unless one runs, sets control to the
+# demo stream's faults URL through it, and waits until it answers. Returns 1 when it does not.
+open_control_forward() {
+  forward_alive "$control_forward" && return 0
+  port_forward stonefly svc/stonefly-testorigin-control 8081 || return 1
+  control_forward="$PF_PID"
+  control="http://127.0.0.1:${PF_PORT}/control/streams/demo/faults"
+  for _ in $(seq 1 20); do
+    forward_alive "$control_forward" || return 1
+    curl -fsS --max-time 5 -o /dev/null "$control" 2>/dev/null && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+# Clears every fault of the fake origin's demo stream. DELETE is idempotent, so this is safe
+# whether a fault is in force or not. It goes through the control forward, and through a new one
+# when that fails: a Ctrl-C reaches the forward's kubectl too, which can still be running, on
+# its way out, when the cleanup asks. As a last resort it restarts the fake origin, whose faults
+# live only in its memory, and waits for it. Returns 1 when none of that worked.
+clear_origin_faults() {
+  local attempt
+  for attempt in 1 2; do
+    if open_control_forward \
+      && curl -fsS --max-time 5 -o /dev/null -X DELETE "$control" 2>/dev/null; then
+      return 0
+    fi
+    if [ -n "$control_forward" ]; then kill "$control_forward" 2>/dev/null || true; fi
+    control_forward=""
+  done
+  echo "the fake origin's control API did not take the clear: restarting deployment/stonefly-testorigin" >&2
+  kubectl --context "$CONTEXT" -n stonefly rollout restart deployment/stonefly-testorigin >/dev/null \
+    && kubectl --context "$CONTEXT" -n stonefly rollout status deployment/stonefly-testorigin \
+      --timeout 90s >/dev/null
+}
+
 cleanup() {
+  # Before stop_port_forwards, which ends the forward the clear goes through.
+  if [ -n "$stall_pending" ]; then
+    echo "Cleanup: clearing the stall E2 put on the fake origin's demo stream" >&2
+    clear_origin_faults \
+      || echo "Cleanup: could not clear the fake origin's faults; the next smoke run clears them before E1" >&2
+  fi
   stop_port_forwards
   if [ -n "$sse_reader" ]; then kill "$sse_reader" 2>/dev/null || true; fi
   if [ -n "${sse_log:-}" ]; then rm -f "$sse_log"; fi
@@ -300,7 +350,7 @@ if kubectl --context "$CONTEXT" -n stonefly wait --for=condition=Ready \
     kubectl --context "$CONTEXT" -n stonefly exec "$pod" -- wget -q -T 3 -O - "$url" 2>/dev/null
   }
   media=http://stonefly-testorigin.stonefly.svc.cluster.local:8080
-  control=http://stonefly-testorigin-control.stonefly.svc.cluster.local:8081
+  control_service=http://stonefly-testorigin-control.stonefly.svc.cluster.local:8081
   playlist="${media}/live/demo/720p/index.m3u8"
   sequence() { printf '%s\n' "$1" | sed -nE 's/^#EXT-X-MEDIA-SEQUENCE:([0-9]+).*/\1/p'; }
   first="$(in_pod kind-smoke-stranger "$playlist" || true)"
@@ -315,7 +365,7 @@ if kubectl --context "$CONTEXT" -n stonefly wait --for=condition=Ready \
   else
     fail "no live playlist from the fake origin (media sequence '${before}' then '${after}')"
   fi
-  if in_pod kind-smoke-runner "${control}/control/streams" | grep -q '"demo"'; then
+  if in_pod kind-smoke-runner "${control_service}/control/streams" | grep -q '"demo"'; then
     pass "a test-runner pod reaches the fake origin's control API"
   else
     fail "a test-runner pod cannot reach the fake origin's control API"
@@ -324,7 +374,7 @@ if kubectl --context "$CONTEXT" -n stonefly wait --for=condition=Ready \
   # did for the playlist.
   if [ -z "$before" ]; then
     fail "cannot judge the control port: the unlabelled pod could not read the media port either"
-  elif in_pod kind-smoke-stranger "${control}/control/streams" >/dev/null; then
+  elif in_pod kind-smoke-stranger "${control_service}/control/streams" >/dev/null; then
     fail "a pod without the test-runner label reached the fake origin's control API"
   else
     pass "a pod without the test-runner label is refused on the control port, yet reads the media port"
@@ -753,6 +803,19 @@ endpoint_count=4
 endpoint_ids=""
 endpoint_list=""
 
+# E2 stalls the fake origin's demo stream through its control API. A fault an earlier run left
+# in force (it was killed before its cleanup, or its clear failed) is cleared first: E1 would
+# read a stalled stream, or E2 would time a stall this run never applied.
+open_control_forward || true
+left="$(curl -fsS --max-time 5 "$control" 2>/dev/null | jq -r '[.faults[].kind] | join(", ")' 2>/dev/null || true)"
+if ! clear_origin_faults; then
+  fail "could not clear the fake origin's faults before E1, so E1 and E2 would judge an unknown stream"
+elif [ -n "$left" ]; then
+  pass "cleared the fault(s) an earlier run left on the fake origin's demo stream (${left}) before E1"
+else
+  pass "the fake origin's demo stream has no fault in force before E1"
+fi
+
 # E1: test the stream with a probe test, save it, and see its first status within 10 s of
 # saving, timed from before the request that saves it (the stricter reading). Four endpoints
 # on the fake origin's stream, so both agents hold some for E4.
@@ -792,21 +855,14 @@ fi
 # E2: stall the stream at the fake origin (its control API, through a port-forward from here):
 # down within 25 s with the stall as its reason; clear it: up within 2 target durations.
 if [ "$e1_ok" = yes ]; then
-  control_forward=""
-  control=""
-  if port_forward stonefly svc/stonefly-testorigin-control 8081; then
-    control_forward="$PF_PID"
-    control="http://127.0.0.1:${PF_PORT}/control/streams/demo/faults"
-    for _ in $(seq 1 20); do
-      forward_alive "$control_forward" || break
-      curl -fsS -o /dev/null "$control" 2>/dev/null && break
-      sleep 0.5
-    done
-  fi
   settle || true
   stalled=no
-  # Only through a forward still running: once it ends, its port is anyone's to take.
-  if ! forward_alive "$control_forward"; then
+  stall_problem=""
+  # From here until the clear succeeds, the stream may be stalled by this run (a POST cut short
+  # may still have landed): the cleanup clears it if the run ends first.
+  stall_pending=yes
+  # Only through a forward that answers: once one ends, its port is anyone's to take.
+  if ! open_control_forward; then
     stall_problem="the port-forward to the fake origin's control API is not running"
   elif curl -fsS -o /dev/null -H 'content-type: application/json' -d '{"kind":"stall"}' "$control"; then
     stalled=yes
@@ -827,6 +883,16 @@ if [ "$e1_ok" = yes ]; then
     fail "E2: the port-forward to the fake origin's control API ended before the stall was cleared"
   elif ! curl -fsS -o /dev/null -X DELETE "$control"; then
     fail "E2: the fake origin's control API did not clear the stall"
+  else
+    stall_pending=""
+  fi
+  # The stall is still in force: clear it another way, or E3 and E4 would judge a stalled stream.
+  if [ -n "$stall_pending" ]; then
+    if clear_origin_faults; then
+      stall_pending=""
+    else
+      fail "E2: the stall could not be cleared another way either"
+    fi
   fi
   cleared_at="$EPOCHREALTIME"
   budget=$((2 * TARGET_DURATION))
@@ -838,6 +904,7 @@ if [ "$e1_ok" = yes ]; then
     record "E2 up after clearing: ${took:-over 30} s (budget ${budget} s; worst case ${E2_UP_WORST} s) FAIL"
   fi
   if [ -n "$control_forward" ]; then kill "$control_forward" 2>/dev/null || true; fi
+  control_forward=""
 fi
 
 # E3: scale the agents to zero: every endpoint unknown within 30 s and none down; scale back
