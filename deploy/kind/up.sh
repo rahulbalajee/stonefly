@@ -118,22 +118,88 @@ else
   echo "the fake origin's Service is at ${wanted_ip} or not created yet"
 fi
 
-# Whether the agent token Secret holds a token the database knows and has not revoked. Only the
+# Runs one query in kind's PostgreSQL. Sets query_out to its answer and returns 0, or returns 1
+# with query_error holding the last line kubectl or psql wrote to stderr: a query that failed
+# says nothing about the data, so callers never read it as an answer.
+sql_answer() {
+  local err
+  err="$(mktemp)"
+  query_out=""
+  query_error=""
+  if query_out="$(kubectl --context "$CONTEXT" -n stonefly-deps exec deploy/postgres -- \
+    psql -U stonefly -d stonefly -v ON_ERROR_STOP=1 -Atc "$1" 2>"$err")"; then
+    rm -f "$err"
+    return 0
+  fi
+  query_error="$(tail -n1 "$err")"
+  rm -f "$err"
+  return 1
+}
+
+# Reads whether the agent token Secret holds a token the database knows and has not revoked,
+# into token_state: "live", or "not live" when the Secret, its entry, the agent_tokens table or
+# an unrevoked row with the token's SHA-256 is missing (a fresh cluster, a PostgreSQL pod that
+# lost its emptyDir, a revoked token). Returns 1, with token_problem saying why, when it could
+# not find out: a kubectl or psql call failed or answered something unexpected. Only the
 # token's SHA-256 leaves the Secret, which is all the database stores of it anyway; the token
-# itself is never printed. False when the Secret or the agent_tokens table is missing (a fresh
-# cluster, or a PostgreSQL pod that lost its emptyDir).
-agent_token_live() {
-  local digest live
-  if [ -z "$(kubectl --context "$CONTEXT" -n stonefly get secret "$AGENT_TOKEN_SECRET" \
-    --ignore-not-found -o name)" ]; then
+# itself is never printed.
+read_agent_token_state() {
+  local secret digest
+  token_state=""
+  token_problem=""
+  if ! secret="$(kubectl --context "$CONTEXT" -n stonefly get secret "$AGENT_TOKEN_SECRET" \
+    --ignore-not-found -o name 2>&1)"; then
+    token_problem="reading Secret ${AGENT_TOKEN_SECRET} failed: ${secret}"
     return 1
   fi
-  digest="$(kubectl --context "$CONTEXT" -n stonefly get secret "$AGENT_TOKEN_SECRET" \
-    -o "jsonpath={.data.${AGENT_TOKEN_ENTRY}}" | base64 -d | shasum -a 256 | cut -c1-64)"
-  live="$(kubectl --context "$CONTEXT" -n stonefly-deps exec deploy/postgres -- \
-    psql -U stonefly -d stonefly -Atc "select count(*) from agent_tokens
-      where token_hash = decode('${digest}', 'hex') and revoked_at is null" 2>/dev/null || true)"
-  [ "$live" = 1 ]
+  if [ -z "$secret" ]; then
+    token_state="not live"
+    return 0
+  fi
+  # pipefail: a failed read fails the whole pipeline instead of hashing nothing.
+  if ! digest="$(kubectl --context "$CONTEXT" -n stonefly get secret "$AGENT_TOKEN_SECRET" \
+    -o "jsonpath={.data.${AGENT_TOKEN_ENTRY}}" | base64 -d | shasum -a 256 | cut -c1-64)" \
+    || ! [[ "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+    token_problem="reading the token's digest from Secret ${AGENT_TOKEN_SECRET} failed"
+    return 1
+  fi
+  if ! sql_answer "select to_regclass('public.agent_tokens') is not null"; then
+    token_problem="asking PostgreSQL for the agent_tokens table failed: ${query_error}"
+    return 1
+  fi
+  case "$query_out" in
+    f) token_state="not live"; return 0 ;;
+    t) ;;
+    *) token_problem="PostgreSQL answered '${query_out}' when asked for the agent_tokens table"; return 1 ;;
+  esac
+  if ! sql_answer "select count(*) from agent_tokens
+      where token_hash = decode('${digest}', 'hex') and revoked_at is null"; then
+    token_problem="asking PostgreSQL whether the token is live failed: ${query_error}"
+    return 1
+  fi
+  case "$query_out" in
+    1) token_state="live" ;;
+    0) token_state="not live" ;;
+    *) token_problem="PostgreSQL answered '${query_out}' when asked whether the token is live"; return 1 ;;
+  esac
+}
+
+# Whether the agent token Secret holds a live token: 0 if it does, 1 if the cluster answered
+# that it does not. A read that failed is not an answer: it is tried again, and after five
+# failures up.sh stops without revoking or replacing anything. Taking a brief failure on a
+# re-run for "not live" would scale the agents to zero, revoke a valid token and mint another.
+agent_token_live() {
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    if read_agent_token_state; then
+      [ "$token_state" = live ]
+      return
+    fi
+    echo "could not tell whether the agent token is live (attempt ${attempt} of 5): ${token_problem}" >&2
+    [ "$attempt" = 5 ] || sleep 3
+  done
+  echo "stopping: could not read whether Secret ${AGENT_TOKEN_SECRET} holds a live agent token, so nothing was revoked or replaced; run up.sh again once the cluster answers" >&2
+  exit 1
 }
 
 # stonefly-server's agent-token command, run in the server's pod: it has the database URL and
@@ -143,12 +209,39 @@ agent_token_command() {
     /usr/local/bin/stonefly-server agent-token "$@"
 }
 
+# Revokes every unrevoked agent token of the tenant named AGENT_TOKEN_NAME, through the
+# agent-token command, which records each in the audit log. `$1` says which they are, for the
+# messages. The ids come from the table, by an exact column list: `agent-token list` prints a
+# table for people only, with no machine-readable form, and its columns are not a contract.
+# Returns 1, saying why, when the lookup or a revoke fails.
+revoke_tokens_named() {
+  local id
+  if ! sql_answer "select t.id from agent_tokens t join tenants n on n.id = t.tenant_id
+      where n.slug = '${AGENT_TOKEN_TENANT}' and t.name = '${AGENT_TOKEN_NAME}'
+        and t.revoked_at is null order by t.created_at"; then
+    echo "could not list the agent tokens named ${AGENT_TOKEN_NAME}: ${query_error}" >&2
+    return 1
+  fi
+  for id in $query_out; do
+    if ! [[ "$id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+      echo "listing the agent tokens named ${AGENT_TOKEN_NAME} answered '${id}', not a token id" >&2
+      return 1
+    fi
+  done
+  for id in $query_out; do
+    echo "revoking $1 agent token ${id}"
+    if ! agent_token_command revoke --tenant "$AGENT_TOKEN_TENANT" --id "$id" >/dev/null; then
+      echo "could not revoke agent token ${id}" >&2
+      return 1
+    fi
+  done
+}
+
 # Creates the agent token and puts it straight into its Secret: from the command's output
 # through a pipe into `kubectl create secret`, never a file, a variable, an argument or the
 # terminal. `create`, not `apply`, which would copy it into an annotation. The token is the
 # only output line of its shape (sfa_ and 64 hexadecimal characters).
 create_agent_token() {
-  local stale
   # The tenant the token belongs to is the dev user's, which the API provisions on its first
   # request.
   wait_for_api
@@ -157,12 +250,7 @@ create_agent_token() {
   check_base_cluster || exit 1
   # A live token of the same name is left over from an earlier run whose Secret went stale or
   # missing. Revoke it, so its name is free and nothing it granted outlives it.
-  stale="$(agent_token_command list --tenant "$AGENT_TOKEN_TENANT" \
-    | awk -v name="$AGENT_TOKEN_NAME" 'NR > 1 && $4 == "-" && $5 == name { print $1 }')"
-  for id in $stale; do
-    echo "revoking the stale agent token ${id}"
-    agent_token_command revoke --tenant "$AGENT_TOKEN_TENANT" --id "$id" >/dev/null
-  done
+  revoke_tokens_named "the stale" || exit 1
   kubectl --context "$CONTEXT" -n stonefly delete secret "$AGENT_TOKEN_SECRET" --ignore-not-found
   if ! agent_token_command create --tenant "$AGENT_TOKEN_TENANT" --name "$AGENT_TOKEN_NAME" \
     --region "$AGENT_REGION" \
@@ -171,6 +259,12 @@ create_agent_token() {
       --from-file="${AGENT_TOKEN_ENTRY}=/dev/stdin" >/dev/null \
     || ! agent_token_live; then
     kubectl --context "$CONTEXT" -n stonefly delete secret "$AGENT_TOKEN_SECRET" --ignore-not-found
+    # The token may have been made although no Secret holds it now: the Secret write failed,
+    # or the exec's stream broke after the server had stored it. Nobody could ever present
+    # it, so it must not stay live. Every live token of this name was revoked just above, so
+    # any live one now is the one just made.
+    revoke_tokens_named "the unused" \
+      || echo "a token named ${AGENT_TOKEN_NAME} may still be live; the next run of up.sh revokes it" >&2
     echo "could not put a live agent token into Secret ${AGENT_TOKEN_SECRET}" >&2
     exit 1
   fi
