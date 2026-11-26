@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 # Helpers shared by up.sh, smoke.sh and load.sh, sourced after each sets CLUSTER, CONTEXT and
-# BASE. Not run on its own.
+# BASE. Not run on its own. Written for bash 3.2 as well, so require_bash5 can run under it.
+
+# Stops the script at once unless it runs under bash 5 or newer. smoke.sh and load.sh time what
+# they check with EPOCHREALTIME, which bash has had since 5.0. macOS's own /bin/bash is 3.2,
+# where the variable is unset: `set -u` would stop smoke.sh at its first use with a message that
+# names neither the cause nor the fix, and load.sh only after it has upgraded the release.
+require_bash5() {
+  if [ "${BASH_VERSINFO[0]:-0}" -ge 5 ]; then return 0; fi
+  echo "${0} needs bash 5 or newer (it reads EPOCHREALTIME), but runs under bash ${BASH_VERSION:-unknown} (${BASH:-unknown})." >&2
+  echo "macOS's /bin/bash is 3.2. Install a current bash with 'brew install bash' and put Homebrew's bin directory before /bin on PATH (the script's '#!/usr/bin/env bash' and just then pick it), or run it as: \"\$(brew --prefix)/bin/bash\" ${0}" >&2
+  exit 2
+}
 
 # Port-forwards started by port_forward, and kubectl's output for each; stop_port_forwards
 # (called from the scripts' EXIT traps) ends them and removes the files.

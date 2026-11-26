@@ -8,7 +8,8 @@
 # STONEFLY_KIND_CLUSTER and STONEFLY_KIND_HOST_PORT pick another cluster, as for up.sh; the
 # smoke stops before changing anything unless the API on that port is that cluster's own, and
 # its port-forwards take local ports the system picks, so two runs on two clusters never mix.
-# Needs curl, jq, kubectl and pnpm (for Playwright).
+# Needs bash 5 (macOS's /bin/bash is 3.2: brew install bash), curl, jq, kubectl and pnpm (for
+# Playwright).
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -18,6 +19,7 @@ CONTEXT="kind-${CLUSTER}"
 BASE="http://localhost:${STONEFLY_KIND_HOST_PORT:-8088}"
 # shellcheck source=deploy/kind/lib.sh
 . deploy/kind/lib.sh
+require_bash5
 failures=0
 started_at="$EPOCHREALTIME"
 # Names this run's channel and in-cluster helpers, so runs never mix.

@@ -41,7 +41,7 @@
 # STONEFLY_LOAD_WARMUP seconds after every stream is up before the window opens (60: each
 # rendition's segment is then sampled once a minute), STONEFLY_LOAD_SAMPLE seconds between
 # resource readings (10), STONEFLY_LOAD_OUT a directory to keep the raw readings in (none).
-# Needs curl, jq, kubectl and helm.
+# Needs bash 5 (macOS's /bin/bash is 3.2: brew install bash), curl, jq, kubectl and helm.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -51,6 +51,7 @@ CONTEXT="kind-${CLUSTER}"
 BASE="http://localhost:${STONEFLY_KIND_HOST_PORT:-8088}"
 # shellcheck source=deploy/kind/lib.sh
 . deploy/kind/lib.sh
+require_bash5
 STREAMS="${STONEFLY_LOAD_STREAMS:-300}"
 WINDOW="${STONEFLY_LOAD_SECONDS:-900}"
 WARMUP="${STONEFLY_LOAD_WARMUP:-60}"

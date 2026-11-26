@@ -5,14 +5,16 @@
 macOS with Homebrew:
 
 ```sh
-brew install just pnpm kind kubernetes-cli helm kubeconform jq cargo-nextest cargo-deny \
+brew install bash just pnpm kind kubernetes-cli helm kubeconform jq cargo-nextest cargo-deny \
   cargo-llvm-cov sqlx-cli cargo-binstall
 cargo binstall cargo-machete
 rustup component add llvm-tools-preview
 ```
 
 Docker Desktop must be running. Rust comes from `rust-toolchain.toml` (rustup installs it on
-first use); Node.js from `web/.node-version`. `just doctor` checks all of it.
+first use); Node.js from `web/.node-version`. The kind scripts (`deploy/kind/smoke.sh` and
+`load.sh`) need bash 5 and macOS's own `/bin/bash` is 3.2, so Homebrew's bin directory must
+come before `/bin` on `PATH`, as Homebrew's shell setup puts it. `just doctor` checks all of it.
 
 ## Definition of done
 

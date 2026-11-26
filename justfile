@@ -27,6 +27,18 @@ doctor:
             printf '  %-16s MISSING\n' "$name"; missing=1
         fi
     }
+    echo "Shell"
+    # deploy/kind/smoke.sh and load.sh need bash 5 (EPOCHREALTIME). They run the first bash on
+    # PATH ('#!/usr/bin/env bash'), which is what `bash` finds here; macOS's /bin/bash is 3.2.
+    bash_major="$(bash -c 'echo "${BASH_VERSINFO[0]}"' 2>/dev/null)"
+    bash_text="$(bash -c 'echo "${BASH_VERSION} (${BASH})"' 2>/dev/null)"
+    if [ "${bash_major:-0}" -ge 5 ] 2>/dev/null; then
+        printf '  %-16s %s\n' bash "$bash_text"
+    else
+        printf '  %-16s %s: need 5 or newer (brew install bash; Homebrew before /bin on PATH)\n' \
+            bash "${bash_text:-MISSING}"
+        missing=1
+    fi
     echo "Rust"
     check rustc           rustc --version
     check cargo           cargo --version
