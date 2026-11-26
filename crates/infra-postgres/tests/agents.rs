@@ -1969,8 +1969,18 @@ async fn ingestion_runs_no_more_transactions_at_once_than_its_connections(pool: 
             ingest_through(&store, 20 + i, &report, &ids).await
         }));
     }
+    // Wait for the two transactions the connections allow to reach the lock, however slowly a
+    // loaded machine schedules them; then hold, so a third that wrongly began would arrive too.
+    // Read from a connection of its own: inside the gate's transaction pg_stat_activity is a
+    // snapshot taken at the first read, so polling there would never see a later arrival.
+    let mut watcher = pool.acquire().await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while waiting_for_locks(&mut watcher).await < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(waiting_for_locks(&mut watcher).await, 2);
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(waiting_for_locks(&mut gate).await, 2);
+    assert_eq!(waiting_for_locks(&mut watcher).await, 2);
     gate.commit().await.unwrap();
     for writer in writers {
         assert!(matches!(
