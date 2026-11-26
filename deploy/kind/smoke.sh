@@ -727,12 +727,16 @@ if [ -z "$agent_pod" ]; then
   fail "no running agent pod to check its network from"
 else
   net_container="smoke-net-${run}"
+  # A public address, as a literal so DNS plays no part: Cloudflare's anycast resolver, which
+  # answers TCP 443 from anywhere with internet.
+  public_address=1.1.1.1
   net_script='reach() { if nc -z -w 3 "$2" "$3" 2>/dev/null; then echo "$1 open"; else echo "$1 closed"; fi; }
 reach agent-port stonefly-server-agent.stonefly.svc.cluster.local 8081
 reach origin-media stonefly-testorigin.stonefly.svc.cluster.local 8080
 reach postgres postgres.stonefly-deps.svc.cluster.local 5432
 reach server-ops stonefly-server-ops.stonefly.svc.cluster.local 9090
-reach kubernetes-api kubernetes.default.svc.cluster.local 443'
+reach kubernetes-api kubernetes.default.svc.cluster.local 443
+reach internet '"${public_address}"' 443'
   kubectl --context "$CONTEXT" -n stonefly debug "pod/${agent_pod}" --image="$BUSYBOX" \
     --profile=restricted --container="$net_container" --quiet -- sh -c "$net_script" >/dev/null \
     || fail "could not add a network check container to ${agent_pod}"
@@ -770,6 +774,19 @@ reach kubernetes-api kubernetes.default.svc.cluster.local 443'
       fail "an agent pod reached $1 ($2:$3): ${reached:-no output}"
     fi
   done
+  # The agents must still reach the internet. Every refusal above also passes when the internet
+  # rule drops all public egress (an except entry, its ports, a CNI reading the ipBlock its own
+  # way), and E1 to E4 never leave the cluster, so only this check sees it. On a real cluster
+  # every stream's fetch would fail as a network error, which reads down: a page for every
+  # stream at once. Judged only when the stranger pod reaches the same address: a cluster with
+  # no internet (an offline laptop) skips it with a line saying so, and fails nothing.
+  if ! stranger_reaches "$public_address" 443; then
+    printf '  skip  %s\n' "an agent pod reaches the internet: not judged, the unrestricted stranger pod cannot reach ${public_address}:443 either (no internet from this cluster)"
+  elif [ "$(verdict internet)" = open ]; then
+    pass "an agent pod reaches a public address (${public_address}:443), as a pod without egress rules does"
+  else
+    fail "an agent pod cannot reach a public address (${public_address}:443), which a pod without egress rules can: the agents' internet rule lets nothing out: ${reached:-no output}"
+  fi
 fi
 
 # The same from inside the agent: its fetch policy refuses a private address outside the
