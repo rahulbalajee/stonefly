@@ -69,7 +69,12 @@ enum Mode {
         entries: Vec<LadderEntry>,
     },
     /// The URL is a rendition's own playlist: the stream has one rendition and no ladder.
-    Direct { key: RenditionKey },
+    /// `ladder_seen` while the latest answer of the URL that could be parsed was a
+    /// multivariant playlist (see [`Plan::ladder_at_direct_url`]).
+    Direct {
+        key: RenditionKey,
+        ladder_seen: bool,
+    },
 }
 
 impl std::fmt::Debug for Mode {
@@ -81,7 +86,11 @@ impl std::fmt::Debug for Mode {
                 .field("base", &Shown(base))
                 .field("entries", entries)
                 .finish(),
-            Self::Direct { key } => f.debug_struct("Direct").field("key", key).finish(),
+            Self::Direct { key, ladder_seen } => f
+                .debug_struct("Direct")
+                .field("key", key)
+                .field("ladder_seen", ladder_seen)
+                .finish(),
         }
     }
 }
@@ -340,7 +349,48 @@ impl Plan {
     pub(crate) fn became_direct(&mut self, key: RenditionKey) {
         self.ladder_in_flight = false;
         self.renditions.entry(key.clone()).or_default().in_flight = true;
-        self.mode = Mode::Direct { key };
+        self.mode = Mode::Direct {
+            key,
+            ladder_seen: false,
+        };
+    }
+
+    /// The URL, read as the direct playlist `key`, answered with a multivariant playlist `view`
+    /// served from `base`. A URL first read as a media playlist can still be a ladder (a
+    /// packager building its ladder, a failover origin), and read as a media playlist for
+    /// good it would fail every read once its ladder is served. At the second such answer in
+    /// a row the plan reads it as the ladder from now on, and the read is the ladder's:
+    /// `true`. The first alone is a failed read of `key`, which the caller records: one failed
+    /// read never warns, and a stream of one rendition whose origin once serves a ladder stays
+    /// direct (as a ladder, every media playlist it then serves would be a failed ladder
+    /// read). A media playlist breaks the row; a failed read shows neither and leaves it.
+    /// `false` in any other mode.
+    pub(crate) fn ladder_at_direct_url(
+        &mut self,
+        started: Instant,
+        key: &RenditionKey,
+        base: &Url,
+        view: &LadderView,
+    ) -> bool {
+        let Mode::Direct {
+            key: direct,
+            ladder_seen,
+        } = &mut self.mode
+        else {
+            return false;
+        };
+        if direct != key {
+            return false;
+        }
+        if !*ladder_seen {
+            *ladder_seen = true;
+            return false;
+        }
+        tracing::info!("the endpoint's URL serves a ladder now: reading it as one");
+        // Its state was the media playlist's, in flight for the read that showed the ladder.
+        self.renditions.remove(key);
+        self.ladder_read(started, base, view);
+        true
     }
 
     /// A rendition whose URI does not resolve fell due: nothing was requested, and it counts
@@ -386,6 +436,12 @@ impl Plan {
         state.ok = Some(read.is_some());
         let target = state.target.unwrap_or(default);
         state.next_read = Some(started + if changed { target } else { target / 2 });
+        if read.is_some()
+            && let Mode::Direct { ladder_seen, .. } = &mut self.mode
+        {
+            // A media playlist again: the ladder it answered with before was a one-off.
+            *ladder_seen = false;
+        }
         self.widen_or_narrow(read.is_some());
     }
 
@@ -428,7 +484,7 @@ impl Plan {
     fn playlists(&self, url: &Url) -> Vec<Result<Target, RenditionKey>> {
         match &self.mode {
             Mode::Unknown => Vec::new(),
-            Mode::Direct { key } => vec![Ok(Target {
+            Mode::Direct { key, .. } => vec![Ok(Target {
                 key: key.clone(),
                 url: url.clone(),
             })],
@@ -463,7 +519,7 @@ impl Plan {
     fn target_keys(&self) -> Vec<RenditionKey> {
         match &self.mode {
             Mode::Unknown => Vec::new(),
-            Mode::Direct { key } => vec![key.clone()],
+            Mode::Direct { key, .. } => vec![key.clone()],
             Mode::Ladder { entries, .. } => self
                 .selected(entries)
                 .into_iter()
@@ -495,7 +551,7 @@ impl Plan {
     fn lowest_key(&self) -> Option<&RenditionKey> {
         match &self.mode {
             Mode::Unknown => None,
-            Mode::Direct { key } => Some(key),
+            Mode::Direct { key, .. } => Some(key),
             Mode::Ladder { entries, .. } => {
                 let variants: Vec<&LadderEntry> =
                     entries.iter().filter(|entry| entry.variant).collect();
@@ -581,7 +637,7 @@ impl Plan {
     fn ladder_order(&self) -> Vec<RenditionKey> {
         match &self.mode {
             Mode::Unknown => Vec::new(),
-            Mode::Direct { key } => vec![key.clone()],
+            Mode::Direct { key, .. } => vec![key.clone()],
             Mode::Ladder { entries, .. } => entries.iter().map(|entry| entry.key.clone()).collect(),
         }
     }

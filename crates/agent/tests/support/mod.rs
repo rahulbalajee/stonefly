@@ -225,6 +225,18 @@ pub(crate) fn split(
     (polls, samples)
 }
 
+/// What `/master.m3u8` of a [`LadderHttp`] answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MasterAnswer {
+    /// 404, as before a stream starts.
+    NotFound,
+    /// The media playlist of the first rendition, as a packager building its ladder or a
+    /// failover origin may serve at the ladder's URL.
+    Media,
+    /// The multivariant playlist.
+    Ladder,
+}
+
 /// A ladder of `renditions` variants (`r0/index.m3u8`, ...) at `/master.m3u8`, behind the
 /// session's HTTP port, whose media playlists never change unless [`LadderHttp::live`]. Every
 /// playlist answer takes `delay`; the most playlist fetches in flight at once is kept, and
@@ -238,6 +250,8 @@ pub(crate) struct LadderHttp {
     unresolvable: Option<usize>,
     /// Renditions below this index answer 404.
     failing: usize,
+    /// What `/master.m3u8` answers from each second of the test on, in order.
+    master: Vec<(u64, MasterAnswer)>,
     in_flight: AtomicUsize,
     peak: AtomicUsize,
     served: Mutex<Vec<String>>,
@@ -253,6 +267,7 @@ impl LadderHttp {
             segment_delay: Duration::ZERO,
             unresolvable: None,
             failing: 0,
+            master: vec![(0, MasterAnswer::Ladder)],
             in_flight: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             served: Mutex::new(Vec::new()),
@@ -270,6 +285,13 @@ impl LadderHttp {
     /// open), keyed `http://[::1/r<index>/index.m3u8`.
     pub(crate) fn unresolvable(mut self, index: usize) -> Self {
         self.unresolvable = Some(index);
+        self
+    }
+
+    /// `/master.m3u8` answers each of `answers` from its second of the test on (the ladder
+    /// before the first).
+    pub(crate) fn master(mut self, answers: &[(u64, MasterAnswer)]) -> Self {
+        self.master.extend_from_slice(answers);
         self
     }
 
@@ -296,6 +318,18 @@ impl LadderHttp {
 
     fn body(&self, path: &str) -> Option<String> {
         if path == "/master.m3u8" {
+            let now = self.clock.elapsed().as_secs();
+            let answer = self
+                .master
+                .iter()
+                .rev()
+                .find(|(from, _)| *from <= now)
+                .map_or(MasterAnswer::Ladder, |(_, answer)| *answer);
+            match answer {
+                MasterAnswer::NotFound => return None,
+                MasterAnswer::Media => return self.media(0),
+                MasterAnswer::Ladder => {}
+            }
             let mut body = String::from("#EXTM3U\n");
             for index in 0..self.renditions {
                 let host = if self.unresolvable == Some(index) {
@@ -315,6 +349,11 @@ impl LadderHttp {
             .strip_suffix("/index.m3u8")?
             .parse()
             .ok()?;
+        self.media(index)
+    }
+
+    /// The media playlist of rendition `index`, `None` when it fails or is not listed.
+    fn media(&self, index: usize) -> Option<String> {
         let newest = if self.live {
             3 + self.clock.elapsed().as_secs() / 4
         } else {

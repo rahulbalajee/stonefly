@@ -19,7 +19,7 @@ use stonefly_agent_core::session::{ProbeSessions, SessionSettings};
 use stonefly_agent_core::sink::{Item, ObservationSink, Observed};
 use stonefly_agent_core::supervisor::SessionFactory;
 use stonefly_domain::probe::{
-    CheckKind, CheckSet, EndpointState, Level, ProbeProfile, ProfileKind, Status,
+    CheckKind, CheckSet, EndpointState, Level, ProbeProfile, ProfileKind, Status, StatusChange,
 };
 use stonefly_infra_http::{Fetch, FetchRequest, Limits};
 use stonefly_protocol::{
@@ -31,7 +31,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use support::{LadderHttp, OriginHttp, PausedClock, START, assignment, origin, profile, split};
+use support::{
+    LadderHttp, MasterAnswer, OriginHttp, PausedClock, START, assignment, origin, profile, split,
+};
 
 const MASTER: &str = "http://origin.example/live/demo/master.m3u8";
 
@@ -696,53 +698,9 @@ async fn a_ladder_over_the_limit_whose_probed_renditions_all_fail_goes_down() {
     // (ADR 0012), the blind spot where down is impossible.
     let clock = PausedClock::new();
     let http = Arc::new(LadderHttp::new(&clock, 100, Duration::from_millis(10)).failing(64));
-    let (sink, mut receiver) = ObservationSink::channel(100_000);
-    let sessions = ProbeSessions::new(
-        Arc::new(Registries::builtin()),
-        http.clone(),
-        Arc::new(clock.clone()),
-        sink,
-        SessionSettings::default(),
-    );
-    let stop = CancellationToken::new();
-    let task = sessions.start(
-        assignment(
-            "http://origin.example/master.m3u8",
-            profile("standard"),
-            None,
-            &[],
-        ),
-        stop.clone(),
-    );
-    sleep(40.0).await;
-    stop.cancel();
-    task.await.unwrap();
-    let mut observed = Vec::new();
-    while let Ok(item) = receiver.try_recv() {
-        observed.push(item);
-    }
+    let observed = session_over(http.clone(), &clock, profile("standard"), 40.0).await;
 
-    // Judged as ingestion judges them, one observation after another in the order reported.
-    let thresholds = ProbeProfile::builtin(ProfileKind::Standard).thresholds;
-    let mut state = EndpointState::new();
-    for item in &observed {
-        let mut report = EndpointReport {
-            endpoint_id: item.endpoint_id,
-            generation: item.generation,
-            clock_offset: item.clock_offset,
-            polls: Vec::new(),
-            samples: Vec::new(),
-        };
-        match &item.item {
-            Item::Poll(poll) => report.polls.push(poll.clone()),
-            Item::Sample(sample) => report.samples.push(sample.clone()),
-        }
-        state.apply(
-            &report.observations().unwrap(),
-            &CheckSet::transport(),
-            &thresholds,
-        );
-    }
+    let (state, _) = judged(&observed);
     assert_eq!(state.status(), Status::Down, "{}", state.reason());
     let unreachable = state.result(CheckKind::ManifestUnreachable).unwrap();
     assert_eq!(unreachable.verdict.level, Level::Fail, "{unreachable:?}");
@@ -764,6 +722,114 @@ async fn a_ladder_over_the_limit_whose_probed_renditions_all_fail_goes_down() {
         .filter(|path| path.ends_with("index.m3u8"))
         .collect();
     assert_eq!(requested.len(), 64, "nothing past the limit is requested");
+}
+
+/// Runs one session of `http://origin.example/master.m3u8` over `http` for `seconds`; what it
+/// reported, in order.
+async fn session_over(
+    http: Arc<dyn Http>,
+    clock: &PausedClock,
+    probe: stonefly_protocol::ProbeSettings,
+    seconds: f64,
+) -> Vec<Observed> {
+    let (sink, mut receiver) = ObservationSink::channel(100_000);
+    let sessions = ProbeSessions::new(
+        Arc::new(Registries::builtin()),
+        http,
+        Arc::new(clock.clone()),
+        sink,
+        SessionSettings::default(),
+    );
+    let stop = CancellationToken::new();
+    let task = sessions.start(
+        assignment("http://origin.example/master.m3u8", probe, None, &[]),
+        stop.clone(),
+    );
+    sleep(seconds).await;
+    stop.cancel();
+    task.await.unwrap();
+    let mut observed = Vec::new();
+    while let Ok(item) = receiver.try_recv() {
+        observed.push(item);
+    }
+    observed
+}
+
+/// Judged as ingestion judges them, one observation after another in the order reported: the
+/// endpoint's state at the end, and every change of status on the way.
+fn judged(observed: &[Observed]) -> (EndpointState, Vec<StatusChange>) {
+    let thresholds = ProbeProfile::builtin(ProfileKind::Standard).thresholds;
+    let mut state = EndpointState::new();
+    let mut changes = Vec::new();
+    for item in observed {
+        let mut report = EndpointReport {
+            endpoint_id: item.endpoint_id,
+            generation: item.generation,
+            clock_offset: item.clock_offset,
+            polls: Vec::new(),
+            samples: Vec::new(),
+        };
+        match &item.item {
+            Item::Poll(poll) => report.polls.push(poll.clone()),
+            Item::Sample(sample) => report.samples.push(sample.clone()),
+        }
+        changes.extend(state.apply(
+            &report.observations().unwrap(),
+            &CheckSet::transport(),
+            &thresholds,
+        ));
+    }
+    (state, changes)
+}
+
+/// Each change of status, in order.
+fn transitions(changes: &[StatusChange]) -> Vec<Status> {
+    changes.iter().map(|change| change.to).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_url_first_read_as_a_media_playlist_is_read_as_the_ladder_it_turns_out_to_be() {
+    // The endpoint's URL is a ladder, but for its first 20 s it serves one rendition's media
+    // playlist (a packager building its ladder, a failover origin), so the session took it for
+    // a stream of one rendition. Once the URL serves its ladder, the session reads the ladder
+    // and its renditions: the stream plays throughout, so the endpoint never reads down.
+    let clock = PausedClock::new();
+    let http = Arc::new(
+        LadderHttp::new(&clock, 3, Duration::from_millis(10))
+            .live()
+            .master(&[(0, MasterAnswer::Media), (20, MasterAnswer::Ladder)]),
+    );
+    let observed = session_over(http.clone(), &clock, profile("standard"), 60.0).await;
+
+    let (state, changes) = judged(&observed);
+    assert_eq!(state.status(), Status::Up, "{}", state.reason());
+    assert_eq!(
+        transitions(&changes),
+        [Status::Up],
+        "up once, and never down or degraded after: {changes:?}"
+    );
+    // The ladder was read once it was served, then every 30 s, and its renditions with it.
+    let (polls, _) = split(&observed);
+    let ladders: Vec<f64> = polls
+        .iter()
+        .filter_map(|poll| poll.ladder.as_ref())
+        .filter(|ladder| matches!(ladder.outcome, LadderOutcome::Ok { .. }))
+        .map(|ladder| seconds_since_start(ladder.started_at))
+        .collect();
+    assert!(
+        ladders.len() >= 2 && ladders[0] < 24.0,
+        "the ladder read at {ladders:?}"
+    );
+    let read_after: BTreeSet<String> = polls
+        .iter()
+        .flat_map(|poll| &poll.renditions)
+        .filter(|read| seconds_since_start(read.started_at) >= 30.0)
+        .map(|read| read.rendition.clone())
+        .collect();
+    assert_eq!(
+        read_after,
+        BTreeSet::from(["r0/index.m3u8", "r1/index.m3u8", "r2/index.m3u8"].map(str::to_owned))
+    );
 }
 
 #[tokio::test(start_paused = true)]

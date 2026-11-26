@@ -4,7 +4,9 @@
 - Date: 2026-11-23
 - Amended: 2026-11-24 (live edge growth measured against the playlist's staleness; a timeline
   break the playlist signals, with a timestamp jump, starts the live edge afresh, and so does a
-  read that cannot show whether the timestamps jump before segments it lists first)
+  read that cannot show whether the timestamps jump before segments it lists first);
+  2026-11-26 (an endpoint URL first read as a media playlist is read as its ladder once it
+  serves one)
 
 ## Context
 
@@ -41,6 +43,17 @@ every stream.
   as the whole ladder, so the endpoint reads degraded while they play and goes down when every
   one of them fails. Listing the others unread would make down impossible for as long as the
   ladder stays that long.
+- The agent learns what the endpoint's URL is from its answers. A URL whose first answer is a
+  media playlist is read as the stream's only rendition. When it later answers with a
+  multivariant playlist at two reads in a row (a packager that served one rendition while it
+  built its ladder, a failover origin), it is read as that ladder from then on, and the second
+  answer is the ladder's read: a healthy ladder never reads down for having once looked like a
+  single rendition. The first such answer alone is one failed read, which never warns, so a
+  stream of one rendition whose origin once serves a ladder stays as it is. There is no way
+  back: a ladder's URL that answers with a media playlist is an invalid multivariant playlist,
+  down after 15 s and up again at its next good read. Read as one rendition instead, the
+  server would keep the ladder's renditions listed and, once forgotten, unread, where down is
+  impossible.
 - A channel takes the worst known status of its endpoints, and is unknown only when all of
   them are.
 - The endpoint is judged after every observation in a report, in time order, and each change

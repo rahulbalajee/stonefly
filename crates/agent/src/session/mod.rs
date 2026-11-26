@@ -27,7 +27,7 @@ use jiff::SignedDuration;
 use stonefly_application::ports::Clock;
 use stonefly_domain::probe as domain;
 use stonefly_infra_http::{Fetch, Redaction, RequestKind};
-use stonefly_infra_media::{ManifestReader, ManifestView};
+use stonefly_infra_media::{LadderView, ManifestReader, ManifestView};
 use stonefly_protocol::{Assignment, LadderRead, Poll, RenditionRead, Sample, Source};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
@@ -430,9 +430,7 @@ impl Session {
         } = done;
         let (ladder, rendition) = match playlist {
             Playlist::Ladder => self.ladder_read(started, &fetch),
-            Playlist::Rendition(target) => {
-                (None, Some(self.rendition_read(started, target, &fetch)))
-            }
+            Playlist::Rendition(target) => self.rendition_read(started, target, &fetch),
             // Never fetched: reported as it falls due, in `start_due`.
             Playlist::Unresolvable(key) => (None, Some(self.unresolvable_read(started, key))),
         };
@@ -489,13 +487,9 @@ impl Session {
             Ok(body) => match self.reader.view(body) {
                 Ok(ManifestView::Ladder(view)) => {
                     let view = ladder::within(view, self.parts.settings.max_renditions);
-                    let read = domain::LadderRead {
-                        started_at: fetch.record.started_at,
-                        outcome: domain::LadderOutcome::Ok(view.snapshot.clone()),
-                    };
                     // Renditions are relative to where the ladder came from, after redirects.
                     self.plan.ladder_read(started, fetch.final_url(), &view);
-                    return (Some(LadderRead::from_domain(&read, request)), None);
+                    return (Some(ladder_ok(fetch, &view)), None);
                 }
                 Ok(ManifestView::Rendition(_)) if self.plan.is_unknown() => {
                     // The endpoint is a rendition's own playlist: one rendition, no ladder.
@@ -505,7 +499,7 @@ impl Session {
                             key,
                             url: self.url.clone(),
                         };
-                        return (None, Some(self.rendition_read(started, target, fetch)));
+                        return self.rendition_read(started, target, fetch);
                     }
                     domain::FetchFailure::new(
                         domain::FailureKind::Invalid,
@@ -527,8 +521,15 @@ impl Session {
         (Some(LadderRead::from_domain(&read, request)), None)
     }
 
-    /// The protocol's read of one rendition; the plan learns of it and its samples start.
-    fn rendition_read(&mut self, started: Instant, target: Target, fetch: &Fetch) -> RenditionRead {
+    /// The protocol's read of one rendition; the plan learns of it and its samples start. A
+    /// direct playlist's URL that has turned out to be a ladder is read as the ladder from
+    /// now on, and the read that showed it is the ladder's ([`Plan::ladder_at_direct_url`]).
+    fn rendition_read(
+        &mut self,
+        started: Instant,
+        target: Target,
+        fetch: &Fetch,
+    ) -> (Option<LadderRead>, Option<RenditionRead>) {
         let mut kept = None;
         let outcome = match &fetch.outcome {
             Err(failure) => domain::ReadOutcome::Failed(failure.clone()),
@@ -538,7 +539,16 @@ impl Session {
                     kept = Some((view, digest(body)));
                     outcome
                 }
-                Ok(ManifestView::Ladder(_)) => {
+                Ok(ManifestView::Ladder(view)) => {
+                    let view = ladder::within(view, self.parts.settings.max_renditions);
+                    if self.plan.ladder_at_direct_url(
+                        started,
+                        &target.key,
+                        fetch.final_url(),
+                        &view,
+                    ) {
+                        return (Some(ladder_ok(fetch, &view)), None);
+                    }
                     domain::ReadOutcome::Failed(domain::FetchFailure::new(
                         domain::FailureKind::Invalid,
                         "a multivariant playlist where a media playlist was",
@@ -563,7 +573,13 @@ impl Session {
         for order in self.plan.samples(Instant::now(), &round_read) {
             self.sample(order);
         }
-        RenditionRead::from_domain(&read, Some(request_record(&fetch.record)))
+        (
+            None,
+            Some(RenditionRead::from_domain(
+                &read,
+                Some(request_record(&fetch.record)),
+            )),
+        )
     }
 
     /// Downloads one segment in the background and reports it when done, unless its rendition
@@ -699,6 +715,15 @@ async fn sleep_until(at: Option<Instant>) {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
     }
+}
+
+/// The protocol's read of the endpoint's URL that answered with the ladder `view`.
+fn ladder_ok(fetch: &Fetch, view: &LadderView) -> LadderRead {
+    let read = domain::LadderRead {
+        started_at: fetch.record.started_at,
+        outcome: domain::LadderOutcome::Ok(view.snapshot.clone()),
+    };
+    LadderRead::from_domain(&read, Some(request_record(&fetch.record)))
 }
 
 /// The key of a rendition read at the endpoint's own URL: the last segment of its path (the
