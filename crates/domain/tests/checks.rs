@@ -1547,6 +1547,43 @@ mod renditions {
             Level::Ok
         );
     }
+
+    #[test]
+    fn failures_of_a_url_that_turns_out_to_be_one_rendition_end_with_its_first_good_read() {
+        // The agent reads an endpoint's URL as a ladder until it knows what it is, so the
+        // failed reads of a URL whose stream has not started yet are the multivariant
+        // playlist's. Once the URL answers as one rendition's media playlist, no ladder read
+        // ever comes to end them: the rendition's first good read does, as the URL has no
+        // multivariant playlist to fail.
+        let mut probe = Probe::default();
+        for offset in [0.0, 10.0, 20.0] {
+            probe.ladder(ladder_failed(at(offset), FailureKind::HttpStatus(404)));
+        }
+        assert_eq!(probe.status(), Status::Down);
+        steady(&mut probe, KEY, 30.0, 6, 1);
+        assert_eq!(
+            probe.verdict(CheckKind::ManifestUnreachable).level,
+            Level::Ok
+        );
+        assert_eq!(probe.status(), Status::Up);
+        // Once a ladder was read, its failures stand until it reads again, renditions or not
+        // (the test above), and so do failures that come after the rendition's good read.
+        let mut probe = Probe::default();
+        steady(&mut probe, KEY, 0.0, 2, 1);
+        for offset in [10.0, 20.0, 30.0] {
+            probe.ladder(ladder_failed(at(offset), FailureKind::HttpStatus(404)));
+        }
+        assert_eq!(
+            probe.verdict(CheckKind::ManifestUnreachable).level,
+            Level::Fail
+        );
+        // A good read from before them, reported late, does not end them either.
+        probe.read(ok_read(KEY, at(8.0), snapshot(3)));
+        assert_eq!(
+            probe.verdict(CheckKind::ManifestUnreachable).level,
+            Level::Fail
+        );
+    }
 }
 
 mod validity {

@@ -6,7 +6,7 @@
   break the playlist signals, with a timestamp jump, starts the live edge afresh, and so does a
   read that cannot show whether the timestamps jump before segments it lists first);
   2026-11-26 (an endpoint URL first read as a media playlist is read as its ladder once it
-  serves one)
+  serves one; a URL that reads as one rendition ends the failures it had while unknown)
 
 ## Context
 
@@ -53,7 +53,10 @@ every stream.
   back: a ladder's URL that answers with a media playlist is an invalid multivariant playlist,
   down after 15 s and up again at its next good read. Read as one rendition instead, the
   server would keep the ladder's renditions listed and, once forgotten, unread, where down is
-  impossible.
+  impossible. Failed reads of the URL before the agent knows what it is (a stream not started
+  yet) count as the multivariant playlist's; when the URL then reads as one rendition's own
+  playlist and no ladder was ever read, the rendition's first good read after them ends them,
+  as a good ladder read would, since that URL has no multivariant playlist to fail.
 - A channel takes the worst known status of its endpoints, and is unknown only when all of
   them are.
 - The endpoint is judged after every observation in a report, in time order, and each change

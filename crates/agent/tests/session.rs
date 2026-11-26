@@ -833,6 +833,36 @@ async fn a_url_first_read_as_a_media_playlist_is_read_as_the_ladder_it_turns_out
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_media_playlist_url_that_failed_before_its_stream_started_reads_up_once_it_plays() {
+    // An endpoint added before its stream starts: its URL answers 404, and the session, not
+    // knowing yet what the URL is, reports each failure as the ladder's, which reads down
+    // after 15 s as it should. Then the stream starts, and the URL is one rendition's media
+    // playlist, read as such: the endpoint must read up again, although no ladder read ever
+    // comes to end the ladder's failures.
+    let clock = PausedClock::new();
+    let http = Arc::new(
+        LadderHttp::new(&clock, 3, Duration::from_millis(10))
+            .live()
+            .master(&[(0, MasterAnswer::NotFound), (30, MasterAnswer::Media)]),
+    );
+    let observed = session_over(http, &clock, profile("standard"), 60.0).await;
+
+    let (state, changes) = judged(&observed);
+    let statuses = transitions(&changes);
+    assert!(statuses.contains(&Status::Down), "{changes:?}");
+    assert_eq!(statuses.last(), Some(&Status::Up), "{changes:?}");
+    assert_eq!(state.status(), Status::Up, "{}", state.reason());
+    let (polls, _) = split(&observed);
+    assert!(
+        polls
+            .iter()
+            .flat_map(|poll| &poll.renditions)
+            .all(|read| read.rendition == "master.m3u8"),
+        "read as its own rendition"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_rendition_whose_uri_does_not_resolve_is_reported_failed_never_left_unread() {
     let clock = PausedClock::new();
     let http = Arc::new(LadderHttp::new(&clock, 3, Duration::from_millis(10)).unresolvable(2));
