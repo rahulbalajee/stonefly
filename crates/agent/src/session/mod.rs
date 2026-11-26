@@ -27,7 +27,7 @@ use jiff::SignedDuration;
 use stonefly_application::ports::Clock;
 use stonefly_domain::probe as domain;
 use stonefly_infra_http::{Fetch, Redaction, RequestKind};
-use stonefly_infra_media::{ManifestReader, ManifestView};
+use stonefly_infra_media::{LadderView, ManifestReader, ManifestView};
 use stonefly_protocol::{Assignment, LadderRead, Poll, RenditionRead, Sample, Source};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
@@ -173,18 +173,28 @@ struct Parts {
 /// The first wait before preparing an unusable assignment again; it doubles on each failure.
 const UNUSABLE_RETRY_FIRST: Duration = Duration::from_secs(2);
 
-/// The longest wait between attempts at an unusable assignment. Each attempt reports a failed
-/// read saying why, and 10 s (5 to 10 with jitter) keeps those reports inside the server's
-/// 15 s staleness window, so the endpoint shows the reason instead of turning unknown between
-/// them; a resolver behind a service is still asked at most every few seconds per endpoint.
+/// The longest wait between attempts at an unusable assignment. An assignment that can never
+/// be probed as it is reports a failed read at each attempt, and 10 s (5 to 10 with jitter)
+/// keeps those reports inside the server's 15 s staleness window, so the endpoint shows the
+/// reason instead of turning unknown between them. A resolver that is down is asked again
+/// within 10 s of coming back, and at most every few seconds per endpoint while it is down.
 const UNUSABLE_RETRY_MOST: Duration = Duration::from_secs(10);
 
 /// Runs one session until `stop`; `Some` with why when it failed and must start again.
 ///
-/// An assignment this agent cannot probe (a source its resolver cannot give now, a format or
-/// a credential it cannot use) is reported as a failed read of the endpoint's URL with the
-/// reason, kind invalid, and tried again with backoff: the server then shows why the endpoint
-/// is not probed, and a resolver that was briefly unavailable is asked again.
+/// An assignment this agent cannot probe is tried again with backoff, and what is reported
+/// depends on whether that may pass (ADR 0012, "Down needs evidence"):
+///
+/// - [`Unusable::Transient`]: the resolver, or the service behind it, is unavailable or too
+///   slow. That says nothing about the stream, which may well play, so nothing is reported:
+///   the endpoint reads unknown once the server's staleness window passes, never down, and
+///   the reason is in this agent's log and `stonefly_agent_sessions_unusable_total`.
+/// - [`Unusable::Permanent`]: a format, source kind or credential this agent cannot use, a
+///   stored URL that does not parse. It will not pass until the assignment changes, so it is
+///   reported as a failed read of the endpoint's URL, kind invalid, saying why, and the
+///   endpoint reads down with that reason. The server's validation refuses these when an
+///   endpoint is saved, so only one saved before a rule changed, or an agent of another
+///   build, gets here.
 async fn run(parts: Parts, assignment: Assignment, stop: CancellationToken) -> Option<String> {
     let mut backoff = Backoff::new(UNUSABLE_RETRY_FIRST, UNUSABLE_RETRY_MOST);
     let mut reported: Option<String> = None;
@@ -199,16 +209,31 @@ async fn run(parts: Parts, assignment: Assignment, stop: CancellationToken) -> O
             Err(unusable) => unusable,
         };
         // Logged when the reason first shows or changes, not at every attempt.
-        if reported.as_deref() != Some(unusable.0.as_str()) {
-            tracing::error!(
-                endpoint_id = %assignment.endpoint_id,
-                reason = %unusable,
-                "this agent cannot probe the assignment; trying again"
-            );
+        let new = reported.as_deref() != Some(unusable.reason());
+        match &unusable {
+            Unusable::Transient(_) => {
+                if new {
+                    tracing::warn!(
+                        endpoint_id = %assignment.endpoint_id,
+                        reason = %unusable,
+                        "this agent cannot probe the assignment for now; nothing is reported, so \
+                         the endpoint reads unknown until it can. Trying again"
+                    );
+                }
+            }
+            Unusable::Permanent(_) => {
+                if new {
+                    tracing::error!(
+                        endpoint_id = %assignment.endpoint_id,
+                        reason = %unusable,
+                        "this agent cannot probe the assignment; trying again"
+                    );
+                }
+                report_unusable(&parts, &assignment, &unusable);
+            }
         }
         metrics::counter!("stonefly_agent_sessions_unusable_total").increment(1);
-        report_unusable(&parts, &assignment, &unusable);
-        reported = Some(unusable.0);
+        reported = Some(unusable.reason().to_owned());
         tokio::select! {
             biased;
             () = stop.cancelled() => return None,
@@ -224,7 +249,8 @@ async fn run(parts: Parts, assignment: Assignment, stop: CancellationToken) -> O
     session.run(stop).await
 }
 
-/// A failed read of the endpoint's URL saying why it is not probed. Nothing was requested.
+/// A failed read of the endpoint's URL saying why it can never be probed as it is. Nothing
+/// was requested.
 fn report_unusable(parts: &Parts, assignment: &Assignment, unusable: &Unusable) {
     let read = domain::LadderRead {
         started_at: parts.clock.now(),
@@ -430,9 +456,7 @@ impl Session {
         } = done;
         let (ladder, rendition) = match playlist {
             Playlist::Ladder => self.ladder_read(started, &fetch),
-            Playlist::Rendition(target) => {
-                (None, Some(self.rendition_read(started, target, &fetch)))
-            }
+            Playlist::Rendition(target) => self.rendition_read(started, target, &fetch),
             // Never fetched: reported as it falls due, in `start_due`.
             Playlist::Unresolvable(key) => (None, Some(self.unresolvable_read(started, key))),
         };
@@ -489,13 +513,9 @@ impl Session {
             Ok(body) => match self.reader.view(body) {
                 Ok(ManifestView::Ladder(view)) => {
                     let view = ladder::within(view, self.parts.settings.max_renditions);
-                    let read = domain::LadderRead {
-                        started_at: fetch.record.started_at,
-                        outcome: domain::LadderOutcome::Ok(view.snapshot.clone()),
-                    };
                     // Renditions are relative to where the ladder came from, after redirects.
                     self.plan.ladder_read(started, fetch.final_url(), &view);
-                    return (Some(LadderRead::from_domain(&read, request)), None);
+                    return (Some(ladder_ok(fetch, &view)), None);
                 }
                 Ok(ManifestView::Rendition(_)) if self.plan.is_unknown() => {
                     // The endpoint is a rendition's own playlist: one rendition, no ladder.
@@ -505,7 +525,7 @@ impl Session {
                             key,
                             url: self.url.clone(),
                         };
-                        return (None, Some(self.rendition_read(started, target, fetch)));
+                        return self.rendition_read(started, target, fetch);
                     }
                     domain::FetchFailure::new(
                         domain::FailureKind::Invalid,
@@ -527,8 +547,15 @@ impl Session {
         (Some(LadderRead::from_domain(&read, request)), None)
     }
 
-    /// The protocol's read of one rendition; the plan learns of it and its samples start.
-    fn rendition_read(&mut self, started: Instant, target: Target, fetch: &Fetch) -> RenditionRead {
+    /// The protocol's read of one rendition; the plan learns of it and its samples start. A
+    /// direct playlist's URL that has turned out to be a ladder is read as the ladder from
+    /// now on, and the read that showed it is the ladder's ([`Plan::ladder_at_direct_url`]).
+    fn rendition_read(
+        &mut self,
+        started: Instant,
+        target: Target,
+        fetch: &Fetch,
+    ) -> (Option<LadderRead>, Option<RenditionRead>) {
         let mut kept = None;
         let outcome = match &fetch.outcome {
             Err(failure) => domain::ReadOutcome::Failed(failure.clone()),
@@ -538,7 +565,16 @@ impl Session {
                     kept = Some((view, digest(body)));
                     outcome
                 }
-                Ok(ManifestView::Ladder(_)) => {
+                Ok(ManifestView::Ladder(view)) => {
+                    let view = ladder::within(view, self.parts.settings.max_renditions);
+                    if self.plan.ladder_at_direct_url(
+                        started,
+                        &target.key,
+                        fetch.final_url(),
+                        &view,
+                    ) {
+                        return (Some(ladder_ok(fetch, &view)), None);
+                    }
                     domain::ReadOutcome::Failed(domain::FetchFailure::new(
                         domain::FailureKind::Invalid,
                         "a multivariant playlist where a media playlist was",
@@ -563,7 +599,13 @@ impl Session {
         for order in self.plan.samples(Instant::now(), &round_read) {
             self.sample(order);
         }
-        RenditionRead::from_domain(&read, Some(request_record(&fetch.record)))
+        (
+            None,
+            Some(RenditionRead::from_domain(
+                &read,
+                Some(request_record(&fetch.record)),
+            )),
+        )
     }
 
     /// Downloads one segment in the background and reports it when done, unless its rendition
@@ -701,19 +743,21 @@ async fn sleep_until(at: Option<Instant>) {
     }
 }
 
+/// The protocol's read of the endpoint's URL that answered with the ladder `view`.
+fn ladder_ok(fetch: &Fetch, view: &LadderView) -> LadderRead {
+    let read = domain::LadderRead {
+        started_at: fetch.record.started_at,
+        outcome: domain::LadderOutcome::Ok(view.snapshot.clone()),
+    };
+    LadderRead::from_domain(&read, Some(request_record(&fetch.record)))
+}
+
 /// The key of a rendition read at the endpoint's own URL: the last segment of its path (the
-/// file name), which never holds the path tokens a CDN may put earlier in it, or `playlist`
-/// for an empty path. A URL's path is percent-encoded visible ASCII, so a name too long for a
-/// key is the only one refused, after cutting it.
+/// file name), made as a listed rendition's key is ([`domain::RenditionKey::from_uri`]), so it
+/// never holds the path tokens a CDN puts earlier in it, nor one that is the file name itself;
+/// `playlist` for an empty path.
 pub(crate) fn direct_key(url: &Url) -> Option<domain::RenditionKey> {
-    let name: String = url
-        .path_segments()
-        .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
-        .unwrap_or("playlist")
-        .chars()
-        .take(domain::RenditionKey::MAX_LEN)
-        .collect();
-    domain::RenditionKey::parse(&name).ok()
+    domain::RenditionKey::from_uri(url.as_str(), 1)
 }
 
 pub(crate) fn digest(body: &[u8]) -> u64 {
@@ -736,8 +780,20 @@ mod tests {
         assert_eq!(direct_key(&url).unwrap().as_str(), "stream");
         let url = Url::parse("https://cdn.example.com/").unwrap();
         assert_eq!(direct_key(&url).unwrap().as_str(), "playlist");
+        // A file name that is itself a token, or too long to be a name.
+        let jwt = concat!(
+            "eyJ",
+            "hbGciOiJIUzI1NiJ9",
+            ".",
+            "eyJ",
+            "zdWIiOiJ4In0",
+            ".",
+            "c2ln"
+        );
+        let url = Url::parse(&format!("https://cdn.example.com/job/{jwt}.m3u8")).unwrap();
+        assert_eq!(direct_key(&url).unwrap().as_str(), "REDACTED.m3u8");
         let long = Url::parse(&format!("https://cdn.example.com/{}", "a".repeat(600))).unwrap();
-        assert_eq!(direct_key(&long).unwrap().as_str().len(), 512);
+        assert_eq!(direct_key(&long).unwrap().as_str(), "REDACTED");
     }
 
     #[test]

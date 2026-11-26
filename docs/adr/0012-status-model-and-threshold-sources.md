@@ -4,7 +4,10 @@
 - Date: 2026-11-23
 - Amended: 2026-11-24 (live edge growth measured against the playlist's staleness; a timeline
   break the playlist signals, with a timestamp jump, starts the live edge afresh, and so does a
-  read that cannot show whether the timestamps jump before segments it lists first)
+  read that cannot show whether the timestamps jump before segments it lists first);
+  2026-11-26 (an endpoint URL first read as a media playlist is read as its ladder once it
+  serves one; a URL that reads as one rendition ends the failures it had while unknown; an
+  agent that cannot probe an endpoint for now reports nothing for it)
 
 ## Context
 
@@ -41,6 +44,42 @@ every stream.
   as the whole ladder, so the endpoint reads degraded while they play and goes down when every
   one of them fails. Listing the others unread would make down impossible for as long as the
   ladder stays that long.
+- The agent learns what the endpoint's URL is from its answers. A URL whose first answer is a
+  media playlist is read as the stream's only rendition. When it later answers with a
+  multivariant playlist at two reads in a row (a packager that served one rendition while it
+  built its ladder, a failover origin), it is read as that ladder from then on, and the second
+  answer is the ladder's read: a healthy ladder never reads down for having once looked like a
+  single rendition. Its own playlist from before, kept until it has not been read for two
+  minutes, does not count among the renditions read, or its last good read would hold a ladder
+  whose renditions all fail at degraded meanwhile. The first such answer alone is one failed
+  read, which never warns, so a stream of one rendition whose origin once serves a ladder
+  stays as it is. There is no way back: a ladder's URL that answers with a media playlist is
+  an invalid multivariant playlist, down after 15 s and up again at its next good read. Read
+  as one rendition instead, the server would keep the ladder's renditions listed and, once
+  forgotten, unread, where down is impossible. Failed reads of the URL before the agent knows
+  what it is (a stream not started yet) count as the multivariant playlist's; when the URL then
+  reads as one rendition's own playlist and no ladder was ever read, the rendition's first good
+  read after them ends them, as a good ladder read would, since that URL has no multivariant
+  playlist to fail.
+- An agent that cannot probe an endpoint for a reason of its own that may pass (its source
+  resolver, or the service behind one, unavailable or too slow) reports nothing for it. That
+  is no evidence about the stream, which may play, so the endpoint reads unknown once the
+  staleness window passes, never down: a resolver outage must not page for every stream of
+  its kind. The agent logs the reason when it first shows, counts each attempt
+  (`stonefly_agent_sessions_unusable_total`) and asks again within 10 s; the protocol has no
+  way yet to put that reason on the endpoint without feeding the checks. An assignment the
+  agent can never probe as it stands (a format or source kind it lacks, a stored URL that does
+  not parse, a credential it cannot use) is reported every 5 to 10 s as a failed read of the
+  multivariant playlist, kind invalid, saying why, and the endpoint reads down with that
+  reason, because it stays unprobed until someone changes it. The server's validation refuses
+  those when an endpoint or auth profile is saved and assigns an endpoint only to agents that
+  advertise its kinds, so only one saved before a rule was tightened (stored values are
+  restored without being validated again) or an agent of another build gets there. A URL
+  whose address the fetch policy refuses is not of either sort: addresses are judged at each
+  request, since DNS changes and the allow and deny lists are the agents' own (ADR 0016), so
+  it is saved, every request fails as blocked, and the endpoint reads down saying so; one
+  saved before an agent's deny list grew reads down the same way from the agent's first
+  request under the new list.
 - A channel takes the worst known status of its endpoints, and is unknown only when all of
   them are.
 - The endpoint is judged after every observation in a report, in time order, and each change

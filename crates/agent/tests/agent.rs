@@ -8,6 +8,7 @@
 mod support;
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,12 +17,13 @@ use jiff::SignedDuration;
 use stonefly_agent_core::agent::{Agent, AgentParts, AgentSettings, DEREGISTER_FOR};
 use stonefly_agent_core::control::{ControlError, ControlPlane, PollQuery};
 use stonefly_agent_core::health::{Liveness, Readiness};
-use stonefly_agent_core::registry::Registries;
+use stonefly_agent_core::registry::{Registries, Resolved, SourceResolver, Unusable};
 use stonefly_application::ports::Clock;
 use stonefly_protocol::{
     AssignmentsResponse, BatchReceipt, DeregisterRequest, ObservationBatch, ProbeTestResult,
-    RegisterRequest, RegisterResponse,
+    RegisterRequest, RegisterResponse, Source,
 };
+use url::Url;
 use uuid::Uuid;
 
 use support::{OriginHttp, PausedClock, assignment, origin, profile};
@@ -40,6 +42,9 @@ struct Plane {
     batches: Mutex<Vec<ObservationBatch>>,
     /// How long a batch takes to answer.
     batch_takes: Duration,
+    /// How long a deregistration takes to reach the server: one that the agent gives up on
+    /// sooner never arrives, as over a network.
+    deregister_takes: Duration,
     /// Batch answers and deregistrations, as they happened, with when.
     ends: Mutex<Vec<(Duration, End)>>,
     /// Answers to the next deregistrations; 204 once they run out.
@@ -60,12 +65,19 @@ impl Plane {
 
     /// A plane whose batches each take `batch_takes` to answer.
     fn taking(clock: &PausedClock, batch_takes: Duration) -> Arc<Self> {
+        Self::slow(clock, batch_takes, Duration::ZERO)
+    }
+
+    /// A plane whose batches each take `batch_takes` to answer, and whose deregistrations
+    /// `deregister_takes` to arrive.
+    fn slow(clock: &PausedClock, batch_takes: Duration, deregister_takes: Duration) -> Arc<Self> {
         Arc::new(Self {
             clock: clock.clone(),
             registered: Mutex::new(Vec::new()),
             polls: Mutex::new(Vec::new()),
             batches: Mutex::new(Vec::new()),
             batch_takes,
+            deregister_takes,
             ends: Mutex::new(Vec::new()),
             deregister_answers: Mutex::new(VecDeque::new()),
         })
@@ -146,6 +158,9 @@ impl ControlPlane for Plane {
     }
 
     async fn deregister(&self, request: &DeregisterRequest) -> Result<(), ControlError> {
+        if !self.deregister_takes.is_zero() {
+            tokio::time::sleep(self.deregister_takes).await;
+        }
         self.ends
             .lock()
             .unwrap()
@@ -423,4 +438,73 @@ async fn a_5xx_then_a_204_deregisters_and_a_404_or_401_ends_it_at_once() {
         run_and_stop(&plane, &clock, AgentSettings::default()).await;
         assert_eq!(plane.deregistrations().len(), 1, "{answer:?}");
     }
+}
+
+/// A `static` resolver whose first answer asks to be resolved again after 10 s, and which never
+/// answers after that: the session refreshing its source then hangs, deaf to the stop, as one
+/// waiting on a playback API that never answers would.
+#[derive(Default)]
+struct Hanging {
+    calls: AtomicU32,
+}
+
+#[async_trait]
+impl SourceResolver for Hanging {
+    fn kind(&self) -> &'static str {
+        "static"
+    }
+
+    async fn resolve(&self, _source: &Source) -> Result<Resolved, Unusable> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Ok(Resolved {
+                url: Url::parse(MASTER).unwrap(),
+                refresh_after: Some(Duration::from_secs(10)),
+            });
+        }
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_slowed_by_its_sessions_and_its_drain_still_deregisters_within_the_grace() {
+    // The session hangs on its resolver from about 12 s, so the supervisor waits its 5 s for it
+    // and it holds the uploader's queue open; the control plane takes 20 s to answer a batch,
+    // so at the stop one is on its way and the reads since are held. Waited out in turn, the
+    // stages before deregistration take more than the whole grace. Deregistration keeps the
+    // last DEREGISTER_FOR of it all the same, and the stop ends within it, which the pod's
+    // grace period counts on.
+    let clock = PausedClock::new();
+    let origin = origin(4, &clock);
+    let plane = Plane::slow(&clock, Duration::from_secs(20), Duration::from_millis(100));
+    let resolver = Arc::new(Hanging::default());
+    let agent = Agent::start(AgentParts {
+        name: "agent-in-test".to_owned(),
+        plane: plane.clone(),
+        http: Arc::new(OriginHttp::new(&origin, clock.clone())),
+        clock: Arc::new(clock.clone()),
+        registries: Arc::new(Registries::builtin().with_source(resolver.clone())),
+        settings: AgentSettings::default(),
+    });
+    tokio::time::sleep(Duration::from_secs(13)).await;
+    assert_eq!(
+        resolver.calls.load(Ordering::SeqCst),
+        2,
+        "the session hangs"
+    );
+    let started = clock.elapsed();
+    // Paused time: a stop that never ends fails here at once.
+    let stopped = tokio::time::timeout(Duration::from_secs(120), agent.stop()).await;
+    assert_eq!(stopped, Ok(None), "the stop ended, not as a failure");
+    let took = clock.elapsed() - started;
+    let grace = AgentSettings::default().shutdown_grace;
+    let ends = plane.ends.lock().unwrap().clone();
+    let deregistered = plane.deregistrations();
+    assert_eq!(deregistered.len(), 1, "took {took:?}: {ends:?}");
+    assert!(took <= grace, "took {took:?}");
+    // The stages ended by the grace less DEREGISTER_FOR, and the call went at once.
+    assert!(
+        deregistered[0] - started <= grace - DEREGISTER_FOR + Duration::from_millis(100),
+        "deregistered {:?} into the stop: {ends:?}",
+        deregistered[0] - started
+    );
 }

@@ -1,6 +1,6 @@
 //! From a parsed playlist to what the probe checks judge.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use jiff::{SignedDuration, Timestamp};
 use stonefly_domain::probe::{
@@ -169,11 +169,13 @@ fn timeline_breaks_known_from(playlist: &MediaPlaylist) -> u64 {
     }
 }
 
-/// The renditions a ladder lists, as keys: each variant's URI, then each alternative
-/// rendition's, without query string or fragment, first occurrence kept. An agent reading
-/// every rendition reads exactly these, keyed the same way: `ManifestUnreachable` counts a
-/// listed key without reads as unprobed. [`ladder_entries`] gives the same keys with the URIs
-/// to read them at.
+/// The renditions a ladder lists, as keys: each variant's, then each alternative rendition's,
+/// as [`RenditionKey::from_uri`] makes them from its URI, one per URI (without query string or
+/// fragment), first occurrence kept. Two URIs whose keys would be equal (they differ only in a
+/// token, or in a segment before the last two) are told apart by a number in ladder order. An
+/// agent reading every rendition reads exactly these, keyed the same way: `ManifestUnreachable`
+/// counts a listed key without reads as unprobed. [`ladder_entries`] gives the same keys with
+/// the URIs to read them at.
 pub fn ladder_keys(playlist: &MultivariantPlaylist) -> Vec<RenditionKey> {
     ladder_entries(playlist)
         .into_iter()
@@ -183,7 +185,7 @@ pub fn ladder_keys(playlist: &MultivariantPlaylist) -> Vec<RenditionKey> {
 
 /// The renditions a ladder lists, one per key of [`ladder_keys`] and in its order: the one
 /// place both are derived, so they cannot drift. Each keeps the URI and attributes of the first
-/// occurrence of its key.
+/// occurrence of its URI.
 pub fn ladder_entries(playlist: &MultivariantPlaylist) -> Vec<LadderEntry> {
     // (uri, variant, bandwidth, resolution, codecs), variants first.
     let variants = playlist.variants.iter().map(|variant| {
@@ -202,23 +204,41 @@ pub fn ladder_entries(playlist: &MultivariantPlaylist) -> Vec<LadderEntry> {
         .iter()
         .filter_map(|rendition| Some((rendition.uri.as_deref()?, false, None, None, None)));
     let mut entries: Vec<LadderEntry> = Vec::new();
-    // A set, not a search of `entries`: a 5 MiB ladder lists about 100,000 entries, and
-    // comparing each with every earlier one held a worker thread for minutes.
-    let mut seen: HashSet<RenditionKey> = HashSet::new();
+    // Sets and counters, not searches of `entries`: a 5 MiB ladder lists about 100,000
+    // entries, and comparing each with every earlier one held a worker thread for minutes.
+    let mut listed: HashSet<&str> = HashSet::new();
+    let mut taken: HashSet<RenditionKey> = HashSet::new();
+    // For each key given to more than one URI, the number its next one tries first.
+    let mut next_number: HashMap<RenditionKey, u32> = HashMap::new();
     for (uri, variant, bandwidth, resolution, codecs) in variants.chain(alternatives) {
         let bare = uri.split(['?', '#']).next().unwrap_or(uri);
-        if let Ok(key) = RenditionKey::parse(bare)
-            && seen.insert(key.clone())
-        {
-            entries.push(LadderEntry {
-                key,
-                uri: uri.to_owned(),
-                variant,
-                bandwidth,
-                resolution,
-                codecs,
-            });
+        if !listed.insert(bare) {
+            continue;
         }
+        let Some(base) = RenditionKey::from_uri(bare, RenditionKey::LISTED_SEGMENTS) else {
+            continue;
+        };
+        let key = if taken.contains(&base) {
+            let next = next_number.entry(base.clone()).or_insert(2);
+            loop {
+                let candidate = base.numbered(*next);
+                *next = next.saturating_add(1);
+                if !taken.contains(&candidate) {
+                    break candidate;
+                }
+            }
+        } else {
+            base
+        };
+        taken.insert(key.clone());
+        entries.push(LadderEntry {
+            key,
+            uri: uri.to_owned(),
+            variant,
+            bandwidth,
+            resolution,
+            codecs,
+        });
     }
     entries
 }

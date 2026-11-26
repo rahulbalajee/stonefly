@@ -253,3 +253,71 @@ fn ladder_keys_drop_queries_and_repeats() {
         .collect();
     assert_eq!(keys, ["hi.m3u8", "audio.m3u8"]);
 }
+
+fn keys_of(ladder: &str) -> Vec<String> {
+    let Playlist::Multivariant(playlist) = parse(ladder.as_bytes()).unwrap().playlist else {
+        panic!("not a multivariant playlist")
+    };
+    ladder_keys(&playlist)
+        .iter()
+        .map(|key| key.as_str().to_owned())
+        .collect()
+}
+
+/// A ladder whose variants sit under per-rendition path tokens, `token` making each one: two
+/// renditions differ only in their token, and a third is listed absolute.
+fn tokened_ladder(token: impl Fn(u32) -> String) -> String {
+    format!(
+        "#EXTM3U\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=1\n{a}/low.m3u8\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=2\n{b}/low.m3u8\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=3\nhttps://cdn.example.com/live/{c}/720p/index.m3u8\n",
+        a = token(1),
+        b = token(2),
+        c = token(3),
+    )
+}
+
+#[test]
+fn renditions_that_differ_only_in_a_path_token_keep_apart_and_the_same_at_every_reload() {
+    // Made up and split, so no secret scanner matches a literal; the payload changes at every
+    // reload, as a token minted per request would.
+    let jwt = |reload: u32, rendition: u32| {
+        format!(
+            "{}.{}{reload}{rendition}.c2lnbmF0dXJl",
+            concat!("eyJ", "hbGciOiJIUzI1NiJ9"),
+            concat!("eyJ", "zdWIiOiJ0ZXN0In0"),
+        )
+    };
+    let first = keys_of(&tokened_ladder(|n| jwt(1, n)));
+    assert_eq!(
+        first,
+        [
+            "REDACTED/low.m3u8",
+            "REDACTED/low.m3u8 (2)",
+            "720p/index.m3u8"
+        ]
+    );
+    assert_eq!(keys_of(&tokened_ladder(|n| jwt(2, n))), first);
+    // A token of no particular shape, longer than any name, is left out too.
+    let opaque = |n: u32| format!("{n}{}", "a1b2c3d4".repeat(9));
+    assert_eq!(keys_of(&tokened_ladder(opaque)), first);
+}
+
+#[test]
+fn numbered_keys_never_take_a_key_another_rendition_has() {
+    // The third URI's own key is what the second's would be numbered; the second takes the
+    // next number instead, and the same URI listed again is still one rendition.
+    let keys = keys_of(
+        "#EXTM3U\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=1\na/x/v.m3u8\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=2\nx/v.m3u8 (2)\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=3\nb/x/v.m3u8\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=4\nc/x/v.m3u8?t=1\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=5\nc/x/v.m3u8?t=2\n",
+    );
+    assert_eq!(
+        keys,
+        ["x/v.m3u8", "x/v.m3u8 (2)", "x/v.m3u8 (3)", "x/v.m3u8 (4)"]
+    );
+}

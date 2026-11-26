@@ -155,3 +155,32 @@ impl Findings {
         self.kept
     }
 }
+
+/// The longest text from a playlist a finding quotes.
+const MAX_QUOTED: usize = 16;
+
+/// Text from a playlist as a finding shows it. Findings reach records and the console, and a
+/// broken line may hold a URI whose path carries a token (a pathmap JWT has no expiry), so only
+/// text too short to be one is quoted: at most 16 characters, without the `eyJ` every JWT
+/// starts with. Longer text is named by its length; the line number says where to look.
+pub(crate) fn quoted(text: &str) -> String {
+    let length = text.chars().count();
+    if length <= MAX_QUOTED && !text.contains("eyJ") {
+        format!("{text:?}")
+    } else {
+        format!("({length} characters, not shown)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_text_too_short_to_be_a_token_is_quoted() {
+        assert_eq!(quoted("BAD NAME"), "\"BAD NAME\"");
+        assert_eq!(quoted(&"a".repeat(16)), format!("\"{}\"", "a".repeat(16)));
+        assert_eq!(quoted(&"a".repeat(17)), "(17 characters, not shown)");
+        assert_eq!(quoted("x.eyJy.z"), "(8 characters, not shown)");
+    }
+}

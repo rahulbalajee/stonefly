@@ -633,6 +633,53 @@ fn a_direct_playlist_is_read_at_the_endpoints_url_without_a_ladder() {
 }
 
 #[test]
+fn a_direct_url_that_answers_with_a_ladder_twice_in_a_row_is_read_as_the_ladder() {
+    let now = Instant::now();
+    let (selection, sampling) = all();
+    let mut plan = Plan::new(selection, sampling, SETTINGS);
+    plan.due(now, &base());
+    plan.became_direct(key("master.m3u8"));
+    let target = Target {
+        key: key("master.m3u8"),
+        url: base(),
+    };
+    plan.rendition_read(now, &ok(&target, 5, 1));
+    let ladder_again =
+        |plan: &mut Plan| plan.ladder_at_direct_url(now, &target.key, &base(), &three());
+
+    // One ladder, then the media playlist again: a one-off, which stays a failed read.
+    assert!(!ladder_again(&mut plan));
+    plan.rendition_read(now, &failed(&target));
+    plan.rendition_read(now, &ok(&target, 6, 2));
+    assert!(!ladder_again(&mut plan));
+    plan.rendition_read(now, &failed(&target));
+    assert_eq!(plan.target_keys(), [key("master.m3u8")]);
+    assert!(!plan.ladder_due(now + Duration::from_secs(300)));
+
+    // A failed read between two ladders shows neither: the second is the ladder's read, and
+    // the ladder's renditions are read at once, the ladder again 30 s after.
+    plan.rendition_read(now, &failed(&target));
+    assert!(ladder_again(&mut plan));
+    assert_eq!(
+        keys(&plan.due(now, &base())),
+        [
+            "720p/index.m3u8",
+            "360p/index.m3u8",
+            "540p/index.m3u8",
+            "audio/index.m3u8"
+        ]
+    );
+    assert!(!plan.renditions.contains_key(&key("master.m3u8")));
+    assert_eq!(plan.next_wake(now), Some(now + Duration::from_secs(30)));
+
+    // A ladder stays one: its rendition answering with a ladder is only a failed read.
+    let rendition = key("720p/index.m3u8");
+    assert!(!plan.ladder_at_direct_url(now, &rendition, &base(), &three()));
+    assert!(!plan.ladder_at_direct_url(now, &rendition, &base(), &three()));
+    assert!(!plan.is_unknown());
+}
+
+#[test]
 fn a_zero_sampling_interval_falls_back_to_a_minute() {
     assert_eq!(interval(SignedDuration::ZERO), Duration::from_secs(60));
     assert_eq!(

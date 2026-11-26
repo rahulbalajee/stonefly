@@ -603,6 +603,35 @@ async fn an_agent_has_no_id_until_the_server_mints_one() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn once_deregistered_a_call_answered_unknown_agent_registers_no_new_agent() {
+    // From its deregistration on, the server answers this agent unknown_agent, and so it
+    // answers a batch or a probe test's result that is still on its way. Registering again
+    // then would make a live agent the engine hands endpoints to while the process exits,
+    // which then wait out the liveness timeout: what deregistering was for.
+    let plane = Plane::new(Duration::ZERO);
+    let link = link(&plane);
+    link.register().await.unwrap();
+    assert_eq!(link.deregister().await.unwrap(), Some(A1));
+    plane.forget(A1);
+    let batch = link.send_batch(Uuid::from_u128(0xb1), Vec::new()).await;
+    assert!(
+        matches!(batch, Err(ControlError::UnknownAgent)),
+        "{batch:?}"
+    );
+    let result = link
+        .send_probe_test_result(Uuid::from_u128(0x7e57), &result())
+        .await;
+    assert!(
+        matches!(result, Err(ControlError::UnknownAgent)),
+        "{result:?}"
+    );
+    let poll = link.poll(None).await;
+    assert!(matches!(poll, Err(ControlError::UnknownAgent)), "{poll:?}");
+    assert_eq!(plane.registrations(), 1, "{:?}", plane.calls());
+    assert_eq!(link.agent_id(), Some(A1));
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_reports_of_a_forgotten_registration_are_fenced_never_delivered() {
     let plane = Plane::new(Duration::ZERO);
     *plane.owner.lock().unwrap() = Some((A1, 3));

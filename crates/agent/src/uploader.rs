@@ -23,10 +23,12 @@
 //! and during a rollout for an endpoint whose stored memory has a newer format. Waits between
 //! attempts back off with jitter.
 //!
-//! Through an outage the buffer keeps the last 5 minutes: older observations would be refused
-//! as too old by ingestion anyway (the staleness window has long passed), so the oldest go
-//! first, counted. Caps on the number buffered and on their bytes bound memory on a busy agent
-//! the same way.
+//! Through an outage the buffer keeps at most the last 5 minutes: older observations would be
+//! refused as too old by ingestion anyway (the staleness window has long passed), so the
+//! oldest go first, counted. Caps on the number buffered and on their bytes bound memory on a
+//! busy agent the same way, and on a busy agent they are reached first: the defaults hold
+//! 100,000 observations, 5 minutes up to about 330 a second (80 busy endpoints) and 80 s of
+//! the worst-case 1,250 a second (ADR 0015, "The agent's upload buffer").
 //!
 //! A 413 is never the end of an observation: the batch goes again as two, a round alone as two
 //! rounds, an observation alone without its request record; only one still too large then is
@@ -79,8 +81,9 @@ use crate::sink::{Item, ObservationSink, Observed, QueueDrops};
 use crate::supervisor::{Event, Fence};
 
 /// The default of `STONEFLY_AGENT_UPLOAD_BUFFER_BYTES`. A rendition read with its request
-/// record is about 0.9 KB of JSON, so the 100,000 observations the count allows take about
-/// 90 MB; this keeps them and bounds the buffer when observations are larger than that.
+/// record is about 1 KB of JSON (986 B measured, 1.2 KB of heap), so the 100,000 observations
+/// the count allows take about 94 MiB; this keeps them and bounds the buffer when observations
+/// are larger than that.
 pub const DEFAULT_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 
 /// Refusals as invalid without a delivery after which a refused batch is no longer halved to

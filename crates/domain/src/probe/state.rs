@@ -43,7 +43,12 @@ impl EndpointState {
     /// attribute changed, a stored value given a new meaning: each would otherwise be decoded
     /// blindly by the next build, or fail to decode and be set aside as damaged. The test in
     /// `state/memory_format.rs` pins the form of each number and fails until it is raised.
-    pub const MEMORY_FORMAT: u32 = 3;
+    ///
+    /// 4: rendition keys are no longer the URI as the ladder lists it but its last two path
+    /// segments with any that may carry a credential replaced ([`super::RenditionKey`]), so a
+    /// memory of format 3 names renditions by keys this build never makes, and may hold a path
+    /// token in them.
+    pub const MEMORY_FORMAT: u32 = 4;
 
     pub fn new() -> Self {
         Self {

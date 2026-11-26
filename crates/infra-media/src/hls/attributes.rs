@@ -1,5 +1,6 @@
 //! Attribute lists (RFC 8216 section 4.2): `NAME=value,NAME="quoted, with commas",...`.
 
+use super::diagnostics::quoted;
 use super::model::Resolution;
 use super::numbers::{decimal_float, decimal_integer};
 
@@ -17,14 +18,14 @@ impl<'a> Attributes<'a> {
         while !rest.is_empty() {
             let (name, after) = rest
                 .split_once('=')
-                .ok_or_else(|| format!("attribute {:?} has no '='", rest.trim()))?;
+                .ok_or_else(|| format!("attribute {} has no '='", quoted(rest.trim())))?;
             let name = name.trim();
             let valid_name = !name.is_empty()
                 && name
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
             if !valid_name {
-                return Err(format!("attribute name {name:?} is not valid"));
+                return Err(format!("attribute name {} is not valid", quoted(name)));
             }
             let value;
             if let Some(quoted) = after.strip_prefix('"') {
@@ -65,7 +66,8 @@ impl<'a> Attributes<'a> {
     pub(crate) fn decimal(&self, name: &str) -> Result<Option<u64>, String> {
         self.get(name)
             .map(|raw| {
-                decimal_integer(raw).ok_or_else(|| format!("{name}={raw} is not a whole number"))
+                decimal_integer(raw)
+                    .ok_or_else(|| format!("{name}={} is not a whole number", quoted(raw)))
             })
             .transpose()
     }
@@ -74,7 +76,7 @@ impl<'a> Attributes<'a> {
         self.get(name)
             .map(|raw| match decimal_float(raw) {
                 Some(value) if value.is_finite() => Ok(value),
-                Some(_) | None => Err(format!("{name}={raw} is not a number")),
+                Some(_) | None => Err(format!("{name}={} is not a number", quoted(raw))),
             })
             .transpose()
     }
@@ -88,7 +90,7 @@ impl<'a> Attributes<'a> {
                         height: decimal_integer(height)?,
                     })
                 });
-                parsed.ok_or_else(|| format!("{name}={raw} is not WIDTHxHEIGHT"))
+                parsed.ok_or_else(|| format!("{name}={} is not WIDTHxHEIGHT", quoted(raw)))
             })
             .transpose()
     }
@@ -166,5 +168,23 @@ mod tests {
             assert!(err.contains(words), "{input:?}: {err}");
         }
         assert!(Attributes::parse("").unwrap().get("A").is_none());
+    }
+
+    #[test]
+    fn a_broken_list_never_quotes_a_uri_it_holds() {
+        // A URI written without its `URI=`, then one whose query holds an `=`.
+        for input in [
+            "TYPE=AUDIO,GROUP-ID=\"a\",https://cdn.example.com/live/tok3n-in-the-path/a.m3u8",
+            "TYPE=AUDIO,\"https://cdn.example.com/tok3n-in-the-path/a.m3u8?x=1\"",
+            "BANDWIDTH=https://cdn.example.com/tok3n-in-the-path/a.m3u8",
+        ] {
+            let attributes = Attributes::parse(input);
+            let err = match attributes {
+                Ok(attributes) => attributes.decimal("BANDWIDTH").unwrap_err(),
+                Err(err) => err,
+            };
+            assert!(!err.contains("tok3n"), "{err}");
+            assert!(err.contains("characters, not shown"), "{err}");
+        }
     }
 }

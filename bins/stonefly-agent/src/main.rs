@@ -8,6 +8,7 @@ mod ops;
 use std::io::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
@@ -32,6 +33,19 @@ const REVISION: &str = match option_env!("STONEFLY_BUILD_REVISION") {
     Some(revision) => revision,
     None => "dev",
 };
+
+/// How much longer than the shutdown grace the binary waits for the agent to stop. The agent
+/// ends every stage of its stop by the grace itself, its deregistration in the last 3 s of it
+/// (`AgentSettings::shutdown_grace`), so this only catches an overrun: a stage that does not
+/// end when aborted, a starved runtime. It must be longer than the grace, not equal to it: the
+/// agent's grace starts when its stop begins, after a bound started here, so a bound of exactly
+/// the grace ends first and drops a deregistration that is still retrying, unlogged and
+/// uncounted. Two seconds cover any scheduling delay and leave the pod room: the chart gives
+/// it 20 s (`agent.terminationGracePeriodSeconds`) for a 10 s grace
+/// (`agent.shutdownGraceSeconds`), and 10 s + 2 s = 12 s leaves 8 s for the operations server
+/// to close and the process to exit before the kubelet kills it. A chart must keep the
+/// termination grace above the shutdown grace plus these 2 s.
+const STOP_OVERRUN: Duration = Duration::from_secs(2);
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -157,26 +171,98 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
     };
     // `/readyz` turns not ready at once (and `/livez` fails when the agent failed); the
-    // operations port stays up while the agent stops. The agent ends its deregistration
-    // retries within the grace itself; this bounds the whole stop.
-    let stopped = match tokio::time::timeout(cli.shutdown_grace, agent.stop()).await {
-        Ok(failure) => failure,
-        Err(_) => {
-            tracing::warn!(
-                grace = ?cli.shutdown_grace,
-                "the agent did not stop within the shutdown grace period"
-            );
-            None
-        }
-    };
+    // operations port stays up while the agent stops.
+    let stopped = stop_within(agent.stop(), cli.shutdown_grace).await;
     shutdown.cancel();
     match ops.await {
         Ok(result) => result.context("the operations server stopped with an error")?,
         Err(error) => anyhow::bail!("the operations server failed: {error}"),
     }
-    if let Some(why) = failed.or(stopped) {
+    if let Some(why) = failed {
         anyhow::bail!("the agent failed: {why}");
+    }
+    match stopped {
+        Ok(None) => {}
+        Ok(Some(why)) => anyhow::bail!("the agent failed: {why}"),
+        Err(cut_short) => anyhow::bail!(cut_short),
     }
     tracing::info!("stopped");
     Ok(())
+}
+
+/// Waits for the agent's `stop` for its shutdown `grace` and [`STOP_OVERRUN`] more. `Ok` with
+/// why the agent failed, if it did; `Err` when the stop was cut short, which is logged, counted
+/// as a deregistration cut short (it had not ended, or the stop would have) and fails the
+/// process, so the orchestrator sees an unclean stop instead of an exit 0.
+async fn stop_within(
+    stop: impl Future<Output = Option<String>>,
+    grace: Duration,
+) -> Result<Option<String>, String> {
+    let bound = grace.saturating_add(STOP_OVERRUN);
+    if let Ok(failure) = tokio::time::timeout(bound, stop).await {
+        return Ok(failure);
+    }
+    tracing::error!(
+        grace = ?grace,
+        bound = ?bound,
+        "the agent did not stop within its shutdown grace: it may not have deregistered, and \
+         then its endpoints move one liveness timeout after its last request"
+    );
+    metrics::counter!("stonefly_agent_deregistrations_total", "outcome" => "cut_short")
+        .increment(1);
+    Err(format!(
+        "the agent did not stop within {bound:?}, its shutdown grace and {STOP_OVERRUN:?} more"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::panic, reason = "tests")]
+
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use super::*;
+
+    const GRACE: Duration = Duration::from_secs(10);
+
+    /// A stop that ends `after` it was asked for, with `failure`.
+    async fn stop_after(after: Duration, failure: Option<String>) -> Option<String> {
+        tokio::time::sleep(after).await;
+        failure
+    }
+
+    /// The agent's grace starts when its stop begins, a moment after the bound here: a stop
+    /// that uses the whole of it (a deregistration retried to its deadline) ends that moment
+    /// after the grace, and must not be cut.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_that_uses_its_whole_grace_is_not_cut_short() {
+        let started = tokio::time::Instant::now();
+        let late = GRACE + Duration::from_millis(5);
+        assert_eq!(stop_within(stop_after(late, None), GRACE).await, Ok(None));
+        let failed = stop_within(
+            stop_after(late, Some("the uploader ended".to_owned())),
+            GRACE,
+        );
+        assert_eq!(failed.await, Ok(Some("the uploader ended".to_owned())));
+        assert_eq!(started.elapsed(), late * 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_that_overruns_is_cut_short_logged_counted_and_failed() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let started = tokio::time::Instant::now();
+        let stopped = stop_within(std::future::pending::<Option<String>>(), GRACE).await;
+        assert_eq!(started.elapsed(), GRACE + STOP_OVERRUN);
+        let Err(why) = stopped else {
+            panic!("a stop that never ends was not cut short");
+        };
+        assert!(why.contains("did not stop within 12s"), "{why}");
+        let rendered = handle.render();
+        assert!(
+            rendered.contains("stonefly_agent_deregistrations_total{outcome=\"cut_short\"} 1"),
+            "{rendered}"
+        );
+    }
 }

@@ -60,10 +60,26 @@ impl EndpointHistory {
         clock_offset: Option<SignedDuration>,
         thresholds: &Thresholds,
     ) {
-        self.renditions
+        let rendition = self
+            .renditions
             .entry(read.rendition.clone())
-            .or_insert_with(|| RenditionHistory::new(read.started_at))
-            .record_read(read, clock_offset, thresholds);
+            .or_insert_with(|| RenditionHistory::new(read.started_at));
+        rendition.record_read(read, clock_offset, thresholds);
+        // The agent reads an endpoint's URL as a ladder until it knows what it is, so the
+        // failures of a URL whose stream has not started are the ladder's. A URL that then
+        // reads as one rendition's own playlist has no ladder, and no ladder read will ever end
+        // them: a good read after them does, or the endpoint would read down while it plays.
+        // Once a ladder has been read, only its next good read ends its failures.
+        if self.ladder.baseline.is_none()
+            && rendition.last_ok_at == Some(read.started_at)
+            && self
+                .ladder
+                .failures
+                .as_ref()
+                .is_some_and(|run| run.last_at <= read.started_at)
+        {
+            self.ladder.failures = None;
+        }
     }
 
     pub(crate) fn record_sample(&mut self, sample: &SegmentSample, thresholds: &Thresholds) {

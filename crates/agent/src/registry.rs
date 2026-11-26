@@ -27,7 +27,10 @@ pub trait SourceResolver: Send + Sync {
     /// The kind's stable name, as endpoints store it (`static`).
     fn kind(&self) -> &'static str;
 
-    /// The URL to probe now. An error names what is wrong, never a URL or a token.
+    /// The URL to probe now. An error names what is wrong, never a URL or a token, and says
+    /// whether it may pass: [`Unusable::Transient`] when the resolver, or a service it asks,
+    /// is unavailable or too slow; [`Unusable::Permanent`] when the source as stored can never
+    /// give a URL.
     async fn resolve(&self, source: &Source) -> Result<Resolved, Unusable>;
 }
 
@@ -50,9 +53,30 @@ impl std::fmt::Debug for Resolved {
 }
 
 /// Why an assignment cannot be probed by this agent. Says which part and why, never a secret.
+///
+/// Whether it may pass decides what the endpoint reads (ADR 0012): the agent's own blindness
+/// is no evidence about the stream, so a transient one reports nothing and the endpoint reads
+/// unknown; an assignment that can never be probed as it is reports a failed read saying why.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct Unusable(pub String);
+pub enum Unusable {
+    /// Not now: a resolver, or the service behind it, is unavailable or too slow. Nothing is
+    /// reported for the endpoint while it lasts; the agent logs it, counts it and asks again.
+    #[error("{0}")]
+    Transient(String),
+    /// Not as the assignment stands: a format, source kind or credential this agent cannot
+    /// use, a stored URL that does not parse. Reported as a failed read until it changes.
+    #[error("{0}")]
+    Permanent(String),
+}
+
+impl Unusable {
+    /// Why, for an operator.
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Transient(reason) | Self::Permanent(reason) => reason,
+        }
+    }
+}
 
 /// The `static` kind: the stored URL, as it is.
 #[derive(Debug, Clone, Copy, Default)]
@@ -68,7 +92,9 @@ impl SourceResolver for StaticSource {
         match source {
             Source::Static { url } => {
                 let url = Url::parse(url).map_err(|error| {
-                    Unusable(format!("the endpoint's static URL does not parse: {error}"))
+                    Unusable::Permanent(format!(
+                        "the endpoint's static URL does not parse: {error}"
+                    ))
                 })?;
                 Ok(Resolved {
                     url,
@@ -140,7 +166,7 @@ impl Registries {
     pub async fn resolve(&self, source: &Source) -> Result<Resolved, Unusable> {
         let kind = source_kind(source);
         let resolver = self.sources.get(kind).ok_or_else(|| {
-            Unusable(format!("this agent has no resolver for source kind {kind}"))
+            Unusable::Permanent(format!("this agent has no resolver for source kind {kind}"))
         })?;
         resolver.resolve(source).await
     }
@@ -149,7 +175,9 @@ impl Registries {
     pub fn reader(&self, format: &str) -> Result<&'static dyn ManifestReader, Unusable> {
         ManifestFormat::parse(format)
             .map(reader_for)
-            .ok_or_else(|| Unusable(format!("this agent cannot read the format {format:?}")))
+            .ok_or_else(|| {
+                Unusable::Permanent(format!("this agent cannot read the format {format:?}"))
+            })
     }
 
     /// The scheme of a credential, sent only to the hosts the auth profile allows: the agent
@@ -164,7 +192,7 @@ impl Registries {
         endpoint: &Url,
     ) -> Result<Arc<dyn CredentialScheme>, Unusable> {
         let hosts = AllowedHosts::parse(allowed_hosts).map_err(|errors| {
-            Unusable(format!(
+            Unusable::Permanent(format!(
                 "the credential's allowed hosts are unusable: {errors}"
             ))
         })?;
@@ -177,7 +205,7 @@ impl Registries {
             } => CredentialSpec::Static(
                 static_credentials(headers, query_parameters, cookies, bearer_token.as_ref())
                     .map_err(|error| {
-                        Unusable(format!("the static credential is unusable: {error}"))
+                        Unusable::Permanent(format!("the static credential is unusable: {error}"))
                     })?,
             ),
         };
@@ -374,7 +402,7 @@ mod tests {
         let Err(error) = registries.credential(&credential(), &[], &endpoint("https")) else {
             panic!("a credential without hosts was accepted");
         };
-        assert!(error.0.contains("allowed hosts"), "{error}");
+        assert!(error.reason().contains("allowed hosts"), "{error}");
 
         let bad = Credential::Static {
             headers: vec![(
@@ -390,8 +418,8 @@ mod tests {
         else {
             panic!("a reserved header was accepted");
         };
-        assert!(!error.0.contains("v4lue-secret"), "{error}");
-        assert!(error.0.contains("host"), "{error}");
+        assert!(!error.reason().contains("v4lue-secret"), "{error}");
+        assert!(error.reason().contains("host"), "{error}");
     }
 
     #[test]
@@ -432,7 +460,8 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert!(!error.0.contains("not a url"), "{error}");
+        assert!(!error.reason().contains("not a url"), "{error}");
+        assert!(matches!(error, Unusable::Permanent(_)), "{error:?}");
 
         assert_eq!(
             registries.reader("hls").unwrap().format(),

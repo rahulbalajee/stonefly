@@ -1547,6 +1547,80 @@ mod renditions {
             Level::Ok
         );
     }
+
+    #[test]
+    fn failures_of_a_url_that_turns_out_to_be_one_rendition_end_with_its_first_good_read() {
+        // The agent reads an endpoint's URL as a ladder until it knows what it is, so the
+        // failed reads of a URL whose stream has not started yet are the multivariant
+        // playlist's. Once the URL answers as one rendition's media playlist, no ladder read
+        // ever comes to end them: the rendition's first good read does, as the URL has no
+        // multivariant playlist to fail.
+        let mut probe = Probe::default();
+        for offset in [0.0, 10.0, 20.0] {
+            probe.ladder(ladder_failed(at(offset), FailureKind::HttpStatus(404)));
+        }
+        assert_eq!(probe.status(), Status::Down);
+        steady(&mut probe, KEY, 30.0, 6, 1);
+        assert_eq!(
+            probe.verdict(CheckKind::ManifestUnreachable).level,
+            Level::Ok
+        );
+        assert_eq!(probe.status(), Status::Up);
+        // Once a ladder was read, its failures stand until it reads again, renditions or not
+        // (the test above), and so do failures that come after the rendition's good read.
+        let mut probe = Probe::default();
+        steady(&mut probe, KEY, 0.0, 2, 1);
+        for offset in [10.0, 20.0, 30.0] {
+            probe.ladder(ladder_failed(at(offset), FailureKind::HttpStatus(404)));
+        }
+        assert_eq!(
+            probe.verdict(CheckKind::ManifestUnreachable).level,
+            Level::Fail
+        );
+        // A good read from before them, reported late, does not end them either.
+        probe.read(ok_read(KEY, at(8.0), snapshot(3)));
+        assert_eq!(
+            probe.verdict(CheckKind::ManifestUnreachable).level,
+            Level::Fail
+        );
+    }
+
+    #[test]
+    fn a_rendition_the_ladder_never_listed_does_not_hold_its_renditions_from_down() {
+        // A URL first read as one rendition, `index.m3u8`, turned out to be a ladder of `a`
+        // and `b`, which the agent reads from then on. `index.m3u8`, last read well, is kept
+        // until it has not been read for two minutes; meanwhile it must not count as a
+        // rendition that plays, or every rendition the ladder lists failing reads degraded.
+        let mut probe = Probe::default();
+        steady(&mut probe, "index.m3u8", 0.0, 3, 1);
+        probe.ladder(ladder(at(18.0), &["a.m3u8", "b.m3u8"]));
+        steady(&mut probe, "a.m3u8", 18.0, 2, 1);
+        steady(&mut probe, "b.m3u8", 18.0, 2, 1);
+        assert_eq!(probe.status(), Status::Up);
+        for offset in [30.0, 36.0, 42.0, 48.0] {
+            for rendition in ["a.m3u8", "b.m3u8"] {
+                probe.read(failed_read(
+                    rendition,
+                    at(offset),
+                    FailureKind::HttpStatus(404),
+                ));
+            }
+        }
+        assert!(
+            probe
+                .state
+                .history()
+                .rendition(&support::key("index.m3u8"))
+                .is_some(),
+            "still kept"
+        );
+        assert_verdict(
+            probe.verdict(CheckKind::ManifestUnreachable),
+            Level::Fail,
+            "failing for 18 s",
+        );
+        assert_eq!(probe.status(), Status::Down);
+    }
 }
 
 mod validity {

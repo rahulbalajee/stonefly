@@ -280,7 +280,7 @@ impl From<protocol::Snapshot> for SnapshotDto {
 #[derive(Debug, Serialize, ToSchema)]
 #[schema(as = RenditionRead)]
 pub(crate) struct RenditionReadDto {
-    /// The rendition's key: its URI as the ladder lists it, without the query.
+    /// The rendition's key: the last two segments of its URI's path, any that may carry a credential shown as REDACTED.
     rendition: String,
     /// RFC 3339, UTC.
     #[schema(value_type = String, format = DateTime)]

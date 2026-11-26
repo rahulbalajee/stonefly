@@ -200,6 +200,46 @@ shape (`/a1b2c3d4/`), or one in the host name. An endpoint whose CDN works that 
 its token from a credential scheme at request time, so the stored URL holds none; if that is
 not possible, it needs a redaction rule of its own, decided when such a stream appears.
 
+**Rendition keys.** A rendition is named by its key wherever it appears: in the agent's reads,
+samples and ladder lists, in `probe_polls`, `segment_samples` and the endpoint's stored memory,
+in check reasons, and in what the API returns. The key is not a URL and never goes through
+`Redaction`, so it must hold no secret by construction. It was first the URI the ladder lists,
+without its query, which kept a token in the path: a BLIVE ladder may list
+`https://<cdn>/<job>/<region>/<account>/<pathmap JWT>/720p/index.m3u8`, or a relative
+`<jwt>/720p/index.m3u8`, and the JWT has no expiry. `RenditionKey::from_uri`, in the domain
+crate, is now the one place a key is made from a URI, for a listed rendition (`ladder_entries`,
+so the ladder's list and the reads cannot drift) and for an endpoint URL read as its only
+rendition (`direct_key`, its last segment only):
+
+- The key is the last two path segments (`720p/index.m3u8`): the scheme, host, query, fragment
+  and every earlier segment are left out. Tokens sit before a rendition's own name in every
+  layout seen, so they are left out whatever their shape, the unrecognisable ones included,
+  and two segments still tell a ladder's renditions apart in the layouts packagers use.
+- A kept segment that may carry a credential is replaced, keeping a file extension of up to
+  five lower-case letters and digits: one that holds `eyJ` once percent-decoded becomes
+  `REDACTED` (`<jwt>.m3u8` reads `REDACTED.m3u8`); one longer than 64 characters, or with a
+  control character, too, because the opaque tokens no shape rule finds are long and no
+  rendition name is; one with `=` keeps a plain name and becomes `name=REDACTED`. This is
+  stricter than redaction, which looks for a whole JWT: a key loses only readability (a
+  segment named `keyJar` reads `REDACTED`), so the simpler rule is the safer one.
+- Two renditions of one ladder whose keys would be equal (they differ only in a token, or
+  before their last two segments) are told apart by a number in ladder order:
+  `REDACTED/low.m3u8`, then `REDACTED/low.m3u8 (2)`. The same URI listed twice is still one
+  rendition. The rule depends on nothing a reload changes but the ladder's order, so a token
+  minted per request leaves every key as it was; a digest of the URI would not.
+- The agent's spec warnings never quote free text from a playlist longer than 16 characters
+  or holding `eyJ`: a broken attribute list quoted whole would carry the URI in it. Quoted
+  text that short cannot be a JWT.
+- Ingestion takes every reported key in the form an agent makes it (`RenditionKey::reported`):
+  an agent's own keys come back unchanged, and a key that holds a URL or a token (an older
+  agent, or a bug) is stored without it, the same in the ladder's list, the read and the
+  sample. A second guard behind the agent's own, at no cost to the report.
+
+A key's meaning changed, so `MEMORY_FORMAT` went from 3 to 4 (ADR 0015): a memory stored under
+format 3 is set aside, and with it any path token its keys held. Rows of `probe_polls` and
+`segment_samples` written before keep their keys until their partition is dropped; no build
+before this one probed a real stream outside a development cluster, so none exist elsewhere.
+
 **Scrubbing echoes.** Redaction recognises a secret by its shape and its place in a URL, but a
 server can echo one anywhere it controls: an allowlisted response header (`server`, `x-cache`,
 `via`), a redirect's `Location`, a host name a failure then quotes, an error text. So the
