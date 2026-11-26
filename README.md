@@ -160,10 +160,11 @@ the fake origin's streams at the standard probe profile for 15 minutes, and a ta
 the agent's CPU and memory, the server's ingestion latency (p99), observations ingested a
 second, the database's growth, and the CPU and memory of the server, the engines, the fake
 origin and PostgreSQL. It fails if any observation was dropped or refused or any batch was
-not stored. It changes the release for the run (300 streams on the fake origin, one agent)
-and rolls it back after, however the run ends. `STONEFLY_LOAD_STREAMS` and
-`STONEFLY_LOAD_SECONDS` change the size; the script's header says where each number comes
-from.
+not stored, if any stream is not up at the end or turned down or unknown during the window, or
+if the agent read late or skipped samples on more than 1 in 100. It changes the release for
+the run (300 streams on the fake origin, one agent) and rolls it back after, however the run
+ends. `STONEFLY_LOAD_STREAMS` and `STONEFLY_LOAD_SECONDS` change the size; the script's header
+says where each number comes from.
 
 Watch real streams on a cluster of their own, never the one `kind-smoke` or `kind-load` runs
 against. The smoke turns every endpoint unknown for a while (E3 scales the agents to zero) and

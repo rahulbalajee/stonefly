@@ -5,7 +5,9 @@
 # server's ingestion latency (p99), observations dropped or refused and observation batches
 # refused or failed (each must be 0, or the run fails), observations ingested a second, the
 # database's growth, and the CPU and memory of the server, the engines, the fake origin and
-# PostgreSQL beside the agent's.
+# PostgreSQL beside the agent's. The streams are judged too: the run fails unless every one is
+# up at the window's end, none turned down or unknown in the window, and the agent read late or
+# skipped samples on at most 1 in 100 (the bound is derived where it is checked, at the end).
 #
 # It runs against a kind stack from up.sh, with STONEFLY_KIND_CLUSTER and STONEFLY_KIND_HOST_PORT
 # as there, and stops before changing anything unless the API on that port is that cluster's
@@ -662,8 +664,35 @@ failed=()
 [ "$upload_failures" = 0 ] || failed+=("${upload_failures} upload failures")
 [ "$((run_batches - run_batches_ok))" = 0 ] || failed+=("$((run_batches - run_batches_ok)) batches not answered 200")
 [ -z "$rss_problem" ] || failed+=("peak resident sets not read: ${rss_problem}")
+# The streams themselves. An agent that falls behind need not drop or refuse anything: it reads
+# late, skips samples, and its streams turn down or unknown while every counter above stays 0.
+# The run measures one agent holding every stream, so each must be up at the window's end and
+# none may have turned down or unknown in it.
+up_end="$(printf '%s' "$counts_end" | jq -r '.up // empty' 2>/dev/null || true)"
+[ "$up_end" = "$STREAMS" ] || failed+=("${up_end:-no} of ${STREAMS} streams up at the window's end")
+[ "$to_down" = 0 ] || failed+=("${to_down} change(s) to down in the window")
+[ "$to_unknown" = 0 ] || failed+=("${to_unknown} change(s) to unknown in the window")
+# Late reads and skipped samples are the agent falling behind before any stream changes. A late
+# read is a playlist read that took longer than its round's wait (half a target duration, 2 s
+# here), so the round was reported without it; a skipped sample is a segment download not
+# started because the rendition's earlier ones were still under way. Healthy runs measured none
+# of either: 300 streams for 15 minutes (224,866 fetches) read 0 late and skipped 0 samples, and
+# every shorter run read 0 and 0. An agent that cannot keep up reads late and skips on most
+# rounds. The bound is 1 in 100 (late reads over the window's playlist reads, skipped samples
+# over the samples tried, stored plus skipped): far above the healthy 0 and far below an agent
+# falling behind, and above what one pause of the host costs a 15-minute window at 300 streams
+# (each session's reads in flight late once, about 4 a stream: 1,200 of some 211,000, 0.6%).
+playlist_reads="$(grew "$a_start" "$a_end" stonefly_agent_fetches_total 'kind="playlist"')"
+if awk -v n="$late_reads" -v d="$playlist_reads" 'BEGIN { exit !(n * 100 > d) }'; then
+  failed+=("${late_reads} late reads, over 1 in 100 of the window's ${playlist_reads} playlist reads")
+fi
+tried=$((samples + skipped))
+if awk -v n="$skipped" -v d="$tried" 'BEGIN { exit !(n * 100 > d) }'; then
+  failed+=("${skipped} samples skipped, over 1 in 100 of the ${tried} tried")
+fi
 if [ "${#failed[@]}" -ne 0 ]; then
-  printf 'E5 FAILED: %s\n' "${failed[*]}" >&2
+  joined="$(printf '%s; ' "${failed[@]}")"
+  printf 'E5 FAILED: %s\n' "${joined%; }" >&2
   exit 1
 fi
-echo "E5 passed: nothing dropped, refused or failed."
+echo "E5 passed: every stream up at the end, none down or unknown in the window, nothing dropped, refused or failed, late reads and skipped samples under 1 in 100."
