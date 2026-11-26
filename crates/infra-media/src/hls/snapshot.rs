@@ -1,5 +1,7 @@
 //! From a parsed playlist to what the probe checks judge.
 
+use std::collections::HashSet;
+
 use jiff::{SignedDuration, Timestamp};
 use stonefly_domain::probe::{
     RenditionKey, RenditionSnapshot, SegmentGaps, SpecWarning, TimelineBreak,
@@ -7,6 +9,7 @@ use stonefly_domain::probe::{
 
 use super::diagnostics::{Diagnostic, Severity};
 use super::model::{MediaPlaylist, MultivariantPlaylist};
+use crate::reader::{LadderEntry, SegmentLink};
 
 /// Reduces a media playlist to the format-neutral snapshot the checks read. `diagnostics` are
 /// the parse's warnings; they become the snapshot's specification breaches.
@@ -169,23 +172,71 @@ fn timeline_breaks_known_from(playlist: &MediaPlaylist) -> u64 {
 /// The renditions a ladder lists, as keys: each variant's URI, then each alternative
 /// rendition's, without query string or fragment, first occurrence kept. An agent reading
 /// every rendition reads exactly these, keyed the same way: `ManifestUnreachable` counts a
-/// listed key without reads as unprobed.
+/// listed key without reads as unprobed. [`ladder_entries`] gives the same keys with the URIs
+/// to read them at.
 pub fn ladder_keys(playlist: &MultivariantPlaylist) -> Vec<RenditionKey> {
-    let variants = playlist.variants.iter().map(|variant| variant.uri.as_str());
+    ladder_entries(playlist)
+        .into_iter()
+        .map(|entry| entry.key)
+        .collect()
+}
+
+/// The renditions a ladder lists, one per key of [`ladder_keys`] and in its order: the one
+/// place both are derived, so they cannot drift. Each keeps the URI and attributes of the first
+/// occurrence of its key.
+pub fn ladder_entries(playlist: &MultivariantPlaylist) -> Vec<LadderEntry> {
+    // (uri, variant, bandwidth, resolution, codecs), variants first.
+    let variants = playlist.variants.iter().map(|variant| {
+        (
+            variant.uri.as_str(),
+            true,
+            variant.bandwidth,
+            variant
+                .resolution
+                .map(|resolution| format!("{}x{}", resolution.width, resolution.height)),
+            variant.codecs.clone(),
+        )
+    });
     let alternatives = playlist
         .renditions
         .iter()
-        .filter_map(|rendition| rendition.uri.as_deref());
-    let mut keys: Vec<RenditionKey> = Vec::new();
-    for uri in variants.chain(alternatives) {
+        .filter_map(|rendition| Some((rendition.uri.as_deref()?, false, None, None, None)));
+    let mut entries: Vec<LadderEntry> = Vec::new();
+    // A set, not a search of `entries`: a 5 MiB ladder lists about 100,000 entries, and
+    // comparing each with every earlier one held a worker thread for minutes.
+    let mut seen: HashSet<RenditionKey> = HashSet::new();
+    for (uri, variant, bandwidth, resolution, codecs) in variants.chain(alternatives) {
         let bare = uri.split(['?', '#']).next().unwrap_or(uri);
         if let Ok(key) = RenditionKey::parse(bare)
-            && !keys.contains(&key)
+            && seen.insert(key.clone())
         {
-            keys.push(key);
+            entries.push(LadderEntry {
+                key,
+                uri: uri.to_owned(),
+                variant,
+                bandwidth,
+                resolution,
+                codecs,
+            });
         }
     }
-    keys
+    entries
+}
+
+/// Every segment a media playlist lists, oldest first, numbered as the snapshot numbers them.
+pub fn segment_links(playlist: &MediaPlaylist) -> Vec<SegmentLink> {
+    playlist
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(index, segment)| SegmentLink {
+            sequence: playlist.sequence_of(index),
+            uri: segment.uri.clone(),
+            duration: seconds(segment.duration),
+            gap: segment.gap,
+            byte_range: segment.byte_range.is_some(),
+        })
+        .collect()
 }
 
 fn seconds(value: f64) -> SignedDuration {

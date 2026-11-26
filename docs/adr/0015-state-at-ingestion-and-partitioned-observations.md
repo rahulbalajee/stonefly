@@ -12,10 +12,10 @@ of failures), and any replica may receive the next report, so that memory cannot
 process.
 
 Observations are the largest data by far. At 2,000 endpoints, one row per reload round and one
-per sampled segment come to about 29 million polls and 17 million samples a day. The console
-needs recent detail (the last hours, per poll), longer trends (per minute for weeks, per hour
-for years), and the probe's egress (bytes downloaded). Deleting expired rows one by one at that
-rate would cost more than writing them.
+per sampled segment come to about 35 to 63 million polls and 17 million samples a day (sizing
+below). The console needs recent detail (the last hours, per poll), longer trends (per minute
+for weeks, per hour for years), and the probe's egress (bytes downloaded). Deleting expired
+rows one by one at that rate would cost more than writing them.
 
 ## Decision
 
@@ -137,7 +137,7 @@ the transaction that records the change, and it is the live event stream's event
 transactions commit in either order, so a change can become visible after one with a later id
 was already read: "every change with `id > X`" misses it. A reader resuming after event X
 therefore reads from X's time less a lookback window (60 s) and drops the changes it already
-has (ADR 0017, on the event stream's branch). That holds only while every change commits within
+has (ADR 0017). That holds only while every change commits within
 the window after its id's time, so the window rests on a bound, not on luck: every transaction
 that may record a change (ingestion, the staleness pass, an endpoint update or delete) runs
 under `SET LOCAL transaction_timeout` at `STATUS_TRANSACTION_TIMEOUT`, 15 s
@@ -265,21 +265,35 @@ Measured with the `ingestion_load` benchmark (release build, 300 endpoints at a 
 duration, 1,250 observations a second, warm state through ingestion itself; PostgreSQL 18 in
 Docker Desktop on an Apple laptop, a prepared `select 1` round trip 0.27 ms mean): one report
 after another with ten round trips and the memory as `jsonb` managed 73 to 76 reports a second
-(13 ms each, 0.2 to 0.4 times the load), and 127 to 138 with five round trips; now, at 6
-connections,
-763 to 777 reports a second with audio half a target duration apart from video (the worst case,
-about 310 reports a second: 2.3 to 2.5 times the load) and 718 to 776 in step (3.9 to 4.2
-times), with 5.3 ms of client time per report. More connections do not help on this machine:
-Docker's virtual machine is then the limit, moving the memory both ways. A 5-minute backlog
-(375,000 observations, 1,250 a second still arriving) takes 202 s to drain with audio apart and
-93 s in step, because a report in a backlog batch of 500 carries 4 to 7 observations and costs
-the same as one of 20. Batches that carry more of each endpoint's observations per report are
-the remaining lever, and they are the agent's cadence: cut at 2,500 observations (about 2 s of
-every endpoint) the same server ingests 6,607 a second (5.3 times the load), and at 10,000 (20
-observations a report) 13,413 (10.7 times, a 5-minute backlog in about 31 s). In production the
-round trip to a managed PostgreSQL in the same region is similar or longer and there is no
-virtual machine in between; budget by the per-report figure (about 1.3 ms of a connection
-for each report, whatever it carries).
+(13 ms each, 0.2 to 0.4 times the load), and 127 to 138 with five round trips; then, at 6
+connections, 763 to 777 reports a second with audio half a target duration apart from video (the
+worst case, about 310 reports a second as the agent then cut its batches: 2.3 to 2.5 times the
+load) and 718 to 776 in step (3.9 to 4.2 times), with 5.3 ms of client time per report. More
+connections do not help on this machine: Docker's virtual machine is then the limit, moving the
+memory both ways. A report then carried 4 observations and cost the same as one of 20, so the
+agent's cadence was the remaining lever, and the agent now gathers each endpoint's observations
+into one report (its 2 s window, about 8 observations; in a backlog up to 20, the endpoints
+taking turns oldest first; ADR 0013's batches of up to 500 are unchanged). Its batches, replayed
+by the benchmark as the agent's uploader cuts them (8.3 observations a report and 60 reports a
+batch live, 16.4 and 30 in a backlog, the shapes the agent's own tests measure from the same
+load), into ingestion built as the server builds it, its scrub included (every endpoint on an
+auth profile whose static credential has a query value, a header, a cookie and a bearer token,
+so every record is looked through for each), at 6 connections over two runs: live, 5,451 to
+5,629 observations a second with audio apart (4.4 to 4.5 times the load, about 150 reports a
+second against 653 to 675 the server took) and 5,217 to 5,634 in step (4.2 to 4.5 times); in a
+backlog, 10,041 to 10,314 (8.0 to 8.3 times). A real 5-minute backlog (374,700 observations)
+drained in 38.9 and 39.5 s of ingestion, so with 1,250 a second still arriving the queue empties
+45 to 46 s after the agent starts sending. Before the scrub the same cut measured 4.0 to 4.6
+times live, 7.3 to 8.1 in a backlog and a 39.0 to 41.6 s drain: the scrub (about 11
+microseconds a report, and one statement a batch for the endpoints' credential generations, 0.4
+to 0.5 ms) is inside the run-to-run noise. The machine's other load moves these figures more
+than the scrub does: runs while other builds loaded it fell, with and without a credential alike,
+as low as 3.0 times live and to drains of 70 and 96 s. Without the scrub, the cut before (200 in
+arrival order live, 500 in a backlog) managed 1.7 and 2.1 times and a 280 s drain; backlog
+reports of 8 or 40 instead of 20 managed 6.2 and 13.5 times. In production the round trip to a
+managed PostgreSQL in the same region is similar or longer and there is no virtual machine in
+between; budget by the per-report figure (about 1.3 to 1.8 ms of a connection for each report,
+whatever it carries).
 
 **Partitions.** The engine creates partitions from two days behind to three days ahead, and
 drops a partition once its whole range is past retention: retention is a `DROP TABLE`, never a
@@ -315,7 +329,11 @@ an insert meanwhile is not held up, and the drops complete on the pass after the
   busy ladder), about 1.3 ms of a connection whatever the report carries ("Ingestion's
   throughput"). At 2,000 endpoints reporting every few seconds that is hundreds of transactions
   per second across the replicas; the agent's batching decides how many observations each one
-  carries.
+  carries. The agent gathers each endpoint's observations into one report: a batch goes once
+  its oldest observation has waited 2 s and reports each endpoint with everything it has
+  waiting (its 2 s window), up to the protocol's limit of observations a batch; in a backlog
+  each report runs on past the window up to 20 observations, the endpoints taking turns oldest
+  first.
 - Raising `MEMORY_FORMAT` costs every endpoint its measurements once, at its first report
   after the deploy: each reads `unknown` and measures afresh, which takes minutes (the
   live-edge trend needs up to its 150 target duration window). A stream that is down shows
@@ -335,6 +353,32 @@ an insert meanwhile is not held up, and the drops complete on the pass after the
   the expired raw partitions back: each pass warns, and the drops finish on the first pass
   after it ends. Creating is not held back, and partitions exist three days ahead, so
   ingestion does not notice.
+- Storage is sized by rows per endpoint and hour. Each playlist is reread on its own target
+  duration (RFC 8216 6.3.4), and the playlists due together are read as one round, one row. A
+  simulated hour of a typical ladder (five video variants, two audio renditions and one
+  subtitle rendition; `rows_an_endpoint_stores_an_hour_for_typical_ladders` in the agent's
+  plan tests pins it) gives:
+
+  | target duration | before (one round for all) | in step | audio half a target apart | subtitles at 30 s |
+  |---|---|---|---|---|
+  | 2 s | 1,800 | 1,920 | 3,720 | 2,040 |
+  | 4 s | 900 | 1,020 | 1,920 | 1,140 |
+  | 6 s | 600 | 720 | 1,320 | 840 |
+
+  Before, a round followed its longest target duration, so subtitles stating 30 s slowed every
+  playlist to a read every 30 s (120 rows an hour, and stalls seen minutes late), the fault the
+  playlist's own schedule fixed; the before column is the other ladders. In step, the
+  ladder's read every 30 s is a row of its own (120 an hour). Playlists whose
+  segments appear at different moments are read in rounds of their own: two phases double the
+  rows. Subtitles stating 30 s are read every 30 s instead of every round, so they cost fewer
+  reads (12,840 an hour instead of 14,520 at 2 s) but a row of their own. Timer lateness and
+  network jitter split none of these in the simulation; the bound is one row per playlist read
+  (4,920 an hour at 6 s, 14,520 at 2 s), reached only if every playlist settled on a phase of
+  its own. At 6 s and 2,000 endpoints that is 35 million polls a day in step and 63 million
+  with audio apart, against the 29 million one round for all gave; samples are unchanged, as
+  sampling does not follow the reload schedule. The reads' JSON, most of a row, follows the
+  reads, which barely change; what grows with the rows is each row's fixed part (its keys,
+  times, status and counts) and its index entries.
 - Revisit the raw retention or the partition size if a day's partition grows past what a
   vacuum handles comfortably, or move raw observations out of PostgreSQL (ADR 0002) if a
   measurement says so.

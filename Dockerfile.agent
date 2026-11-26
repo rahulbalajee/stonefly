@@ -1,0 +1,51 @@
+# syntax=docker/dockerfile:1
+#
+# stonefly-agent: the probe agent, a Rust binary on a distroless, non-root base. The runtime
+# image holds the binary, glibc, CA certificates (for HTTPS streams) and nothing else: no
+# shell, no package manager.
+#
+# Base images are pinned by digest; Dependabot proposes updates.
+
+FROM rust:1.100.0-slim-trixie@sha256:6f14b2b4b278ec0d50aa1d69541c304ce0f95e0f6268487aa9924af1c2e9aebe AS chef
+
+# Use the image's toolchain as is. Without this, rust-toolchain.toml would make rustup
+# download the developer components (clippy, rustfmt, llvm-tools) on every cold build.
+ENV RUSTUP_TOOLCHAIN=1.100.0 \
+    CARGO_TERM_COLOR=never \
+    SQLX_OFFLINE=true
+
+# Dependencies compile in their own layer, keyed only on the manifests and Cargo.lock
+# (cargo-chef's recipe), so a code change rebuilds only our crates. Plain layers, not cache
+# mounts: CI's layer cache (GitHub Actions cache) saves layers and drops cache mounts.
+RUN cargo install --locked cargo-chef@0.1.78
+WORKDIR /src
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS build
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --release --locked --recipe-path recipe.json --package stonefly-agent
+
+COPY . .
+ARG STONEFLY_BUILD_REVISION=dev
+ENV STONEFLY_BUILD_REVISION=${STONEFLY_BUILD_REVISION}
+RUN cargo build --release --locked -p stonefly-agent \
+ && install -D -m 0555 target/release/stonefly-agent /out/stonefly-agent
+
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:532c7a94f9e96ba9db75eb9388f4227751131c7cb0a411d1a8521af4096135de
+
+ARG STONEFLY_BUILD_REVISION=dev
+LABEL org.opencontainers.image.title="stonefly-agent" \
+      org.opencontainers.image.description="Stonefly probe agent" \
+      org.opencontainers.image.source="https://github.com/rahulbalajee/stonefly" \
+      org.opencontainers.image.revision="${STONEFLY_BUILD_REVISION}"
+
+COPY --from=build /out/stonefly-agent /usr/local/bin/stonefly-agent
+
+# 65532 is distroless's "nonroot". Numeric, so Kubernetes can verify runAsNonRoot.
+USER 65532:65532
+# 9090: /livez, /readyz and /metrics. The agent listens on nothing else: it only calls out.
+EXPOSE 9090
+ENTRYPOINT ["/usr/local/bin/stonefly-agent"]

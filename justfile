@@ -88,6 +88,18 @@ run-api: dev-secrets-key
         STONEFLY_SECRETS_KEY_FILE="${STONEFLY_SECRETS_KEY_FILE:-.secrets/dev.key}" \
         cargo run -p stonefly-server -- api
 
+# Run a probe agent locally against `just run-api`'s agent listener. It needs an agent token
+# in .secrets/agent.token (or STONEFLY_AGENT_TOKEN_FILE): `cargo run -q -p stonefly-server --
+# agent-token create --tenant default --name local --region home` prints one on its last line.
+# Loopback is allowed so it can probe a local `stonefly-testorigin`.
+run-agent:
+    STONEFLY_LOG_FORMAT=pretty \
+        STONEFLY_AGENT_CONTROL_PLANE_URL="${STONEFLY_AGENT_CONTROL_PLANE_URL:-http://127.0.0.1:8081}" \
+        STONEFLY_AGENT_TOKEN_FILE="${STONEFLY_AGENT_TOKEN_FILE:-.secrets/agent.token}" \
+        STONEFLY_AGENT_OPS_LISTEN="${STONEFLY_AGENT_OPS_LISTEN:-127.0.0.1:9091}" \
+        STONEFLY_AGENT_FETCH_ALLOW_CIDR="${STONEFLY_AGENT_FETCH_ALLOW_CIDR:-127.0.0.1/32}" \
+        cargo run -p stonefly-agent
+
 # --- quality gates --------------------------------------------------------------------
 
 # Runs in the order that fails fastest and needs `just deps-up`. The two Docker-based CI jobs
@@ -115,13 +127,14 @@ test:
 coverage: && coverage-floor
     cargo llvm-cov nextest --workspace --locked --summary-only
 
-# The line-coverage floor on each rule crate, the secrets cipher and the fetcher (the same
-# floors as CI).
+# The line-coverage floor on each rule crate, the secrets cipher, the fetcher and the agent
+# (the same floors as CI).
 coverage-floor:
     cargo llvm-cov nextest -p stonefly-domain --locked --fail-under-lines 90 --summary-only
     cargo llvm-cov nextest -p stonefly-infra-media --locked --fail-under-lines 90 --summary-only
     cargo llvm-cov nextest -p stonefly-infra-crypto --locked --fail-under-lines 90 --summary-only
     cargo llvm-cov nextest -p stonefly-infra-http --locked --fail-under-lines 90 --summary-only
+    cargo llvm-cov nextest -p stonefly-agent-core --locked --fail-under-lines 90 --summary-only
 
 # Advisories, licences, banned crates and sources.
 deny:
@@ -214,6 +227,11 @@ revision := `git rev-parse --short=12 HEAD 2>/dev/null || echo dev`
 images: testorigin-image
     docker build -f Dockerfile.server --build-arg STONEFLY_BUILD_REVISION={{ revision }} -t stonefly-server:dev .
     docker build -f Dockerfile.web -t stonefly-web:dev .
+
+# Build the probe agent's image for the local architecture. Not part of `images` until the
+# chart deploys agents.
+agent-image:
+    docker build -f Dockerfile.agent --build-arg STONEFLY_BUILD_REVISION={{ revision }} -t stonefly-agent:dev .
 
 # Build the fake origin's image for the local architecture.
 testorigin-image:

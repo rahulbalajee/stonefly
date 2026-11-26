@@ -9,10 +9,12 @@ members = [
     "crates/infra-http",
     "crates/protocol",
     "crates/api",
+    "crates/agent",
     "crates/telemetry",
     "crates/testkit",
     "bins/stonefly-server",
     "bins/stonefly-testorigin",
+    "bins/stonefly-agent",
 ]
 
 [workspace.package]
@@ -30,8 +32,10 @@ stonefly-application = { path = "crates/application" }
 stonefly-infra-postgres = { path = "crates/infra-postgres" }
 stonefly-infra-crypto = { path = "crates/infra-crypto" }
 stonefly-infra-media = { path = "crates/infra-media" }
+stonefly-infra-http = { path = "crates/infra-http" }
 stonefly-protocol = { path = "crates/protocol" }
 stonefly-api = { path = "crates/api" }
+stonefly-agent-core = { path = "crates/agent" }
 stonefly-telemetry = { path = "crates/telemetry" }
 stonefly-testkit = { path = "crates/testkit" }
 

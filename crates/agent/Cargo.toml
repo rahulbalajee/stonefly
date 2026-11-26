@@ -1,0 +1,45 @@
+[package]
+name = "stonefly-agent-core"
+description = "The probe agent: assignments, probe sessions, the uploader and probe tests. The stonefly-agent binary wires it up."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+stonefly-domain.workspace = true
+stonefly-application.workspace = true
+stonefly-protocol.workspace = true
+stonefly-infra-http.workspace = true
+stonefly-infra-media.workspace = true
+async-trait.workspace = true
+# Jitter for retry backoff (already in the tree through aes-gcm).
+getrandom.workspace = true
+jiff.workspace = true
+metrics.workspace = true
+# The control-plane client: a plain client for the one trusted URL of the agent listener. Stream
+# URLs never go through it; they go through the hardened fetcher.
+reqwest.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+stonefly-testkit = { workspace = true, features = ["origin"] }
+axum.workspace = true
+bytes.workspace = true
+http-body-util.workspace = true
+ipnet.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tower.workspace = true
+
+[lints]
+workspace = true

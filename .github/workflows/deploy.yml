@@ -112,11 +112,22 @@ jobs:
           push: false
           cache-from: type=gha,scope=testorigin-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=testorigin-${{ matrix.arch }}
+      - name: Build stonefly-agent
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.agent
+          build-args: STONEFLY_BUILD_REVISION=${{ github.sha }}
+          tags: stonefly-agent:ci
+          load: true
+          push: false
+          cache-from: type=gha,scope=agent-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=agent-${{ matrix.arch }}
       - name: Images run as non-root and start
         env:
           ARCH: ${{ matrix.arch }}
         run: |
-          images="stonefly-server:ci stonefly-web:ci"
+          images="stonefly-server:ci stonefly-agent:ci stonefly-web:ci"
           if [ "$ARCH" = amd64 ]; then images="$images stonefly-testorigin:ci"; fi
           for image in $images; do
             user="$(docker image inspect "$image" --format '{{.Config.User}}')"
@@ -124,6 +135,7 @@ jobs:
             case "$user" in ""|0|0:*|root|root:*) echo "::error::$image runs as root"; exit 1;; esac
           done
           docker run --rm stonefly-server:ci --version
+          docker run --rm stonefly-agent:ci --version
           if [ "$ARCH" = amd64 ]; then docker run --rm stonefly-testorigin:ci --version; fi
       - name: Save the amd64 images for the kind job
         if: matrix.arch == 'amd64'

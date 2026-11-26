@@ -35,7 +35,12 @@ every stream.
 - Down needs evidence. When the ladder lists renditions nobody read (the Light profile reads
   only the top and bottom ones), every probed rendition failing is a warning: the others may
   still play. The agent then reads the whole ladder, and the verdict over every rendition
-  follows within about 15 s.
+  follows within about 15 s. A ladder longer than the agent reads
+  (`STONEFLY_AGENT_MAX_RENDITIONS`, 64 by default) is reported as its first renditions only,
+  with a specification warning that says how many were left out: those first ones are judged
+  as the whole ladder, so the endpoint reads degraded while they play and goes down when every
+  one of them fails. Listing the others unread would make down impossible for as long as the
+  ladder stays that long.
 - A channel takes the worst known status of its endpoints, and is unknown only when all of
   them are.
 - The endpoint is judged after every observation in a report, in time order, and each change

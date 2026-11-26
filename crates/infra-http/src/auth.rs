@@ -311,6 +311,13 @@ pub enum CredentialError {
     UndeclaredQueryName(String),
     #[error("{0} is set twice")]
     Duplicate(String),
+    /// A credential of an https endpoint asked for on a plain http request: sending it would
+    /// put it on the network in clear. Nothing is sent.
+    #[error(
+        "the endpoint is https but this request is plain http, so the credential is withheld \
+         and the request not sent"
+    )]
+    Downgrade,
 }
 
 /// Whether no credential may set this header. The auth-profile validation's list comes first,

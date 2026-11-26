@@ -5,16 +5,22 @@
 //! video, two audio, one subtitle) at a 2 s target duration with EXT-X-PROGRAM-DATE-TIME, so each
 //! rendition's memory carries its whole live-edge history (150 target durations of lag samples).
 //! The warm-up goes through ingestion itself, so the memory is exactly what production stores.
-//! Then it feeds the real ingest service over the real PostgreSQL adapter the batches an agent
-//! forms (one report per endpoint per batch, whole reload rounds and samples in time order, cut at
-//! 200 observations while the agent keeps up and at 500 while a backlog waits), one batch in
-//! flight, as fast as ingestion takes them. That rate against the load is the headroom.
+//! Then it feeds the real ingest service, built as the server builds it (its scrubber included, so
+//! the scrub's cost is in the figures), over the real PostgreSQL adapter the batches the agent
+//! forms (its uploader's cut, replayed here as `AgentCut`: a batch once the oldest observation
+//! waiting has waited 2 s, the endpoints oldest first, each one report of its 2 s window, up to
+//! the protocol's 500 a batch; in a backlog every observation waits at once and each report runs
+//! on past its window up to 20), one batch in flight, as fast as ingestion takes them. That rate
+//! against the load is the headroom. The agent's own tests (`crates/agent/tests/uploader.rs`)
+//! measure the shapes its uploader cuts from the same load: 8.0 observations a report and 62
+//! reports a batch live, about 16 a report in a backlog; this prints the shapes it replays.
 //!
 //! The load: every endpoint reads all eight renditions each target duration and samples each
 //! rendition once a minute (the standard profile), and reads the ladder every 30 s. With audio
 //! half a target duration apart from video (the worst case for reports per second) that is about
 //! 4.17 observations a second per endpoint in two rounds, so 300 endpoints send about 1,250
-//! observations a second in about 310 reports; in step, about 150 reports of twice the size.
+//! observations a second; the agent reports each endpoint about once every 2 s, about 150
+//! reports a second (before option 1, a cut at 200 in arrival order made about 310).
 //!
 //! Where the time goes: statements per report and the client time of each (sqlx's own timing,
 //! collected during a short profiled phase), the round trip of `select 1`, what the ingesting
@@ -35,7 +41,10 @@
 //! the end (0: computed from the measured rate instead), `STONEFLY_BENCH_CONNECTIONS` ingestion may
 //! hold at once (8), `STONEFLY_BENCH_CONCURRENCY` reports of one batch at once (as many),
 //! `STONEFLY_BENCH_POOL` connections (two more), `STONEFLY_BENCH_WORKERS` runtime threads (4),
-//! `STONEFLY_BENCH_EXTRA_CUTS` other batch cuts to run with audio apart (`2500,10000`; none),
+//! `STONEFLY_BENCH_REPORT` observations a backlog report runs to (20, the agent's),
+//! `STONEFLY_BENCH_BEFORE` (`true` also runs the cut before option 1),
+//! `STONEFLY_BENCH_EXTRA_REPORTS` other backlog report limits (`8,40`; none),
+//! `STONEFLY_BENCH_EXTRA_CUTS` cuts in arrival order of other sizes (`2500,10000`; none) and
 //! `STONEFLY_BENCH_CREDENTIAL` (1): every endpoint uses one auth profile with a static
 //! credential (a query parameter, a header, a cookie and a bearer token), so ingestion opens and
 //! looks for its values in every record, as it does for a tokenised stream; 0 for none.
@@ -58,7 +67,7 @@
     reason = "a measurement: it prints its numbers and panics on a broken setup"
 )]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -439,28 +448,21 @@ fn report_input(report: &protocol::EndpointReport) -> ReportInput {
     }
 }
 
-/// A batch as the agent forms it: items from the front of the queue up to `most` observations
-/// (always at least one), one report per endpoint, in the order each endpoint first appears.
+/// A batch as the agent forms it: one report per endpoint, in the order the batch takes the
+/// endpoints, each with its items in time order.
 struct Batch {
     wire: protocol::ObservationBatch,
     observations: usize,
     /// Stream time of its newest item.
     newest: f64,
+    /// Stream time the agent sends it, when the cut says (the agent's cut does).
+    sent_at: Option<f64>,
 }
 
-fn take_batch(queue: &[Item], most: usize) -> (Batch, usize) {
-    let mut count = 0;
-    let mut taken = 0;
-    for item in queue {
-        if taken > 0 && count + item.observations() > most {
-            break;
-        }
-        count += item.observations();
-        taken += 1;
-    }
+fn batch_of(items: &[&Item], sent_at: Option<f64>) -> Batch {
     let mut order = Vec::new();
     let mut by_endpoint: HashMap<usize, Vec<&Item>> = HashMap::new();
-    for item in &queue[..taken] {
+    for item in items {
         by_endpoint
             .entry(item.endpoint())
             .or_insert_with(|| {
@@ -473,19 +475,169 @@ fn take_batch(queue: &[Item], most: usize) -> (Batch, usize) {
         .iter()
         .map(|endpoint| wire_report(*endpoint, &by_endpoint[endpoint]))
         .collect();
-    let newest = queue[..taken].iter().map(Item::at).fold(0.0, f64::max);
-    (
-        Batch {
-            wire: protocol::ObservationBatch {
-                agent_id: AGENT,
-                batch_id: Uuid::now_v7(),
-                reports,
-            },
-            observations: count,
-            newest,
+    Batch {
+        wire: protocol::ObservationBatch {
+            agent_id: AGENT,
+            batch_id: Uuid::now_v7(),
+            reports,
         },
-        taken,
-    )
+        observations: items.iter().map(|item| item.observations()).sum(),
+        newest: items.iter().map(|item| item.at()).fold(0.0, f64::max),
+        sent_at,
+    }
+}
+
+/// One batch a cut planned: its items, as indices into the phase's queue, and the stream time
+/// the agent sends it, when the cut says (the agent's cut does).
+struct Planned {
+    items: Vec<usize>,
+    sent_at: Option<f64>,
+}
+
+/// The agent's cut before option 1: items from the front of the queue up to `most`
+/// observations (always at least one), whatever their endpoints. Kept to price it against the
+/// agent's cut on the same server.
+fn in_arrival_order(queue: &[Item], most: usize) -> Vec<Planned> {
+    let mut planned = Vec::new();
+    let mut start = 0;
+    while start < queue.len() {
+        let mut count = 0;
+        let mut end = start;
+        while end < queue.len() {
+            let size = queue[end].observations();
+            if end > start && count + size > most {
+                break;
+            }
+            count += size;
+            end += 1;
+        }
+        planned.push(Planned {
+            items: (start..end).collect(),
+            sent_at: None,
+        });
+        start = end;
+    }
+    planned
+}
+
+/// The agent's uploader (`crates/agent/src/uploader.rs`): a batch goes once the oldest item
+/// waiting has waited `FLUSH` seconds, and takes the endpoints in the order of the oldest item
+/// each has waiting, each one report of its items from the oldest on: whole while they arrived
+/// within `FLUSH` of its oldest (its window), then on while the report carries at most
+/// `report` observations, up to `MAX_OBSERVATIONS_PER_BATCH` a batch. Items are indices into
+/// one phase's queue, which is in arrival order.
+struct AgentCut<'a> {
+    items: &'a [Item],
+    report: usize,
+    queues: HashMap<usize, VecDeque<usize>>,
+    /// Endpoints with items waiting, by the index of their oldest.
+    order: BTreeSet<(usize, usize)>,
+}
+
+/// How long the agent's uploader gathers an endpoint's observations (`flush_after`).
+const FLUSH: f64 = 2.0;
+
+impl<'a> AgentCut<'a> {
+    fn new(items: &'a [Item], report: usize) -> Self {
+        Self {
+            items,
+            report,
+            queues: HashMap::new(),
+            order: BTreeSet::new(),
+        }
+    }
+
+    fn arrive(&mut self, index: usize) {
+        let endpoint = self.items[index].endpoint();
+        let queue = self.queues.entry(endpoint).or_default();
+        if queue.is_empty() {
+            self.order.insert((index, endpoint));
+        }
+        queue.push_back(index);
+    }
+
+    fn oldest(&self) -> Option<usize> {
+        self.order.first().map(|(index, _)| *index)
+    }
+
+    fn take(&mut self, sent_at: Option<f64>) -> Planned {
+        let most = protocol::MAX_OBSERVATIONS_PER_BATCH;
+        let mut taken: Vec<usize> = Vec::new();
+        let mut count = 0;
+        let endpoints: Vec<usize> = self.order.iter().map(|(_, endpoint)| *endpoint).collect();
+        'endpoints: for endpoint in endpoints {
+            let mut report = 0;
+            let mut window_ends = f64::INFINITY;
+            while let Some(&index) = self.queues.get(&endpoint).and_then(VecDeque::front) {
+                let item = &self.items[index];
+                let size = item.observations();
+                if report > 0 && item.at() > window_ends && report + size > self.report {
+                    continue 'endpoints;
+                }
+                if !taken.is_empty() && count + size > most {
+                    break 'endpoints;
+                }
+                let queue = self.queues.get_mut(&endpoint).unwrap();
+                queue.pop_front();
+                self.order.remove(&(index, endpoint));
+                match queue.front() {
+                    Some(next) => {
+                        self.order.insert((*next, endpoint));
+                    }
+                    None => {
+                        self.queues.remove(&endpoint);
+                    }
+                }
+                if report == 0 {
+                    window_ends = item.at() + FLUSH;
+                }
+                report += size;
+                count += size;
+                taken.push(index);
+            }
+        }
+        Planned {
+            items: taken,
+            sent_at,
+        }
+    }
+}
+
+/// The agent's batches of a phase. Live, items arrive at their stream time and a batch goes
+/// once the oldest waiting has waited `FLUSH` (ingestion taking each before the next, as one
+/// that keeps up does); in a backlog every item waits at once.
+fn agent_batches(items: &[Item], report: usize, backlog: bool) -> Vec<Planned> {
+    let mut cut = AgentCut::new(items, report);
+    let mut planned = Vec::new();
+    if backlog {
+        for index in 0..items.len() {
+            cut.arrive(index);
+        }
+        while cut.oldest().is_some() {
+            planned.push(cut.take(None));
+        }
+        return planned;
+    }
+    let mut next = 0;
+    let mut now = f64::NEG_INFINITY;
+    loop {
+        if cut.oldest().is_none() {
+            if next == items.len() {
+                return planned;
+            }
+            cut.arrive(next);
+            next += 1;
+        }
+        let Some(oldest) = cut.oldest() else {
+            continue;
+        };
+        now = now.max(items[oldest].at() + FLUSH);
+        while next < items.len() && items[next].at() <= now {
+            cut.arrive(next);
+            next += 1;
+        }
+        planned.push(cut.take(Some(now)));
+    }
 }
 
 // --- the server ------------------------------------------------------------------------------
@@ -707,8 +859,8 @@ fn bench_credential() -> Credential {
     )
 }
 
-/// The in-process cost of scrubbing one live report (one endpoint's round of eight reads, as
-/// cut at 200 observations a batch) of the bench credential, apart from the database: the best
+/// The in-process cost of scrubbing one live report (one endpoint's 2 s window, as the agent's
+/// cut makes a live report) of the bench credential, apart from the database: the best
 /// of five runs of 2,000 copies of the same report, so the figure is the scrub's and not the
 /// machine's other work. The agent redacted the report, so the scrub finds nothing in it, its
 /// usual case: every string of every record is still looked through for each value.
@@ -903,15 +1055,18 @@ impl Phase {
         let pick = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
         let wall = self.wall.as_secs_f64();
         format!(
-            "{name:<34} {:>5} batches {:>6} reports {:>7} obs in {wall:>6.1} s: {:>6.0} obs/s \
-             {:>5.0} reports/s ({:.1}x the load); per batch p50 {:>6.1} ms p95 {:>6.1} ms max \
-             {:>6.1} ms; {:.3} ms per report, {:.3} ms per obs; transport decode {:.2} ms per batch",
+            "{name:<44} {:>5} batches {:>6} reports {:>7} obs in {wall:>6.1} s: {:>6.0} obs/s \
+             {:>5.0} reports/s ({:.1}x the load); {:.1} obs a report, {:.1} reports a batch; \
+             per batch p50 {:>6.1} ms p95 {:>6.1} ms max {:>6.1} ms; {:.3} ms per report, \
+             {:.3} ms per obs; transport decode {:.2} ms per batch",
             self.batches,
             self.reports,
             self.observations,
             self.rate(),
             self.reports as f64 / wall,
             self.rate() / load,
+            self.observations as f64 / self.reports as f64,
+            self.reports as f64 / self.batches as f64,
             ms(pick(0.5)),
             ms(pick(0.95)),
             ms(pick(1.0)),
@@ -926,18 +1081,30 @@ fn ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
 
-/// Feeds stream time `[from, to)` as batches of at most `most` observations, one in flight,
-/// each as soon as the previous one is answered.
-async fn run(bench: &Bench, phasing: Phasing, most: usize, from: f64, to: f64) -> Phase {
+/// How a phase's batches are cut.
+#[derive(Debug, Clone, Copy)]
+enum Cutting {
+    /// The agent's uploader, each report carrying up to this many observations in a backlog.
+    Agent { report: usize, backlog: bool },
+    /// The cut before option 1: up to this many observations in arrival order.
+    ArrivalOrder(usize),
+}
+
+/// Feeds stream time `[from, to)` as the cut's batches, one in flight, each as soon as the
+/// previous one is answered.
+async fn run(bench: &Bench, phasing: Phasing, cutting: Cutting, from: f64, to: f64) -> Phase {
     let queue = items(bench.endpoints, phasing, from, to);
+    let planned = match cutting {
+        Cutting::Agent { report, backlog } => agent_batches(&queue, report, backlog),
+        Cutting::ArrivalOrder(most) => in_arrival_order(&queue, most),
+    };
     let mut phase = Phase::default();
-    let mut rest = &queue[..];
-    while !rest.is_empty() {
-        let (batch, taken) = take_batch(rest, most);
-        rest = &rest[taken..];
+    for plan in planned {
+        let items: Vec<&Item> = plan.items.iter().map(|index| &queue[*index]).collect();
+        let batch = batch_of(&items, plan.sent_at);
         // What the transport does first: the batch as JSON, decoded.
         let bytes = serde_json::to_vec(&batch.wire).unwrap();
-        bench.clock_to(batch.newest + 0.3);
+        bench.clock_to(batch.sent_at.unwrap_or(batch.newest + 0.3));
         let begun = Instant::now();
         let decoded: protocol::ObservationBatch = serde_json::from_slice(&bytes).unwrap();
         let _converted: Vec<ReportInput> = decoded.reports.iter().map(report_input).collect();
@@ -1256,45 +1423,77 @@ async fn measure(url: String, workers: usize) {
 
     let mut t = warm_to;
     let mut phases = Vec::new();
+    // The agent's cut: live, each endpoint's window a report; in a backlog, reports of up to
+    // `STONEFLY_BENCH_REPORT` observations (the agent's default, 20).
+    let report: usize = env_or("STONEFLY_BENCH_REPORT", 20);
+    let agent = |backlog| Cutting::Agent { report, backlog };
     let mut runs = vec![
         (
-            "audio apart, live (200 a batch)".to_owned(),
+            "audio apart, live (the agent's cut)".to_owned(),
             Phasing::AudioApart,
-            200,
+            agent(false),
         ),
         (
-            "audio apart, backlog (500 a batch)".to_owned(),
+            "audio apart, backlog (the agent's cut)".to_owned(),
             Phasing::AudioApart,
-            500,
+            agent(true),
         ),
         (
-            "in step, live (200 a batch)".to_owned(),
+            "in step, live (the agent's cut)".to_owned(),
             Phasing::InStep,
-            200,
+            agent(false),
         ),
         (
-            "in step, backlog (500 a batch)".to_owned(),
+            "in step, backlog (the agent's cut)".to_owned(),
             Phasing::InStep,
-            500,
+            agent(true),
         ),
     ];
-    // Other cuts the agent could make, to price a change of its cadence: larger batches carry
-    // more of each endpoint's observations in its one report.
+    // The cut before option 1, priced on the same server: 200 a batch in arrival order while
+    // the agent kept up, 500 in a backlog.
+    if env_or("STONEFLY_BENCH_BEFORE", false) {
+        runs.push((
+            "audio apart, live before (200 in arrival order)".to_owned(),
+            Phasing::AudioApart,
+            Cutting::ArrivalOrder(200),
+        ));
+        runs.push((
+            "audio apart, backlog before (500 in arrival order)".to_owned(),
+            Phasing::AudioApart,
+            Cutting::ArrivalOrder(500),
+        ));
+    }
+    // Other report limits for the agent's backlog cut, to price the choice of 20.
+    for report in std::env::var("STONEFLY_BENCH_EXTRA_REPORTS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|raw| raw.trim().parse::<usize>().ok())
+    {
+        runs.push((
+            format!("audio apart, backlog, reports of up to {report}"),
+            Phasing::AudioApart,
+            Cutting::Agent {
+                report,
+                backlog: true,
+            },
+        ));
+    }
+    // Cuts in arrival order of other sizes, as PR #13 priced them.
     for most in std::env::var("STONEFLY_BENCH_EXTRA_CUTS")
         .unwrap_or_default()
         .split(',')
         .filter_map(|raw| raw.trim().parse::<usize>().ok())
     {
         runs.push((
-            format!("audio apart, cut at {most} a batch"),
+            format!("audio apart, cut at {most} in arrival order"),
             Phasing::AudioApart,
-            most,
+            Cutting::ArrivalOrder(most),
         ));
     }
-    for (name, phasing, most) in runs {
+    for (name, phasing, cutting) in runs {
         let stop = Arc::new(AtomicBool::new(false));
         let sampler = tokio::spawn(sample_activity(url.clone(), stop.clone()));
-        let phase = run(&bench, phasing, most, t, t + seconds).await;
+        let phase = run(&bench, phasing, cutting, t, t + seconds).await;
         stop.store(true, Ordering::Relaxed);
         let activity = sampler.await.unwrap();
         t += seconds;
@@ -1340,7 +1539,7 @@ async fn measure(url: String, workers: usize) {
     // Where the time goes, on a short phase with sqlx's timing on.
     statements.seen.lock().unwrap().clear();
     statements.on.store(true, Ordering::Relaxed);
-    let profiled = run(&bench, Phasing::AudioApart, 200, t, t + 10.0).await;
+    let profiled = run(&bench, Phasing::AudioApart, agent(false), t, t + 10.0).await;
     statements.on.store(false, Ordering::Relaxed);
     t += 10.0;
     print!(
@@ -1350,7 +1549,7 @@ async fn measure(url: String, workers: usize) {
     print!("{}", explain(&pool).await);
 
     if drain > 0.0 {
-        let phase = run(&bench, Phasing::AudioApart, 500, t, t + drain).await;
+        let phase = run(&bench, Phasing::AudioApart, agent(true), t, t + drain).await;
         println!(
             "{}",
             phase.line(&format!("drain of {drain:.0} s of backlog"), load)

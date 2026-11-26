@@ -7,4 +7,7 @@
 pub mod hls;
 mod reader;
 
-pub use reader::{HlsReader, Manifest, ManifestFormat, ManifestReader, Unreadable, reader_for};
+pub use reader::{
+    HlsReader, LadderEntry, LadderView, Manifest, ManifestFormat, ManifestReader, ManifestView,
+    RenditionView, SegmentLink, Unreadable, reader_for,
+};

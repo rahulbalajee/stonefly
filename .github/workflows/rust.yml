@@ -80,12 +80,13 @@ jobs:
       # The rule crates carry the monitor's judgement, the crypto crate guards the secrets and
       # the fetcher guards every outbound request, so each holds its own floor; one crate's
       # coverage cannot make up for another's. See CONTRIBUTING.md.
-      - name: Coverage floor on the rule, crypto and fetcher crates
+      - name: Coverage floor on the rule, crypto, fetcher and agent crates
         run: |
           cargo llvm-cov nextest -p stonefly-domain --locked --fail-under-lines 90 --summary-only
           cargo llvm-cov nextest -p stonefly-infra-media --locked --fail-under-lines 90 --summary-only
           cargo llvm-cov nextest -p stonefly-infra-crypto --locked --fail-under-lines 90 --summary-only
           cargo llvm-cov nextest -p stonefly-infra-http --locked --fail-under-lines 90 --summary-only
+          cargo llvm-cov nextest -p stonefly-agent-core --locked --fail-under-lines 90 --summary-only
 
   supply-chain:
     name: dependencies
