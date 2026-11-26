@@ -114,8 +114,8 @@ function worstFirst(channels: readonly ChannelOverview[]): ChannelOverview[] {
  * Every stream that is down, degraded or unknown, pinned above the list, worst first. The list
  * pages in creation order and a wall sees its first page only, so without this a stream
  * added later that goes down would show only as a count. Follows the label filter (a wall
- * for one customer), never the status filter. Holds every page of that set, up to
- * `ATTENTION_CAP`, and says when there are more.
+ * for one customer), never the status filter. Holds up to `ATTENTION_CAP` of that set, read
+ * worst status first so the cap leaves out the least bad, and says when there are more.
  */
 function NeedsAttention({ live }: { live: LiveSnapshot }) {
   const { labels = "" } = Route.useSearch();
@@ -128,8 +128,9 @@ function NeedsAttention({ live }: { live: LiveSnapshot }) {
   const first = pages[0];
   // An event can move a row to up before the next read takes it out.
   const rows = worstFirst(pages.flatMap((page) => page.items).filter((c) => c.status !== "up"));
-  // The read stops at the cap; a cursor left on its last page means more need attention.
-  const capped = (pages.at(-1)?.next_cursor ?? null) !== null;
+  // The read stops at the cap: a status it did not read to the end means more need attention.
+  const complete = attention.data?.complete ?? ATTENTION_STATUSES;
+  const capped = ATTENTION_STATUSES.some((status) => !complete.includes(status));
   // The counts cover the whole label filter, so they say how many the cap leaves out.
   const total =
     capped && first !== undefined

@@ -244,11 +244,11 @@ function mergeChannel<E extends EndpointLike, C extends ChannelLike<E>>(shown: C
   return next;
 }
 
-/** `structuralSharing` for the overview: a read never takes back a newer view. */
-export function mergeOverview(
-  shown: Paged<StatusOverview> | undefined,
-  fresh: Paged<StatusOverview>,
-): Paged<StatusOverview> {
+/**
+ * `structuralSharing` for the overview: a read never takes back a newer view. The read's own
+ * fields besides its pages come through as read.
+ */
+export function mergeOverview<T extends Paged<StatusOverview>>(shown: T | undefined, fresh: T): T {
   if (shown === undefined) return fresh;
   const old = new Map<string, ChannelOverview>();
   for (const page of shown.pages) for (const row of page.items) old.set(row.id, row);

@@ -7,6 +7,7 @@
 import { type InfiniteData, infiniteQueryOptions, queryOptions } from "@tanstack/react-query";
 import type {
   ApiClient,
+  ChannelOverview,
   ChannelStatus,
   Status,
   StatusOverview,
@@ -28,7 +29,7 @@ export const DETAIL_REFRESH_MS = 15_000;
 
 export const STATUSES: readonly Status[] = ["down", "degraded", "up", "unknown"];
 
-/** What needs an operator's eye: every status but up. */
+/** What needs an operator's eye: every status but up, worst first. */
 export const ATTENTION_STATUSES: readonly Status[] = ["down", "degraded", "unknown"];
 /**
  * The most streams the "Needs attention" section holds. It is normally a handful; past this
@@ -36,6 +37,13 @@ export const ATTENTION_STATUSES: readonly Status[] = ["down", "degraded", "unkno
  * it shows only the first ones.
  */
 export const ATTENTION_CAP = 100;
+
+/**
+ * The streams that need attention as read, worst status first, and the statuses the read
+ * holds every stream of. The cap leaves out the rest of the status it stops in, and each
+ * later status that has any stream at all.
+ */
+export type AttentionOverview = Overview & { complete: readonly Status[] };
 
 export const statusOverviewQuery = (
   api: ApiClient,
@@ -68,45 +76,81 @@ export const statusOverviewQuery = (
 };
 
 /**
- * Every stream that is down, degraded or unknown, through the API's own status filter: every
- * page of it in one read, up to `ATTENTION_CAP`, so the 30 s read and a resync's reload bring
- * the whole set back at once. Kept in the shape of a paged overview, under the overview keys,
- * so events apply to it like to the list.
+ * Every stream that is down, degraded or unknown, up to `ATTENTION_CAP`, worst status first:
+ * the down ones to their last page, then the degraded ones, then the unknown ones, each through
+ * the API's own status filter. The API pages in creation order and has no order by status, so
+ * one read of the three together would fill the cap with the oldest streams: with every agent
+ * gone, a hundred unknown streams would push out a newer one that is really down.
+ *
+ * Every page in one read, so the 30 s read and a resync's reload bring the whole set back at
+ * once. Kept in the shape of a paged overview, under the overview keys, so events apply to it
+ * like to the list; the merge and the events copy the rest of the read, `complete` with it.
  */
 export const attentionQuery = (api: ApiClient, labels: string) =>
   queryOptions({
     queryKey: monitoringKeys.attentionOverview(labels),
-    queryFn: async ({ signal }): Promise<Overview> => {
-      const status = ATTENTION_STATUSES.join(",");
+    queryFn: async ({ signal }): Promise<AttentionOverview> => {
       const pages: StatusOverview[] = [];
       const pageParams: (string | undefined)[] = [];
-      let cursor: string | undefined;
+      const complete: Status[] = [];
       let loaded = 0;
-      do {
-        const page = unwrap(
-          await api.GET("/api/v1/status", {
-            params: {
-              query: {
-                limit: LIST_PAGE_SIZE,
-                status,
-                ...(labels === "" ? {} : { labels }),
-                ...(cursor === undefined ? {} : { cursor }),
+      for (const status of ATTENTION_STATUSES) {
+        // Each page counts every status, whatever its filter: one counted at none needs no
+        // read, which keeps a healthy fleet at one request. Down is always read.
+        if (pages.at(-1)?.counts[status] === 0) {
+          complete.push(status);
+          continue;
+        }
+        // Left out by the cap, and not complete: the section says more need attention.
+        if (loaded >= ATTENTION_CAP) continue;
+        let cursor: string | undefined;
+        do {
+          const page = unwrap(
+            await api.GET("/api/v1/status", {
+              params: {
+                query: {
+                  // Never past the cap, so a status that fits ends on its own last page.
+                  limit: Math.min(LIST_PAGE_SIZE, ATTENTION_CAP - loaded),
+                  status,
+                  ...(labels === "" ? {} : { labels }),
+                  ...(cursor === undefined ? {} : { cursor }),
+                },
               },
-            },
-            signal,
-          }),
-        );
-        pages.push(page);
-        pageParams.push(cursor);
-        loaded += page.items.length;
-        cursor = page.next_cursor ?? undefined;
-      } while (cursor !== undefined && loaded < ATTENTION_CAP);
-      return { pages, pageParams };
+              signal,
+            }),
+          );
+          pages.push(page);
+          pageParams.push(cursor);
+          loaded += page.items.length;
+          cursor = page.next_cursor ?? undefined;
+        } while (cursor !== undefined && loaded < ATTENTION_CAP);
+        if (cursor === undefined) complete.push(status);
+      }
+      return { pages: oncePerStream(pages), pageParams, complete };
     },
     structuralSharing: (shown: unknown, fresh: unknown) =>
-      mergeOverview(shown as Overview | undefined, fresh as Overview),
+      mergeOverview(shown as AttentionOverview | undefined, fresh as AttentionOverview),
     refetchInterval: OVERVIEW_REFRESH_MS,
   });
+
+/**
+ * Each stream once, at its newest view. The statuses are read one after another, so a stream
+ * whose status moves between two of those reads comes back from both (and the table keys its
+ * rows by stream).
+ */
+function oncePerStream(pages: readonly StatusOverview[]): StatusOverview[] {
+  const newest = new Map<string, ChannelOverview>();
+  for (const page of pages) {
+    for (const row of page.items) {
+      const seen = newest.get(row.id);
+      if (seen === undefined || row.version > seen.version) newest.set(row.id, row);
+    }
+  }
+  return pages.map((page) => {
+    const items = page.items.filter((row) => newest.get(row.id) === row);
+    return items.length === page.items.length ? page : { ...page, items };
+  });
+}
 
 export const channelStatusQuery = (api: ApiClient, id: string) =>
   queryOptions({

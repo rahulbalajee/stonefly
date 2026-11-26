@@ -168,6 +168,7 @@ describe("the overview", () => {
       "aria-pressed",
       "true",
     );
+    const beforeClick = fake.requests.length;
     await userEvent.click(within(filter).getByRole("button", { name: "Degraded 1" }));
 
     await waitFor(() => expect(router.state.location.search).toEqual({ status: "degraded" }));
@@ -176,9 +177,10 @@ describe("the overview", () => {
       expect(within(streams).queryByRole("link", { name: "Example News" })).toBeNull(),
     );
     expect(within(streams).getByRole("link", { name: "Example Sports 1" })).toBeInTheDocument();
+    // The list's own read: the attention section reads by status too, but not on a click.
     const sent = fake.requests
+      .slice(beforeClick)
       .filter((r) => new URL(r.url).pathname === "/api/v1/status")
-      .filter((r) => new URL(r.url).searchParams.get("status") !== "down,degraded,unknown")
       .at(-1);
     expect(new URL(sent?.url ?? "").searchParams.get("status")).toBe("degraded");
     // The counts ignore the status filter, so they stay the filter's own buttons.
@@ -375,11 +377,12 @@ describe("the overview", () => {
     );
     const streams = screen.getByRole("table", { name: "Streams" });
     expect(within(streams).queryByRole("link", { name: "Example Foxtrot" })).toBeNull();
-    // Every page of the filtered set, and nothing that is up.
+    // Each status read on its own, worst first, and nothing that is up.
     const asked = fake.requests
-      .map((r) => new URL(r.url).searchParams)
-      .filter((q) => q.get("status") === "down,degraded,unknown");
-    expect(asked.length).toBeGreaterThanOrEqual(2);
+      .filter((r) => new URL(r.url).pathname === "/api/v1/status")
+      .map((r) => new URL(r.url).searchParams.get("status"))
+      .filter((status) => status !== null);
+    expect(asked).toEqual(["down", "degraded", "unknown"]);
     const section = screen.getByRole("region", { name: /Needs attention/ });
     expect(within(section).queryByText(/Showing/)).toBeNull();
   });
@@ -413,6 +416,12 @@ describe("the overview", () => {
     render(fake);
     const section = await screen.findByRole("region", { name: /Needs attention/ });
     expect(await within(section).findByText("Every stream is up.")).toBeInTheDocument();
+    // The down read counts none at the other statuses either: they are not read.
+    const asked = fake.requests
+      .filter((r) => new URL(r.url).pathname === "/api/v1/status")
+      .map((r) => new URL(r.url).searchParams.get("status"))
+      .filter((status) => status !== null);
+    expect(asked).toEqual(["down"]);
   });
 
   it("says when more streams need attention than the section holds", async () => {
@@ -429,6 +438,87 @@ describe("the overview", () => {
       ),
     ).toBeInTheDocument();
     expect(needingAttention()).toHaveLength(ATTENTION_CAP);
+  });
+
+  it("fills the section worst first: a stream that goes down is shown past more unknown ones than it holds", async () => {
+    const fake = new FakeApi();
+    // Every agent gone: more unknown streams than the section holds, all older than the outage.
+    for (let i = 0; i < ATTENTION_CAP + 20; i += 1) {
+      fake.addChannel(`Example ${String(i).padStart(3, "0")}`, {}, []);
+    }
+    const [endpoint] = fake.addChannel("Example Outage", {}, [
+      { name: "primary", url: "https://origin.example.com/outage/master.m3u8" },
+    ]).endpoints;
+    if (endpoint === undefined) throw new Error();
+    fake.setStatus(endpoint.id, "down", "manifest_unreachable: 404");
+    render(fake);
+
+    const section = await screen.findByRole("region", { name: /Needs attention/ });
+    await waitFor(() => expect(needingAttention()[0]).toBe("Example Outage"));
+    expect(needingAttention()).toHaveLength(ATTENTION_CAP);
+    expect(
+      within(section).getByText(
+        `Showing the first ${ATTENTION_CAP} of ${ATTENTION_CAP + 21} streams that need attention.`,
+        { exact: false },
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("says the section is full when the cap ends exactly where a status does", async () => {
+    const fake = new FakeApi();
+    for (let i = 0; i < ATTENTION_CAP; i += 1) {
+      const [endpoint] = fake.addChannel(`Example ${String(i).padStart(3, "0")}`, {}, [
+        { name: "primary", url: `https://origin.example.com/${i}/master.m3u8` },
+      ]).endpoints;
+      if (endpoint === undefined) throw new Error();
+      fake.setStatus(endpoint.id, "down", "playlist_stalled: 24 s");
+    }
+    // Unknown, so after every down stream: the cap leaves it out without reading its status.
+    fake.addChannel("Example Unwatched", {}, []);
+    render(fake);
+
+    const section = await screen.findByRole("region", { name: /Needs attention/ });
+    expect(
+      await within(section).findByText(
+        `Showing the first ${ATTENTION_CAP} of ${ATTENTION_CAP + 1} streams that need attention.`,
+        { exact: false },
+      ),
+    ).toBeInTheDocument();
+    expect(needingAttention()).not.toContain("Example Unwatched");
+  });
+
+  it("shows a stream once when it moves between the reads of two statuses", async () => {
+    const fake = new FakeApi();
+    const [endpoint] = fake.addChannel("Example Sports 1", {}, [
+      { name: "primary", url: "https://origin.example.com/sports/master.m3u8" },
+    ]).endpoints;
+    if (endpoint === undefined) throw new Error();
+    fake.setStatus(endpoint.id, "down", "playlist_stalled: 24 s");
+    fake.addChannel("Example Unwatched", {}, []);
+    const answer = fetchHandler(fake);
+    let moved = false;
+    renderApp(async (request) => {
+      const response = await answer(request);
+      const url = new URL(request.url);
+      if (
+        !moved &&
+        url.pathname === "/api/v1/status" &&
+        url.searchParams.get("status") === "down"
+      ) {
+        moved = true;
+        // Its agent goes away after the down streams are read, before the unknown ones are.
+        fake.setStatus(endpoint.id, "unknown", "no reports for 15 s");
+      }
+      return response;
+    }, "/");
+
+    await waitFor(() =>
+      expect(needingAttention()).toEqual(["Example Sports 1", "Example Unwatched"]),
+    );
+    // The newer view of the two reads.
+    const table = screen.getByRole("table", { name: "Streams that need attention" });
+    const row = within(table).getByRole("link", { name: "Example Sports 1" }).closest("tr");
+    expect(within(row as HTMLElement).getAllByRole("cell")[0]).toHaveTextContent("Unknown");
   });
 
   it("keeps showing the streams when reading them again fails, and says when they were read", async () => {
