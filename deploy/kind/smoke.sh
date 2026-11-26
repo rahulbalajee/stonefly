@@ -383,6 +383,32 @@ ORIGIN="http://stonefly-testorigin.stonefly.svc.cluster.local:8080"
 STREAM_URL="${ORIGIN}/live/demo/master.m3u8"
 # The fake origin's demo stream has 4 s segments: E2's recovery budget is 2 target durations.
 TARGET_DURATION=4
+# The worst case the probe's rules allow for each timed check, printed beside its measured
+# time and budget, from the plan's numbers for 4 s segments (TD) and the agent's 2 s upload
+# flush (flush_after). Measured times add the smoke's own polling (every 0.5 s) and request
+# times, so one can sit a fraction of a second over its worst case without a fault.
+# - E2 down, 1 + 4 + 0.5 TD + 2 s: the newest segment before the stall may be first listed up
+#   to 1 TD after it appeared; the stall turns red 4 TD after that first listing; it is judged
+#   at a read of the frozen playlist, which is read again every 0.5 TD while it does not
+#   change; the report then waits up to 2 s for the upload.
+# - E2 up, 0.5 TD + 2 s: cleared, the playlists return to the live window at once; each is read
+#   again within 0.5 TD, and the report waits up to 2 s.
+# - E3 unknown, 15 + 2 s after the agents stop: no agent reports, and the staleness pass (every
+#   2 s) turns an endpoint unknown once it has not been heard for max(3 TD, 15 s); the agents
+#   send what they hold as they stop.
+# - E4 hard failure, 15 + 2 s after the freeze: the frozen agent's last request arrived before
+#   it; the rebalance pass (every 2 s) declares it dead once not heard for the liveness timeout
+#   (server.agents.livenessTimeout, 15 s) and moves its endpoints in the same pass. The smoke's
+#   clock starts before the helper pod that freezes it starts, so that start adds to the time.
+# - E4 graceful delete, 10 + 2 s: the agent deregisters as it stops, within its shutdown grace
+#   (agent.shutdownGraceSeconds, 10 s), and the next rebalance pass moves its endpoints.
+# E1 has none: its first status waits on a new session's first reads, which the plan does not
+# time.
+E2_DOWN_WORST="$(awk -v td="$TARGET_DURATION" 'BEGIN { print (1 + 4 + 0.5) * td + 2 }')"
+E2_UP_WORST="$(awk -v td="$TARGET_DURATION" 'BEGIN { print 0.5 * td + 2 }')"
+E3_UNKNOWN_WORST=17
+E4_HARD_WORST=17
+E4_GRACEFUL_WORST=12
 
 agent_pods() { current_pods app.kubernetes.io/name=stonefly,app.kubernetes.io/component=agent; }
 
@@ -672,7 +698,8 @@ endpoint_ids=""
 endpoint_list=""
 
 # E1: test the stream with a probe test, save it, and see its first status within 10 s of
-# saving. Four endpoints on the fake origin's stream, so both agents hold some for E4.
+# saving, timed from before the request that saves it (the stricter reading). Four endpoints
+# on the fake origin's stream, so both agents hold some for E4.
 tested_at="$EPOCHREALTIME"
 tested="$(probe_test "$STREAM_URL")"
 test_took="$(since "$tested_at")"
@@ -685,10 +712,10 @@ else
 fi
 endpoints_json="$(jq -nc --arg url "$STREAM_URL" \
   '[range(1; 5) | {name: "e\(.)", source: {kind: "static", url: $url}}]')"
+saved_at="$EPOCHREALTIME"
 created="$(curl -sS --max-time 10 -w '\n%{http_code}' -H 'content-type: application/json' \
   -d "{\"name\":\"kind-smoke-${run}\",\"labels\":{\"kind-smoke-run\":\"${run}\"},\"endpoints\":${endpoints_json}}" \
   "${BASE}/api/v1/channels" || true)"
-saved_at="$EPOCHREALTIME"
 if [ "$(printf '%s\n' "$created" | tail -n1)" = 201 ]; then
   channel_id="$(printf '%s\n' "$created" | sed '$d' | jq -r '.id')"
   endpoint_ids="$(api "/api/v1/endpoints?channel_id=${channel_id}&limit=200" | jq -r '.items[].id' || true)"
@@ -698,12 +725,12 @@ e1_ok=no
 if [ -z "$channel_id" ] || [ "$(printf '%s\n' "$endpoint_ids" | grep -c . || true)" != "$endpoint_count" ]; then
   fail "E1: saving the stream returned $(printf '%s\n' "$created" | tail -n1)"
 elif took="$(wait_all up 30 "$saved_at")" && within "$took" 10; then
-  pass "E1: every endpoint's first status (up) came ${took} s after saving (budget 10 s)"
-  record "E1 first status after saving: ${took} s (budget 10 s)"
+  pass "E1: every endpoint's first status (up) came ${took} s after the save was sent (budget 10 s)"
+  record "E1 first status after the save was sent: ${took} s (budget 10 s; no worst case derived)"
   e1_ok=yes
 else
-  fail "E1: first status ${took:-not} within 10 s of saving: $(endpoint_states | tr '\t\n' ' ;')"
-  record "E1 first status after saving: ${took:-over 30} s (budget 10 s) FAIL"
+  fail "E1: first status ${took:-not} within 10 s of the save being sent: $(endpoint_states | tr '\t\n' ' ;')"
+  record "E1 first status after the save was sent: ${took:-over 30} s (budget 10 s) FAIL"
 fi
 
 # E2: stall the stream at the fake origin (its control API, through a port-forward from here):
@@ -734,11 +761,11 @@ if [ "$e1_ok" = yes ]; then
   if [ "$stalled" = no ]; then
     fail "E2: ${stall_problem}"
   elif took="$(wait_all down 40 "$stalled_at" 'playlist_stalled|not advancing')" && within "$took" 25; then
-    pass "E2: every endpoint went down ${took} s after the stall, for the stall (budget 25 s)"
-    record "E2 down after the stall: ${took} s (budget 25 s)"
+    pass "E2: every endpoint went down ${took} s after the stall, for the stall (budget 25 s, worst case ${E2_DOWN_WORST} s)"
+    record "E2 down after the stall: ${took} s (budget 25 s; worst case ${E2_DOWN_WORST} s)"
   else
     fail "E2: not down for the stall within 25 s (${took:-over 40} s): $(endpoint_states | tr '\t\n' ' ;')"
-    record "E2 down after the stall: ${took:-over 40} s (budget 25 s) FAIL"
+    record "E2 down after the stall: ${took:-over 40} s (budget 25 s; worst case ${E2_DOWN_WORST} s) FAIL"
   fi
   if ! forward_alive "$control_forward"; then
     fail "E2: the port-forward to the fake origin's control API ended before the stall was cleared"
@@ -748,11 +775,11 @@ if [ "$e1_ok" = yes ]; then
   cleared_at="$EPOCHREALTIME"
   budget=$((2 * TARGET_DURATION))
   if took="$(wait_all up 30 "$cleared_at")" && within "$took" "$budget"; then
-    pass "E2: every endpoint was up ${took} s after the stall cleared (budget ${budget} s, 2 target durations)"
-    record "E2 up after clearing: ${took} s (budget ${budget} s)"
+    pass "E2: every endpoint was up ${took} s after the stall cleared (budget ${budget} s, 2 target durations; worst case ${E2_UP_WORST} s)"
+    record "E2 up after clearing: ${took} s (budget ${budget} s; worst case ${E2_UP_WORST} s)"
   else
     fail "E2: not up within ${budget} s of clearing (${took:-over 30} s): $(endpoint_states | tr '\t\n' ' ;')"
-    record "E2 up after clearing: ${took:-over 30} s (budget ${budget} s) FAIL"
+    record "E2 up after clearing: ${took:-over 30} s (budget ${budget} s; worst case ${E2_UP_WORST} s) FAIL"
   fi
   if [ -n "$control_forward" ]; then kill "$control_forward" 2>/dev/null || true; fi
 fi
@@ -769,11 +796,11 @@ if [ "$e1_ok" = yes ] && [ "$agents_ok" = yes ]; then
     || fail "E3: could not scale the agents to zero"
   scaled_at="$EPOCHREALTIME"
   if took="$(wait_all unknown 45 "$scaled_at")" && within "$took" 30; then
-    pass "E3: with no agent, every endpoint was unknown ${took} s after scaling to zero (budget 30 s)"
-    record "E3 unknown after scaling to zero: ${took} s (budget 30 s)"
+    pass "E3: with no agent, every endpoint was unknown ${took} s after scaling to zero (budget 30 s, worst case ${E3_UNKNOWN_WORST} s after the agents stop)"
+    record "E3 unknown after scaling to zero: ${took} s (budget 30 s; worst case ${E3_UNKNOWN_WORST} s after the agents stop)"
   else
     fail "E3: not all unknown within 30 s (${took:-over 45} s): $(endpoint_states | tr '\t\n' ' ;')"
-    record "E3 unknown after scaling to zero: ${took:-over 45} s (budget 30 s) FAIL"
+    record "E3 unknown after scaling to zero: ${took:-over 45} s (budget 30 s; worst case ${E3_UNKNOWN_WORST} s) FAIL"
   fi
   kubectl --context "$CONTEXT" -n stonefly scale deployment/stonefly-agent \
     --replicas="$agents_scaled_from" >/dev/null || fail "E3: could not scale the agents back"
@@ -873,11 +900,11 @@ EOF
     if [ "$stopped" = no ]; then
       fail "E4: could not stop the agent in ${victim_pod}: $(kubectl --context "$CONTEXT" -n default logs "$killer" 2>&1 | tail -n1)"
     elif took="$(wait_moved_off "$victim" 40 "$killed_at")" && within "$took" 20; then
-      pass "E4: ${held} endpoint(s) of the failed agent moved to the other ${took} s after it stopped dead (budget 20 s)"
-      record "E4 moved after a hard failure: ${took} s (budget 20 s; ${held} endpoint(s))"
+      pass "E4: ${held} endpoint(s) of the failed agent moved to the other ${took} s after it stopped dead (budget 20 s, worst case ${E4_HARD_WORST} s after the freeze)"
+      record "E4 moved after a hard failure: ${took} s (budget 20 s; worst case ${E4_HARD_WORST} s after the freeze, plus the helper pod's start; ${held} endpoint(s))"
     else
       fail "E4: the failed agent's endpoints did not move within 20 s (${took:-over 40} s)"
-      record "E4 moved after a hard failure: ${took:-over 40} s (budget 20 s) FAIL"
+      record "E4 moved after a hard failure: ${took:-over 40} s (budget 20 s; worst case ${E4_HARD_WORST} s) FAIL"
     fi
     for _ in $(seq 1 80); do
       phase="$(kubectl --context "$CONTEXT" -n default get pod "$killer" -o jsonpath='{.status.phase}' || true)"
@@ -916,11 +943,11 @@ EOF
     if ! kubectl --context "$CONTEXT" -n stonefly delete pod "$victim_pod" --wait=false >/dev/null; then
       fail "E4: could not delete the agent pod '${victim_pod}'"
     elif took="$(wait_moved_off "$victim" 40 "$deleted_at")" && within "$took" 20; then
-      pass "E4: ${held} endpoint(s) of the deleted agent moved ${took} s after a graceful delete (budget 20 s)"
-      record "E4 moved after a graceful delete: ${took} s (budget 20 s; ${held} endpoint(s))"
+      pass "E4: ${held} endpoint(s) of the deleted agent moved ${took} s after a graceful delete (budget 20 s, worst case ${E4_GRACEFUL_WORST} s)"
+      record "E4 moved after a graceful delete: ${took} s (budget 20 s; worst case ${E4_GRACEFUL_WORST} s; ${held} endpoint(s))"
     else
       fail "E4: the deleted agent's endpoints did not move within 20 s (${took:-over 40} s)"
-      record "E4 moved after a graceful delete: ${took:-over 40} s (budget 20 s) FAIL"
+      record "E4 moved after a graceful delete: ${took:-over 40} s (budget 20 s; worst case ${E4_GRACEFUL_WORST} s) FAIL"
     fi
     # The replacement must be live before the other agent goes, or no agent would hold them.
     settle || fail "E4: two live agents with every endpoint up did not come back after the graceful delete"
@@ -958,7 +985,7 @@ else
   fail "Playwright against the kind stack"
 fi
 
-echo "Measured (phase plan section 1 budgets)"
+echo "Measured (phase plan section 1 budgets; worst cases by the probe's rules, derived beside TARGET_DURATION)"
 for timing in "${timings[@]+"${timings[@]}"}"; do printf '  %s\n' "$timing"; done
 echo "Smoke test wall time: $(since "$started_at") s"
 

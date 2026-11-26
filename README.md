@@ -145,14 +145,15 @@ Envoy's 15 s default, a browser flow, and the Phase 1 exit checks against their 
 
 | Check | What it does | Budget |
 |---|---|---|
-| E1 | tests the fake origin's stream, saves it with four endpoints, waits for their first status | first status within 10 s of saving |
+| E1 | tests the fake origin's stream, saves it with four endpoints, waits for their first status | first status within 10 s of sending the save |
 | E2 | stalls the stream at the fake origin, then clears it | down within 25 s; up within 2 target durations (8 s) |
 | E3 | scales the agents to zero, then back | unknown within 30 s; no change to down from the scale to zero until every endpoint is up again and has stayed on its agent for 17 s |
 | E4 | freezes and kills the busier of the two agents; once both run again, deletes the busier one's pod gracefully, then replaces the killed one | its endpoints on the live agent within 20 s; no change to down from the freeze until the restarted agent has taken its share back and the endpoints have stayed put for 17 s, nor to down or unknown from there through both graceful replacements |
 
-It prints each measured time beside its budget and exits non-zero on any failure. CI runs it
-on every pull request that touches the code, the console, the chart or the kind files, and on
-every push to main.
+It prints each measured time beside its budget and, where the probe's rules give one, its worst
+case (E2's stall: 1 + 4 + 0.5 target durations and the 2 s upload wait, 24 s), and exits
+non-zero on any failure. CI runs it on every pull request that touches the code, the console,
+the chart or the kind files, and on every push to main.
 
 `just kind-load` is E5, a measurement run by hand (about 20 minutes): one agent probes 300 of
 the fake origin's streams at the standard probe profile for 15 minutes, and a table reports
