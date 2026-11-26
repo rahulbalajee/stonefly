@@ -25,9 +25,15 @@
 #   mark (VmHWM in /proc/<pid>/status) by a pod in the node's process namespace, which finds
 #   each process by its pod's uid as kind-smoke's E4 does. It covers the process's whole life.
 # - Ingestion latency: the server's stonefly_http_request_duration_seconds histogram for
-#   POST /agent/v1/observations, every status, as it grew over the window. Quantiles are
-#   interpolated within their bucket, as Prometheus's histogram_quantile does, so a p99 is only
-#   as fine as the buckets around it (printed beside it).
+#   POST /agent/v1/observations, every status, as it grew over the window. A histogram knows
+#   only how many requests fell in each bucket, so each quantile is printed as its bucket: "at
+#   most 250 ms (the 100 to 250 ms bucket)". The value interpolated within that bucket, as
+#   Prometheus's histogram_quantile computes it, follows, labelled: it assumes the requests
+#   spread evenly inside the bucket, which nothing measured. The mean is exact (sum over count).
+# - Restarts: the counters above start again from zero when their process restarts, so the
+#   agent, every server pod and PostgreSQL must run as the same pods, with the same restart
+#   counts, from the run's start to its end, or the run fails without a summary: its deltas
+#   would be negative, or zero when they were not.
 # - Dropped, refused, failed: the agent's stonefly_agent_observations_dropped_total,
 #   stonefly_agent_observations_refused_total and stonefly_agent_upload_failures_total, and the
 #   server's observation batches answered with anything but 200, over the whole run (from
@@ -201,11 +207,55 @@ if [ "$live" != 1 ] || [ "$(printf '%s\n' "$agent_pod" | grep -c .)" != 1 ]; the
   echo "want exactly one live agent and one agent pod, found ${live:-no} live and pods '${agent_pod}'" >&2
   exit 1
 fi
-agent_restarts() {
-  k -n "$NAMESPACE" get pod "$agent_pod" -o jsonpath='{.status.containerStatuses[0].restartCount}'
-}
-restarts_before="$(agent_restarts)"
 server_pods="$(current_pods app.kubernetes.io/name=stonefly,app.kubernetes.io/component=server)"
+postgres_pod="$(k -n stonefly-deps get pods -l app.kubernetes.io/name=postgres --field-selector=status.phase=Running \
+  -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.deletionTimestamp}{"\n"}{end}' \
+  | awk 'NF == 1 { print $1 }')"
+if [ -z "$server_pods" ] || [ "$(printf '%s\n' "$postgres_pod" | grep -c .)" != 1 ]; then
+  echo "want running server pods and one PostgreSQL pod, found '${server_pods}' and '${postgres_pod}'" >&2
+  exit 1
+fi
+
+# The processes the run's numbers rest on: the agent (its counters), every server pod (the
+# latency histogram and the request counters, summed over the pods) and PostgreSQL (the rows
+# and the database's size), as "who|namespace|pod" entries.
+watched=("the agent|${NAMESPACE}|${agent_pod}")
+for pod in $server_pods; do watched+=("the server|${NAMESPACE}|${pod}"); done
+watched+=("PostgreSQL|stonefly-deps|${postgres_pod}")
+# One line per watched pod: who, the pod, its uid and its containers' restart counts ("gone"
+# and "-" once the pod no longer exists).
+restart_state() {
+  local entry who namespace pod uid restarts
+  for entry in "${watched[@]}"; do
+    IFS='|' read -r who namespace pod <<<"$entry"
+    uid="$(k -n "$namespace" get pod "$pod" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
+    restarts="$(k -n "$namespace" get pod "$pod" \
+      -o jsonpath='{.status.containerStatuses[*].restartCount}' 2>/dev/null || true)"
+    printf '%s|%s|%s|%s\n' "$who" "$pod" "${uid:-gone}" "${restarts:--}"
+  done
+}
+# Stops the run, saying which, if a watched process restarted or its pod was replaced since
+# the run began: it counts from zero again, so every delta of the run would be negative or
+# falsely zero. Nothing is summarised then.
+check_restarts() {
+  local changed
+  restart_state >"${work}/restarts-now.txt"
+  changed="$(awk -F '|' '
+    NR == FNR { uid[FNR] = $3; restarts[FNR] = $4; next }
+    $3 != uid[FNR] { printf "  %s (pod %s) was replaced or removed\n", $1, $2; next }
+    $4 != restarts[FNR] { printf "  %s (pod %s) restarted: restart count %s at the start, %s now\n", $1, $2, restarts[FNR], $4 }
+  ' "${work}/restarts-start.txt" "${work}/restarts-now.txt")"
+  [ -z "$changed" ] && return 0
+  {
+    echo "E5 FAILED: a process the measurement rests on restarted during the run:"
+    printf '%s\n' "$changed"
+    echo "A restarted process counts from zero again, so the run's deltas (batches, latency, dropped,"
+    echo "refused, upload failures, database growth) would be negative or falsely zero. Nothing is"
+    echo "summarised; run it again."
+  } >&2
+  exit 1
+}
+restart_state >"${work}/restarts-start.txt"
 nodes="$(k get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace} {.spec.nodeName}{"\n"}{end}' \
   | awk '$1 == "stonefly" || $1 == "stonefly-deps" { print $2 }' | sort -u)"
 
@@ -238,6 +288,8 @@ require_forwards() {
   local pid
   for pid in "$agent_forward" "${server_forwards[@]+"${server_forwards[@]}"}"; do
     if ! forward_alive "$pid"; then
+      # A forward also ends when its pod restarts or goes: say so when that is why.
+      check_restarts
       echo "a port-forward to an operations port ended (process ${pid}); stopping the run" >&2
       exit 1
     fi
@@ -388,7 +440,7 @@ server_metrics >"${work}/server-end.prom"
 window_end="$EPOCHREALTIME"
 read -r db_end size_end <<<"$(sql 'select extract(epoch from clock_timestamp()), pg_database_size(current_database())')"
 counts_end="$(counts)"
-restarts_after="$(agent_restarts)"
+check_restarts
 load_after="$(uptime | sed -E 's/.*load averages?: //')"
 elapsed="$(awk -v a="$window_start" -v b="$window_end" 'BEGIN { printf "%.1f", b - a }')"
 
@@ -518,8 +570,17 @@ latency_sum="$(awk -v name=stonefly_http_request_duration_seconds_sum -v route="
 p50="$(quantile "$before" "$after" 0.50)"
 p95="$(quantile "$before" "$after" 0.95)"
 p99="$(quantile "$before" "$after" 0.99)"
-ms() { awk -v s="$1" 'BEGIN { if (s == "none" || s == "over") print s; else printf "%.1f ms", s * 1000 }'; }
-bucket() { awk -v l="$1" -v h="$2" 'BEGIN { printf "bucket %g to %s ms", l * 1000, (h == "+Inf" ? "+Inf" : h * 1000) }'; }
+# A quantile from quantile(), as the bucket it falls in, which is all the histogram can say,
+# then the value interpolated within that bucket, labelled as such.
+quantile_text() {
+  set -- $1
+  case "${1:-none}" in
+    none) echo none ;;
+    over) awk -v l="$2" 'BEGIN { printf "over %g ms (above the largest bucket bound)", l * 1000 }' ;;
+    *) awk -v v="$1" -v l="$2" -v h="$3" 'BEGIN {
+         printf "at most %g ms (the %g to %g ms bucket; %.1f ms interpolated within it)", h * 1000, l * 1000, h * 1000, v * 1000 }' ;;
+  esac
+}
 
 a_run="${work}/agent-run-start.prom"
 a_start="${work}/agent-start.prom"
@@ -574,20 +635,18 @@ done <"${work}/vmhwm.txt"
 echo "------------------------------------------------------------------------------------------------"
 echo "Ingestion: POST ${ROUTE}, the servers' stonefly_http_request_duration_seconds"
 echo "  batches in the window: ${batches} ($(per_second "$batches")/s), answered 200: ${batches_ok}, other: $((batches - batches_ok))"
-set -- $p99
-p99_text="$(ms "${1:-none}")$([ "$#" = 3 ] && printf ' (%s)' "$(bucket "$2" "$3")")"
-set -- $p95
-p95_text="$(ms "${1:-none}")"
-set -- $p50
-p50_text="$(ms "${1:-none}")"
 mean_text="$(awk -v s="$latency_sum" -v n="$batches" 'BEGIN { if (n > 0) printf "%.1f ms", s / n * 1000; else print "none" }')"
-echo "  latency: mean ${mean_text}, p50 ${p50_text}, p95 ${p95_text}, p99 ${p99_text}"
+echo "  latency: mean ${mean_text} (exact: the histogram's sum over its count)"
+echo "  p50 $(quantile_text "$p50")"
+echo "  p95 $(quantile_text "$p95")"
+echo "  p99 $(quantile_text "$p99")"
 echo "------------------------------------------------------------------------------------------------"
 echo "Agent (${agent_pod})"
 echo "  observations delivered in the window: ${delivered} ($(per_second "$delivered")/s, stonefly_agent_observations_delivered_total)"
 echo "  over the whole run: dropped ${dropped} (stonefly_agent_observations_dropped_total), refused ${refused}, upload failures ${upload_failures}, batches not answered 200: $((run_batches - run_batches_ok))"
 echo "  fetches in the window: ${fetches} ($(per_second "$fetches")/s), failed ${fetches_failed}; late reads ${late_reads}, samples skipped ${skipped}"
-echo "  sessions seen: ${sessions_seen}; upload buffer peak: ${buffer_peak} observations; restarts: $((restarts_after - restarts_before))"
+echo "  sessions seen: ${sessions_seen}; upload buffer peak: ${buffer_peak} observations"
+echo "  restarts during the run: none (the agent, $(printf '%s\n' $server_pods | grep -c .) server pod(s) and PostgreSQL kept their pods and restart counts)"
 echo "------------------------------------------------------------------------------------------------"
 echo "Database"
 echo "  size: $(mib "$size_start") to $(mib "$size_end") (+$(mib $((size_end - size_start))), $(awk -v d=$((size_end - size_start)) -v s="$elapsed" 'BEGIN { printf "%.2f MiB a minute", d / 1048576 / s * 60 }'))"
@@ -602,7 +661,6 @@ failed=()
 [ "$refused" = 0 ] || failed+=("${refused} observations refused")
 [ "$upload_failures" = 0 ] || failed+=("${upload_failures} upload failures")
 [ "$((run_batches - run_batches_ok))" = 0 ] || failed+=("$((run_batches - run_batches_ok)) batches not answered 200")
-[ "$((restarts_after - restarts_before))" = 0 ] || failed+=("the agent restarted")
 [ -z "$rss_problem" ] || failed+=("peak resident sets not read: ${rss_problem}")
 if [ "${#failed[@]}" -ne 0 ]; then
   printf 'E5 FAILED: %s\n' "${failed[*]}" >&2
