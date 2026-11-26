@@ -173,18 +173,28 @@ struct Parts {
 /// The first wait before preparing an unusable assignment again; it doubles on each failure.
 const UNUSABLE_RETRY_FIRST: Duration = Duration::from_secs(2);
 
-/// The longest wait between attempts at an unusable assignment. Each attempt reports a failed
-/// read saying why, and 10 s (5 to 10 with jitter) keeps those reports inside the server's
-/// 15 s staleness window, so the endpoint shows the reason instead of turning unknown between
-/// them; a resolver behind a service is still asked at most every few seconds per endpoint.
+/// The longest wait between attempts at an unusable assignment. An assignment that can never
+/// be probed as it is reports a failed read at each attempt, and 10 s (5 to 10 with jitter)
+/// keeps those reports inside the server's 15 s staleness window, so the endpoint shows the
+/// reason instead of turning unknown between them. A resolver that is down is asked again
+/// within 10 s of coming back, and at most every few seconds per endpoint while it is down.
 const UNUSABLE_RETRY_MOST: Duration = Duration::from_secs(10);
 
 /// Runs one session until `stop`; `Some` with why when it failed and must start again.
 ///
-/// An assignment this agent cannot probe (a source its resolver cannot give now, a format or
-/// a credential it cannot use) is reported as a failed read of the endpoint's URL with the
-/// reason, kind invalid, and tried again with backoff: the server then shows why the endpoint
-/// is not probed, and a resolver that was briefly unavailable is asked again.
+/// An assignment this agent cannot probe is tried again with backoff, and what is reported
+/// depends on whether that may pass (ADR 0012, "Down needs evidence"):
+///
+/// - [`Unusable::Transient`]: the resolver, or the service behind it, is unavailable or too
+///   slow. That says nothing about the stream, which may well play, so nothing is reported:
+///   the endpoint reads unknown once the server's staleness window passes, never down, and
+///   the reason is in this agent's log and `stonefly_agent_sessions_unusable_total`.
+/// - [`Unusable::Permanent`]: a format, source kind or credential this agent cannot use, a
+///   stored URL that does not parse. It will not pass until the assignment changes, so it is
+///   reported as a failed read of the endpoint's URL, kind invalid, saying why, and the
+///   endpoint reads down with that reason. The server's validation refuses these when an
+///   endpoint is saved, so only one saved before a rule changed, or an agent of another
+///   build, gets here.
 async fn run(parts: Parts, assignment: Assignment, stop: CancellationToken) -> Option<String> {
     let mut backoff = Backoff::new(UNUSABLE_RETRY_FIRST, UNUSABLE_RETRY_MOST);
     let mut reported: Option<String> = None;
@@ -199,16 +209,31 @@ async fn run(parts: Parts, assignment: Assignment, stop: CancellationToken) -> O
             Err(unusable) => unusable,
         };
         // Logged when the reason first shows or changes, not at every attempt.
-        if reported.as_deref() != Some(unusable.0.as_str()) {
-            tracing::error!(
-                endpoint_id = %assignment.endpoint_id,
-                reason = %unusable,
-                "this agent cannot probe the assignment; trying again"
-            );
+        let new = reported.as_deref() != Some(unusable.reason());
+        match &unusable {
+            Unusable::Transient(_) => {
+                if new {
+                    tracing::warn!(
+                        endpoint_id = %assignment.endpoint_id,
+                        reason = %unusable,
+                        "this agent cannot probe the assignment for now; nothing is reported, so \
+                         the endpoint reads unknown until it can. Trying again"
+                    );
+                }
+            }
+            Unusable::Permanent(_) => {
+                if new {
+                    tracing::error!(
+                        endpoint_id = %assignment.endpoint_id,
+                        reason = %unusable,
+                        "this agent cannot probe the assignment; trying again"
+                    );
+                }
+                report_unusable(&parts, &assignment, &unusable);
+            }
         }
         metrics::counter!("stonefly_agent_sessions_unusable_total").increment(1);
-        report_unusable(&parts, &assignment, &unusable);
-        reported = Some(unusable.0);
+        reported = Some(unusable.reason().to_owned());
         tokio::select! {
             biased;
             () = stop.cancelled() => return None,
@@ -224,7 +249,8 @@ async fn run(parts: Parts, assignment: Assignment, stop: CancellationToken) -> O
     session.run(stop).await
 }
 
-/// A failed read of the endpoint's URL saying why it is not probed. Nothing was requested.
+/// A failed read of the endpoint's URL saying why it can never be probed as it is. Nothing
+/// was requested.
 fn report_unusable(parts: &Parts, assignment: &Assignment, unusable: &Unusable) {
     let read = domain::LadderRead {
         started_at: parts.clock.now(),

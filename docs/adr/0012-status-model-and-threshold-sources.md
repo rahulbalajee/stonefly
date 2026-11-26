@@ -6,7 +6,8 @@
   break the playlist signals, with a timestamp jump, starts the live edge afresh, and so does a
   read that cannot show whether the timestamps jump before segments it lists first);
   2026-11-26 (an endpoint URL first read as a media playlist is read as its ladder once it
-  serves one; a URL that reads as one rendition ends the failures it had while unknown)
+  serves one; a URL that reads as one rendition ends the failures it had while unknown; an
+  agent that cannot probe an endpoint for now reports nothing for it)
 
 ## Context
 
@@ -60,6 +61,25 @@ every stream.
   reads as one rendition's own playlist and no ladder was ever read, the rendition's first good
   read after them ends them, as a good ladder read would, since that URL has no multivariant
   playlist to fail.
+- An agent that cannot probe an endpoint for a reason of its own that may pass (its source
+  resolver, or the service behind one, unavailable or too slow) reports nothing for it. That
+  is no evidence about the stream, which may play, so the endpoint reads unknown once the
+  staleness window passes, never down: a resolver outage must not page for every stream of
+  its kind. The agent logs the reason when it first shows, counts each attempt
+  (`stonefly_agent_sessions_unusable_total`) and asks again within 10 s; the protocol has no
+  way yet to put that reason on the endpoint without feeding the checks. An assignment the
+  agent can never probe as it stands (a format or source kind it lacks, a stored URL that does
+  not parse, a credential it cannot use) is reported every 5 to 10 s as a failed read of the
+  multivariant playlist, kind invalid, saying why, and the endpoint reads down with that
+  reason, because it stays unprobed until someone changes it. The server's validation refuses
+  those when an endpoint or auth profile is saved and assigns an endpoint only to agents that
+  advertise its kinds, so only one saved before a rule was tightened (stored values are
+  restored without being validated again) or an agent of another build gets there. A URL
+  whose address the fetch policy refuses is not of either sort: addresses are judged at each
+  request, since DNS changes and the allow and deny lists are the agents' own (ADR 0016), so
+  it is saved, every request fails as blocked, and the endpoint reads down saying so; one
+  saved before an agent's deny list grew reads down the same way from the agent's first
+  request under the new list.
 - A channel takes the worst known status of its endpoints, and is unknown only when all of
   them are.
 - The endpoint is judged after every observation in a report, in time order, and each change

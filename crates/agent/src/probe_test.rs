@@ -168,7 +168,7 @@ impl ProbeTests {
         let (reader, requester, url) = match prepared {
             Ok(prepared) => prepared,
             Err(unusable) => {
-                let failure = FetchFailure::new(FailureKind::Invalid, unusable.0);
+                let failure = FetchFailure::new(FailureKind::Invalid, unusable.reason());
                 return failed(started_at, requests, &failure);
             }
         };

@@ -64,7 +64,9 @@ impl SourceResolver for Expiring {
                 url: url(1),
                 refresh_after: Some(Duration::from_secs(10)),
             }),
-            1 => Err(Unusable("the playback API is unavailable".to_owned())),
+            1 => Err(Unusable::Transient(
+                "the playback API is unavailable".to_owned(),
+            )),
             _ => Ok(Resolved {
                 url: url(2),
                 refresh_after: None,
@@ -527,10 +529,21 @@ async fn a_source_that_expires_is_resolved_again_and_kept_when_that_fails() {
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
 }
 
-/// A `static` resolver whose service is down for its first two calls.
-#[derive(Default)]
+/// A `static` resolver whose service is down for the first `down_for` of the test.
 struct DownThenUp {
+    clock: PausedClock,
+    down_for: Duration,
     calls: AtomicU32,
+}
+
+impl DownThenUp {
+    fn new(clock: &PausedClock, down_for: Duration) -> Self {
+        Self {
+            clock: clock.clone(),
+            down_for,
+            calls: AtomicU32::new(0),
+        }
+    }
 }
 
 #[async_trait]
@@ -540,8 +553,11 @@ impl SourceResolver for DownThenUp {
     }
 
     async fn resolve(&self, _source: &Source) -> Result<Resolved, Unusable> {
-        if self.calls.fetch_add(1, Ordering::SeqCst) < 2 {
-            return Err(Unusable("the playback API is unavailable".to_owned()));
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.clock.elapsed() < self.down_for {
+            return Err(Unusable::Transient(
+                "the playback API is unavailable".to_owned(),
+            ));
         }
         Ok(Resolved {
             url: Url::parse(MASTER).unwrap(),
@@ -574,39 +590,34 @@ fn ladder_reads(observed: &[Observed]) -> Vec<(f64, Option<String>)> {
 async fn an_assignment_that_cannot_be_probed_says_why_and_is_tried_again() {
     let clock = PausedClock::new();
     let origin = origin(4, &clock);
-    // A source the resolver cannot give for now: reported, retried with backoff, then probed.
-    let resolver = Arc::new(DownThenUp::default());
+    // The resolver's own service is down for 40 s while the stream plays. The agent is blind,
+    // not the stream: nothing is reported, so the endpoint reads unknown (the server's
+    // staleness window), never down, and it is asked again with backoff until it answers.
+    let resolver = Arc::new(DownThenUp::new(&clock, Duration::from_secs(40)));
     let probe = Probe::with(
         &origin,
         &clock,
         assignment(MASTER, profile("standard"), None, &[]),
         Registries::builtin().with_source(resolver.clone()),
     );
-    sleep(20.0).await;
+    sleep(60.0).await;
     let (observed, served) = probe.finish().await;
     let reads = ladder_reads(&observed);
-    let failed: Vec<f64> = reads
-        .iter()
-        .filter(|(_, detail)| detail.is_some())
-        .map(|(at, _)| *at)
-        .collect();
-    assert_eq!(failed.len(), 2, "{reads:?}");
-    assert_eq!(failed[0], 0.0);
-    // The first wait is between half of 2 s and 2 s, the second between 2 and 4 s.
-    assert!((1.0..=2.0).contains(&failed[1]), "{failed:?}");
-    for (_, detail) in reads.iter().filter(|(_, detail)| detail.is_some()) {
-        let detail = detail.as_deref().unwrap_or_default();
-        assert!(
-            detail.contains("the playback API is unavailable"),
-            "{detail}"
-        );
-    }
     assert!(
-        reads.iter().any(|(_, detail)| detail.is_none()),
+        reads
+            .iter()
+            .all(|(at, detail)| detail.is_none() && *at >= 40.0),
         "{reads:?}"
     );
+    // Asked at 0 s, then after waits of 1 to 2, 2 to 4, 4 to 8 and 5 to 10 s, the last one
+    // that fails before 40 s at most 10 s before the first that answers.
+    let first = reads.first().map(|(at, _)| *at).unwrap();
+    assert!(first <= 50.0, "{reads:?}");
+    let calls = resolver.calls.load(Ordering::SeqCst);
+    assert!((6..=12).contains(&calls), "{calls} calls");
     assert!(served.iter().any(|served| served.path.contains("/720p/")));
-    assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
+    let (state, changes) = judged(&observed);
+    assert_eq!(transitions(&changes), [Status::Up], "{}", state.reason());
 
     // One that can never be probed by this agent keeps saying so, at most 10 s apart, inside
     // the 15 s after which the server would forget the endpoint's state.
