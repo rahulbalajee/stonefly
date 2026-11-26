@@ -190,9 +190,16 @@ kubectl config use-context kind-stonefly   # kind-up made kind-stonefly-checks t
   `jq` and `pnpm` (for Playwright).
 - **Pods in `ErrImageNeverPull`.** The chart never pulls on kind (`pullPolicy: Never`):
   re-run `just kind-up`, which builds and loads the images.
-- **Agents not ready, or `could not put a live agent token into Secret`.** PostgreSQL on kind
-  keeps its data in the pod (an emptyDir), so a restarted PostgreSQL pod loses the schema and
-  the agent token. `just kind-up` notices, migrates again and makes a new token.
+- **`/api/v1/me` answers 500 or 404 `user not found`, agents not ready, or `could not put a
+  live agent token into Secret`.** PostgreSQL on kind keeps its data in the pod (an emptyDir),
+  so a replaced PostgreSQL pod starts empty: the schema, the dev user, every channel and
+  endpoint, their history and the agent token are gone. The running API keeps the dev user it
+  signed in at its first request, so it answers 500 while the schema is missing and 404 once
+  it is back, until it restarts; the engine creates no observation partitions until its hourly
+  pass. Run `just kind-up` again: the chart's migration recreates the schema, kind-up restarts
+  the server and the engine when they started before that schema, waits for them, and gives
+  the agents a new token. Channels and endpoints are not restored; add them again. A re-run on
+  a healthy cluster restarts nothing.
 - **A stream stays unknown.** No live agent holds it: `kubectl --context kind-stonefly -n
   stonefly get pods -l app.kubernetes.io/component=agent` and the agents' logs
   (`kubectl ... logs deploy/stonefly-agent`). The console's Settings list the live agents.

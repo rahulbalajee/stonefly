@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Creates (or reuses) the kind cluster, installs the Gateway and PostgreSQL, creates the
 # secrets key, loads the locally built images, installs the chart and gives the probe agents
-# their token. Safe to re-run: every step converges.
+# their token. Safe to re-run: every step converges, and a re-run on a healthy cluster restarts
+# nothing. A cluster whose PostgreSQL lost its data (a replaced pod starts empty) recovers too:
+# the chart migrates it again, the server and the engine are restarted, and the agents get a new
+# token (restart_what_outlived_the_database says why).
 #
 # STONEFLY_KIND_CLUSTER and STONEFLY_KIND_HOST_PORT (defaults stonefly and 8088) run a second
 # cluster beside the usual one, for example to try a branch without touching it:
@@ -137,12 +140,17 @@ sql_answer() {
 }
 
 # Reads whether the agent token Secret holds a token the database knows and has not revoked,
-# into token_state: "live", or "not live" when the Secret, its entry, the agent_tokens table or
-# an unrevoked row with the token's SHA-256 is missing (a fresh cluster, a PostgreSQL pod that
-# lost its emptyDir, a revoked token). Returns 1, with token_problem saying why, when it could
-# not find out: a kubectl or psql call failed or answered something unexpected. Only the
-# token's SHA-256 leaves the Secret, which is all the database stores of it anyway; the token
-# itself is never printed.
+# into token_state:
+#   live      it does;
+#   wiped     the Secret holds a token but the database has no agent_tokens table: kind's
+#             PostgreSQL lost its data (postgres.yaml keeps it in an emptyDir, so a replaced
+#             pod starts empty), and the token went with it;
+#   not live  the Secret or its entry is missing (a fresh cluster), or no unrevoked row has the
+#             token's SHA-256 (a revoked token, or a wiped database that an earlier run
+#             migrated again).
+# Returns 1, with token_problem saying why, when it could not find out: a kubectl or psql call
+# failed or answered something unexpected. Only the token's SHA-256 leaves the Secret, which is
+# all the database stores of it anyway; the token itself is never printed.
 read_agent_token_state() {
   local secret digest
   token_state=""
@@ -168,7 +176,7 @@ read_agent_token_state() {
     return 1
   fi
   case "$query_out" in
-    f) token_state="not live"; return 0 ;;
+    f) token_state="wiped"; return 0 ;;
     t) ;;
     *) token_problem="PostgreSQL answered '${query_out}' when asked for the agent_tokens table"; return 1 ;;
   esac
@@ -290,10 +298,90 @@ install_chart() {
     "$@"
 }
 
+# Restarts the server and the engine when a process of theirs started before the database's
+# schema was created: kind's PostgreSQL lost its data (postgres.yaml keeps it in an emptyDir,
+# so a replaced pod starts empty) and the chart's migration hook made the schema again. Both
+# keep, for the life of the process, what they read from the database once. The API's
+# development sign-in provisions the dev user at its first request and keeps it
+# (crates/api/src/auth.rs), so on the new database /api/v1/me answers 404 "user not found" and
+# wait_for_api never gets through. The engine creates the observation partitions at start and
+# then hourly, so ingestion has no partition to write to until its next pass. An upgrade that
+# changes no pod template rolls neither. Nothing else needs it: the console and the fake origin
+# never read the database, and the agents talk only to the server. A wiped database lost their
+# token too, so up.sh scales them to zero and starts them again with the new one, and an agent
+# the server no longer knows registers again on its own.
+#
+# Start times are compared with the schema's, instead of acting only when the schema is found
+# missing, so a cluster that an earlier run already migrated again (and that then stopped in
+# wait_for_api, or was interrupted) recovers as well. On a healthy cluster every process started
+# after the schema was created, and nothing is restarted. Kubernetes keeps start times to the
+# second, so both are compared in whole seconds, and only a process that started in an earlier
+# second than the schema counts as older: one started just after the migration is never
+# restarted for it. Returns 1, saying why, when it cannot tell.
+restart_what_outlived_the_database() {
+  local schema schema_text component starts started deployment stale=()
+  if ! sql_answer "select to_char(min(installed_on) at time zone 'UTC',
+      'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') from _sqlx_migrations"; then
+    echo "could not read when the database's schema was created: ${query_error}" >&2
+    return 1
+  fi
+  schema_text="$query_out"
+  if ! [[ "$schema_text" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
+    echo "PostgreSQL answered '${schema_text}' when asked when the schema was created" >&2
+    return 1
+  fi
+  schema="${schema_text//[^0-9]/}"
+  for component in server engine; do
+    # Each running container's start, leaving out pods on their way out: a rollout's old pods
+    # get no more traffic and need no restart.
+    if ! starts="$(kubectl --context "$CONTEXT" -n stonefly get pods \
+      -l "app.kubernetes.io/instance=stonefly,app.kubernetes.io/component=${component}" \
+      -o go-template="{{range .items}}{{if not .metadata.deletionTimestamp}}{{range .status.containerStatuses}}{{if eq .name \"${component}\"}}{{with .state.running}}{{.startedAt}}{{\"\n\"}}{{end}}{{end}}{{end}}{{end}}{{end}}")"; then
+      echo "could not read when the ${component}'s processes started" >&2
+      return 1
+    fi
+    # Empty would mean the labels or the container name changed, and the check would quietly
+    # never fire again.
+    if [ -z "$starts" ]; then
+      echo "found no running ${component} container in the pods of deployment/stonefly-${component}" >&2
+      return 1
+    fi
+    for started in $starts; do
+      if ! [[ "$started" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
+        echo "a ${component} container's start time reads '${started}'" >&2
+        return 1
+      fi
+      if [ "${started//[^0-9]/}" -lt "$schema" ]; then
+        echo "deployment/stonefly-${component} has a process that started at ${started}, before the database's schema was created at ${schema_text}: it holds what it read from the database that was lost"
+        stale+=("deployment/stonefly-${component}")
+        break
+      fi
+    done
+  done
+  if [ "${#stale[@]}" = 0 ]; then
+    echo "the server and the engine started after the database's schema was created (${schema_text}); nothing to restart"
+    return 0
+  fi
+  # Checked explicitly: called as `... || exit 1`, this function runs without errexit.
+  if ! kubectl --context "$CONTEXT" -n stonefly rollout restart "${stale[@]}"; then
+    echo "could not restart ${stale[*]}" >&2
+    return 1
+  fi
+  for deployment in "${stale[@]}"; do
+    if ! kubectl --context "$CONTEXT" -n stonefly rollout status "$deployment" --timeout 180s; then
+      echo "${deployment} did not finish restarting within 3 minutes" >&2
+      return 1
+    fi
+  done
+}
+
 step "Agent token"
 if agent_token_live; then
   echo "Secret ${AGENT_TOKEN_SECRET} holds a live agent token; keeping it"
   token_ready=yes
+elif [ "$token_state" = wiped ]; then
+  echo "the database has no schema although Secret ${AGENT_TOKEN_SECRET} holds a token: PostgreSQL lost its data. Installing without agents (the chart migrates it again), restarting what still holds the lost database's state, then creating a new token"
+  token_ready=no
 else
   echo "no live agent token yet: installing without agents, then creating it"
   token_ready=no
@@ -304,10 +392,18 @@ if [ "$token_ready" = no ]; then
   # The token needs the migrated database and the dev tenant, so the server must run first; the
   # agents need the token. Install without agents, create it, then install them.
   install_chart --set agent.replicas=0
+  # Before wait_for_api, which a server still holding a lost database's dev user never passes.
+  restart_what_outlived_the_database || exit 1
   kubectl --context "$CONTEXT" -n stonefly wait --for=condition=Programmed gateway/stonefly --timeout 120s
   create_agent_token
+  install_chart
+else
+  install_chart
+  # A live token means the database kept its data, so nothing should be older than its schema.
+  # Checked all the same, for two reads: whatever path a run takes, it ends with no server or
+  # engine process older than the database.
+  restart_what_outlived_the_database || exit 1
 fi
-install_chart
 
 step "Gateway route"
 kubectl --context "$CONTEXT" -n stonefly wait --for=condition=Programmed gateway/stonefly --timeout 120s
