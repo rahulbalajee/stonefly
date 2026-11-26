@@ -38,6 +38,7 @@ axum.workspace = true
 bytes.workspace = true
 http-body-util.workspace = true
 ipnet.workspace = true
+metrics-exporter-prometheus.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 

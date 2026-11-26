@@ -1211,7 +1211,8 @@ struct Drained {
 async fn a_5_minute_backlog_of_300_busy_endpoints_drains_within_a_minute() {
     // An agent's worst case (ADR 0015): 300 busy endpoints, 1,250 observations a second, each
     // read and each sample one, so about 375,000 wait when the plane comes back. The buffer
-    // here holds all of them; the default one holds 100,000. Reports of about 16 of each
+    // here holds all of them; the default one holds 100,000, the last 80 s of this load, and
+    // drops the older ones (the `buffer_memory` test measures both). Reports of about 16 of each
     // endpoint's oldest, 30 reports a batch, go at about 9,000 observations a second against
     // the plane's cost, so the backlog goes in well under a minute; observations that reach
     // the 5-minute age limit meanwhile are dropped, as ingestion would refuse them.

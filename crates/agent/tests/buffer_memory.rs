@@ -1,0 +1,383 @@
+//! What the upload buffer costs in memory, measured rather than estimated: the agent's
+//! worst-case load (300 busy endpoints, about 1,250 observations a second, ADR 0015) against a
+//! control plane that is down, with observations shaped as a session reports them (good reads
+//! with their snapshot and request record, a CloudFront-like URL and the response headers the
+//! fetcher keeps). Each test reads the process's resident memory before and after and prints
+//! what the buffer holds. Ignored: run in release, one test a process, as nextest does:
+//!
+//! ```text
+//! cargo nextest run --release -p stonefly-agent-core --test buffer_memory --run-ignored only --no-capture
+//! ```
+//!
+//! Resident memory is what `ps` reports. On macOS it leaves out pages the system has
+//! compressed, so on a loaded machine it can read well under the heap; the heap itself was
+//! measured with a counting global allocator in a copy of this test outside the workspace,
+//! which forbids unsafe code. The figures are in ADR 0015 ("The agent's upload buffer").
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::print_stderr,
+    reason = "a measurement"
+)]
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use jiff::{SignedDuration, Timestamp};
+use metrics_exporter_prometheus::PrometheusBuilder;
+use stonefly_agent_core::clock::ClockOffset;
+use stonefly_agent_core::control::{ControlError, ControlPlane, PollQuery};
+use stonefly_agent_core::link::Link;
+use stonefly_agent_core::sink::{Item, ObservationSink, Observed};
+use stonefly_agent_core::uploader::{Uploader, UploaderSettings};
+use stonefly_application::ports::Clock;
+use stonefly_protocol::{
+    AssignmentsResponse, BatchReceipt, Capabilities, DeregisterRequest, Header, LadderOutcome,
+    LadderRead, ObservationBatch, Poll, ProbeTestResult, ReadOutcome, RegisterRequest,
+    RegisterResponse, RenditionRead, RequestRecord, Sample, SampleOutcome, Snapshot,
+};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+/// The worst case ADR 0015 prices: 300 endpoints of eight renditions at a 2 s target duration.
+const ENDPOINTS: u64 = 300;
+
+/// How long ingestion still takes an observation, so how long the buffer keeps one.
+const KEPT: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone)]
+struct PausedClock {
+    start: tokio::time::Instant,
+}
+
+impl Clock for PausedClock {
+    fn now(&self) -> Timestamp {
+        let elapsed = SignedDuration::try_from(self.start.elapsed()).unwrap();
+        Timestamp::constant(1_800_000_000, 0)
+            .checked_add(elapsed)
+            .unwrap()
+    }
+}
+
+/// A control plane that takes nothing and keeps nothing: every batch is refused as if it were
+/// unreachable, so the buffer holds all and only what the sessions saw.
+struct DownPlane {
+    clock: PausedClock,
+}
+
+#[async_trait]
+impl ControlPlane for DownPlane {
+    async fn register(&self, _request: &RegisterRequest) -> Result<RegisterResponse, ControlError> {
+        Ok(RegisterResponse {
+            agent_id: Uuid::from_u128(0xa1),
+            region: "home".to_owned(),
+            protocol_version: 1,
+            server_time: self.clock.now(),
+            liveness_timeout: SignedDuration::from_secs(15),
+        })
+    }
+
+    async fn assignments(&self, _query: &PollQuery) -> Result<AssignmentsResponse, ControlError> {
+        std::future::pending().await
+    }
+
+    async fn observations(&self, _batch: &ObservationBatch) -> Result<BatchReceipt, ControlError> {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Err(ControlError::Unavailable("connection refused".to_owned()))
+    }
+
+    async fn deregister(&self, _request: &DeregisterRequest) -> Result<(), ControlError> {
+        Ok(())
+    }
+
+    async fn probe_test_result(
+        &self,
+        _agent_id: Uuid,
+        _test: Uuid,
+        _result: &ProbeTestResult,
+    ) -> Result<(), ControlError> {
+        Ok(())
+    }
+}
+
+/// A request record as the fetcher keeps one for a CloudFront edge: a redacted BLIVE-shaped
+/// URL to `file` and the allowlisted headers such an edge answers with.
+fn request(file: &str, bytes: u64) -> RequestRecord {
+    let header = |name: &str, value: &str| Header {
+        name: name.to_owned(),
+        value: value.to_owned(),
+    };
+    RequestRecord {
+        url: format!(
+            "https://d2abcdefghij3.cdn.example.com/0123456789abcdef0123456789abcdef/us-east-1/\
+             1234567890001/REDACTED/{file}"
+        ),
+        status: Some(200),
+        server_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 17))),
+        time_to_first_byte: Some(SignedDuration::from_millis(23)),
+        elapsed: SignedDuration::from_millis(31),
+        bytes,
+        headers: vec![
+            header("age", "1"),
+            header("cache-control", "max-age=1"),
+            header("server", "AmazonS3"),
+            header(
+                "via",
+                "1.1 0123456789abcdef0123456789abcde.cdn.example.com (CloudFront)",
+            ),
+            header("x-cache", "Hit from cloudfront"),
+            header("x-amz-cf-pop", "IAD89-P1"),
+        ],
+        redirects: Vec::new(),
+    }
+}
+
+fn snapshot(newest: u64, at: Timestamp) -> Snapshot {
+    Snapshot {
+        target_duration: SignedDuration::from_secs(2),
+        newest_sequence: newest,
+        segment_count: 10,
+        newest_segment_duration: SignedDuration::from_millis(2_002),
+        newest_segment_start: Some(at),
+        mean_segment_duration: SignedDuration::from_millis(2_000),
+        cadence_spread: Some(SignedDuration::from_millis(4)),
+        ended: false,
+        gaps: None,
+        timeline_breaks: Vec::new(),
+        timeline_breaks_known_from: newest - 9,
+        spec_warnings: Vec::new(),
+    }
+}
+
+const VIDEO: [&str; 6] = ["1080p", "720p", "540p", "360p", "234p", "subs"];
+const AUDIO: [&str; 2] = ["audio-en", "audio-es"];
+
+/// One round of good reads of `names`, with the ladder when `ladder`.
+fn round(endpoint: u64, names: &[&str], ladder: bool, newest: u64, at: Timestamp) -> Observed {
+    let read = |name: &&str| RenditionRead {
+        rendition: format!("{name}/index.m3u8"),
+        started_at: at,
+        elapsed: SignedDuration::from_millis(31),
+        outcome: ReadOutcome::Ok(snapshot(newest, at)),
+        request: Some(request(&format!("{name}/index.m3u8"), 1_400)),
+    };
+    Observed {
+        endpoint_id: Uuid::from_u128(u128::from(endpoint) + 1),
+        generation: 1,
+        item: Item::Poll(Poll {
+            ladder: ladder.then(|| LadderRead {
+                started_at: at,
+                outcome: LadderOutcome::Ok {
+                    renditions: VIDEO
+                        .iter()
+                        .chain(&AUDIO)
+                        .map(|name| format!("{name}/index.m3u8"))
+                        .collect(),
+                    spec_warnings: Vec::new(),
+                },
+                request: Some(request("master.m3u8", 1_100)),
+            }),
+            renditions: names.iter().map(read).collect(),
+        }),
+        clock_offset: None,
+    }
+}
+
+fn sample(endpoint: u64, sequence: u64, at: Timestamp) -> Observed {
+    Observed {
+        endpoint_id: Uuid::from_u128(u128::from(endpoint) + 1),
+        generation: 1,
+        item: Item::Sample(Sample {
+            rendition: "360p/index.m3u8".to_owned(),
+            sequence,
+            started_at: at,
+            segment_duration: SignedDuration::from_millis(2_002),
+            outcome: SampleOutcome::Downloaded {
+                time_to_first_byte: SignedDuration::from_millis(40),
+                total: SignedDuration::from_millis(300),
+                bytes: 500_000,
+            },
+            request: Some(request(&format!("360p/segment_{sequence}.ts"), 500_000)),
+        }),
+        clock_offset: None,
+    }
+}
+
+/// The resident memory of this process, in bytes, as `ps` reports it.
+fn resident() -> u64 {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    let kib: u64 = String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    kib * 1024
+}
+
+/// What the buffer held at the end of the outage.
+#[derive(Debug)]
+struct Held {
+    outage: Duration,
+    emitted: u64,
+    held: u64,
+    json_bytes: u64,
+    resident_before: u64,
+    resident_after: u64,
+}
+
+/// Every 2 s of an outage of `outage`, each endpoint's video round (the ladder every 30 s) and
+/// audio round, and a sample every 7.5 s: 8.33 observations an endpoint every 2 s, 1,250 a
+/// second for 300. The plane is down throughout; the buffer is read at the end, when the
+/// oldest it holds are just under the 5-minute age limit.
+async fn fill(settings: UploaderSettings, outage: Duration) -> Held {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let start = tokio::time::Instant::now();
+    let clock = PausedClock { start };
+    let link = Arc::new(Link::new(
+        Arc::new(DownPlane {
+            clock: clock.clone(),
+        }),
+        Arc::new(clock.clone()),
+        RegisterRequest {
+            name: "agent-1".to_owned(),
+            agent_version: "0.1.0".to_owned(),
+            protocol_version: 1,
+            capabilities: Capabilities::default(),
+        },
+        ClockOffset::default(),
+    ));
+    // The agent's own queue from the sessions (AgentSettings::queue).
+    let (sink, receiver) = ObservationSink::channel(10_000);
+    let (events, _events) = mpsc::unbounded_channel();
+    let uploader = Uploader::new(link, events, settings);
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(uploader.clone().run(receiver, stop.clone()));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let resident_before = resident();
+
+    let mut emitted = 0_u64;
+    let ticks = outage.as_secs() / 2;
+    for tick in 0..ticks {
+        let at = clock.now();
+        let newest = 1_000 + tick;
+        for endpoint in 0..ENDPOINTS {
+            let video = round(endpoint, &VIDEO, tick.is_multiple_of(15), newest, at);
+            let audio = round(endpoint, &AUDIO, false, newest, at);
+            emitted +=
+                u64::try_from(video.item.observation_count() + audio.item.observation_count())
+                    .unwrap();
+            assert!(sink.emit(video));
+            assert!(sink.emit(audio));
+            // A sample every 7.5 s: in the ticks where a multiple of 7.5 s falls.
+            if (tick * 2 * 2) / 15 != ((tick + 1) * 2 * 2) / 15 {
+                assert!(sink.emit(sample(endpoint, newest, at)));
+                emitted += 1;
+            }
+        }
+        // Lets the uploader take what the queue holds before the next tick.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let resident_after = resident();
+    let rendered = handle.render();
+    let gauge = |name: &str| -> u64 {
+        let value = rendered
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{name} ")))
+            .map_or(0.0, |value| value.trim().parse::<f64>().unwrap());
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a byte count the gauge holds as a float"
+        )]
+        let bytes = value as u64;
+        bytes
+    };
+    let stats = uploader.stats();
+    stop.cancel();
+    task.abort();
+    let _ = task.await;
+    Held {
+        outage,
+        emitted,
+        held: emitted - stats.dropped - stats.delivered,
+        json_bytes: gauge("stonefly_agent_upload_buffered_bytes"),
+        resident_before,
+        resident_after,
+    }
+}
+
+fn report(what: &str, held: &Held) {
+    let growth = held.resident_after.saturating_sub(held.resident_before);
+    #[expect(clippy::cast_precision_loss, reason = "a printed measurement")]
+    let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+    #[expect(clippy::cast_precision_loss, reason = "a printed measurement")]
+    let per = |bytes: u64| bytes as f64 / held.held.max(1) as f64;
+    #[expect(clippy::cast_precision_loss, reason = "a printed measurement")]
+    let seconds = held.held as f64 / (held.emitted as f64 / held.outage.as_secs_f64());
+    eprintln!(
+        "{what}: {} observations made in {} s, {} held ({seconds:.0} s of the load); JSON \
+         {:.1} MiB ({:.0} B each); resident {:.1} MiB before, {:.1} MiB after, +{:.1} MiB \
+         ({:.0} B each held)",
+        held.emitted,
+        held.outage.as_secs(),
+        held.held,
+        mib(held.json_bytes),
+        per(held.json_bytes),
+        mib(held.resident_before),
+        mib(held.resident_after),
+        mib(growth),
+        per(growth),
+    );
+}
+
+/// Caps no load reaches: what 5 minutes of it take.
+fn unbounded() -> UploaderSettings {
+    UploaderSettings {
+        max_buffered: 10_000_000,
+        max_buffered_bytes: 8 << 30,
+        ..UploaderSettings::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "a measurement: run in release, see the module's documentation"]
+async fn a_5_minute_backlog_of_the_worst_case_load_held_whole() {
+    let held = fill(unbounded(), KEPT).await;
+    report("5 minutes, unbounded", &held);
+    assert_eq!(held.held, held.emitted, "nothing dropped: {held:?}");
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "a measurement: run in release, see the module's documentation"]
+async fn a_5_minute_backlog_of_the_worst_case_load_under_the_default_caps() {
+    let held = fill(UploaderSettings::default(), KEPT).await;
+    report("5 minutes, default caps", &held);
+    // The count binds, not the bytes: 80 s of this load.
+    assert_eq!(held.held, 100_000, "{held:?}");
+}
+
+/// An outage twice as long as the buffer keeps anything: from the fifth minute on, the oldest
+/// age out as new ones arrive, so the allocator reuses what they free, or does not.
+#[tokio::test(start_paused = true)]
+#[ignore = "a measurement: run in release, see the module's documentation"]
+async fn a_10_minute_outage_of_the_worst_case_load_under_the_default_caps() {
+    let held = fill(UploaderSettings::default(), KEPT * 2).await;
+    report("10 minutes, default caps", &held);
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "a measurement: run in release, see the module's documentation"]
+async fn a_10_minute_outage_of_the_worst_case_load_unbounded() {
+    let held = fill(unbounded(), KEPT * 2).await;
+    report("10 minutes, unbounded", &held);
+}

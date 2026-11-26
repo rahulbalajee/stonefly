@@ -300,6 +300,22 @@ managed PostgreSQL in the same region is similar or longer and there is no virtu
 between; budget by the per-report figure (about 1.3 to 1.8 ms of a connection for each report,
 whatever it carries).
 
+**The agent's upload buffer.** While the control plane cannot take observations the agent
+holds them, up to `STONEFLY_AGENT_UPLOAD_BUFFER` observations and
+`STONEFLY_AGENT_UPLOAD_BUFFER_BYTES` bytes of JSON, and never past the 5 minutes ingestion
+accepts; past a cap the oldest are dropped and counted. The defaults, 100,000 observations and
+128 MiB, hold 5 minutes up to about 330 observations a second (80 busy endpoints) and 80 s of
+the worst case above (1,250 a second): the count binds first. Measured with the agent's
+`buffer_memory` test (release build, the worst-case load as a session reports it, a request
+record with every read and sample): an observation is 986 B of JSON as the cap counts it and
+1,186 B of heap (a counting allocator); the defaults full take 94 MiB of JSON, 112 MiB of heap
+and 188 to 193 MiB more resident memory once the oldest are being dropped. 5 minutes of the
+worst case is 375,000 observations: 353 MiB of JSON, 424 MiB of heap, 422 to 460 MiB more
+resident memory as the buffer fills and 555 to 565 MiB once the oldest age out while new ones
+arrive (the allocator does not hand every freed block back to the next observation), over
+three runs. Those figures leave out the sessions themselves and come from macOS's allocator;
+an agent run with larger caps needs a memory limit above them.
+
 **Partitions.** The engine creates partitions from two days behind to three days ahead, and
 drops a partition once its whole range is past retention: retention is a `DROP TABLE`, never a
 `DELETE`. There is no default partition: a row outside every partition fails loudly instead of

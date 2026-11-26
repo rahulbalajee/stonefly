@@ -91,14 +91,18 @@ pub(crate) struct Cli {
 
     /// The most observations held while the control plane cannot take them; past it the oldest
     /// are dropped and counted. Observations older than 5 minutes are dropped anyway: ingestion
-    /// refuses them.
+    /// refuses them. The default holds 5 minutes up to about 330 observations a second (80 busy
+    /// endpoints) and 80 s of the worst case, 300 busy endpoints at 1,250 a second, in about
+    /// 190 MiB of memory. 5 minutes of that worst case is 375,000 observations, which take
+    /// about 560 MiB.
     #[arg(long, env = "STONEFLY_AGENT_UPLOAD_BUFFER", default_value_t = 100_000,
           value_parser = clap::value_parser!(u32).range(1_000..=10_000_000))]
     pub(crate) upload_buffer: u32,
 
     /// The most bytes of observations held while the control plane cannot take them, counted
     /// as the JSON they are sent as; past it the oldest are dropped and counted. A typical
-    /// observation is about 1 KB, so the default holds the default number of observations.
+    /// observation is about 1 KB of JSON and 1.2 KB of memory, so the default holds the
+    /// default number of observations; 5 minutes of the worst case is about 360 MiB of JSON.
     #[arg(long, env = "STONEFLY_AGENT_UPLOAD_BUFFER_BYTES", default_value_t = 128 * 1024 * 1024,
           value_parser = clap::value_parser!(u64).range(16 * 1024 * 1024..=4 * 1024 * 1024 * 1024))]
     pub(crate) upload_buffer_bytes: u64,
