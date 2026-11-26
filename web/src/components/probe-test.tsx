@@ -57,10 +57,19 @@ export function EndpointTest({
     return () => clearTimeout(timer);
   }, [tested]);
   const start = useMutation({
-    mutationFn: () => startProbeTest(api, url, authProfileId),
-    onSuccess: (test) => {
+    // What was sent travels as the mutation's variables. A pending mutation takes each new
+    // render's options, so `url` and `authProfileId` read in `onSuccess` would be what is typed
+    // when the answer lands, and a test of URL A would be filed as URL B's.
+    mutationFn: (sent: { url: string; authProfileId: string }) =>
+      startProbeTest(api, sent.url, sent.authProfileId),
+    onSuccess: (test, sent) => {
       queryClient.setQueryData(monitoringKeys.probeTest(test.id), test);
-      setTested({ id: test.id, deadline: giveUpAt(test, Date.now()), url, authProfileId });
+      setTested({
+        id: test.id,
+        deadline: giveUpAt(test, Date.now()),
+        url: sent.url,
+        authProfileId: sent.authProfileId,
+      });
     },
   });
   const test = useQuery({
@@ -98,7 +107,7 @@ export function EndpointTest({
             start.reset();
             setTested(undefined);
             setTimedOut(false);
-            start.mutate();
+            start.mutate({ url, authProfileId });
           }}
         >
           {running && !gaveUp ? (
