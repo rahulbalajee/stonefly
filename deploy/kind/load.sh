@@ -408,15 +408,35 @@ read -r to_down to_unknown to_degraded <<<"$(sql "select
 # --- peak resident sets, from the kernel ------------------------------------------------------
 # A pod in the node's process namespace (the default namespace allows one; the stonefly one's
 # restricted Pod Security level does not) finds each process by its pod's uid in its cgroup and
-# prints its VmHWM and VmRSS in kB. Every pod of the stack is on the one kind node.
+# prints its VmHWM and VmRSS in kB. Every pod of the stack is on the one kind node. An empty or
+# malformed uid would match every agent and server process on the node, so each must be a
+# pod's uid before the pod is made, or nothing is read and the run fails.
+# hostPID is what lets the pod see those processes at all. It is safe here because the pod runs
+# on kind only, for at most activeDeadlineSeconds, and only reads what any process may read of
+# /proc (comm, cgroup, status): as the nobody user, with every capability dropped, no privilege
+# escalation and a read-only root, so it can signal or trace nothing.
+rss_problem=""
 uids=""
+node=""
 for pod in "$agent_pod" $server_pods; do
-  uids="${uids} ${pod}=$(k -n "$NAMESPACE" get pod "$pod" -o jsonpath='{.metadata.uid}')"
+  uid="$(k -n "$NAMESPACE" get pod "$pod" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
+  if ! [[ "$uid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+    rss_problem="pod '${pod}' has no usable uid ('${uid}')"
+    break
+  fi
+  uids="${uids} ${pod}=${uid}"
 done
+if [ -z "$rss_problem" ]; then
+  node="$(k -n "$NAMESPACE" get pod "$agent_pod" -o jsonpath='{.spec.nodeName}' 2>/dev/null || true)"
+  [ -n "$node" ] || rss_problem="agent pod '${agent_pod}' has no node"
+fi
 busybox="$(awk '$1 == "image:" { print $2; exit }' deploy/kind/smoke-clients.yaml)"
-node="$(k -n "$NAMESPACE" get pod "$agent_pod" -o jsonpath='{.spec.nodeName}')"
-helper="kind-load-rss-${run}"
-k -n default create -f - >/dev/null <<EOF
+if [ -n "$rss_problem" ]; then
+  echo "Not reading peak resident sets: ${rss_problem}; no helper pod was created" >&2
+  : >"${work}/vmhwm.txt"
+else
+  helper="kind-load-rss-${run}"
+  k -n default create -f - >/dev/null <<EOF
 apiVersion: v1
 kind: Pod
 metadata:
@@ -430,12 +450,32 @@ spec:
   automountServiceAccountToken: false
   enableServiceLinks: false
   terminationGracePeriodSeconds: 1
+  # The kubelet stops the pod this long after it starts, whatever became of this script. Its
+  # work takes a second or two.
+  activeDeadlineSeconds: 120
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
   containers:
     - name: rss
       image: ${busybox}
       env:
         - name: PODS
           value: "${uids# }"
+      resources:
+        requests:
+          cpu: 10m
+          memory: 8Mi
+        limits:
+          memory: 32Mi
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
       command:
         - sh
         - -c
@@ -444,20 +484,22 @@ spec:
             case "\$(cat "\$proc/comm" 2>/dev/null)" in stonefly-agent | stonefly-server) ;; *) continue ;; esac
             for entry in \$PODS; do
               uid="\${entry#*=}"
+              [ -n "\$uid" ] || continue
               alt="\$(echo "\$uid" | tr - _)"
               grep -qE "pod(\$uid|\$alt)" "\$proc/cgroup" 2>/dev/null || continue
               echo "\${entry%%=*} \$(awk '\$1 == "VmHWM:" { h = \$2 } \$1 == "VmRSS:" { r = \$2 } END { print h, r }' "\$proc/status")"
             done
           done
 EOF
-for _ in $(seq 1 120); do
-  phase="$(k -n default get pod "$helper" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
-  case "$phase" in Succeeded | Failed) break ;; esac
-  sleep 0.5
-done
-k -n default logs "$helper" >"${work}/vmhwm.txt" 2>/dev/null || true
-k -n default delete pod "$helper" --ignore-not-found --wait=false >/dev/null 2>&1 || true
-helper=""
+  for _ in $(seq 1 120); do
+    phase="$(k -n default get pod "$helper" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+    case "$phase" in Succeeded | Failed) break ;; esac
+    sleep 0.5
+  done
+  k -n default logs "$helper" >"${work}/vmhwm.txt" 2>/dev/null || true
+  k -n default delete pod "$helper" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  helper=""
+fi
 
 # --- the summary -----------------------------------------------------------------------------
 mib() { awk -v b="$1" 'BEGIN { printf "%.1f MiB", b / 1048576 }'; }
@@ -520,7 +562,11 @@ echo "  (CPU peak: the fastest between two consecutive cAdvisor readings, 10 to 
 echo "   set and anon RSS, the cgroup's anonymous memory: the largest reading. The kernel's figures"
 echo "   below also count the mapped binary and libraries, so they read higher.)"
 echo "Peak resident set since each process started (VmHWM, kernel), now (VmRSS):"
-[ -s "${work}/vmhwm.txt" ] || echo "  not read: the helper pod printed nothing"
+if [ -n "$rss_problem" ]; then
+  echo "  not read: ${rss_problem}"
+elif ! [ -s "${work}/vmhwm.txt" ]; then
+  echo "  not read: the helper pod printed nothing"
+fi
 while read -r pod hwm rss; do
   printf '  %-38s %8.1f MiB peak, %8.1f MiB now\n' "$pod" "$(awk -v k="$hwm" 'BEGIN { print k / 1024 }')" \
     "$(awk -v k="$rss" 'BEGIN { print k / 1024 }')"
@@ -557,6 +603,7 @@ failed=()
 [ "$upload_failures" = 0 ] || failed+=("${upload_failures} upload failures")
 [ "$((run_batches - run_batches_ok))" = 0 ] || failed+=("$((run_batches - run_batches_ok)) batches not answered 200")
 [ "$((restarts_after - restarts_before))" = 0 ] || failed+=("the agent restarted")
+[ -z "$rss_problem" ] || failed+=("peak resident sets not read: ${rss_problem}")
 if [ "${#failed[@]}" -ne 0 ]; then
   printf 'E5 FAILED: %s\n' "${failed[*]}" >&2
   exit 1

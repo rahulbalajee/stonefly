@@ -41,6 +41,7 @@ sse_reader=""
 channel_id=""
 agents_scaled_from=""
 killer=""
+killed_pod=""
 cleanup() {
   stop_port_forwards
   if [ -n "$sse_reader" ]; then kill "$sse_reader" 2>/dev/null || true; fi
@@ -50,8 +51,18 @@ cleanup() {
     kubectl --context "$CONTEXT" -n stonefly scale deployment/stonefly-agent \
       --replicas="$agents_scaled_from" >/dev/null 2>&1 || true
   fi
+  # E4's helper pod may have frozen an agent and not killed it yet. Deleting the pod stops its
+  # shell, whose trap resumes the agent (SIGCONT) before it exits; waiting for the deletion
+  # gives it that time. Then the agent's pod is replaced, as the end of E4 replaces it, so a run
+  # cut short leaves no agent stopped and the next run finds fresh agents, not a restarted one.
   if [ -n "$killer" ]; then
+    echo "Cleanup: deleting helper pod ${killer}, which resumes the agent it froze" >&2
     kubectl --context "$CONTEXT" -n default delete pod "$killer" --ignore-not-found \
+      --wait=true --timeout=30s >/dev/null 2>&1 || true
+  fi
+  if [ -n "$killed_pod" ]; then
+    echo "Cleanup: replacing agent pod ${killed_pod}, which E4 stopped" >&2
+    kubectl --context "$CONTEXT" -n stonefly delete pod "$killed_pod" --ignore-not-found \
       --wait=false >/dev/null 2>&1 || true
   fi
   if [ -n "$channel_id" ]; then delete_smoke_channel >/dev/null 2>&1 || true; fi
@@ -59,6 +70,8 @@ cleanup() {
     --ignore-not-found --wait=false >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+# Ctrl-C or a TERM ends the run through the EXIT trap above, which puts the cluster back.
+trap 'exit 130' INT TERM
 
 echo "Smoke test against ${BASE} (cluster ${CLUSTER})"
 
@@ -498,6 +511,47 @@ window_text() {
 busiest_agent() { owners | grep -vx none | sort | uniq -c | sort -rn | awk 'NR == 1 { print $2 }'; }
 pod_of_agent() { api '/api/v1/agents?limit=200' | jq -r --arg id "$1" '.items[] | select(.id == $id) | .name'; }
 
+# Picks the agent E4 freezes and everything its helper pod needs: the agent's id (victim), its
+# pod (victim_pod), the pod's node and uid (node, pod_uid), and the uid the agent runs as
+# (agent_uid). The helper finds the agent's process by the pod uid in the process's cgroup, so
+# an empty uid would match every agent process on the node and freeze an arbitrary one. Fails,
+# with victim_problem saying what is missing, before any helper pod exists.
+single_out_victim() {
+  local pod_user container_user
+  victim_problem=""
+  victim="$(busiest_agent || true)"
+  victim_pod=""
+  node=""
+  pod_uid=""
+  agent_uid=""
+  if [ -z "$victim" ]; then
+    victim_problem="no agent holds any of this run's endpoints"
+    return 1
+  fi
+  victim_pod="$(pod_of_agent "$victim" || true)"
+  if [ -z "$victim_pod" ]; then
+    victim_problem="no pod found for agent ${victim}"
+    return 1
+  fi
+  node="$(kubectl --context "$CONTEXT" -n stonefly get pod "$victim_pod" -o jsonpath='{.spec.nodeName}' || true)"
+  pod_uid="$(kubectl --context "$CONTEXT" -n stonefly get pod "$victim_pod" -o jsonpath='{.metadata.uid}' || true)"
+  # The uid the agent's process runs as: the container's own setting wins over the pod's. The
+  # helper runs as the same uid, which is what lets it signal the agent without any capability.
+  pod_user="$(kubectl --context "$CONTEXT" -n stonefly get pod "$victim_pod" \
+    -o jsonpath='{.spec.securityContext.runAsUser}' || true)"
+  container_user="$(kubectl --context "$CONTEXT" -n stonefly get pod "$victim_pod" \
+    -o jsonpath='{.spec.containers[?(@.name=="agent")].securityContext.runAsUser}' || true)"
+  agent_uid="${container_user:-$pod_user}"
+  if [ -z "$node" ]; then
+    victim_problem="agent pod ${victim_pod} has no node"
+  elif ! [[ "$pod_uid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+    victim_problem="agent pod ${victim_pod} has no usable uid ('${pod_uid}')"
+  elif ! [[ "$agent_uid" =~ ^[1-9][0-9]*$ ]]; then
+    victim_problem="agent pod ${victim_pod} names no non-root uid its agent runs as ('${agent_uid}')"
+  fi
+  [ -z "$victim_problem" ]
+}
+
 # Waits until both agents are live and every endpoint of this run is up, before a check that
 # needs them.
 settle() {
@@ -836,13 +890,10 @@ fi
 if [ "$e1_ok" = yes ] && [ "$agents_ok" = yes ]; then
   if ! settle; then
     fail "E4: two live agents with every endpoint up did not come back within 90 s"
+  elif ! single_out_victim; then
+    fail "E4: cannot single out the agent to stop: ${victim_problem}; no helper pod was created"
   else
-    victim="$(busiest_agent || true)"
-    victim_pod="$(pod_of_agent "$victim" || true)"
-    killed_pod="$victim_pod"
     held="$(owners | grep -cx -- "$victim" || true)"
-    node="$(kubectl --context "$CONTEXT" -n stonefly get pod "$victim_pod" -o jsonpath='{.spec.nodeName}' || true)"
-    pod_uid="$(kubectl --context "$CONTEXT" -n stonefly get pod "$victim_pod" -o jsonpath='{.metadata.uid}' || true)"
     hard_from="$(db_now)"
     # Timed from before the helper pod starts, so its start counts against the budget.
     killed_at="$EPOCHREALTIME"
@@ -852,9 +903,18 @@ if [ "$e1_ok" = yes ] && [ "$agents_ok" = yes ]; then
     # died; a SIGKILL alone would have the kubelet restart it in place within seconds, and the
     # new agent would take endpoints by rendezvous before the liveness timeout is ever tested.
     # Deleting the pod would not do either: the agent deregisters on SIGTERM in milliseconds.
-    # The default namespace allows a host process namespace; the stonefly namespace's
-    # restricted Pod Security level would not.
+    # hostPID is what lets the pod see the agent's process at all. It is safe here because the
+    # pod runs on kind only, for at most activeDeadlineSeconds, as the agent's own non-root uid
+    # with every capability dropped, no privilege escalation and a read-only root: it can read
+    # what any process on the node may read of /proc and signal only processes of that uid.
+    # Signalling needs no capability when the sender's uid is the target's, so it runs as the
+    # uid the agent runs as (single_out_victim reads it from the pod: 65532 in this chart).
+    # It finds exactly one agent process or does nothing, and if it is stopped while the agent
+    # is frozen (deleted by the cleanup, or past its deadline) its trap resumes the agent
+    # before it exits. The default namespace allows a host process namespace; the stonefly
+    # namespace's restricted Pod Security level would not.
     killer="kind-smoke-killer-${run}"
+    killed_pod="$victim_pod"
     kubectl --context "$CONTEXT" -n default create -f - >/dev/null <<EOF || true
 apiVersion: v1
 kind: Pod
@@ -868,28 +928,62 @@ spec:
   restartPolicy: Never
   automountServiceAccountToken: false
   enableServiceLinks: false
-  terminationGracePeriodSeconds: 1
+  # Time for the trap below to resume a frozen agent once the pod is told to stop.
+  terminationGracePeriodSeconds: 5
+  # The kubelet stops the pod this long after it starts, whatever became of the smoke, and the
+  # trap then resumes the agent. Its work takes about 25 s.
+  activeDeadlineSeconds: 120
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: ${agent_uid}
+    runAsGroup: ${agent_uid}
+    seccompProfile:
+      type: RuntimeDefault
   containers:
     - name: killer
       image: ${BUSYBOX}
       env:
         - name: POD_UID
           value: "${pod_uid}"
+      resources:
+        requests:
+          cpu: 10m
+          memory: 8Mi
+        limits:
+          memory: 32Mi
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
       command:
         - sh
         - -c
         - |
+          case "\$POD_UID" in
+            ????????-????-????-????-????????????) ;;
+            *) echo "refusing pod uid '\$POD_UID'"; exit 1 ;;
+          esac
           alt="\$(echo "\$POD_UID" | tr - _)"
-          pid=""
+          pids=""
           for proc in /proc/[0-9]*; do
             [ "\$(cat "\$proc/comm" 2>/dev/null)" = stonefly-agent ] || continue
             grep -qE "pod(\$POD_UID|\$alt)" "\$proc/cgroup" 2>/dev/null || continue
-            pid="\${proc#/proc/}"
+            pids="\$pids \${proc#/proc/}"
           done
-          [ -n "\$pid" ] || { echo "no agent process"; exit 1; }
-          kill -STOP "\$pid" && echo "stopped \$pid"
-          sleep 25
+          set -- \$pids
+          [ "\$#" = 1 ] || { echo "want one agent process in pod \$POD_UID, found \$#:\$pids"; exit 1; }
+          pid="\$1"
+          frozen=""
+          trap '[ -z "\$frozen" ] || { kill -CONT "\$pid" && echo "resumed \$pid"; }; exit 143' TERM INT
+          frozen=yes
+          kill -STOP "\$pid" || { echo "could not stop \$pid"; exit 1; }
+          echo "stopped \$pid"
+          # Short sleeps, so the trap runs within half a second of a stop request.
+          i=0
+          while [ "\$i" -lt 50 ]; do sleep 0.5; i=\$((i + 1)); done
           kill -KILL "\$pid" && echo "killed \$pid"
+          frozen=""
 EOF
     stopped=no
     for _ in $(seq 1 60); do
@@ -954,9 +1048,10 @@ EOF
     # The replacement must be live before the other agent goes, or no agent would hold them.
     settle || fail "E4: two live agents with every endpoint up did not come back after the graceful delete"
   fi
-  if [ -n "${killed_pod:-}" ]; then
+  if [ -n "$killed_pod" ]; then
     kubectl --context "$CONTEXT" -n stonefly delete pod "$killed_pod" --ignore-not-found \
       --wait=false >/dev/null || true
+    killed_pod=""
     if ! wait_agents_fresh; then
       fail "E4: the agents did not come back as ${agents_wanted} fresh ready pods"
     fi
