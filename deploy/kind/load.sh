@@ -8,7 +8,8 @@
 # PostgreSQL beside the agent's.
 #
 # It runs against a kind stack from up.sh, with STONEFLY_KIND_CLUSTER and STONEFLY_KIND_HOST_PORT
-# as there. For the run it upgrades the release with --reuse-values: the fake origin serves the
+# as there, and stops before changing anything unless the API on that port is that cluster's
+# own. For the run it upgrades the release with --reuse-values: the fake origin serves the
 # streams (testorigin.config) and the agents scale to one, which then holds every stream. It
 # saves one channel per stream, each with one endpoint on it, labelled kind-load-run=<run>. On
 # exit, however the run ends, it deletes those channels and rolls the release back to the
@@ -48,6 +49,8 @@ cd "$(dirname "$0")/../.."
 CLUSTER="${STONEFLY_KIND_CLUSTER:-stonefly}"
 CONTEXT="kind-${CLUSTER}"
 BASE="http://localhost:${STONEFLY_KIND_HOST_PORT:-8088}"
+# shellcheck source=deploy/kind/lib.sh
+. deploy/kind/lib.sh
 STREAMS="${STONEFLY_LOAD_STREAMS:-300}"
 WINDOW="${STONEFLY_LOAD_SECONDS:-900}"
 WARMUP="${STONEFLY_LOAD_WARMUP:-60}"
@@ -57,9 +60,6 @@ RELEASE=stonefly
 NAMESPACE=stonefly
 ORIGIN="http://stonefly-testorigin.stonefly.svc.cluster.local:8080"
 ROUTE=/agent/v1/observations
-# Local ports for the port-forwards to the agent's and the servers' operations ports (9090):
-# the agent on the first, each server pod on the ones after it.
-LOCAL_PORT=19291
 
 for tool in curl jq kubectl helm; do
   command -v "$tool" >/dev/null || { echo "load.sh needs ${tool}" >&2; exit 2; }
@@ -96,7 +96,6 @@ channels="${work}/channels.tsv"
 revision=""
 upgraded=""
 helper=""
-forwards=()
 
 # Deletes the run's channels, each with its endpoint. A channel's version is the one it was
 # created with unless something changed it since, so a refused delete reads it again.
@@ -116,7 +115,7 @@ delete_channels() {
 cleanup() {
   local code=$?
   set +e
-  for pid in "${forwards[@]+"${forwards[@]}"}"; do kill "$pid" 2>/dev/null; done
+  stop_port_forwards
   if [ -n "$helper" ]; then
     k -n default delete pod "$helper" --ignore-not-found --wait=false >/dev/null 2>&1
   fi
@@ -140,6 +139,9 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 echo "E5 load against ${BASE} (cluster ${CLUSTER}): ${STREAMS} streams, one agent, ${WINDOW} s"
+# The run changes the release through kubectl and helm and saves channels through BASE: both
+# must be the same cluster's, checked before anything changes.
+check_base_cluster || exit 1
 
 # --- the stack as found ----------------------------------------------------------------------
 release="$(helm history "$RELEASE" --namespace "$NAMESPACE" --kube-context "$CONTEXT" --max 1 -o json)"
@@ -206,27 +208,41 @@ server_pods="$(current_pods app.kubernetes.io/name=stonefly,app.kubernetes.io/co
 nodes="$(k get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace} {.spec.nodeName}{"\n"}{end}' \
   | awk '$1 == "stonefly" || $1 == "stonefly-deps" { print $2 }' | sort -u)"
 
-# Port-forwards to the operations ports: the agent's on LOCAL_PORT, the servers' after it.
+# Port-forwards to the operations ports (9090) of the agent and each server pod, on local
+# ports the system picks (lib.sh). Each answers /livez before it is used.
 forward() {
-  local pod="$1" port="$2"
-  k -n "$NAMESPACE" port-forward "pod/${pod}" "${port}:9090" >/dev/null 2>&1 &
-  forwards+=("$!")
+  local pod="$1"
+  port_forward "$NAMESPACE" "pod/${pod}" 9090 || exit 1
   for _ in $(seq 1 40); do
-    curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:${port}/livez" 2>/dev/null && return 0
+    forward_alive "$PF_PID" || break
+    curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:${PF_PORT}/livez" 2>/dev/null && return 0
     sleep 0.25
   done
   echo "no port-forward to ${pod}'s operations port" >&2
   exit 1
 }
-forward "$agent_pod" "$LOCAL_PORT"
+forward "$agent_pod"
+agent_port="$PF_PORT"
+agent_forward="$PF_PID"
 server_ports=()
-port="$LOCAL_PORT"
+server_forwards=()
 for pod in $server_pods; do
-  port=$((port + 1))
-  forward "$pod" "$port"
-  server_ports+=("$port")
+  forward "$pod"
+  server_ports+=("$PF_PORT")
+  server_forwards+=("$PF_PID")
 done
-agent_metrics() { curl -fsS --max-time 10 "http://127.0.0.1:${LOCAL_PORT}/metrics"; }
+# Stops the run if a port-forward has ended: its local port would then be anyone's, and a
+# reading taken there could come from another process or another cluster.
+require_forwards() {
+  local pid
+  for pid in "$agent_forward" "${server_forwards[@]+"${server_forwards[@]}"}"; do
+    if ! forward_alive "$pid"; then
+      echo "a port-forward to an operations port ended (process ${pid}); stopping the run" >&2
+      exit 1
+    fi
+  done
+}
+agent_metrics() { curl -fsS --max-time 10 "http://127.0.0.1:${agent_port}/metrics"; }
 server_metrics() {
   local port
   for port in "${server_ports[@]}"; do curl -fsS --max-time 10 "http://127.0.0.1:${port}/metrics"; done
@@ -300,6 +316,7 @@ sample_resources() {
 # The agent's gauges at one moment: wall time, sessions, observations waiting to be sent.
 sample_agent() {
   local now="$EPOCHREALTIME" text
+  require_forwards
   text="$(agent_metrics 2>/dev/null || true)"
   printf '%s\t%s\t%s\n' "$now" \
     "$(printf '%s\n' "$text" | awk '$1 == "stonefly_agent_sessions" { print $2 }')" \
@@ -307,6 +324,7 @@ sample_agent() {
     >>"${work}/agent.tsv"
 }
 
+require_forwards
 agent_metrics >"${work}/agent-run-start.prom"
 server_metrics >"${work}/server-run-start.prom"
 
@@ -350,6 +368,7 @@ fi
 # --- the window ------------------------------------------------------------------------------
 read -r db_start size_start <<<"$(sql 'select extract(epoch from clock_timestamp()), pg_database_size(current_database())')"
 counts_start="$(counts)"
+require_forwards
 agent_metrics >"${work}/agent-start.prom"
 server_metrics >"${work}/server-start.prom"
 window_start="$EPOCHREALTIME"
@@ -362,6 +381,7 @@ while :; do
   sleep "$(awk -v t="$tick" -v p="$SAMPLE" -v now="$EPOCHREALTIME" -v s="$window_start" -v w="$WINDOW" \
     'BEGIN { d = p - (now - t); r = w - (now - s); if (r < d) d = r; print (d > 0 ? d : 0) }')"
 done
+require_forwards
 agent_metrics >"${work}/agent-end.prom"
 server_metrics >"${work}/server-end.prom"
 window_end="$EPOCHREALTIME"

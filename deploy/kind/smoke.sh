@@ -5,7 +5,9 @@
 # agents and what they may reach, the exit checks E1 to E4 of the Phase 1 plan with their
 # budgets, live events through the Gateway past Envoy's default timeout, and the browser flow
 # with the real API and the real web server.
-# STONEFLY_KIND_CLUSTER and STONEFLY_KIND_HOST_PORT pick another cluster, as for up.sh.
+# STONEFLY_KIND_CLUSTER and STONEFLY_KIND_HOST_PORT pick another cluster, as for up.sh; the
+# smoke stops before changing anything unless the API on that port is that cluster's own, and
+# its port-forwards take local ports the system picks, so two runs on two clusters never mix.
 # Needs curl, jq, kubectl and pnpm (for Playwright).
 set -euo pipefail
 
@@ -14,6 +16,8 @@ cd "$(dirname "$0")/../.."
 CLUSTER="${STONEFLY_KIND_CLUSTER:-stonefly}"
 CONTEXT="kind-${CLUSTER}"
 BASE="http://localhost:${STONEFLY_KIND_HOST_PORT:-8088}"
+# shellcheck source=deploy/kind/lib.sh
+. deploy/kind/lib.sh
 failures=0
 started_at="$EPOCHREALTIME"
 # Names this run's channel and in-cluster helpers, so runs never mix.
@@ -31,15 +35,12 @@ current_pods() {
     | awk 'NF == 1 { print $1 }'
 }
 
-forward=""
-control_forward=""
 sse_reader=""
 channel_id=""
 agents_scaled_from=""
 killer=""
 cleanup() {
-  if [ -n "$forward" ]; then kill "$forward" 2>/dev/null || true; fi
-  if [ -n "$control_forward" ]; then kill "$control_forward" 2>/dev/null || true; fi
+  stop_port_forwards
   if [ -n "$sse_reader" ]; then kill "$sse_reader" 2>/dev/null || true; fi
   if [ -n "${sse_log:-}" ]; then rm -f "$sse_log"; fi
   # E3 scales the agents to zero; a run cut short there must not leave the cluster without them.
@@ -68,6 +69,13 @@ for _ in $(seq 1 30); do
   if curl -fsS -o /dev/null "${BASE}/api/v1/me"; then break; fi
   sleep 2
 done
+# Every check below acts through both BASE and kubectl, so they must reach the same cluster.
+if check_base_cluster; then
+  pass "the API at ${BASE} is ${CONTEXT}'s own (the user it signs in is in that cluster's database)"
+else
+  fail "the API at ${BASE} is not ${CONTEXT}'s; nothing was changed"
+  exit 1
+fi
 
 # Live events (GET /api/v1/events) through the Gateway, opened now and judged before E1, while
 # nothing changes status: the stream must outlive Envoy's default route timeout of 15 s (and
@@ -113,10 +121,18 @@ else
 fi
 
 # Readiness is on the operations port, which the Gateway never exposes.
-kubectl --context "$CONTEXT" -n stonefly port-forward svc/stonefly-server-ops 19090:9090 >/dev/null 2>&1 &
-forward=$!
-sleep 2
-ready="$(curl -fsS http://127.0.0.1:19090/readyz || true)"
+ready=""
+if port_forward stonefly svc/stonefly-server-ops 9090; then
+  forward="$PF_PID"
+  ready_url="http://127.0.0.1:${PF_PORT}/readyz"
+  for _ in $(seq 1 10); do
+    forward_alive "$forward" || break
+    ready="$(curl -fsS --max-time 5 "$ready_url" 2>/dev/null || true)"
+    [ -n "$ready" ] && break
+    sleep 0.5
+  done
+  forward_alive "$forward" || fail "the port-forward to the server's operations port ended"
+fi
 if printf '%s' "$ready" | grep -q '"postgres":"ok"'; then
   pass "/readyz reports PostgreSQL ok"
 else
@@ -659,18 +675,30 @@ fi
 # E2: stall the stream at the fake origin (its control API, through a port-forward from here):
 # down within 25 s with the stall as its reason; clear it: up within 2 target durations.
 if [ "$e1_ok" = yes ]; then
-  kubectl --context "$CONTEXT" -n stonefly port-forward svc/stonefly-testorigin-control \
-    19081:8081 >/dev/null 2>&1 &
-  control_forward=$!
-  control=http://127.0.0.1:19081/control/streams/demo/faults
-  for _ in $(seq 1 20); do curl -fsS -o /dev/null "$control" 2>/dev/null && break; sleep 0.5; done
+  control_forward=""
+  control=""
+  if port_forward stonefly svc/stonefly-testorigin-control 8081; then
+    control_forward="$PF_PID"
+    control="http://127.0.0.1:${PF_PORT}/control/streams/demo/faults"
+    for _ in $(seq 1 20); do
+      forward_alive "$control_forward" || break
+      curl -fsS -o /dev/null "$control" 2>/dev/null && break
+      sleep 0.5
+    done
+  fi
   settle || true
   stalled=no
-  curl -fsS -o /dev/null -H 'content-type: application/json' -d '{"kind":"stall"}' "$control" \
-    && stalled=yes
+  # Only through a forward still running: once it ends, its port is anyone's to take.
+  if ! forward_alive "$control_forward"; then
+    stall_problem="the port-forward to the fake origin's control API is not running"
+  elif curl -fsS -o /dev/null -H 'content-type: application/json' -d '{"kind":"stall"}' "$control"; then
+    stalled=yes
+  else
+    stall_problem="the fake origin's control API did not take the stall"
+  fi
   stalled_at="$EPOCHREALTIME"
   if [ "$stalled" = no ]; then
-    fail "E2: the fake origin's control API did not take the stall"
+    fail "E2: ${stall_problem}"
   elif took="$(wait_all down 40 "$stalled_at" 'playlist_stalled|not advancing')" && within "$took" 25; then
     pass "E2: every endpoint went down ${took} s after the stall, for the stall (budget 25 s)"
     record "E2 down after the stall: ${took} s (budget 25 s)"
@@ -678,7 +706,11 @@ if [ "$e1_ok" = yes ]; then
     fail "E2: not down for the stall within 25 s (${took:-over 40} s): $(endpoint_states | tr '\t\n' ' ;')"
     record "E2 down after the stall: ${took:-over 40} s (budget 25 s) FAIL"
   fi
-  curl -fsS -o /dev/null -X DELETE "$control" || fail "E2: the fake origin's control API did not clear the stall"
+  if ! forward_alive "$control_forward"; then
+    fail "E2: the port-forward to the fake origin's control API ended before the stall was cleared"
+  elif ! curl -fsS -o /dev/null -X DELETE "$control"; then
+    fail "E2: the fake origin's control API did not clear the stall"
+  fi
   cleared_at="$EPOCHREALTIME"
   budget=$((2 * TARGET_DURATION))
   if took="$(wait_all up 30 "$cleared_at")" && within "$took" "$budget"; then
@@ -688,8 +720,7 @@ if [ "$e1_ok" = yes ]; then
     fail "E2: not up within ${budget} s of clearing (${took:-over 30} s): $(endpoint_states | tr '\t\n' ' ;')"
     record "E2 up after clearing: ${took:-over 30} s (budget ${budget} s) FAIL"
   fi
-  kill "$control_forward" 2>/dev/null || true
-  control_forward=""
+  if [ -n "$control_forward" ]; then kill "$control_forward" 2>/dev/null || true; fi
 fi
 
 # E3: scale the agents to zero: every endpoint unknown within 30 s and none down; scale back

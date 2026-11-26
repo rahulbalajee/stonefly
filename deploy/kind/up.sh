@@ -7,7 +7,8 @@
 # cluster beside the usual one, for example to try a branch without touching it:
 #   STONEFLY_KIND_CLUSTER=stonefly-try STONEFLY_KIND_HOST_PORT=8098 deploy/kind/up.sh
 # kind-smoke and kind-down read the same variables. An existing cluster keeps the port it was
-# created with.
+# created with; up.sh, kind-smoke and kind-load stop unless the API on the port given is that
+# cluster's own.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -15,6 +16,9 @@ cd "$(dirname "$0")/../.."
 CLUSTER="${STONEFLY_KIND_CLUSTER:-stonefly}"
 HOST_PORT="${STONEFLY_KIND_HOST_PORT:-8088}"
 CONTEXT="kind-${CLUSTER}"
+BASE="http://localhost:${HOST_PORT}"
+# shellcheck source=deploy/kind/lib.sh
+. deploy/kind/lib.sh
 ENVOY_GATEWAY_VERSION=v1.10.0
 # The Secret and entry the chart reads the secrets key from by default
 # (server.secretsKey.existingSecret and activeKey).
@@ -144,14 +148,13 @@ agent_token_command() {
 # terminal. `create`, not `apply`, which would copy it into an annotation. The token is the
 # only output line of its shape (sfa_ and 64 hexadecimal characters).
 create_agent_token() {
-  local base="http://localhost:${HOST_PORT}" stale
+  local stale
   # The tenant the token belongs to is the dev user's, which the API provisions on its first
   # request.
-  for _ in $(seq 1 60); do
-    if curl -fsS -o /dev/null "${base}/api/v1/me"; then break; fi
-    sleep 2
-  done
-  curl -fsS -o /dev/null "${base}/api/v1/me"
+  wait_for_api
+  # An existing cluster keeps the port it was created with: a BASE that another cluster
+  # answers would provision the tenant there, and no token is made here until it is this one.
+  check_base_cluster || exit 1
   # A live token of the same name is left over from an earlier run whose Secret went stale or
   # missing. Revoke it, so its name is free and nothing it granted outlives it.
   stale="$(agent_token_command list --tenant "$AGENT_TOKEN_TENANT" \
@@ -172,6 +175,15 @@ create_agent_token() {
     exit 1
   fi
   echo "created agent token ${AGENT_TOKEN_NAME} (region ${AGENT_REGION}) into Secret ${AGENT_TOKEN_SECRET}"
+}
+
+# Waits up to 2 minutes for the API to answer through the Gateway at BASE.
+wait_for_api() {
+  for _ in $(seq 1 60); do
+    if curl -fsS -o /dev/null "${BASE}/api/v1/me"; then return 0; fi
+    sleep 2
+  done
+  curl -fsS -o /dev/null "${BASE}/api/v1/me"
 }
 
 install_chart() {
@@ -205,6 +217,9 @@ install_chart
 
 step "Gateway route"
 kubectl --context "$CONTEXT" -n stonefly wait --for=condition=Programmed gateway/stonefly --timeout 120s
+wait_for_api
+check_base_cluster || exit 1
+echo "${BASE} is cluster ${CLUSTER}'s API"
 
 cat <<EOF
 

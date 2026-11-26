@@ -184,7 +184,14 @@ from.
   other builds can push them over. Re-run on a quieter machine before suspecting the code;
   the printed times show how far over it was.
 - **kubectl points at the wrong cluster.** `just kind-up` makes `kind-<cluster>` the current
-  context; every script names its context explicitly, so they never act on another cluster.
+  context. Every script names its kubectl context explicitly, and the ones that also call the
+  API through the Gateway (up, smoke and load) check that the API on
+  `STONEFLY_KIND_HOST_PORT` is that cluster's own (the user it signs in must be in that
+  cluster's database) before they act through it, and stop if it is not: an existing cluster
+  keeps the port it was created with, so naming a cluster without its port would otherwise
+  point kubectl at one cluster and the API calls at another. Their port-forwards take local
+  ports the system picks and are checked before each use, so runs on two clusters at once
+  never reach each other's forwards.
 
 ## Layout
 
