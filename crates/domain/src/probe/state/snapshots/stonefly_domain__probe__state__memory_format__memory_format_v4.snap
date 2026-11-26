@@ -4,7 +4,7 @@ description: "The stored form of EndpointState for one MEMORY_FORMAT. If this ch
 expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
 ---
 {
-  "memory_format": 3,
+  "memory_format": 4,
   "state": {
     "history": {
       "ladder": {

@@ -441,6 +441,55 @@ fn reports_that_break_the_domain_rules_are_refused_with_the_place_named() {
     );
 }
 
+/// A second guard behind the agent's own: a key that holds a URL or a path token (an agent
+/// built before keys left them out) is stored in the form an agent makes it now, the same in
+/// the ladder's list, the read and the sample, so they still name one rendition.
+#[test]
+fn a_reported_key_holding_a_url_or_a_path_token_is_taken_without_it() {
+    // Made up and split, so no secret scanner matches a literal.
+    let jwt = concat!(
+        "eyJ",
+        "hbGciOiJIUzI1NiJ9",
+        ".",
+        "eyJ",
+        "zdWIiOiJ0ZXN0In0",
+        ".",
+        "c2lnbmF0dXJlLW5vdC1yZWFs"
+    );
+    let leaked = format!("https://cdn.example.com/live/{jwt}/720p/index.m3u8");
+    let mut report = batch().reports[0].clone();
+    let Some(LadderOutcome::Ok { renditions, .. }) = report.polls[0]
+        .ladder
+        .as_mut()
+        .map(|read| &mut read.outcome)
+    else {
+        panic!("the batch's first poll has no good ladder read");
+    };
+    renditions[0] = leaked.clone();
+    report.polls[0].renditions[0].rendition = leaked;
+    report.samples[0].rendition = format!("{jwt}/low.m3u8 (2)");
+    let observations = report.observations().unwrap();
+    let domain::LadderOutcome::Ok(ladder) = &observations.ladder_reads[0].outcome else {
+        panic!("not a good ladder read");
+    };
+    assert_eq!(ladder.renditions[0].as_str(), "720p/index.m3u8");
+    assert_eq!(
+        observations.rendition_reads[0].rendition.as_str(),
+        "720p/index.m3u8"
+    );
+    assert_eq!(
+        observations.segment_samples[0].rendition.as_str(),
+        "REDACTED/low.m3u8 (2)"
+    );
+    // An agent's own keys are taken as they are.
+    let report = &batch().reports[0];
+    let back = report.observations().unwrap();
+    assert_eq!(
+        back.rendition_reads[0].rendition.as_str(),
+        report.polls[0].renditions[0].rendition
+    );
+}
+
 #[test]
 fn a_batch_counts_every_read_and_sample() {
     assert_eq!(batch().observation_count(), 5);

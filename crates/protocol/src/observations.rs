@@ -143,7 +143,9 @@ impl EndpointReport {
     }
 
     /// The report as the domain's observations, refused with the place named when a value
-    /// breaks a domain rule (a rendition key, a failure without its status).
+    /// breaks a domain rule (a rendition key, a failure without its status). Rendition keys
+    /// are taken in the form an agent makes them, so one that holds a URL or a token is
+    /// stored without it ([`domain::RenditionKey::reported`]).
     pub fn observations(&self) -> Result<domain::Observations, InvalidReport> {
         if self
             .clock_offset
@@ -281,7 +283,7 @@ impl LadderRead {
                 } => domain::LadderOutcome::Ok(domain::LadderSnapshot {
                     renditions: renditions
                         .iter()
-                        .map(|key| domain::RenditionKey::parse(key))
+                        .map(|key| domain::RenditionKey::reported(key))
                         .collect::<Result<_, _>>()?,
                     spec_warnings: spec_warnings.iter().map(SpecWarning::to_domain).collect(),
                 }),
@@ -296,7 +298,9 @@ impl LadderRead {
 /// One reload of one rendition's segment list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenditionRead {
-    /// The rendition's key: its URI as the ladder lists it, without the query.
+    /// The rendition's key: the last two segments of its URI's path, with any that may carry
+    /// a credential replaced (`RenditionKey::from_uri`). The server stores a key that holds a
+    /// URL or a token without it (`RenditionKey::reported`).
     pub rendition: String,
     pub started_at: Timestamp,
     pub elapsed: SignedDuration,
@@ -333,7 +337,7 @@ impl RenditionRead {
         }
         check_request(self.request.as_ref())?;
         Ok(domain::RenditionRead {
-            rendition: domain::RenditionKey::parse(&self.rendition)?,
+            rendition: domain::RenditionKey::reported(&self.rendition)?,
             started_at: self.started_at,
             elapsed: self.elapsed,
             outcome: match &self.outcome {
@@ -571,7 +575,7 @@ impl Sample {
         }
         check_request(self.request.as_ref())?;
         Ok(domain::SegmentSample {
-            rendition: domain::RenditionKey::parse(&self.rendition)?,
+            rendition: domain::RenditionKey::reported(&self.rendition)?,
             sequence: self.sequence,
             started_at: self.started_at,
             segment_duration: self.segment_duration,

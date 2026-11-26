@@ -46,7 +46,12 @@ this ADR first stored, timeline breaks included, format 2 stores the live-edge h
 format 3 adds what telling stale CDN copies from restarts remembers (ADR 0012): whether copies
 were seen out of step, the latest stale copy, where reads placed each newest segment, when the
 newest segment was last listed, and each progress point's two arrival bounds, stored as
-nanoseconds from the read's start. The rule binds every change from here on.
+nanoseconds from the read's start. Format 4 keeps format 3's shape and changes what a rendition
+key means: no longer the URI as the ladder lists it, but its last two path segments with any
+that may carry a credential replaced (ADR 0016, "Rendition keys"), so a format 3 memory would
+name renditions by keys this build never makes, and may hold a path token in them; setting it
+aside also drops those tokens from the row at the endpoint's next report. The rule binds every
+change from here on.
 
 A test enforces it (`crates/domain/src/probe/state/memory_format.rs`). It builds a
 representative state with struct literals, so a stored field added, removed or renamed stops it

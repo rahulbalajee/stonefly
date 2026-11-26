@@ -285,7 +285,7 @@ impl LadderHttp {
     }
 
     /// The ladder lists rendition `index` at a URI that does not resolve (an IPv6 host left
-    /// open), keyed `http://[::1/r<index>/index.m3u8`.
+    /// open), `http://[::1/r<index>/index.m3u8`, keyed `r<index>/index.m3u8`.
     pub(crate) fn unresolvable(mut self, index: usize) -> Self {
         self.unresolvable = Some(index);
         self

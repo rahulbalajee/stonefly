@@ -930,7 +930,7 @@ async fn a_rendition_whose_uri_does_not_resolve_is_reported_failed_never_left_un
     let broken: Vec<&stonefly_protocol::RenditionRead> = polls
         .iter()
         .flat_map(|poll| &poll.renditions)
-        .filter(|read| read.rendition == "http://[::1/r2/index.m3u8")
+        .filter(|read| read.rendition == "r2/index.m3u8")
         .collect();
     // Read as a failing rendition is: at once, then every half target (3 s, the default).
     assert!(broken.len() >= 6, "{} reads", broken.len());

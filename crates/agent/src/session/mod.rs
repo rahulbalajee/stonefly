@@ -727,18 +727,11 @@ fn ladder_ok(fetch: &Fetch, view: &LadderView) -> LadderRead {
 }
 
 /// The key of a rendition read at the endpoint's own URL: the last segment of its path (the
-/// file name), which never holds the path tokens a CDN may put earlier in it, or `playlist`
-/// for an empty path. A URL's path is percent-encoded visible ASCII, so a name too long for a
-/// key is the only one refused, after cutting it.
+/// file name), made as a listed rendition's key is ([`domain::RenditionKey::from_uri`]), so it
+/// never holds the path tokens a CDN puts earlier in it, nor one that is the file name itself;
+/// `playlist` for an empty path.
 pub(crate) fn direct_key(url: &Url) -> Option<domain::RenditionKey> {
-    let name: String = url
-        .path_segments()
-        .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
-        .unwrap_or("playlist")
-        .chars()
-        .take(domain::RenditionKey::MAX_LEN)
-        .collect();
-    domain::RenditionKey::parse(&name).ok()
+    domain::RenditionKey::from_uri(url.as_str(), 1)
 }
 
 pub(crate) fn digest(body: &[u8]) -> u64 {
@@ -761,8 +754,20 @@ mod tests {
         assert_eq!(direct_key(&url).unwrap().as_str(), "stream");
         let url = Url::parse("https://cdn.example.com/").unwrap();
         assert_eq!(direct_key(&url).unwrap().as_str(), "playlist");
+        // A file name that is itself a token, or too long to be a name.
+        let jwt = concat!(
+            "eyJ",
+            "hbGciOiJIUzI1NiJ9",
+            ".",
+            "eyJ",
+            "zdWIiOiJ4In0",
+            ".",
+            "c2ln"
+        );
+        let url = Url::parse(&format!("https://cdn.example.com/job/{jwt}.m3u8")).unwrap();
+        assert_eq!(direct_key(&url).unwrap().as_str(), "REDACTED.m3u8");
         let long = Url::parse(&format!("https://cdn.example.com/{}", "a".repeat(600))).unwrap();
-        assert_eq!(direct_key(&long).unwrap().as_str().len(), 512);
+        assert_eq!(direct_key(&long).unwrap().as_str(), "REDACTED");
     }
 
     #[test]

@@ -1177,7 +1177,7 @@ export interface components {
             elapsed_ms: number;
             failure?: components["schemas"]["FetchFailure"] | null;
             playlist?: components["schemas"]["PlaylistSnapshot"] | null;
-            /** @description The rendition's key: its URI as the ladder lists it, without the query. */
+            /** @description The rendition's key: the last two segments of its URI's path, any that may carry a credential shown as REDACTED. */
             rendition: string;
             request?: components["schemas"]["RequestRecord"] | null;
             /**

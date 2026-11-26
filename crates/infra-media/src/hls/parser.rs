@@ -3,7 +3,7 @@
 use jiff::Timestamp;
 
 use super::attributes::Attributes;
-use super::diagnostics::{DiagnosticCode as Code, Findings};
+use super::diagnostics::{DiagnosticCode as Code, Findings, quoted};
 use super::lines::{Line, LineKind, lines};
 use super::model::{
     ByteRange, IFrameStream, Key, KeyMethod, MediaPlaylist, MediaSegment, MediaType,
@@ -367,7 +367,10 @@ impl MediaBuilder {
             Some(_) | None => findings.fatal(
                 Some(line),
                 Code::InvalidTagValue,
-                format!("EXTINF duration {text:?} is not a number of seconds"),
+                format!(
+                    "EXTINF duration {} is not a number of seconds",
+                    quoted(text)
+                ),
             ),
         }
     }

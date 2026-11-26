@@ -260,8 +260,8 @@ impl RecordScrubber {
 /// cannot be looked for: everything but the parts that can carry one. The request record (the
 /// URL asked for, the response headers kept, every redirect's target) becomes null, and every
 /// failure's `detail` and playlist warning's `message` becomes empty. Times, durations,
-/// counts, statuses, rendition keys (URIs without their query) and failure kinds stay, so the
-/// record still reads as what it is.
+/// counts, statuses, rendition keys (which never hold a credential) and failure kinds stay, so
+/// the record still reads as what it is.
 ///
 /// Dropping is the rule, not looking for anything URL-like: a credential's values travel in
 /// header values, cookies and bearer tokens no URL pattern matches, and what such a pattern can
