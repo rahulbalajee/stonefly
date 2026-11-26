@@ -411,6 +411,54 @@ expect_rejected_saying "an agent shutdown grace as long as its termination budge
   'agent.shutdownGraceSeconds must be less' --set agent.shutdownGraceSeconds=20
 expect_schema_rejected "an extra agent env var outside the STONEFLY_ namespace" \
   --set 'agent.extraEnv[0].name=HTTPS_PROXY' --set 'agent.extraEnv[0].value=x'
+# agent.extraEnv may not set what the chart sets (the name would be set twice, and which value
+# wins depends on how the release is applied: Helm 4's server-side apply refuses the duplicate,
+# a client-side apply or Argo CD may keep extraEnv's), nor what widens the agents' reach or
+# exposes their token: the token itself (it would sit in the release, the Deployment and
+# `kubectl describe`), a fetch allowance or deny list without the chart's checks. The template
+# takes the names it refuses from the environment it renders; the schema lists them, so every
+# name the agent Deployment renders is tried against both.
+agent_env_names="$(helm template stonefly "$chart" -f "$kind_values" "${agent[@]}" \
+  | sed -nE 's/^ +- name: (STONEFLY_[A-Z0-9_]+)$/\1/p' | sort -u)"
+if [ "$(printf '%s\n' "$agent_env_names" | grep -c .)" -ge 8 ]; then
+  echo "rendered as expected: the agent Deployment sets $(printf '%s\n' "$agent_env_names" | grep -c .) variables of its own"
+else
+  echo "WRONG RENDER: the agent Deployment sets only: ${agent_env_names}" >&2
+  failures=$((failures + 1))
+fi
+for name in $agent_env_names STONEFLY_AGENT_TOKEN; do
+  expect_schema_rejected "agent.extraEnv setting ${name}" -f "$kind_values" \
+    --set "agent.extraEnv[0].name=${name}" --set 'agent.extraEnv[0].value=x'
+  expect_rejected_saying "agent.extraEnv setting ${name} (template guard)" \
+    "agent.extraEnv must not set ${name}:" -f "$kind_values" --skip-schema-validation \
+    --set "agent.extraEnv[0].name=${name}" --set 'agent.extraEnv[0].value=x'
+done
+expect_rejected_saying "agent.extraEnv setting a fetch allowance with no fake origin (template guard)" \
+  'agent.extraEnv must not set STONEFLY_AGENT_FETCH_ALLOW_CIDR:' --skip-schema-validation \
+  --set 'agent.extraEnv[0].name=STONEFLY_AGENT_FETCH_ALLOW_CIDR' --set 'agent.extraEnv[0].value=10.0.0.0/8'
+expect_rejected_saying "agent.extraEnv setting a deny list where the chart renders none (template guard)" \
+  'agent.extraEnv must not set STONEFLY_AGENT_FETCH_DENY_CIDR:' --skip-schema-validation \
+  --set agent.fetch.allowNat64=true \
+  --set 'agent.extraEnv[0].name=STONEFLY_AGENT_FETCH_DENY_CIDR' --set 'agent.extraEnv[0].value=2600::/16'
+expect_rejected_saying "agent.extraEnv setting the token after a harmless entry (template guard)" \
+  'agent.extraEnv must not set STONEFLY_AGENT_TOKEN:' --skip-schema-validation \
+  --set 'agent.extraEnv[0].name=STONEFLY_AGENT_NAME' --set 'agent.extraEnv[0].value=probe' \
+  --set 'agent.extraEnv[1].name=STONEFLY_AGENT_TOKEN' --set 'agent.extraEnv[1].value=x'
+expect_env "agent.extraEnv tunes the agent" STONEFLY_AGENT_MAX_RENDITIONS 96 1 "${agent[@]}" \
+  --set 'agent.extraEnv[0].name=STONEFLY_AGENT_MAX_RENDITIONS' --set-string 'agent.extraEnv[0].value=96'
+# A network-specific NAT64 prefix narrows the fetch policy (addresses under it are judged by
+# the IPv4 address they embed), so it stays a setting of its own.
+expect_accepted "agent.extraEnv naming a network-specific NAT64 prefix" \
+  --set 'agent.extraEnv[0].name=STONEFLY_AGENT_FETCH_NAT64_PREFIX' \
+  --set 'agent.extraEnv[0].value=2600:1f18:6464::/96'
+# The agents' NetworkPolicy keeps them from the database and the metadata address should the
+# fetch policy fail, so a production release has its NetworkPolicies.
+expect_schema_rejected "production without NetworkPolicies" --set networkPolicy.enabled=false
+expect_rejected_saying "production without NetworkPolicies (template guard)" \
+  'networkPolicy.enabled must be true when server.environment is production' \
+  --skip-schema-validation --set networkPolicy.enabled=false
+expect_accepted "a local server without NetworkPolicies" \
+  --set server.environment=local --set networkPolicy.enabled=false
 # The hardening every workload has: non-root, read-only root filesystem, no capabilities.
 expect_count "the agent runs as non-root" 2 '^ +runAsNonRoot: true$' "${agent[@]}"
 expect_rendered "the agent's root filesystem is read-only" yes '^ +readOnlyRootFilesystem: true$' \

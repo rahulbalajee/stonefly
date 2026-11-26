@@ -271,6 +271,72 @@ admits would be refused. The schema cannot compare two values; this does.
 {{- end -}}
 {{- end -}}
 
+{{/*
+The environment the chart sets for the agent, as the agent Deployment renders it. One
+definition for both the Deployment and stonefly.agent.extraEnv.check, which refuses each of
+these names in agent.extraEnv: a variable added here is refused there with no list to update.
+*/}}
+{{- define "stonefly.agent.env" -}}
+{{- $a := .Values.agent -}}
+# The server's agent listener, through its own Service in this namespace. Plain
+# HTTP on the cluster network behind the server's NetworkPolicy (ADR 0013) until
+# agents in other regions bring TLS (Phase 7).
+- name: STONEFLY_AGENT_CONTROL_PLANE_URL
+  value: {{ printf "http://%s-agent:8081" (include "stonefly.component" (dict "root" . "component" "server")) | quote }}
+# A file, never a variable: the token stays out of the pod spec and `env` output.
+- name: STONEFLY_AGENT_TOKEN_FILE
+  value: {{ printf "/var/run/secrets/stonefly-agent/%s" $a.token.key | quote }}
+- name: STONEFLY_AGENT_OPS_LISTEN
+  value: "0.0.0.0:9090"
+- name: STONEFLY_AGENT_SHUTDOWN_GRACE
+  value: {{ printf "%ds" (int $a.shutdownGraceSeconds) | quote }}
+- name: STONEFLY_LOG_FORMAT
+  value: {{ $a.log.format | quote }}
+- name: STONEFLY_LOG
+  value: {{ $a.log.filter | quote }}
+{{- if .Values.testorigin.enabled }}
+# The fetch policy refuses private addresses (ADR 0016). The fake origin's Service
+# address is admitted, as a /32 and nothing wider; only a local environment has a
+# fake origin, so a deployed one admits nothing.
+- name: STONEFLY_AGENT_FETCH_ALLOW_CIDR
+  value: {{ printf "%s/32" (include "stonefly.testorigin.address" .) | quote }}
+{{- end }}
+{{- with include "stonefly.agentFetch.deny" . }}
+# The fetch policy's deny list (ADR 0016): agent.fetch.denyCIDRs, and NAT64's
+# well-known prefix unless agent.fetch.allowNat64, as the NetworkPolicy refuses the
+# same. Deny wins over allow.
+- name: STONEFLY_AGENT_FETCH_DENY_CIDR
+  value: {{ . | quote }}
+{{- end }}
+{{- end -}}
+
+{{/*
+Refuses an agent.extraEnv entry naming a variable the chart sets (`env`, the rendered
+stonefly.agent.env), or one that widens the agent's reach or exposes its token whether the
+chart renders it or not. A name set twice is a contest whose winner depends on how the release
+is applied: Helm 4's server-side apply refuses the duplicate, a client-side apply or Argo CD may
+keep extraEnv's. The values schema lists the same names, in case a template is bypassed.
+*/}}
+{{- define "stonefly.agent.extraEnv.check" -}}
+{{- $set := list -}}
+{{- range fromYamlArray .env -}}
+{{- $set = append $set (toString .name) -}}
+{{- end -}}
+{{- $widening := dict
+  "STONEFLY_AGENT_TOKEN" "the token would sit in the release, the Deployment and kubectl describe; the agent reads it from agent.token's Secret, mounted as a file"
+  "STONEFLY_AGENT_FETCH_ALLOW_CIDR" "an allowance admits addresses the fetch policy refuses, private ones included; the chart admits only the fake origin's address, on kind"
+  "STONEFLY_AGENT_FETCH_DENY_CIDR" "the deny list must match the agents' NetworkPolicy; set agent.fetch.denyCIDRs and agent.fetch.allowNat64, which reach both"
+-}}
+{{- range .root.Values.agent.extraEnv -}}
+{{- $name := toString .name -}}
+{{- if hasKey $widening $name -}}
+{{- fail (printf "agent.extraEnv must not set %s: %s" $name (get $widening $name)) -}}
+{{- else if has $name $set -}}
+{{- fail (printf "agent.extraEnv must not set %s: the chart sets it from its own values, and which of two entries wins depends on how the release is applied" $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{/* An IPv4 address (a.b.c.d) as one number, to compare networks. */}}
 {{- define "stonefly.ipv4.number" -}}
 {{- $o := splitList "." . -}}

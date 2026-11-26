@@ -94,6 +94,33 @@
         "properties": { "name": { "type": "string", "pattern": "^STONEFLY_[A-Z0-9_]+$" } }
       }
     },
+    "agentExtraEnv": {
+      "type": "array",
+      "description": "Extra agent settings. Never one the chart sets (the agent Deployment's own environment, which the template checks against what it renders), the token (it would sit in the release and the pod spec), or a fetch allowance or deny list (agent.fetch sets the deny list for both layers).",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^STONEFLY_[A-Z0-9_]+$",
+            "not": {
+              "enum": [
+                "STONEFLY_AGENT_CONTROL_PLANE_URL",
+                "STONEFLY_AGENT_TOKEN",
+                "STONEFLY_AGENT_TOKEN_FILE",
+                "STONEFLY_AGENT_OPS_LISTEN",
+                "STONEFLY_AGENT_SHUTDOWN_GRACE",
+                "STONEFLY_AGENT_FETCH_ALLOW_CIDR",
+                "STONEFLY_AGENT_FETCH_DENY_CIDR",
+                "STONEFLY_LOG",
+                "STONEFLY_LOG_FORMAT"
+              ]
+            }
+          }
+        }
+      }
+    },
     "ipv4Address": {
       "type": "string",
       "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$",
@@ -356,7 +383,7 @@
         "terminationGracePeriodSeconds": { "type": "integer", "minimum": 1 },
         "resources": { "$ref": "#/$defs/resources" },
         "podDisruptionBudget": { "$ref": "#/$defs/pdb" },
-        "extraEnv": { "$ref": "#/$defs/extraEnv" },
+        "extraEnv": { "$ref": "#/$defs/agentExtraEnv" },
         "podAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },
         "nodeSelector": { "$ref": "#/$defs/scheduling/nodeSelector" },
         "tolerations": { "$ref": "#/$defs/scheduling/tolerations" },
@@ -489,6 +516,21 @@
     }
   },
   "allOf": [
+    {
+      "$comment": "A production release keeps its NetworkPolicies: the agents' egress policy keeps a stream URL from the database, the other pods and the metadata address should the fetch policy fail, and the agent listener's admits only agent pods.",
+      "if": {
+        "required": ["server"],
+        "properties": {
+          "server": {
+            "required": ["environment"],
+            "properties": { "environment": { "const": "production" } }
+          }
+        }
+      },
+      "then": {
+        "properties": { "networkPolicy": { "properties": { "enabled": { "const": true } } } }
+      }
+    },
     {
       "$comment": "The fake origin is for kind and CI only: never beside a production server.",
       "if": {

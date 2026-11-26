@@ -222,7 +222,9 @@ each stream.
   job reach only DNS and PostgreSQL, the agents DNS, the agent API and the internet minus
   private ranges (and, on an IPv6 cluster, minus the cluster's own ranges only once
   `agent.fetch.denyCIDRs` names them), and the fake origin (kind and CI only) nothing
-  ("Network policies" above).
+  ("Network policies" above). The chart refuses a production release without them, and
+  refuses agent settings in `agent.extraEnv` that it sets itself, that carry the agent token
+  or that widen what the agents may fetch.
 - The agent listener hands out opened credentials, so it is never on the Gateway: it has a
   ClusterIP Service of its own that no HTTPRoute names, and its port admits only pods labelled
   `app.kubernetes.io/component=agent` in the release's namespace. It is plain HTTP inside the

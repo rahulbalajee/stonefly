@@ -195,6 +195,12 @@ agent:
   podDisruptionBudget:
     enabled: true
     maxUnavailable: 1
+  # Extra agent settings (STONEFLY_ names), such as STONEFLY_AGENT_MAX_RENDITIONS. Refused: any
+  # variable the chart sets above (it would be set twice, and which value wins depends on how
+  # the release is applied), the token (it would sit in the release, the Deployment and
+  # `kubectl describe`), and a fetch allowance or deny list (agent.fetch sets the deny list for
+  # both layers, checked). STONEFLY_AGENT_FETCH_NAT64_PREFIX stays allowed: it narrows the fetch
+  # policy.
   extraEnv: []
   podAnnotations: {}
   nodeSelector: {}
@@ -276,6 +282,10 @@ gateway:
   hostnames: []
 
 networkPolicy:
+  # Required when server.environment is production: the agents' egress policy is what keeps a
+  # stream URL from the database, the other pods and the metadata address should the fetch
+  # policy ever fail, and the agent listener's admits only agent pods. Only a local release
+  # may turn them off (and not with the fake origin, whose control port needs its own).
   enabled: true
   # Who may connect, as NetworkPolicy peers. Every list must name at least one peer: an empty
   # list in a NetworkPolicy means every source, including addresses outside the cluster, so
