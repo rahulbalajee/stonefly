@@ -640,3 +640,39 @@ fn a_batch_reporting_one_endpoint_twice_is_refused_naming_both_places() {
         )
     );
 }
+
+/// The address that answered is an address or nothing: a request record whose `server_ip` is
+/// anything else does not read at all, so no such text reaches storage or the request log.
+#[test]
+fn a_request_records_server_ip_reads_only_as_an_address() {
+    let mut record = serde_json::to_value(request()).unwrap();
+    for (value, ip) in [
+        ("192.0.2.10", "192.0.2.10"),
+        ("2001:db8::10", "2001:db8::10"),
+        ("::ffff:192.0.2.10", "::ffff:192.0.2.10"),
+    ] {
+        record["server_ip"] = serde_json::json!(value);
+        let read: RequestRecord = serde_json::from_value(record.clone()).unwrap();
+        assert_eq!(read.server_ip, Some(ip.parse::<IpAddr>().unwrap()));
+    }
+    for (case, value) in [
+        serde_json::json!("edge.cdn.example.com"),
+        serde_json::json!("192.0.2.10:443"),
+        serde_json::json!("fe80::1%eth0"),
+        serde_json::json!(""),
+        serde_json::json!("1".repeat(10_000)),
+        serde_json::json!(3_221_225_994_u64),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        record["server_ip"] = value;
+        assert!(
+            serde_json::from_value::<RequestRecord>(record.clone()).is_err(),
+            "case {case}"
+        );
+    }
+    record["server_ip"] = serde_json::Value::Null;
+    let read: RequestRecord = serde_json::from_value(record).unwrap();
+    assert_eq!(read.server_ip, None);
+}
