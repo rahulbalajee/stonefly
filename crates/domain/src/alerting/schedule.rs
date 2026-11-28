@@ -372,12 +372,10 @@ impl ScheduleSpec {
                 length,
             } => {
                 let zone = self.zone.time_zone();
-                // A weekly window lasts at most a week, so one starting a week and a day of
-                // local dates before `from` is the earliest that can still reach it.
-                let first = zone
-                    .to_datetime(from)
-                    .date()
-                    .saturating_sub(SignedDuration::from_hours(8 * 24));
+                // `from` already reaches a lookback behind any instant asked about, which a
+                // weekly window (at most a week long) cannot span, so its local date is early
+                // enough.
+                let first = zone.to_datetime(from).date();
                 let last = zone.to_datetime(to).date();
                 let mut out = Vec::new();
                 let mut date = first;

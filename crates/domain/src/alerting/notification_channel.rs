@@ -189,12 +189,12 @@ impl NotificationChannel {
             }
             next.config = config;
         }
-        let replaced = changes.secret_summary.is_some();
         if let Some(summary) = changes.secret_summary {
             next.secret_summary = summary;
             next.secret_generation = self.secret_generation + 1;
         }
-        Ok((replaced || next != *self).then(|| {
+        // A replaced secret is a change even under the same summary: the generation moved.
+        Ok((next != *self).then(|| {
             next.updated_at = now;
             next.version = self.version + 1;
             next
