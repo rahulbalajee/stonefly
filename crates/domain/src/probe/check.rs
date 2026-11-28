@@ -38,12 +38,16 @@ pub enum CheckKind {
     CadenceIrregular,
     TimestampsAhead,
     LatencyHigh,
+    WindowShort,
+    TargetDurationInflated,
+    SegmentExceedsTarget,
+    SpecBreach,
 }
 
 impl CheckKind {
     /// In the order a status reason is chosen: the first kind in this list whose result causes
     /// the status explains it. A new kind goes at the end, so no existing reason changes order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 16] = [
         Self::ManifestUnreachable,
         Self::ManifestInvalid,
         Self::StreamEnded,
@@ -56,6 +60,10 @@ impl CheckKind {
         Self::CadenceIrregular,
         Self::TimestampsAhead,
         Self::LatencyHigh,
+        Self::WindowShort,
+        Self::TargetDurationInflated,
+        Self::SegmentExceedsTarget,
+        Self::SpecBreach,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -72,6 +80,10 @@ impl CheckKind {
             Self::CadenceIrregular => "cadence_irregular",
             Self::TimestampsAhead => "timestamps_ahead",
             Self::LatencyHigh => "latency_high",
+            Self::WindowShort => "window_short",
+            Self::TargetDurationInflated => "target_duration_inflated",
+            Self::SegmentExceedsTarget => "segment_exceeds_target",
+            Self::SpecBreach => "spec_breach",
         }
     }
 
@@ -83,7 +95,8 @@ impl CheckKind {
     /// "Severity"). `down` for what stops viewers watching, `degraded` for checks that only
     /// warn of viewers affected now or soon, `advisory` for facts that do not hurt playback
     /// today: an irregular cadence (ad cue splits cut segments on healthy streams), timestamps
-    /// ahead of the clock, a steady high latency.
+    /// ahead of the clock, a steady high latency, a short window, an inflated target duration,
+    /// and the breaches of the specification players tolerate.
     pub fn default_severity(self) -> Severity {
         match self {
             Self::ManifestUnreachable
@@ -94,9 +107,13 @@ impl CheckKind {
             | Self::SegmentMissing
             | Self::SegmentSlow => Severity::Down,
             Self::ProductionRate | Self::RenditionMissing => Severity::Degraded,
-            Self::CadenceIrregular | Self::TimestampsAhead | Self::LatencyHigh => {
-                Severity::Advisory
-            }
+            Self::CadenceIrregular
+            | Self::TimestampsAhead
+            | Self::LatencyHigh
+            | Self::WindowShort
+            | Self::TargetDurationInflated
+            | Self::SegmentExceedsTarget
+            | Self::SpecBreach => Severity::Advisory,
         }
     }
 }
@@ -420,6 +437,10 @@ mod tests {
             CheckKind::CadenceIrregular,
             CheckKind::TimestampsAhead,
             CheckKind::LatencyHigh,
+            CheckKind::WindowShort,
+            CheckKind::TargetDurationInflated,
+            CheckKind::SegmentExceedsTarget,
+            CheckKind::SpecBreach,
         ];
         for kind in CheckKind::ALL {
             let expected = if degraded.contains(&kind) {
@@ -452,6 +473,10 @@ mod tests {
                 "cadence_irregular",
                 "timestamps_ahead",
                 "latency_high",
+                "window_short",
+                "target_duration_inflated",
+                "segment_exceeds_target",
+                "spec_breach",
             ]
         );
     }

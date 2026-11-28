@@ -6,7 +6,7 @@ use std::fmt;
 
 use jiff::{SignedDuration, Timestamp};
 
-use super::RenditionKey;
+use super::{CheckKind, RenditionKey};
 
 /// Everything an agent observed for one endpoint since its previous report.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -193,6 +193,18 @@ impl SpecWarning {
     /// the specification but a limit of the probe, which keeps the endpoint degraded while it
     /// holds (`manifest_invalid`).
     pub const LADDER_TRUNCATED: &'static str = "ladder_truncated";
+
+    /// The one check that judges this warning, chosen by its code, so no warning is reported
+    /// twice: `segment_exceeds_target` by the check of that name, the agent's
+    /// [`Self::LADDER_TRUNCATED`] by `manifest_invalid`, and anything else, a warning without a
+    /// code included, by `spec_breach`.
+    pub fn judged_by(&self) -> CheckKind {
+        match self.code.as_deref() {
+            Some("segment_exceeds_target") => CheckKind::SegmentExceedsTarget,
+            Some(Self::LADDER_TRUNCATED) => CheckKind::ManifestInvalid,
+            _ => CheckKind::SpecBreach,
+        }
+    }
 }
 
 impl fmt::Display for SpecWarning {

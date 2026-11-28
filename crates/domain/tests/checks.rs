@@ -11,21 +11,22 @@ mod support;
 
 use std::ops::Range;
 
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Timestamp};
 use stonefly_domain::probe::{
-    CheckKind, CheckSet, EndpointState, FailureKind, LadderOutcome, Level, Observations,
-    PlaylistStalled, SegmentGaps, Severity, SpecWarning, Status, StreamEnded, Thresholds,
+    CheckKind, CheckResult, CheckSet, EndpointState, FailureKind, LadderOutcome, LadderRead, Level,
+    Observations, PlaylistStalled, RenditionSnapshot, SegmentGaps, Severity, SpecWarning, Status,
+    StreamEnded, Thresholds,
 };
 use support::{
     KEY, Probe, READ_TIME, assert_verdict, failed_read, known_from, ladder, ladder_failed, ok_read,
     plus, sample, sample_failed, secs, snapshot, ts, with_break, with_lag,
 };
 
-fn t0() -> jiff::Timestamp {
+fn t0() -> Timestamp {
     ts("2026-11-23T10:00:00Z")
 }
 
-fn at(offset: f64) -> jiff::Timestamp {
+fn at(offset: f64) -> Timestamp {
     plus(t0(), offset)
 }
 
@@ -1828,61 +1829,345 @@ mod validity {
     }
 
     #[test]
-    fn specification_breaches_warn_with_their_line() {
+    fn a_ladder_over_the_agents_limit_keeps_the_stream_degraded() {
+        // Not a breach of the specification but a limit of the probe (decision 16): the
+        // renditions past it are not read, so the stream is degraded while it holds.
         let mut probe = Probe::default();
-        let mut breached = snapshot(1);
-        breached.spec_warnings.push(SpecWarning {
-            line: Some(14),
-            message: "EXTINF 6.6 rounds above the target duration 6".to_owned(),
-            code: None,
-        });
-        probe.read(ok_read(KEY, at(0.0), breached));
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        probe.ladder(warned_ladder(
+            at(1.0),
+            warning(
+                None,
+                "the ladder lists 100 renditions, more than the 64 an agent reads",
+                Some(SpecWarning::LADDER_TRUNCATED),
+            ),
+        ));
         assert_verdict(
             probe.verdict(CheckKind::ManifestInvalid),
             Level::Warn,
-            "first at line 14: EXTINF 6.6",
+            "multivariant playlist: the ladder lists 100 renditions, more than the 64",
         );
         assert_eq!(probe.status(), Status::Degraded);
-        probe.read(ok_read(KEY, at(6.0), snapshot(2)));
+        assert_eq!(probe.verdict(CheckKind::SpecBreach).level, Level::Ok);
+        probe.ladder(ladder(at(2.0), &[KEY]));
+        assert_eq!(probe.verdict(CheckKind::ManifestInvalid).level, Level::Ok);
+        assert_eq!(probe.status(), Status::Up);
+    }
+}
+
+/// Breaches of the specification that players tolerate: advisories, each judged by exactly one
+/// check chosen by its code (ADR 0012, "Severity").
+mod spec {
+    use super::*;
+
+    #[test]
+    fn specification_breaches_are_advisories_with_their_line() {
+        let mut probe = Probe::default();
+        let mut breached = snapshot(1);
+        breached.spec_warnings.push(warning(
+            Some(14),
+            "EXT-X-MEDIA-SEQUENCE after the first segment",
+            Some("misplaced_tag"),
+        ));
+        probe.read(ok_read(KEY, at(0.0), breached));
+        let result = probe.result(CheckKind::SpecBreach);
         assert_verdict(
-            probe.verdict(CheckKind::ManifestInvalid),
-            Level::Ok,
-            "valid",
+            &result.verdict,
+            Level::Warn,
+            "1 specification breach(es) players tolerate, first at line 14: EXT-X-MEDIA-SEQUENCE",
+        );
+        assert_eq!(result.severity, Severity::Advisory);
+        assert_eq!(probe.status(), Status::Up);
+        assert_eq!(probe.reason(), "all checks pass");
+        assert_eq!(probe.verdict(CheckKind::ManifestInvalid).level, Level::Ok);
+        probe.read(ok_read(KEY, at(6.0), snapshot(2)));
+        assert_verdict(probe.verdict(CheckKind::SpecBreach), Level::Ok, "no breach");
+    }
+
+    #[test]
+    fn a_segment_longer_than_the_target_is_its_own_advisory() {
+        let mut probe = Probe::default();
+        let mut breached = snapshot(1);
+        breached.spec_warnings.push(warning(
+            Some(9),
+            "EXTINF 6.6 rounds to 7, above the target duration 6",
+            Some("segment_exceeds_target"),
+        ));
+        probe.read(ok_read(KEY, at(0.0), breached));
+        let result = probe.result(CheckKind::SegmentExceedsTarget);
+        assert_verdict(
+            &result.verdict,
+            Level::Warn,
+            "line 9: EXTINF 6.6 rounds to 7",
+        );
+        assert_eq!(result.severity, Severity::Advisory);
+        assert_eq!(probe.status(), Status::Up);
+        assert_eq!(probe.verdict(CheckKind::SpecBreach).level, Level::Ok);
+        assert_eq!(probe.verdict(CheckKind::ManifestInvalid).level, Level::Ok);
+    }
+
+    #[test]
+    fn ladder_breaches_are_judged_until_a_clean_ladder_read() {
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        probe.ladder(warned_ladder(
+            at(1.0),
+            warning(Some(3), "EXT-X-STREAM-INF has no BANDWIDTH", None),
+        ));
+        assert_verdict(
+            probe.verdict(CheckKind::SpecBreach),
+            Level::Warn,
+            "multivariant playlist: 1 specification breach(es) players tolerate, first at line 3",
+        );
+        assert_eq!(probe.status(), Status::Up);
+        // A failing ladder is judged by its failures, not by the breaches of an older read.
+        probe.ladder(ladder_failed(at(2.0), FailureKind::Network));
+        assert_eq!(probe.verdict(CheckKind::SpecBreach).level, Level::Ok);
+        probe.ladder(ladder(at(3.0), &[KEY]));
+        assert_eq!(probe.verdict(CheckKind::SpecBreach).level, Level::Ok);
+    }
+
+    #[test]
+    fn a_failing_rendition_is_judged_by_its_failures_not_an_older_reads_breaches() {
+        let mut probe = Probe::default();
+        let mut breached = snapshot(1);
+        breached.spec_warnings.push(warning(
+            Some(9),
+            "EXTINF 6.6 rounds to 7",
+            Some("segment_exceeds_target"),
+        ));
+        breached
+            .spec_warnings
+            .push(warning(Some(2), "no EXT-X-VERSION", None));
+        probe.read(ok_read(KEY, at(0.0), breached));
+        probe.read(failed_read(KEY, at(6.0), FailureKind::Network));
+        assert_eq!(
+            probe.verdict(CheckKind::SegmentExceedsTarget).level,
+            Level::Ok
+        );
+        assert_eq!(probe.verdict(CheckKind::SpecBreach).level, Level::Ok);
+    }
+
+    /// Every code the parser gives a warning, the agent's own, an unknown one and none: each
+    /// warning is judged by exactly one check, on a rendition as on the ladder.
+    #[test]
+    fn no_warning_is_judged_twice() {
+        let parser = [
+            "not_utf8",
+            "byte_order_mark",
+            "missing_header",
+            "mixed_playlist_types",
+            "not_a_playlist",
+            "missing_target_duration",
+            "no_segments",
+            "no_variant_streams",
+            "invalid_tag_value",
+            "duplicate_tag",
+            "misplaced_tag",
+            "segment_exceeds_target",
+            "uri_without_tag",
+            "tag_without_uri",
+            "missing_attribute",
+            "too_many_findings",
+        ];
+        let codes = parser.into_iter().map(Some).chain([
+            Some(SpecWarning::LADDER_TRUNCATED),
+            Some("unheard_of"),
+            None,
+        ]);
+        let judges = [
+            CheckKind::ManifestInvalid,
+            CheckKind::SegmentExceedsTarget,
+            CheckKind::SpecBreach,
+        ];
+        for code in codes {
+            let expected = match code {
+                Some("segment_exceeds_target") => CheckKind::SegmentExceedsTarget,
+                Some(SpecWarning::LADDER_TRUNCATED) => CheckKind::ManifestInvalid,
+                _ => CheckKind::SpecBreach,
+            };
+            let mut on_rendition = Probe::default();
+            let mut breached = snapshot(1);
+            breached
+                .spec_warnings
+                .push(warning(Some(5), "breach", code));
+            on_rendition.read(ok_read(KEY, at(0.0), breached));
+            let mut on_ladder = Probe::default();
+            on_ladder.read(ok_read(KEY, at(0.0), snapshot(1)));
+            on_ladder.ladder(warned_ladder(at(1.0), warning(Some(5), "breach", code)));
+            for probe in [&on_rendition, &on_ladder] {
+                let warned: Vec<CheckKind> = judges
+                    .into_iter()
+                    .filter(|kind| probe.verdict(*kind).level == Level::Warn)
+                    .collect();
+                assert_eq!(warned, [expected], "{code:?}");
+            }
+        }
+    }
+}
+
+/// The playlist's window and target duration against what it lists: advisories.
+mod window {
+    use super::*;
+
+    fn listing(target: f64, mean: f64, count: u32, skipped: Option<u64>) -> RenditionSnapshot {
+        let mut listed = snapshot(20);
+        listed.target_duration = secs(target);
+        listed.mean_segment_duration = secs(mean);
+        listed.newest_segment_duration = secs(mean);
+        listed.segment_count = count;
+        listed.skipped_segments = skipped;
+        listed
+    }
+
+    fn window_short(listed: RenditionSnapshot) -> CheckResult {
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), listed));
+        let result = probe.result(CheckKind::WindowShort).clone();
+        assert_eq!(probe.status(), Status::Up, "{result:?}");
+        result
+    }
+
+    #[test]
+    fn a_window_under_three_target_durations_is_short() {
+        // (target, mean, count, skipped, level)
+        let cases = [
+            // Exactly 3 target durations: not short.
+            (6.0, 6.0, 3, Some(0), Level::Ok),
+            (6.0, 6.0, 2, Some(0), Level::Warn),
+            // VBL-193: 5 segments of 6 s listed under a target of 12, 30 s under 36.
+            (12.0, 6.0, 5, Some(0), Level::Warn),
+            (12.0, 6.0, 6, Some(0), Level::Ok),
+            // A delta update lists only part of its window: the skipped segments count.
+            (6.0, 6.0, 2, Some(10), Level::Ok),
+            (6.0, 6.0, 1, Some(1), Level::Warn),
+            // An agent that does not report skipped segments: whether it read a delta update
+            // is unknown, so the window is too.
+            (6.0, 6.0, 2, None, Level::Unknown),
+        ];
+        for (target, mean, count, skipped, level) in cases {
+            let result = window_short(listing(target, mean, count, skipped));
+            assert_eq!(
+                result.verdict.level, level,
+                "target {target}, {count} x {mean} s, skipped {skipped:?}: {result:?}"
+            );
+            assert_eq!(result.severity, Severity::Advisory);
+        }
+        let short = window_short(listing(12.0, 6.0, 5, Some(0)));
+        assert_verdict(
+            &short.verdict,
+            Level::Warn,
+            "the playlist lists 30 s (5 segments), under 3 target durations (36 s)",
         );
     }
 
     #[test]
-    fn ladder_breaches_warn_until_a_clean_ladder_read() {
+    fn an_ended_playlist_is_never_short() {
+        let mut ended = listing(6.0, 6.0, 1, Some(0));
+        ended.ended = true;
         let mut probe = Probe::default();
-        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
-        let mut breached = ladder(at(1.0), &[KEY]);
-        if let LadderOutcome::Ok(ladder) = &mut breached.outcome {
-            ladder.spec_warnings.push(SpecWarning {
-                line: Some(3),
-                message: "EXT-X-STREAM-INF has no BANDWIDTH".to_owned(),
-                code: None,
-            });
-        }
-        probe.ladder(breached);
+        probe.read(ok_read(KEY, at(0.0), ended));
         assert_verdict(
-            probe.verdict(CheckKind::ManifestInvalid),
-            Level::Warn,
-            "multivariant playlist: 1 specification breach(es) players tolerate, first at line 3",
-        );
-        // A failing ladder is judged by its failures, not by the breaches of an older read.
-        probe.ladder(ladder_failed(at(2.0), FailureKind::Network));
-        assert_verdict(
-            probe.verdict(CheckKind::ManifestInvalid),
+            probe.verdict(CheckKind::WindowShort),
             Level::Ok,
-            "valid",
-        );
-        probe.ladder(ladder(at(3.0), &[KEY]));
-        assert_verdict(
-            probe.verdict(CheckKind::ManifestInvalid),
-            Level::Ok,
-            "valid",
+            "the playlist has ended",
         );
     }
+
+    #[test]
+    fn a_tuned_window_minimum_applies() {
+        let mut probe = Probe {
+            thresholds: Thresholds {
+                window_min_targets: 2.0,
+                ..Thresholds::default()
+            },
+            ..Probe::default()
+        };
+        probe.read(ok_read(KEY, at(0.0), listing(6.0, 6.0, 2, Some(0))));
+        assert_eq!(probe.verdict(CheckKind::WindowShort).level, Level::Ok);
+    }
+
+    fn inflated(target: f64, longest: Option<f64>) -> CheckResult {
+        let mut listed = listing(target, 6.0, 10, Some(0));
+        listed.longest_segment_duration = longest.map(secs);
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), listed));
+        let result = probe.result(CheckKind::TargetDurationInflated).clone();
+        assert_eq!(probe.status(), Status::Up, "{result:?}");
+        result
+    }
+
+    #[test]
+    fn a_target_far_above_the_longest_segment_is_inflated() {
+        // (target, longest, level)
+        let cases = [
+            // VBL-193: a target of 12 on 6.000 s segments.
+            (12.0, Some(6.0), Level::Warn),
+            // At the factor, 1.5 times the longest and 3 s more.
+            (9.0, Some(6.0), Level::Warn),
+            (9.0, Some(6.01), Level::Ok),
+            // At the 2 s minimum: twice the longest, 2 s more.
+            (4.0, Some(2.0), Level::Warn),
+            // Below it: 1.5 times the longest but 1 s more.
+            (3.0, Some(2.0), Level::Ok),
+            (4.0, Some(2.01), Level::Ok),
+            // Healthy streams: segment duration plus one, and a target the segments round to.
+            (7.0, Some(6.0), Level::Ok),
+            (6.0, Some(6.006), Level::Ok),
+            (6.0, Some(6.173), Level::Ok),
+            // An agent that does not report the longest segment.
+            (12.0, None, Level::Unknown),
+        ];
+        for (target, longest, level) in cases {
+            let result = inflated(target, longest);
+            assert_eq!(
+                result.verdict.level, level,
+                "target {target} on {longest:?}: {result:?}"
+            );
+            assert_eq!(result.severity, Severity::Advisory);
+        }
+        assert_verdict(
+            &inflated(12.0, Some(6.0)).verdict,
+            Level::Warn,
+            "target duration 12 s is 2.0 times the longest segment listed (6.0 s)",
+        );
+    }
+
+    #[test]
+    fn tuned_inflation_thresholds_apply() {
+        let mut probe = Probe {
+            thresholds: Thresholds {
+                target_inflation_factor: 2.5,
+                target_inflation_min: SignedDuration::from_secs(1),
+                ..Thresholds::default()
+            },
+            ..Probe::default()
+        };
+        let mut listed = listing(12.0, 6.0, 10, Some(0));
+        listed.longest_segment_duration = Some(secs(6.0));
+        probe.read(ok_read(KEY, at(0.0), listed));
+        assert_eq!(
+            probe.verdict(CheckKind::TargetDurationInflated).level,
+            Level::Ok
+        );
+    }
+}
+
+fn warning(line: Option<u32>, message: &str, code: Option<&str>) -> SpecWarning {
+    SpecWarning {
+        line,
+        message: message.to_owned(),
+        code: code.map(str::to_owned),
+    }
+}
+
+/// A ladder read listing [`KEY`] with one specification warning.
+fn warned_ladder(at: Timestamp, warning: SpecWarning) -> LadderRead {
+    let mut read = ladder(at, &[KEY]);
+    if let LadderOutcome::Ok(ladder) = &mut read.outcome {
+        ladder.spec_warnings.push(warning);
+    }
+    read
 }
 
 mod state_machine {
@@ -1891,15 +2176,15 @@ mod state_machine {
     #[test]
     fn after_a_gap_only_a_fresh_successful_read_brings_the_endpoint_back() {
         let mut probe = Probe::default();
-        let mut breached = ladder(at(0.0), &[KEY]);
-        if let LadderOutcome::Ok(ladder) = &mut breached.outcome {
-            ladder.spec_warnings.push(SpecWarning {
-                line: Some(2),
-                message: "EXT-X-STREAM-INF has no BANDWIDTH".to_owned(),
-                code: None,
-            });
-        }
-        probe.ladder(breached);
+        // Renditions left unread past the agent's limit keep the endpoint degraded.
+        probe.ladder(warned_ladder(
+            at(0.0),
+            warning(
+                None,
+                "the ladder lists 100 renditions, more than the 64 an agent reads",
+                Some(SpecWarning::LADDER_TRUNCATED),
+            ),
+        ));
         probe.read(ok_read(KEY, at(0.5), snapshot(1)));
         assert_eq!(probe.status(), Status::Degraded);
         let thresholds = probe.thresholds.clone();

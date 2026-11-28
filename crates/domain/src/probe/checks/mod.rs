@@ -7,8 +7,10 @@ mod latency;
 mod live_edge;
 mod rate;
 mod segments;
+mod spec;
 mod stall;
 mod timestamps;
+mod window;
 
 use std::collections::BTreeSet;
 
@@ -21,8 +23,10 @@ pub use latency::LatencyHigh;
 pub use live_edge::LiveEdge;
 pub use rate::ProductionRate;
 pub use segments::{SegmentMissing, SegmentSlow};
+pub use spec::{SegmentExceedsTarget, SpecBreach};
 pub use stall::PlaylistStalled;
 pub use timestamps::TimestampsAhead;
+pub use window::{TargetDurationInflated, WindowShort};
 
 use super::{Check, CheckKind, EndpointHistory, RenditionHistory, RenditionKey, Verdict};
 use crate::ValidationError;
@@ -64,6 +68,10 @@ impl CheckSet {
                 Box::new(CadenceIrregular),
                 Box::new(TimestampsAhead),
                 Box::new(LatencyHigh),
+                Box::new(WindowShort),
+                Box::new(TargetDurationInflated),
+                Box::new(SegmentExceedsTarget),
+                Box::new(SpecBreach),
             ],
         }
     }

@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use stonefly_domain::probe::{
     CheckKind, CheckResult, CheckSet, EndpointState, FailureKind, FetchFailure, Judging,
     LadderOutcome, LadderRead, Level, Observations, ReadOutcome, RenditionKey, RenditionRead,
-    SampleOutcome, SegmentSample, Thresholds,
+    SampleOutcome, SegmentSample, Severity, Status, Thresholds,
 };
 use stonefly_infra_media::hls::{self, Playlist};
 use stonefly_infra_media::{Manifest, ManifestFormat, reader_for};
@@ -799,16 +799,23 @@ async fn playlists_no_player_can_use_fail_manifest_invalid() {
     }
 }
 
+// --- segment_exceeds_target ----------------------------------------------------------------
+
 #[tokio::test(start_paused = true)]
-async fn a_breach_players_tolerate_warns_manifest_invalid() {
+async fn a_segment_over_the_target_is_an_advisory_not_an_invalid_playlist() {
     let probe = with_fault(
         json!({"kind": "malformed_playlist", "defect": "extinf_over_target"}),
         secs(30),
     )
     .await;
-    let result = probe.worst_result(CheckKind::ManifestInvalid);
+    let result = probe.worst_result(CheckKind::SegmentExceedsTarget);
     assert_eq!(result.verdict.level, Level::Warn, "{result:?}");
     assert!(result.verdict.summary.contains("rounds to 4"), "{result:?}");
+    assert_eq!(result.severity, Severity::Advisory);
+    // Judged once: neither manifest_invalid nor spec_breach reports it.
+    assert_eq!(probe.worst(CheckKind::ManifestInvalid), Level::Ok);
+    assert_eq!(probe.worst(CheckKind::SpecBreach), Level::Ok);
+    assert_eq!(probe.state.status(), Status::Up, "{}", probe.state.reason());
 }
 
 // --- segment_missing, segment_slow -----------------------------------------------------------

@@ -25,8 +25,8 @@ mod status;
 pub use check::{Check, CheckKind, CheckResult, CheckSeverities, Level, Severity, Verdict};
 pub use checks::{
     CadenceIrregular, CheckSet, LatencyHigh, LiveEdge, ManifestInvalid, ManifestUnreachable,
-    PlaylistStalled, ProductionRate, RenditionMissing, SegmentMissing, SegmentSlow, StreamEnded,
-    TimestampsAhead,
+    PlaylistStalled, ProductionRate, RenditionMissing, SegmentExceedsTarget, SegmentMissing,
+    SegmentSlow, SpecBreach, StreamEnded, TargetDurationInflated, TimestampsAhead, WindowShort,
 };
 pub use history::{
     EndpointHistory, FailureRun, LadderGap, LadderHistory, LagReading, LagSample, MissingSegment,

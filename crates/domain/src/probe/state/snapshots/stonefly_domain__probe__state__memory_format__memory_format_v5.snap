@@ -341,7 +341,11 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
       "rendition_missing",
       "cadence_irregular",
       "timestamps_ahead",
-      "latency_high"
+      "latency_high",
+      "window_short",
+      "target_duration_inflated",
+      "segment_exceeds_target",
+      "spec_breach"
     ],
     "failure_kind": [
       {

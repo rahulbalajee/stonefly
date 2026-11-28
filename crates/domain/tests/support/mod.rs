@@ -9,8 +9,8 @@ pub mod sim;
 
 use jiff::{SignedDuration, Timestamp};
 use stonefly_domain::probe::{
-    CheckKind, CheckSet, CheckSeverities, EndpointState, FailureKind, FetchFailure, Judging,
-    LadderOutcome, LadderRead, LadderSnapshot, Observations, ReadOutcome, RenditionKey,
+    CheckKind, CheckResult, CheckSet, CheckSeverities, EndpointState, FailureKind, FetchFailure,
+    Judging, LadderOutcome, LadderRead, LadderSnapshot, Observations, ReadOutcome, RenditionKey,
     RenditionRead, RenditionSnapshot, SampleOutcome, SegmentSample, Status, StatusChange,
     Thresholds, TimelineBreak, Verdict,
 };
@@ -240,11 +240,20 @@ impl Probe {
     }
 
     pub fn verdict(&self, kind: CheckKind) -> &Verdict {
-        &self.state.result(kind).unwrap().verdict
+        &self.result(kind).verdict
+    }
+
+    /// The check's result, with the severity it was judged at.
+    pub fn result(&self, kind: CheckKind) -> &CheckResult {
+        self.state.result(kind).unwrap()
     }
 
     pub fn status(&self) -> Status {
         self.state.status()
+    }
+
+    pub fn reason(&self) -> String {
+        self.state.reason()
     }
 }
 

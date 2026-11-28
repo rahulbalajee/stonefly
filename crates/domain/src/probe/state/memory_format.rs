@@ -36,7 +36,7 @@ const FORMATS: [(u32, u64); 5] = [
     (2, 0x52b9_59d6_24f6_a794),
     (3, 0xd8d5_d161_7f18_1610),
     (4, 0xcfdc_065a_045a_8bd3),
-    (5, 0xa7a9_f059_39b9_2310),
+    (5, 0xb7fd_765a_59fd_a773),
 ];
 
 fn representative() -> EndpointState {
@@ -186,7 +186,11 @@ fn stored_enum_variants() -> Value {
             | CheckKind::RenditionMissing
             | CheckKind::CadenceIrregular
             | CheckKind::TimestampsAhead
-            | CheckKind::LatencyHigh => {}
+            | CheckKind::LatencyHigh
+            | CheckKind::WindowShort
+            | CheckKind::TargetDurationInflated
+            | CheckKind::SegmentExceedsTarget
+            | CheckKind::SpecBreach => {}
         }
     }
     json!({

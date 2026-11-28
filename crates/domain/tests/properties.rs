@@ -41,8 +41,9 @@ use stonefly_domain::probe::{
     CadenceIrregular, Check, CheckKind, CheckSet, CheckSeverities, EndpointState, FailureKind,
     FetchFailure, Judging, LatencyHigh, Level, LiveEdge, ManifestInvalid, ManifestUnreachable,
     Observations, PlaylistStalled, ProductionRate, ReadOutcome, RenditionMissing, RenditionRead,
-    RenditionSnapshot, SegmentMissing, SegmentSlow, Severity, Status, StatusChange, StreamEnded,
-    Thresholds, TimestampsAhead,
+    RenditionSnapshot, SegmentExceedsTarget, SegmentMissing, SegmentSlow, Severity, SpecBreach,
+    SpecWarning, Status, StatusChange, StreamEnded, TargetDurationInflated, Thresholds,
+    TimestampsAhead, WindowShort,
 };
 use support::sim::{
     ClockStep, Origin, Pacing, Served, Slow, Spread, agent_reads, agent_reads_paced,
@@ -1087,6 +1088,10 @@ fn transport_checks() -> Vec<Box<dyn Check>> {
         Box::new(CadenceIrregular),
         Box::new(TimestampsAhead),
         Box::new(LatencyHigh),
+        Box::new(WindowShort),
+        Box::new(TargetDurationInflated),
+        Box::new(SegmentExceedsTarget),
+        Box::new(SpecBreach),
     ];
     // A kind missing here would make the advisory property pass for it without trying it.
     let kinds: Vec<CheckKind> = checks.iter().map(|check| check.kind()).collect();
@@ -1189,9 +1194,18 @@ fn arbitrary_snapshot() -> impl Strategy<Value = RenditionSnapshot> {
         prop::option::of(0.0..3.0_f64),
         prop::option::of(0.0..14.0_f64),
         prop::option::of(0_u64..20),
+        prop::collection::vec(
+            prop::sample::select(vec![
+                None,
+                Some("segment_exceeds_target"),
+                Some(SpecWarning::LADDER_TRUNCATED),
+                Some("duplicate_tag"),
+            ]),
+            0..3,
+        ),
     )
         .prop_map(
-            |(target, sequence, duration, start, ended, spread, longest, skipped)| {
+            |(target, sequence, duration, start, ended, spread, longest, skipped, codes)| {
                 RenditionSnapshot {
                     target_duration: secs(target),
                     newest_sequence: sequence,
@@ -1204,7 +1218,14 @@ fn arbitrary_snapshot() -> impl Strategy<Value = RenditionSnapshot> {
                     gaps: None,
                     timeline_breaks: Vec::new(),
                     timeline_breaks_known_from: sequence.saturating_sub(4),
-                    spec_warnings: Vec::new(),
+                    spec_warnings: codes
+                        .into_iter()
+                        .map(|code| SpecWarning {
+                            line: Some(4),
+                            message: "breach".to_owned(),
+                            code: code.map(str::to_owned),
+                        })
+                        .collect(),
                     longest_segment_duration: longest.map(secs),
                     skipped_segments: skipped,
                 }

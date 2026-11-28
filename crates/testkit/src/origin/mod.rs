@@ -20,7 +20,8 @@
 //! | rule | faults |
 //! |---|---|
 //! | `manifest_unreachable` | `http_status` or `connection` on the multivariant or every media playlist, `require_token` |
-//! | `manifest_invalid` | `malformed_playlist`: `missing_target_duration`, `truncated` (fail), `extinf_over_target` (warn) |
+//! | `manifest_invalid` | `malformed_playlist`: `missing_target_duration`, `truncated` (fail) |
+//! | `segment_exceeds_target` | `malformed_playlist`: `extinf_over_target` (an advisory) |
 //! | `stream_ended` | `end_list` |
 //! | `playlist_stalled` | `stall` (all or one rendition), `stale_cache` with a `ttl` over 2.5 target durations (warn) |
 //! | `production_rate` | `drift` below 0.4, a `sequence_jump` either way, clearing a long `drift` |
