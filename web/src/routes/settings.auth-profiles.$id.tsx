@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { authProfileFailure } from "@/api/auth-profile-save";
 import { ApiError, type AuthProfile, type UpdateAuthProfile, unwrap } from "@/api/client";
 import { useApiClient } from "@/api/context";
@@ -9,7 +9,7 @@ import { authProfileQuery, monitoringKeys, profileEndpointsQuery, useCan } from 
 import { useVersionedDelete } from "@/api/versioned-delete";
 import { AuthProfileForm } from "@/components/auth-profile-form";
 import { ConfirmDialog } from "@/components/confirm-dialog";
-import { ConflictNotice, MergedNotice } from "@/components/conflict-notice";
+import { ConflictNotice, EDITS_KEPT, MergedNotice } from "@/components/conflict-notice";
 import { ErrorPanel } from "@/components/error-panel";
 import { Crumb, PageHeader } from "@/components/page-header";
 import { ReadFailed } from "@/components/read-failed";
@@ -18,6 +18,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   type AuthProfileDraft,
+  authProfileEditsMadeWhileSaving,
   draftFromProfile,
   mergeAuthProfileAfterConflict,
   toUpdateAuthProfile,
@@ -94,7 +95,10 @@ function EditAuthProfile({ profile }: { profile: AuthProfile }) {
   const [draft, setDraft] = useState(() => draftFromProfile(profile));
   const [errors, setErrors] = useState<FormErrors>({});
   const [conflict, setConflict] = useState(false);
-  const [notice, setNotice] = useState<"saved" | "unchanged" | "merged" | null>(null);
+  const [notice, setNotice] = useState<"saved" | "kept" | "unchanged" | "merged" | null>(null);
+  // The draft as it is now, for a save that comes back after the operator typed more.
+  const draftNow = useRef(draft);
+  draftNow.current = draft;
   const [busy, setBusy] = useState(false);
   const [summaryRef, focusSummary] = useFocusRequest<HTMLDivElement>();
   const [conflictRef, focusConflict] = useFocusRequest<HTMLDivElement>();
@@ -133,12 +137,23 @@ function EditAuthProfile({ profile }: { profile: AuthProfile }) {
       focusNotice();
       return;
     }
+    const sent = draft;
     update.mutate(body, {
       onSuccess: async (stored) => {
         update.reset();
-        settle(stored);
-        setNotice("saved");
-        focusNotice();
+        const kept = authProfileEditsMadeWhileSaving(sent, draftNow.current, stored);
+        if (kept === null) {
+          settle(stored);
+          setNotice("saved");
+          focusNotice();
+        } else {
+          // What was typed while it saved stays, as unsaved changes. Focus stays where the
+          // operator is typing; the notice is a status, read out without moving it.
+          setBase(stored);
+          setDraft(kept);
+          queryClient.setQueryData(monitoringKeys.authProfile(stored.id), stored);
+          setNotice("kept");
+        }
         await queryClient.invalidateQueries({ queryKey: monitoringKeys.authProfiles });
       },
       onError: (error) => {
@@ -186,9 +201,13 @@ function EditAuthProfile({ profile }: { profile: AuthProfile }) {
         }
         actions={canWrite ? <DeleteAuthProfile profile={base} /> : undefined}
       />
-      {notice === "saved" || notice === "unchanged" ? (
+      {notice === "saved" || notice === "kept" || notice === "unchanged" ? (
         <div ref={noticeRef} role="status" tabIndex={-1} className="text-sm">
-          {notice === "saved" ? "Saved." : "Nothing changed, so nothing was saved."}
+          {notice === "saved"
+            ? "Saved."
+            : notice === "kept"
+              ? EDITS_KEPT
+              : "Nothing changed, so nothing was saved."}
         </div>
       ) : null}
       <AuthProfileForm

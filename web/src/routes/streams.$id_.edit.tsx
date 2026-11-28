@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { ApiError, type Channel, type Endpoint } from "@/api/client";
 import { useApiClient } from "@/api/context";
 import {
@@ -12,7 +12,7 @@ import {
   useProbeProfiles,
 } from "@/api/monitoring";
 import { saveFailureView, saveStream } from "@/api/stream-save";
-import { ConflictNotice, MergedNotice } from "@/components/conflict-notice";
+import { ConflictNotice, EDITS_KEPT, MergedNotice } from "@/components/conflict-notice";
 import { ErrorPanel } from "@/components/error-panel";
 import { Crumb, PageHeader } from "@/components/page-header";
 import { StreamForm } from "@/components/stream-form";
@@ -25,6 +25,7 @@ import {
   mergeAfterConflict,
   planStreamSave,
   type SaveState,
+  streamEditsMadeWhileSaving,
   validateStream,
 } from "@/lib/stream-draft";
 import { useFocusRequest } from "@/lib/use-focus-request";
@@ -95,6 +96,11 @@ function EditStreamForm({
   const [notes, setNotes] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [gone, setGone] = useState(false);
+  /** A save came back after the operator typed more, which is kept as unsaved changes. */
+  const [kept, setKept] = useState(false);
+  // The draft as it is now, for a save that comes back after the operator typed more.
+  const stateNow = useRef(state);
+  stateNow.current = state;
   const [summaryRef, focusSummary] = useFocusRequest<HTMLDivElement>();
   const [conflictRef, focusConflict] = useFocusRequest<HTMLDivElement>();
   const [notesRef, focusNotes] = useFocusRequest<HTMLDivElement>();
@@ -109,6 +115,7 @@ function EditStreamForm({
     const found = validateStream(state.draft);
     setErrors(found);
     setNotes(null);
+    setKept(false);
     if (hasErrors(found)) {
       focusSummary();
       return;
@@ -116,9 +123,12 @@ function EditStreamForm({
     const ops = planStreamSave(channel.id, state.base, state.channelVersion, state.draft);
     if (ops.length > 0) {
       setBusy(true);
+      const sent = state.draft;
       const outcome = await saveStream(api, channel.id, ops, state);
       setBusy(false);
-      setState(outcome.state);
+      // What was typed while it saved is kept, on top of what the save recorded.
+      const typed = streamEditsMadeWhileSaving(outcome.state, sent, stateNow.current.draft);
+      setState(typed ?? outcome.state);
       await refresh();
       if (outcome.kind === "failed") {
         const view = saveFailureView(outcome.op, outcome.error);
@@ -126,6 +136,12 @@ function EditStreamForm({
         setConflict(view.conflict);
         if (view.conflict) focusConflict();
         else focusSummary();
+        return;
+      }
+      // Saved, but not all of it: stay, with the rest as unsaved changes. Focus stays where
+      // the operator is typing; the notice is a status, read out without moving it.
+      if (typed !== null) {
+        setKept(true);
         return;
       }
     }
@@ -207,6 +223,10 @@ function EditStreamForm({
             />
           ) : notes !== null ? (
             <MergedNotice ref={notesRef} notes={notes} />
+          ) : kept ? (
+            <p role="status" className="text-sm">
+              {EDITS_KEPT}
+            </p>
           ) : undefined
         }
         cancel={
