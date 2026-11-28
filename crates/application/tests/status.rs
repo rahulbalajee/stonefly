@@ -97,6 +97,7 @@ fn endpoint(n: u128, channel: u128, name: &str, status: Status, reason: &str) ->
             kind: CheckKind::LiveEdge,
             verdict: Verdict::new(Level::Ok, "9 s behind the live edge"),
             since: at(-600),
+            severity: CheckKind::LiveEdge.default_severity(),
         }],
         stale_after: Some(at(30)),
         generation: Some(1),

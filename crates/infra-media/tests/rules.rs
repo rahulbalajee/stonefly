@@ -5,7 +5,7 @@
 
 use jiff::{SignedDuration, Timestamp};
 use stonefly_domain::probe::{
-    CheckKind, CheckSet, EndpointState, FailureKind, FetchFailure, Level, Observations,
+    CheckKind, CheckSet, EndpointState, FailureKind, FetchFailure, Judging, Level, Observations,
     ReadOutcome, RenditionKey, RenditionRead, Status, Thresholds, Verdict,
 };
 use stonefly_infra_media::hls::{Playlist, parse, rendition_snapshot};
@@ -122,7 +122,7 @@ impl Probe {
             ..Observations::default()
         };
         self.state
-            .apply(&observations, &self.checks, &self.thresholds);
+            .apply(&observations, &Judging::new(&self.checks, &self.thresholds));
     }
 
     /// The read that first lists segment `newest`.

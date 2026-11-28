@@ -16,6 +16,8 @@
 //!   segment's arrival is bounded later than the refresh of the copy that served it, nothing
 //!   takes a healthy stream down, and a slow encoder is still caught.
 //! - How reports are batched never changes a transition or the verdict.
+//! - An advisory never changes the status, its reason or a transition, whatever kinds the
+//!   severities make advisories: judging without those checks gives the same change sequence.
 //! - No input panics, and the status always agrees with the check results.
 //!
 //! `PROPTEST_CASES` raises every property's case count for a soak run (the committed counts
@@ -36,8 +38,11 @@ use jiff::{SignedDuration, Timestamp};
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 use stonefly_domain::probe::{
-    CheckKind, CheckSet, EndpointState, FailureKind, FetchFailure, Level, Observations,
-    ReadOutcome, RenditionRead, RenditionSnapshot, Status, StatusChange, Thresholds,
+    CadenceIrregular, Check, CheckKind, CheckSet, CheckSeverities, EndpointState, FailureKind,
+    FetchFailure, Judging, Level, LiveEdge, ManifestInvalid, ManifestUnreachable, Observations,
+    PlaylistStalled, ProductionRate, ReadOutcome, RenditionMissing, RenditionRead,
+    RenditionSnapshot, SegmentMissing, SegmentSlow, Severity, Status, StatusChange, StreamEnded,
+    Thresholds,
 };
 use support::sim::{
     ClockStep, Origin, Pacing, Served, Slow, Spread, agent_reads, agent_reads_paced,
@@ -74,7 +79,7 @@ fn run(reports: &[Observations]) -> (EndpointState, Vec<StatusChange>) {
     let mut state = EndpointState::new();
     let changes = reports
         .iter()
-        .flat_map(|report| state.apply(report, &checks, &thresholds))
+        .flat_map(|report| state.apply(report, &Judging::new(&checks, &thresholds)))
         .collect();
     (state, changes)
 }
@@ -124,7 +129,7 @@ fn judge_each(reads: impl Iterator<Item = (RenditionRead, Option<Timestamp>)>) -
         };
         judged
             .changes
-            .extend(state.apply(&report, &checks, &thresholds));
+            .extend(state.apply(&report, &Judging::new(&checks, &thresholds)));
         if let Some(rate) = state.result(CheckKind::ProductionRate)
             && rate.verdict.level == Level::Warn
             && judged.rate_warnings.last() != Some(&rate.verdict.summary)
@@ -792,28 +797,66 @@ proptest! {
     fn no_input_panics_and_status_agrees_with_the_results(
         reports in prop::collection::vec(arbitrary_report(), 1..12),
         silence in 0.0..120.0_f64,
+        severities in severities(),
     ) {
         let checks = CheckSet::transport();
         let thresholds = Thresholds::default();
         let mut state = EndpointState::new();
         for report in &reports {
-            state.apply(report, &checks, &thresholds);
-            let worst = state.results().map(|result| result.verdict.level).max_by_key(|level| level.severity());
-            let expected = match worst {
-                Some(Level::Fail) => Some(Status::Down),
-                Some(Level::Warn) => Some(Status::Degraded),
-                Some(Level::Ok | Level::Unknown) | None => None,
-            };
+            state.apply(report, &Judging { checks: &checks, thresholds: &thresholds, severities: &severities });
+            // The worst status any result causes through its severity: an advisory causes none.
+            let caused: Vec<Status> = state.results().filter_map(|result| result.causes()).collect();
+            let expected = [Status::Down, Status::Degraded].into_iter().find(|status| caused.contains(status));
             if let Some(expected) = expected {
                 prop_assert_eq!(state.status(), expected);
             } else {
                 prop_assert!(matches!(state.status(), Status::Up | Status::Unknown));
+            }
+            for result in state.results() {
+                prop_assert_eq!(result.severity, severities.of(result.kind));
             }
         }
         let last = state.last_observation_at().unwrap_or_else(epoch);
         if let Some(change) = state.expire(last, plus(last, silence), &thresholds) {
             prop_assert_eq!(change.to, Status::Unknown);
         }
+    }
+
+    #[test]
+    fn an_advisory_never_changes_the_status_the_reason_or_a_transition(
+        reports in prop::collection::vec(arbitrary_report(), 1..12),
+        severities in severities(),
+    ) {
+        // The same reports judged with every check, and with the checks the severities make
+        // advisories left out: the change sequence, the status and the reason are the same
+        // after every report, whatever kinds are advisories.
+        prop_assert_eq!(judged_both_ways(&reports, &severities), None);
+    }
+
+    #[test]
+    fn an_advisory_never_changes_a_simulated_streams_transitions(
+        (mut origin, read_time, batch_every) in field_stream(),
+        stalled in any::<bool>(),
+        slowed in any::<bool>(),
+        stepped in any::<bool>(),
+        cadence in cadence(),
+        severities in prop_oneof![1 => Just(CheckSeverities::default()), 3 => severities()],
+    ) {
+        // Streams that go down and recover, fall behind and step their clocks, so every
+        // check reaches its warning and failing levels at some point.
+        if stalled {
+            origin.stalls.push((200.0, 200.0 + origin.target() * 6.0));
+        }
+        if stepped {
+            origin.steps.push(ClockStep { at: 150.0, by: -10.0 * origin.target(), signalled: false });
+        }
+        if slowed {
+            origin.slow.push(Slow { from: 100.0, until: 400.0, rate: 0.6 });
+        }
+        let pacing = cadence.pacing(&origin);
+        let reads = agent_reads_paced(&origin, "v.m3u8", origin.segment * 2.0, 500.0, read_time, pacing);
+        let reports = batches(epoch(), reads, batch_every, SignedDuration::ZERO);
+        prop_assert_eq!(judged_both_ways(&reports, &severities), None);
     }
 }
 
@@ -1017,6 +1060,86 @@ fn a_healthy_stream_behind_four_copies_handed_out_at_random_stays_up() {
             &judged.late_bounds[..judged.late_bounds.len().min(3)]
         );
     }
+}
+
+/// A severity for every kind, drawn at random: overrides a probe profile might set, promoting
+/// or demoting any kind.
+fn severities() -> impl Strategy<Value = CheckSeverities> {
+    prop::collection::vec(
+        prop::sample::select(Severity::ALL.to_vec()),
+        CheckKind::ALL.len(),
+    )
+    .prop_map(|drawn| CheckSeverities::new(CheckKind::ALL.into_iter().zip(drawn).collect()))
+}
+
+/// Every transport check, one box each, so a test can leave some out.
+fn transport_checks() -> Vec<Box<dyn Check>> {
+    let checks: Vec<Box<dyn Check>> = vec![
+        Box::new(ManifestUnreachable),
+        Box::new(ManifestInvalid),
+        Box::new(StreamEnded),
+        Box::new(PlaylistStalled),
+        Box::new(ProductionRate),
+        Box::new(LiveEdge),
+        Box::new(SegmentMissing),
+        Box::new(SegmentSlow),
+        Box::new(RenditionMissing),
+        Box::new(CadenceIrregular),
+    ];
+    // A kind missing here would make the advisory property pass for it without trying it.
+    let kinds: Vec<CheckKind> = checks.iter().map(|check| check.kind()).collect();
+    assert_eq!(
+        kinds,
+        CheckKind::ALL,
+        "every transport check, in reason order"
+    );
+    checks
+}
+
+/// Judges `reports` twice, with every transport check and with the ones `severities` makes
+/// advisories left out, and describes the first report after which the two differ in a change,
+/// the status or the reason; `None` when they never do.
+fn judged_both_ways(reports: &[Observations], severities: &CheckSeverities) -> Option<String> {
+    let thresholds = Thresholds::default();
+    let every = CheckSet::transport();
+    let judged = CheckSet::new(
+        transport_checks()
+            .into_iter()
+            .filter(|check| severities.of(check.kind()) != Severity::Advisory)
+            .collect(),
+    )
+    .unwrap();
+    let with_every = Judging {
+        checks: &every,
+        thresholds: &thresholds,
+        severities,
+    };
+    let without = Judging {
+        checks: &judged,
+        thresholds: &thresholds,
+        severities,
+    };
+    let (mut all, mut some) = (EndpointState::new(), EndpointState::new());
+    for (n, report) in reports.iter().enumerate() {
+        let changes = all.apply(report, &with_every);
+        let expected = some.apply(report, &without);
+        if changes != expected || all.status() != some.status() || all.reason() != some.reason() {
+            return Some(format!(
+                "report {n}: {changes:?} against {expected:?}; {} ({}) against {} ({})",
+                all.status(),
+                all.reason(),
+                some.status(),
+                some.reason()
+            ));
+        }
+        if let Some(result) = all
+            .advisories()
+            .find(|result| result.severity != Severity::Advisory)
+        {
+            return Some(format!("report {n}: {} listed as an advisory", result.kind));
+        }
+    }
+    None
 }
 
 fn arbitrary_report() -> impl Strategy<Value = Observations> {

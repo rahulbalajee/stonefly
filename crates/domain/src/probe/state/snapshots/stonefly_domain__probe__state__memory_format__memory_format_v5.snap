@@ -4,7 +4,7 @@ description: "The stored form of EndpointState for one MEMORY_FORMAT. If this ch
 expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
 ---
 {
-  "memory_format": 4,
+  "memory_format": 5,
   "state": {
     "history": {
       "ladder": {
@@ -257,8 +257,19 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
     },
     "last_observation_at": "2027-01-15T08:01:00.25Z",
     "results": {
+      "cadence_irregular": {
+        "kind": "cadence_irregular",
+        "severity": "advisory",
+        "since": "2027-01-15T08:00:41.25Z",
+        "verdict": {
+          "level": "warn",
+          "rendition": "video/360p.m3u8",
+          "summary": "segment durations vary by 2.17 s across the playlist"
+        }
+      },
       "live_edge": {
         "kind": "live_edge",
+        "severity": "down",
         "since": "2027-01-15T08:00:59.25Z",
         "verdict": {
           "level": "unknown",
@@ -268,6 +279,7 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
       },
       "manifest_unreachable": {
         "kind": "manifest_unreachable",
+        "severity": "down",
         "since": "2027-01-15T08:00:00.25Z",
         "verdict": {
           "level": "ok",
@@ -277,6 +289,7 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
       },
       "playlist_stalled": {
         "kind": "playlist_stalled",
+        "severity": "down",
         "since": "2027-01-15T08:00:56.25Z",
         "verdict": {
           "level": "fail",
@@ -284,8 +297,19 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
           "summary": "no new segment for 26.0 s (4.3 target durations)"
         }
       },
+      "production_rate": {
+        "kind": "production_rate",
+        "severity": "degraded",
+        "since": "2027-01-15T08:00:58.25Z",
+        "verdict": {
+          "level": "warn",
+          "rendition": null,
+          "summary": "1 new segment in 18 s, slower than real time"
+        }
+      },
       "segment_slow": {
         "kind": "segment_slow",
+        "severity": "down",
         "since": "2027-01-15T08:00:57.25Z",
         "verdict": {
           "level": "warn",
@@ -339,6 +363,11 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
       "unknown",
       "warn",
       "fail"
+    ],
+    "severity": [
+      "down",
+      "degraded",
+      "advisory"
     ],
     "status": [
       "up",

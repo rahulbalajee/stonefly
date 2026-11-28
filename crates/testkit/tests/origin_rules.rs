@@ -21,9 +21,9 @@ use http_body_util::BodyExt;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use stonefly_domain::probe::{
-    CheckKind, CheckResult, CheckSet, EndpointState, FailureKind, FetchFailure, LadderOutcome,
-    LadderRead, Level, Observations, ReadOutcome, RenditionKey, RenditionRead, SampleOutcome,
-    SegmentSample, Thresholds,
+    CheckKind, CheckResult, CheckSet, EndpointState, FailureKind, FetchFailure, Judging,
+    LadderOutcome, LadderRead, Level, Observations, ReadOutcome, RenditionKey, RenditionRead,
+    SampleOutcome, SegmentSample, Thresholds,
 };
 use stonefly_infra_media::hls::{self, Playlist};
 use stonefly_infra_media::{Manifest, ManifestFormat, reader_for};
@@ -347,7 +347,7 @@ impl Probe {
         observations.clock_offset = Some(SignedDuration::ZERO);
         let at = observations.latest_at().unwrap_or_else(|| self.now());
         self.state
-            .apply(&observations, &self.checks, &self.thresholds);
+            .apply(&observations, &Judging::new(&self.checks, &self.thresholds));
         for result in self.state.results() {
             let level = result.verdict.level;
             self.first_at

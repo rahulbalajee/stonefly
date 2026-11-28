@@ -9,9 +9,10 @@ pub mod sim;
 
 use jiff::{SignedDuration, Timestamp};
 use stonefly_domain::probe::{
-    CheckKind, CheckSet, EndpointState, FailureKind, FetchFailure, LadderOutcome, LadderRead,
-    LadderSnapshot, Observations, ReadOutcome, RenditionKey, RenditionRead, RenditionSnapshot,
-    SampleOutcome, SegmentSample, Status, StatusChange, Thresholds, TimelineBreak, Verdict,
+    CheckKind, CheckSet, CheckSeverities, EndpointState, FailureKind, FetchFailure, Judging,
+    LadderOutcome, LadderRead, LadderSnapshot, Observations, ReadOutcome, RenditionKey,
+    RenditionRead, RenditionSnapshot, SampleOutcome, SegmentSample, Status, StatusChange,
+    Thresholds, TimelineBreak, Verdict,
 };
 
 pub const KEY: &str = "720p.m3u8";
@@ -172,12 +173,13 @@ pub fn sample_failed(
     }
 }
 
-/// An endpoint under test with the transport checks and default thresholds, and a trusted
-/// agent clock unless a test says otherwise.
+/// An endpoint under test with the transport checks, default thresholds and severities, and a
+/// trusted agent clock unless a test says otherwise.
 pub struct Probe {
     pub state: EndpointState,
     pub checks: CheckSet,
     pub thresholds: Thresholds,
+    pub severities: CheckSeverities,
     pub clock_offset: Option<SignedDuration>,
     pub changes: Vec<StatusChange>,
 }
@@ -188,6 +190,7 @@ impl Default for Probe {
             state: EndpointState::new(),
             checks: CheckSet::transport(),
             thresholds: Thresholds::default(),
+            severities: CheckSeverities::default(),
             clock_offset: Some(SignedDuration::ZERO),
             changes: Vec::new(),
         }
@@ -196,9 +199,12 @@ impl Default for Probe {
 
 impl Probe {
     pub fn report(&mut self, observations: &Observations) -> Vec<StatusChange> {
-        let change = self
-            .state
-            .apply(observations, &self.checks, &self.thresholds);
+        let judging = Judging {
+            checks: &self.checks,
+            thresholds: &self.thresholds,
+            severities: &self.severities,
+        };
+        let change = self.state.apply(observations, &judging);
         self.changes.extend(change.iter().cloned());
         change
     }

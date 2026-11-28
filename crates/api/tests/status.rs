@@ -41,7 +41,9 @@ use stonefly_domain::monitoring::{
     AllowedHosts, AuthProfileId, AuthProfileName, ChannelId, Credential, EndpointId, Labels,
     StaticCredential,
 };
-use stonefly_domain::probe::{CheckKind, CheckResult, Level, RenditionKey, Status, Verdict};
+use stonefly_domain::probe::{
+    CheckKind, CheckResult, Level, RenditionKey, Severity, Status, Verdict,
+};
 use stonefly_protocol as protocol;
 use stonefly_testkit::{
     FakeCipher, FakeStatusFeed, FixedClock, InMemoryAgentStore, InMemoryIdentityStore,
@@ -417,11 +419,13 @@ fn endpoint(n: u128, channel: u128, name: &str, status: Status, reason: &str) ->
                 kind: CheckKind::ManifestUnreachable,
                 verdict: Verdict::ok("every playlist answered"),
                 since: at(-3_600),
+                severity: Severity::Down,
             },
             CheckResult {
                 kind: CheckKind::PlaylistStalled,
                 verdict: stalled,
                 since: at(-90),
+                severity: Severity::Down,
             },
         ],
         stale_after: Some(at(13)),

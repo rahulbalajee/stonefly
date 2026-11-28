@@ -19,8 +19,8 @@ use stonefly_agent_core::session::{ProbeSessions, SessionSettings};
 use stonefly_agent_core::sink::{Item, ObservationSink, Observed};
 use stonefly_agent_core::supervisor::SessionFactory;
 use stonefly_domain::probe::{
-    CheckKind, CheckSet, EndpointState, Level, ProbeProfile, ProfileKind, RenditionKey, Status,
-    StatusChange,
+    CheckKind, CheckSet, EndpointState, Judging, Level, ProbeProfile, ProfileKind, RenditionKey,
+    Status, StatusChange,
 };
 use stonefly_infra_http::{Fetch, FetchRequest, Limits};
 use stonefly_protocol::{
@@ -787,8 +787,7 @@ fn judged(observed: &[Observed]) -> (EndpointState, Vec<StatusChange>) {
         }
         changes.extend(state.apply(
             &report.observations().unwrap(),
-            &CheckSet::transport(),
-            &thresholds,
+            &Judging::new(&CheckSet::transport(), &thresholds),
         ));
     }
     (state, changes)

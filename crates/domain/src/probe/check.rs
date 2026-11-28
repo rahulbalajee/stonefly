@@ -1,17 +1,20 @@
 //! What a check is, and what it says.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use jiff::Timestamp;
 
-use super::{EndpointHistory, RenditionKey, Thresholds};
+use super::{EndpointHistory, RenditionKey, Status, Thresholds};
 
 /// One rule over an endpoint's observation history.
 ///
 /// Checks are pure: the same history and thresholds always give the same verdict. A new kind
 /// of check (content, DRM signaling, platform signals) is a new implementation plus a
-/// [`CheckKind`] variant; the state machine and the status rules do not change.
+/// [`CheckKind`] variant with its default [`Severity`]; the state machine and the status rules
+/// do not change. A check measures and never decides what its finding does to the status: its
+/// severity does, so a probe profile can promote or demote a kind without the check knowing.
 pub trait Check: fmt::Debug + Send + Sync {
     fn kind(&self) -> CheckKind;
 
@@ -69,11 +72,114 @@ impl CheckKind {
     pub fn parse(raw: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.as_str() == raw)
     }
+
+    /// The worst its findings may do when no probe profile says otherwise (ADR 0012,
+    /// "Severity"). `down` for what stops viewers watching, `degraded` for checks that only
+    /// warn of viewers affected now or soon.
+    pub fn default_severity(self) -> Severity {
+        match self {
+            Self::ManifestUnreachable
+            | Self::ManifestInvalid
+            | Self::StreamEnded
+            | Self::PlaylistStalled
+            | Self::LiveEdge
+            | Self::SegmentMissing
+            | Self::SegmentSlow
+            | Self::CadenceIrregular => Severity::Down,
+            Self::ProductionRate | Self::RenditionMissing => Severity::Degraded,
+        }
+    }
 }
 
 impl fmt::Display for CheckKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// The worst status a check's findings may cause: what a warning or a failure of its kind does
+/// to the endpoint. The names are stable: they reach storage, the API and probe profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// Viewers cannot watch: a failure makes the endpoint down, a warning degraded.
+    Down,
+    /// Viewers can watch, but some are affected now or soon: a failure or a warning makes the
+    /// endpoint degraded, never down.
+    Degraded,
+    /// Worth knowing, harmless to playback today (a specification breach, a wall-clock offset,
+    /// an inflated target duration): a warning or a failure is shown as an advisory, and never
+    /// changes the status, its reason or its transitions.
+    Advisory,
+}
+
+impl Severity {
+    pub const ALL: [Self; 3] = [Self::Down, Self::Degraded, Self::Advisory];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Down => "down",
+            Self::Degraded => "degraded",
+            Self::Advisory => "advisory",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|severity| severity.as_str() == raw)
+    }
+
+    /// The status a result at `level` causes under this severity; `None` for none. Ok and
+    /// unknown cause nothing, and an advisory never does.
+    pub fn status_for(self, level: Level) -> Option<Status> {
+        match (self, level) {
+            (Self::Down, Level::Fail) => Some(Status::Down),
+            (Self::Down | Self::Degraded, Level::Warn) | (Self::Degraded, Level::Fail) => {
+                Some(Status::Degraded)
+            }
+            (Self::Down | Self::Degraded | Self::Advisory, Level::Ok | Level::Unknown)
+            | (Self::Advisory, Level::Warn | Level::Fail) => None,
+        }
+    }
+}
+
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The severity each kind's findings carry: the kind's default unless overridden. The one
+/// place a severity is resolved, so a probe profile's overrides feed in here and the checks and
+/// the state machine never see where a severity came from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckSeverities {
+    overrides: BTreeMap<CheckKind, Severity>,
+}
+
+/// [`CheckSeverities::defaults`]: no overrides.
+static DEFAULT_SEVERITIES: CheckSeverities = CheckSeverities {
+    overrides: BTreeMap::new(),
+};
+
+impl CheckSeverities {
+    /// The defaults with `overrides` in their place. An override equal to the default is
+    /// kept as given: it changes nothing.
+    pub fn new(overrides: BTreeMap<CheckKind, Severity>) -> Self {
+        Self { overrides }
+    }
+
+    /// Every kind at its default.
+    pub fn defaults() -> &'static Self {
+        &DEFAULT_SEVERITIES
+    }
+
+    pub fn of(&self, kind: CheckKind) -> Severity {
+        self.overrides
+            .get(&kind)
+            .copied()
+            .unwrap_or_else(|| kind.default_severity())
     }
 }
 
@@ -169,12 +275,56 @@ impl Verdict {
     }
 }
 
-/// A check's current verdict and since when it has held at this level.
+/// A check's current verdict, since when it has held at this level, and the severity it was
+/// judged with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredCheckResult")]
 pub struct CheckResult {
     pub kind: CheckKind,
     pub verdict: Verdict,
     pub since: Timestamp,
+    /// What the verdict does to the status: kept with the result, so the status, its reason
+    /// and the console read the same severity the judgement used.
+    pub severity: Severity,
+}
+
+impl CheckResult {
+    /// The status this result causes; `None` for none (ok, unknown, or an advisory).
+    pub fn causes(&self) -> Option<Status> {
+        self.severity.status_for(self.verdict.level)
+    }
+
+    /// Whether it is an active advisory: a warning or a failure of a kind judged as an
+    /// advisory.
+    pub fn is_advisory(&self) -> bool {
+        self.severity == Severity::Advisory
+            && matches!(self.verdict.level, Level::Warn | Level::Fail)
+    }
+}
+
+/// A check result as stored. Results written before severities existed (the state row's
+/// `checks` until format 5) have none, and read with their kind's default: reads trust stored
+/// rows and decode structure only.
+#[derive(Deserialize)]
+struct StoredCheckResult {
+    kind: CheckKind,
+    verdict: Verdict,
+    since: Timestamp,
+    #[serde(default)]
+    severity: Option<Severity>,
+}
+
+impl From<StoredCheckResult> for CheckResult {
+    fn from(stored: StoredCheckResult) -> Self {
+        Self {
+            kind: stored.kind,
+            verdict: stored.verdict,
+            since: stored.since,
+            severity: stored
+                .severity
+                .unwrap_or_else(|| stored.kind.default_severity()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -216,6 +366,117 @@ mod tests {
             Level::Fail
         );
         assert_eq!(Verdict::worst(Vec::new()), None);
+    }
+
+    #[test]
+    fn severities_have_stable_names() {
+        let names: Vec<_> = Severity::ALL.iter().map(ToString::to_string).collect();
+        assert_eq!(names, ["down", "degraded", "advisory"]);
+        for severity in Severity::ALL {
+            assert_eq!(Severity::parse(severity.as_str()), Some(severity));
+        }
+        assert_eq!(Severity::parse("info"), None);
+    }
+
+    /// Each severity against each level: down is today's rule (fail down, warn degraded),
+    /// degraded caps both at degraded, and an advisory never causes a status. Ok and unknown
+    /// cause nothing whatever the severity.
+    #[test]
+    fn a_severity_is_the_worst_status_a_result_may_cause() {
+        use Level::{Fail, Ok, Unknown, Warn};
+        let cases = [
+            (Severity::Down, Fail, Some(Status::Down)),
+            (Severity::Down, Warn, Some(Status::Degraded)),
+            (Severity::Down, Ok, None),
+            (Severity::Down, Unknown, None),
+            (Severity::Degraded, Fail, Some(Status::Degraded)),
+            (Severity::Degraded, Warn, Some(Status::Degraded)),
+            (Severity::Degraded, Ok, None),
+            (Severity::Degraded, Unknown, None),
+            (Severity::Advisory, Fail, None),
+            (Severity::Advisory, Warn, None),
+            (Severity::Advisory, Ok, None),
+            (Severity::Advisory, Unknown, None),
+        ];
+        for (severity, level, status) in cases {
+            assert_eq!(severity.status_for(level), status, "{severity} at {level}");
+        }
+    }
+
+    #[test]
+    fn every_kind_has_a_default_severity() {
+        let degraded = [CheckKind::ProductionRate, CheckKind::RenditionMissing];
+        for kind in CheckKind::ALL {
+            let expected = if degraded.contains(&kind) {
+                Severity::Degraded
+            } else {
+                Severity::Down
+            };
+            assert_eq!(kind.default_severity(), expected, "{kind}");
+        }
+    }
+
+    #[test]
+    fn severities_are_the_defaults_unless_overridden() {
+        let defaults = CheckSeverities::default();
+        for kind in CheckKind::ALL {
+            assert_eq!(defaults.of(kind), kind.default_severity());
+        }
+        assert_eq!(CheckSeverities::defaults(), &defaults);
+        let promoted = CheckSeverities::new(BTreeMap::from([
+            (CheckKind::ProductionRate, Severity::Down),
+            (CheckKind::ManifestUnreachable, Severity::Advisory),
+        ]));
+        assert_eq!(promoted.of(CheckKind::ProductionRate), Severity::Down);
+        assert_eq!(
+            promoted.of(CheckKind::ManifestUnreachable),
+            Severity::Advisory
+        );
+        assert_eq!(promoted.of(CheckKind::StreamEnded), Severity::Down);
+    }
+
+    fn result(kind: CheckKind, level: Level, severity: Severity) -> CheckResult {
+        CheckResult {
+            kind,
+            verdict: Verdict::new(level, "s"),
+            since: Timestamp::UNIX_EPOCH,
+            severity,
+        }
+    }
+
+    #[test]
+    fn a_result_is_an_advisory_only_when_an_advisory_kind_warns_or_fails() {
+        let kind = CheckKind::CadenceIrregular;
+        for (level, severity, advisory) in [
+            (Level::Warn, Severity::Advisory, true),
+            (Level::Fail, Severity::Advisory, true),
+            (Level::Ok, Severity::Advisory, false),
+            (Level::Unknown, Severity::Advisory, false),
+            (Level::Warn, Severity::Degraded, false),
+            (Level::Fail, Severity::Down, false),
+        ] {
+            let result = result(kind, level, severity);
+            assert_eq!(result.is_advisory(), advisory, "{level} {severity}");
+            assert_eq!(result.causes(), severity.status_for(level));
+        }
+    }
+
+    /// Results stored before severities existed (the state row's `checks` of format 4) read
+    /// back with their kind's default; a stored severity is kept as written.
+    #[test]
+    fn a_stored_result_without_a_severity_reads_with_its_kinds_default() {
+        let old = serde_json::json!({
+            "kind": "production_rate",
+            "verdict": {"level": "warn", "summary": "slow", "rendition": null},
+            "since": "2026-11-23T10:00:00Z",
+        });
+        let read: CheckResult = serde_json::from_value(old).unwrap();
+        assert_eq!(read.severity, Severity::Degraded);
+        let kept = result(CheckKind::ProductionRate, Level::Warn, Severity::Advisory);
+        let stored = serde_json::to_value(&kept).unwrap();
+        assert_eq!(stored["severity"], "advisory");
+        let back: CheckResult = serde_json::from_value(stored).unwrap();
+        assert_eq!(back, kept);
     }
 
     #[test]
