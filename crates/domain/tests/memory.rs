@@ -383,6 +383,8 @@ fn healthy(sequence: u64) -> RenditionSnapshot {
         timeline_breaks: Vec::new(),
         timeline_breaks_known_from: sequence.saturating_sub(4),
         spec_warnings: Vec::new(),
+        longest_segment_duration: Some(secs(6.0)),
+        skipped_segments: Some(0),
     }
 }
 
@@ -411,9 +413,22 @@ fn arbitrary_snapshot() -> impl Strategy<Value = RenditionSnapshot> {
         any::<bool>(),
         prop::collection::vec((0_u64..40, prop::option::of(-60.0..60.0_f64)), 0..3),
         0_u64..40,
+        prop::option::of((0.0..12.0_f64, 0_u64..20)),
     )
         .prop_map(
-            |(target, sequence, duration, start, ended, spread, gaps, warned, breaks, known)| {
+            |(
+                target,
+                sequence,
+                duration,
+                start,
+                ended,
+                spread,
+                gaps,
+                warned,
+                breaks,
+                known,
+                window,
+            )| {
                 RenditionSnapshot {
                     target_duration: secs(target),
                     newest_sequence: sequence,
@@ -439,10 +454,13 @@ fn arbitrary_snapshot() -> impl Strategy<Value = RenditionSnapshot> {
                         vec![SpecWarning {
                             line: Some(4),
                             message: "EXTINF 6.6 rounds above the target duration 6".to_owned(),
+                            code: (sequence % 2 == 0).then(|| "segment_exceeds_target".to_owned()),
                         }]
                     } else {
                         Vec::new()
                     },
+                    longest_segment_duration: window.map(|(longest, _)| secs(longest)),
+                    skipped_segments: window.map(|(_, skipped)| skipped),
                 }
             },
         )

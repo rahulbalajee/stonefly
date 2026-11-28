@@ -120,6 +120,15 @@ pub struct RenditionSnapshot {
     pub timeline_breaks_known_from: u64,
     /// Breaches of the format's specification that players tolerate.
     pub spec_warnings: Vec<SpecWarning>,
+    /// The longest duration among the segments the read lists (HLS `EXTINF`). `None` when the
+    /// agent did not report it (an older agent) or the read listed none: the checks that need
+    /// it read unknown then, never a finding the read cannot back.
+    pub longest_segment_duration: Option<SignedDuration>,
+    /// How many segments an HLS delta update left out before the first one it lists
+    /// (`EXT-X-SKIP` `SKIPPED-SEGMENTS`), 0 for a whole playlist. `None` when the agent did not
+    /// report it: the playlist's window is then unknown, since a delta update lists only part
+    /// of it.
+    pub skipped_segments: Option<u64>,
 }
 
 /// A point where a playlist says its presentation timeline breaks (HLS `EXT-X-DISCONTINUITY`,
@@ -172,6 +181,18 @@ impl RenditionSnapshot {
 pub struct SpecWarning {
     pub line: Option<u32>,
     pub message: String,
+    /// What kind of breach it is, a stable name: the parser's code for its findings
+    /// (`segment_exceeds_target`, `duplicate_tag` and so on), or the agent's
+    /// [`Self::LADDER_TRUNCATED`]. It decides which check judges the warning. `None` from an
+    /// agent that sends none, judged as any other breach.
+    pub code: Option<String>,
+}
+
+impl SpecWarning {
+    /// The agent's code for a ladder listing more renditions than it reads: not a breach of
+    /// the specification but a limit of the probe, which keeps the endpoint degraded while it
+    /// holds (`manifest_invalid`).
+    pub const LADDER_TRUNCATED: &'static str = "ladder_truncated";
 }
 
 impl fmt::Display for SpecWarning {
@@ -358,6 +379,7 @@ mod tests {
         let warning = SpecWarning {
             line: Some(4),
             message: "EXTINF 6.6 rounds above the target duration 6".to_owned(),
+            code: Some("segment_exceeds_target".to_owned()),
         };
         assert_eq!(
             warning.to_string(),
@@ -366,6 +388,7 @@ mod tests {
         let whole = SpecWarning {
             line: None,
             message: "no EXT-X-VERSION".to_owned(),
+            code: None,
         };
         assert_eq!(whole.to_string(), "no EXT-X-VERSION");
     }
@@ -385,6 +408,8 @@ mod tests {
             timeline_breaks: Vec::new(),
             timeline_breaks_known_from: 6,
             spec_warnings: Vec::new(),
+            longest_segment_duration: Some(SignedDuration::from_secs(6)),
+            skipped_segments: Some(0),
         };
         assert_eq!(snapshot.live_edge(), Some(at("2026-11-23T10:00:06Z")));
         snapshot.newest_segment_start = None;

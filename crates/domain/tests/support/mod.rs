@@ -51,6 +51,8 @@ pub fn snapshot(sequence: u64) -> RenditionSnapshot {
         timeline_breaks: Vec::new(),
         timeline_breaks_known_from: sequence.saturating_sub(4),
         spec_warnings: Vec::new(),
+        longest_segment_duration: Some(secs(6.0)),
+        skipped_segments: Some(0),
     }
 }
 

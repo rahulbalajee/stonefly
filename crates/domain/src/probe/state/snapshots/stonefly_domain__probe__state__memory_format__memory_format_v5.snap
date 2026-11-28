@@ -32,8 +32,9 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
         "last_read_at": "2027-01-15T08:00:56.25Z",
         "spec_warnings": [
           {
+            "code": "ladder_truncated",
             "line": null,
-            "message": "no EXT-X-VERSION"
+            "message": "the ladder lists 80 renditions, more than the 64 an agent reads"
           }
         ]
       },
@@ -81,13 +82,16 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
               "count": 1,
               "newest_sequence": 219
             },
+            "longest_segment_duration": "PT6.173S",
             "mean_segment_duration": "PT5.994S",
             "newest_segment_duration": "PT6.006S",
             "newest_segment_start": "2027-01-15T08:00:54.25Z",
             "newest_sequence": 220,
             "segment_count": 5,
+            "skipped_segments": 12,
             "spec_warnings": [
               {
+                "code": "segment_exceeds_target",
                 "line": 7,
                 "message": "EXTINF 6.6 rounds above the target duration 6"
               }
@@ -180,13 +184,16 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
               "count": 1,
               "newest_sequence": 100
             },
+            "longest_segment_duration": "PT6.173S",
             "mean_segment_duration": "PT5.994S",
             "newest_segment_duration": "PT6.006S",
             "newest_segment_start": "2027-01-15T08:00:54.25Z",
             "newest_sequence": 101,
             "segment_count": 5,
+            "skipped_segments": 12,
             "spec_warnings": [
               {
+                "code": "segment_exceeds_target",
                 "line": 7,
                 "message": "EXTINF 6.6 rounds above the target duration 6"
               }

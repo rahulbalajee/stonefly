@@ -20,6 +20,7 @@ pub fn rendition_snapshot(
     let segments = &playlist.segments;
     let durations: Vec<f64> = segments.iter().map(|segment| segment.duration).collect();
     let newest = durations.last().copied().unwrap_or_default();
+    let longest = durations.iter().copied().reduce(f64::max);
     #[allow(
         clippy::cast_precision_loss,
         reason = "a playlist lists at most a few thousand segments"
@@ -63,10 +64,13 @@ pub fn rendition_snapshot(
         timeline_breaks: timeline_breaks(playlist),
         timeline_breaks_known_from: timeline_breaks_known_from(playlist),
         spec_warnings: spec_warnings(diagnostics),
+        longest_segment_duration: longest.map(seconds),
+        skipped_segments: Some(playlist.skipped_segments),
     }
 }
 
-/// The warnings among `diagnostics`, as the domain's specification breaches.
+/// The warnings among `diagnostics`, as the domain's specification breaches, each with the
+/// parser's code: the server judges each code with exactly one check.
 pub(crate) fn spec_warnings(diagnostics: &[Diagnostic]) -> Vec<SpecWarning> {
     diagnostics
         .iter()
@@ -74,6 +78,7 @@ pub(crate) fn spec_warnings(diagnostics: &[Diagnostic]) -> Vec<SpecWarning> {
         .map(|diagnostic| SpecWarning {
             line: diagnostic.line,
             message: diagnostic.message.clone(),
+            code: Some(diagnostic.code.as_str().to_owned()),
         })
         .collect()
 }

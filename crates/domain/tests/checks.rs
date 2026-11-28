@@ -1834,6 +1834,7 @@ mod validity {
         breached.spec_warnings.push(SpecWarning {
             line: Some(14),
             message: "EXTINF 6.6 rounds above the target duration 6".to_owned(),
+            code: None,
         });
         probe.read(ok_read(KEY, at(0.0), breached));
         assert_verdict(
@@ -1859,6 +1860,7 @@ mod validity {
             ladder.spec_warnings.push(SpecWarning {
                 line: Some(3),
                 message: "EXT-X-STREAM-INF has no BANDWIDTH".to_owned(),
+                code: None,
             });
         }
         probe.ladder(breached);
@@ -1894,6 +1896,7 @@ mod state_machine {
             ladder.spec_warnings.push(SpecWarning {
                 line: Some(2),
                 message: "EXT-X-STREAM-INF has no BANDWIDTH".to_owned(),
+                code: None,
             });
         }
         probe.ladder(breached);

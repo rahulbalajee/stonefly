@@ -521,6 +521,8 @@ fn playlist(when: Timestamp) -> protocol::Snapshot {
         timeline_breaks: Vec::new(),
         timeline_breaks_known_from: 996,
         spec_warnings: Vec::new(),
+        longest_segment_duration: None,
+        skipped_segments: None,
     }
 }
 
@@ -1037,6 +1039,7 @@ async fn a_probe_test_result_is_typed_and_scrubbed_of_its_profiles_secret_values
             diagnostics: vec![protocol::SpecWarning {
                 line: Some(4),
                 message: format!("the URI carries {SECRET}"),
+                code: None,
             }],
             notes: Vec::new(),
         }),

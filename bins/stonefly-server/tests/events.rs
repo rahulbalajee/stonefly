@@ -218,6 +218,8 @@ fn ok(at: Timestamp, sequence: u64) -> ReadInput {
             timeline_breaks: Vec::new(),
             timeline_breaks_known_from: sequence.saturating_sub(4),
             spec_warnings: Vec::new(),
+            longest_segment_duration: None,
+            skipped_segments: None,
         }),
     )
 }

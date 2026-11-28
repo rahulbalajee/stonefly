@@ -4,7 +4,7 @@
 
 use jiff::{SignedDuration, Timestamp};
 use stonefly_domain::probe::{SegmentGaps, TimelineBreak};
-use stonefly_infra_media::hls::{Playlist, ladder_keys, parse, rendition_snapshot};
+use stonefly_infra_media::hls::{Playlist, Severity, ladder_keys, parse, rendition_snapshot};
 
 fn snapshot(text: &str) -> stonefly_domain::probe::RenditionSnapshot {
     let parsed = parse(text.as_bytes()).unwrap();
@@ -41,6 +41,12 @@ fn a_live_playlist_gives_its_newest_segment_and_live_edge() {
     assert_eq!(snap.cadence_spread, Some(SignedDuration::from_millis(12)));
     assert!(!snap.ended);
     assert!(snap.spec_warnings.is_empty());
+    // The longest segment listed, and no delta update.
+    assert_eq!(
+        snap.longest_segment_duration,
+        Some(SignedDuration::from_millis(6006))
+    );
+    assert_eq!(snap.skipped_segments, Some(0));
 }
 
 #[test]
@@ -158,6 +164,11 @@ fn a_delta_update_knows_its_timeline_breaks_from_the_first_segment_it_lists() {
     assert!(delta.spec_warnings.is_empty(), "{:?}", delta.spec_warnings);
     assert_eq!(delta.newest_sequence, 113);
     assert_eq!(delta.segment_count, 4);
+    assert_eq!(delta.skipped_segments, Some(10));
+    assert_eq!(
+        delta.longest_segment_duration,
+        Some(SignedDuration::from_secs(6))
+    );
     assert_eq!(delta.timeline_breaks_known_from, 110);
     assert_eq!(
         delta.timeline_breaks,
@@ -232,6 +243,57 @@ fn warnings_become_specification_breaches_and_endlist_ends() {
         snap.spec_warnings[0].to_string(),
         "line 3: EXTINF 6.6 rounds to 7, above the target duration 6"
     );
+    assert_eq!(
+        snap.spec_warnings[0].code.as_deref(),
+        Some("segment_exceeds_target")
+    );
+}
+
+/// Every warning carries the parser's own code to the server, which judges each code with
+/// exactly one check; fatal findings never become warnings.
+#[test]
+fn each_warning_keeps_the_parsers_code() {
+    let text = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:6\n\
+                #EXTINF:6.6,\na.ts\nloose.ts\n#EXTINF:6,\nb.ts\n#EXT-X-MEDIA-SEQUENCE:9\n\
+                #EXT-X-DISCONTINUITY-SEQUENCE:x\n";
+    let parsed = parse(text.as_bytes()).unwrap();
+    let Playlist::Media(playlist) = &parsed.playlist else {
+        panic!("not a media playlist")
+    };
+    let expected: Vec<&str> = parsed
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Warning)
+        .map(|diagnostic| diagnostic.code.as_str())
+        .collect();
+    assert!(expected.len() >= 4, "{expected:?}");
+    for code in [
+        "duplicate_tag",
+        "segment_exceeds_target",
+        "uri_without_tag",
+        "misplaced_tag",
+    ] {
+        assert!(expected.contains(&code), "{code} missing from {expected:?}");
+    }
+    let snap = rendition_snapshot(playlist, &parsed.diagnostics);
+    let codes: Vec<&str> = snap
+        .spec_warnings
+        .iter()
+        .map(|warning| warning.code.as_deref().unwrap())
+        .collect();
+    assert_eq!(codes, expected);
+}
+
+#[test]
+fn a_playlist_without_segments_has_no_longest_segment() {
+    // Read as a live playlist that has not listed a segment yet, where the parser allows it.
+    let parsed = parse(b"#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\na.ts\n").unwrap();
+    let Playlist::Media(mut playlist) = parsed.playlist else {
+        panic!("not a media playlist")
+    };
+    playlist.segments.clear();
+    let snap = rendition_snapshot(&playlist, &[]);
+    assert_eq!(snap.longest_segment_duration, None);
 }
 
 #[test]

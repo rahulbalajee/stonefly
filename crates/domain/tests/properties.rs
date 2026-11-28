@@ -1187,21 +1187,27 @@ fn arbitrary_snapshot() -> impl Strategy<Value = RenditionSnapshot> {
         prop::option::of(-120.0..700.0_f64),
         any::<bool>(),
         prop::option::of(0.0..3.0_f64),
+        prop::option::of(0.0..14.0_f64),
+        prop::option::of(0_u64..20),
     )
         .prop_map(
-            |(target, sequence, duration, start, ended, spread)| RenditionSnapshot {
-                target_duration: secs(target),
-                newest_sequence: sequence,
-                segment_count: 5,
-                newest_segment_duration: secs(duration),
-                newest_segment_start: start.map(|start| plus(epoch(), start)),
-                mean_segment_duration: secs(duration),
-                cadence_spread: spread.map(secs),
-                ended,
-                gaps: None,
-                timeline_breaks: Vec::new(),
-                timeline_breaks_known_from: sequence.saturating_sub(4),
-                spec_warnings: Vec::new(),
+            |(target, sequence, duration, start, ended, spread, longest, skipped)| {
+                RenditionSnapshot {
+                    target_duration: secs(target),
+                    newest_sequence: sequence,
+                    segment_count: 5,
+                    newest_segment_duration: secs(duration),
+                    newest_segment_start: start.map(|start| plus(epoch(), start)),
+                    mean_segment_duration: secs(duration),
+                    cadence_spread: spread.map(secs),
+                    ended,
+                    gaps: None,
+                    timeline_breaks: Vec::new(),
+                    timeline_breaks_known_from: sequence.saturating_sub(4),
+                    spec_warnings: Vec::new(),
+                    longest_segment_duration: longest.map(secs),
+                    skipped_segments: skipped,
+                }
             },
         )
 }
