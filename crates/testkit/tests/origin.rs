@@ -1523,6 +1523,59 @@ async fn a_fault_applied_during_a_freeze_shapes_only_what_is_produced_after_it()
 }
 
 #[tokio::test]
+async fn an_inflated_target_changes_the_declared_target_duration_and_nothing_else() {
+    let harness = Harness::new();
+    let before = harness.media("720p").await;
+    assert_eq!(before.target_duration, 4);
+    harness
+        .fault(json!({"kind": "inflated_target", "target_duration": 12}))
+        .await;
+    // Clean (every EXTINF still rounds to at most the target), on every rendition, with the
+    // same segments as before: six of 4 s, 24 s, under three target durations of 12.
+    for rendition in ["720p", "540p", "360p"] {
+        let media = harness.media(rendition).await;
+        assert_eq!(media.target_duration, 12, "{rendition}");
+        assert_eq!(media.segments.len(), before.segments.len());
+        assert!(media.segments.iter().all(|segment| segment.duration == 4.0));
+    }
+    assert_eq!(harness.media("720p").await.segments, before.segments);
+    // The status keeps the stream's own target duration and lists the fault.
+    let status = harness.status().await;
+    assert_eq!(status["target_duration"], 4);
+    assert_eq!(status["faults"][0]["kind"], "inflated_target");
+    assert_eq!(status["faults"][0]["target_duration"], 12);
+
+    // A target below the segments wins while both are in force.
+    harness
+        .fault(json!({"kind": "malformed_playlist", "defect": "extinf_over_target"}))
+        .await;
+    let reply = harness.get(MEDIA).await;
+    let parsed = hls::parse(&reply.body).unwrap();
+    let Playlist::Media(media) = parsed.playlist else {
+        panic!("not a media playlist");
+    };
+    assert_eq!(media.target_duration, 3);
+
+    // One in force at a time, refused at or below the stream's own, and gone once cleared.
+    harness.clear().await;
+    harness
+        .fault(json!({"kind": "inflated_target", "target_duration": 8}))
+        .await;
+    let status = harness
+        .fault(json!({"kind": "inflated_target", "target_duration": 6}))
+        .await;
+    assert_eq!(status["faults"].as_array().unwrap().len(), 1, "{status}");
+    assert_eq!(harness.media("720p").await.target_duration, 6);
+    let refused = harness
+        .refused(json!({"kind": "inflated_target", "target_duration": 4}))
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(harness.media("720p").await.target_duration, 6);
+    harness.clear().await;
+    assert_eq!(harness.media("720p").await.target_duration, 4);
+}
+
+#[tokio::test]
 async fn malformed_playlists_break_the_way_their_defect_says() {
     let harness = Harness::new();
     let read = async |harness: &Harness| {

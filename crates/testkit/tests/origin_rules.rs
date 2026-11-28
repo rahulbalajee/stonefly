@@ -262,18 +262,21 @@ impl Probe {
                 Err(unreadable) => ReadOutcome::Failed(unreadable.into()),
             },
         };
-        // RFC 8216 section 6.3.4: reload after a target duration when the playlist changed,
-        // after half of one when it did not (or the read failed).
-        let changed = match &outcome {
+        // RFC 8216 section 6.3.4: reload after the target duration the playlist declares when
+        // it changed, after half of one when it did not (or the read failed).
+        let (changed, target) = match &outcome {
             ReadOutcome::Ok(snapshot) => {
                 let previous = self.renditions[index]
                     .newest
                     .replace(snapshot.newest_sequence);
-                previous != Some(snapshot.newest_sequence)
+                (
+                    previous != Some(snapshot.newest_sequence),
+                    snapshot.target_duration,
+                )
             }
-            ReadOutcome::Failed(_) => false,
+            ReadOutcome::Failed(_) => (false, TD),
         };
-        let wait = if changed { TD } else { TD / 2 };
+        let wait = if changed { target } else { target / 2 };
         self.renditions[index].next_reload = now.checked_add(wait).unwrap();
         let key = self.renditions[index].key.clone();
         self.observe(Observations {
@@ -816,6 +819,92 @@ async fn a_segment_over_the_target_is_an_advisory_not_an_invalid_playlist() {
     assert_eq!(probe.worst(CheckKind::ManifestInvalid), Level::Ok);
     assert_eq!(probe.worst(CheckKind::SpecBreach), Level::Ok);
     assert_eq!(probe.state.status(), Status::Up, "{}", probe.state.reason());
+}
+
+// --- target_duration_inflated, window_short ---------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn an_inflated_target_is_an_advisory_and_shortens_the_window_in_target_durations() {
+    // The built-in stream lists six segments of 4 s, 24 s. (declared target, inflated, short)
+    let cases = [
+        // 1.25 times the segments: not inflated.
+        (5, Level::Ok, Level::Ok),
+        // 1.5 times and 2 s more: inflated, at both bounds. 24 s is four targets.
+        (6, Level::Warn, Level::Ok),
+        // 24 s is exactly three targets: not short.
+        (8, Level::Warn, Level::Ok),
+        (9, Level::Warn, Level::Warn),
+        (12, Level::Warn, Level::Warn),
+    ];
+    for (target, inflated, short) in cases {
+        let mut probe = with_fault(
+            json!({"kind": "inflated_target", "target_duration": target}),
+            secs(60),
+        )
+        .await;
+        for (kind, level) in [
+            (CheckKind::TargetDurationInflated, inflated),
+            (CheckKind::WindowShort, short),
+        ] {
+            let result = probe.result(kind);
+            assert_eq!(result.verdict.level, level, "target {target}: {result:?}");
+            assert_eq!(result.severity, Severity::Advisory);
+        }
+        // Advisories only: the stream stays up, explained by nothing.
+        assert_eq!(
+            probe.state.status(),
+            Status::Up,
+            "target {target}: {}",
+            probe.state.reason()
+        );
+        let active: Vec<CheckKind> = probe.state.advisories().map(|result| result.kind).collect();
+        let expected: Vec<CheckKind> = [
+            (CheckKind::WindowShort, short),
+            (CheckKind::TargetDurationInflated, inflated),
+        ]
+        .into_iter()
+        .filter(|(_, level)| *level == Level::Warn)
+        .map(|(kind, _)| kind)
+        .collect();
+        assert_eq!(
+            sorted(active),
+            sorted(expected),
+            "target {target}: the only advisories"
+        );
+
+        probe.clear();
+        probe.run(secs(30)).await;
+        assert_eq!(probe.level(CheckKind::TargetDurationInflated), Level::Ok);
+        assert_eq!(probe.level(CheckKind::WindowShort), Level::Ok);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_inflated_target_names_the_ratio_and_the_window_it_leaves() {
+    let probe = with_fault(
+        json!({"kind": "inflated_target", "target_duration": 12}),
+        secs(60),
+    )
+    .await;
+    let inflated = &probe.result(CheckKind::TargetDurationInflated).verdict;
+    assert!(
+        inflated
+            .summary
+            .contains("target duration 12 s is 3.0 times the longest segment listed (4.0 s)"),
+        "{inflated:?}"
+    );
+    let short = &probe.result(CheckKind::WindowShort).verdict;
+    assert!(
+        short
+            .summary
+            .contains("lists 24 s (6 segments), under 3 target durations (36 s)"),
+        "{short:?}"
+    );
+}
+
+fn sorted(mut kinds: Vec<CheckKind>) -> Vec<CheckKind> {
+    kinds.sort_by_key(|kind| kind.as_str());
+    kinds
 }
 
 // --- segment_missing, segment_slow -----------------------------------------------------------

@@ -32,6 +32,11 @@
 //! | `cadence_irregular` | `irregular_cadence` |
 //! | `timestamps_ahead` | `pdt_skew` ahead |
 //! | `latency_high` | `pdt_skew` back, once the lag holds steady above six segments |
+//! | `target_duration_inflated` | `inflated_target` at 1.5 times the segment duration and 2 s more (an advisory) |
+//! | `window_short` | `inflated_target` above a third of the window's duration (an advisory) |
+//!
+//! `spec_breach` has no fault: every playlist the origin serves is clean but for the defects
+//! above, so `crates/infra-media/tests/rules.rs` drives it through the parser instead.
 //!
 //! **Media routes**, on one listener:
 //!

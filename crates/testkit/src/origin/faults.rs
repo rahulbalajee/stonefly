@@ -10,13 +10,16 @@ use std::fmt;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use super::config::{Name, StreamConfig};
+use super::config::{MAX_SEGMENT_DURATION, Name, StreamConfig};
 use super::media_clock::Moment;
 
 const MAX_DELAY: SignedDuration = SignedDuration::from_secs(60);
 const MAX_SKEW: SignedDuration = SignedDuration::from_hours(24);
 const MAX_JUMP: i64 = 1_000_000_000;
 const MAX_TOKEN_LENGTH: usize = 128;
+/// The longest target duration an `inflated_target` declares: the longest segment duration a
+/// stream may have.
+const MAX_TARGET_DURATION: u64 = MAX_SEGMENT_DURATION.as_secs().unsigned_abs();
 
 /// One injected fault, as the control API takes it: a JSON object whose `kind` names the
 /// variant, for example `{"kind": "http_status", "target": "segment", "status": 503}`.
@@ -169,11 +172,22 @@ pub enum Fault {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rendition: Option<Name>,
     },
+
+    /// Media playlists declare `target_duration` (whole seconds) in `EXT-X-TARGETDURATION`
+    /// instead of the stream's own (its segment duration rounded up), as a packager does
+    /// whose target is set by hand: the segments, their timing and the window stay as they
+    /// are. Legal, since every `EXTINF` still rounds to at most the target, but players pace
+    /// their reloads by it, and a window of `window` segments may then last less than three
+    /// target durations. Like a sequence jump's labels, it applies to every playlist served at
+    /// once, frozen and cached ones too. An `extinf_over_target` defect, which declares a
+    /// target below the segments, wins while both are in force. Above the stream's own target
+    /// duration and at most 60 s.
+    InflatedTarget { target_duration: u64 },
 }
 
 impl Fault {
     /// Every `kind` the control API knows, in declaration order.
-    pub const KINDS: [&'static str; 14] = [
+    pub const KINDS: [&'static str; 15] = [
         "stall",
         "http_status",
         "connection",
@@ -188,6 +202,7 @@ impl Fault {
         "gap",
         "irregular_cadence",
         "malformed_playlist",
+        "inflated_target",
     ];
 }
 
@@ -421,6 +436,8 @@ pub(crate) struct Effects<'f> {
     pub(crate) gaps_from: Option<u64>,
     pub(crate) cadence: Option<Cadence>,
     pub(crate) defect: Option<Defect>,
+    /// Declared instead of the stream's own target duration.
+    pub(crate) target_duration: Option<u64>,
 }
 
 impl<'f> Effects<'f> {
@@ -462,6 +479,7 @@ impl Fault {
             Self::Gap { .. } => "gap",
             Self::IrregularCadence { .. } => "irregular_cadence",
             Self::MalformedPlaylist { .. } => "malformed_playlist",
+            Self::InflatedTarget { .. } => "inflated_target",
         }
     }
 
@@ -492,7 +510,8 @@ impl Fault {
             | Self::StaleCache { .. }
             | Self::Gap { .. }
             | Self::IrregularCadence { .. }
-            | Self::MalformedPlaylist { .. } => None,
+            | Self::MalformedPlaylist { .. }
+            | Self::InflatedTarget { .. } => None,
         }
     }
 
@@ -514,7 +533,8 @@ impl Fault {
             | Self::StaleCache { .. }
             | Self::Gap { .. }
             | Self::IrregularCadence { .. }
-            | Self::MalformedPlaylist { .. } => Freeze::No,
+            | Self::MalformedPlaylist { .. }
+            | Self::InflatedTarget { .. } => Freeze::No,
         }
     }
 
@@ -537,7 +557,8 @@ impl Fault {
             | Self::PdtSkew { .. }
             | Self::Drift { .. }
             | Self::RequireToken { .. }
-            | Self::StaleCache { .. } => (None, None),
+            | Self::StaleCache { .. }
+            | Self::InflatedTarget { .. } => (None, None),
         };
         Slot {
             kind: self.kind(),
@@ -677,6 +698,17 @@ impl Fault {
                 }
                 known(rendition.as_ref())
             }
+            Self::InflatedTarget {
+                target_duration: declared,
+            } => {
+                if *declared <= target_duration || *declared > MAX_TARGET_DURATION {
+                    return invalid(format!(
+                        "target_duration {declared} must be above the stream's own target \
+                         duration of {target_duration} s and at most {MAX_TARGET_DURATION} s"
+                    ));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -767,6 +799,11 @@ impl Fault {
             Self::MalformedPlaylist { defect, rendition } => {
                 if request.target() == Target::Media && narrows(rendition.as_ref()) {
                     effects.defect = Some(*defect);
+                }
+            }
+            Self::InflatedTarget { target_duration } => {
+                if request.target() == Target::Media {
+                    effects.target_duration = Some(*target_duration);
                 }
             }
         }
@@ -927,6 +964,12 @@ mod tests {
                     rendition: Some(name("720p")),
                 },
             ),
+            (
+                r#"{"kind": "inflated_target", "target_duration": 12}"#,
+                Fault::InflatedTarget {
+                    target_duration: 12,
+                },
+            ),
         ];
         let mut kinds: Vec<&str> = Vec::new();
         for (json, expected) in cases {
@@ -963,6 +1006,11 @@ mod tests {
             r#"{"kind": "gap", "count": 3}"#,
             r#"{"kind": "irregular_cadence"}"#,
             r#"{"kind": "malformed_playlist", "defect": "on_fire"}"#,
+            r#"{"kind": "inflated_target"}"#,
+            r#"{"kind": "inflated_target", "target_duration": "12s"}"#,
+            r#"{"kind": "inflated_target", "target_duration": -1}"#,
+            r#"{"kind": "inflated_target", "target_duration": 7.5}"#,
+            r#"{"kind": "inflated_target", "target_duration": 12, "rendition": "720p"}"#,
         ] {
             assert!(fault(json).is_err(), "{json} was accepted");
         }
@@ -1041,6 +1089,19 @@ mod tests {
                 r#"{"kind": "malformed_playlist", "defect": "truncated", "rendition": "4k"}"#,
                 "no rendition",
             ),
+            // The built-in stream's own target duration is 4 s.
+            (
+                r#"{"kind": "inflated_target", "target_duration": 4}"#,
+                "above the stream's own target duration of 4 s",
+            ),
+            (
+                r#"{"kind": "inflated_target", "target_duration": 0}"#,
+                "above the stream's own",
+            ),
+            (
+                r#"{"kind": "inflated_target", "target_duration": 61}"#,
+                "at most 60 s",
+            ),
         ];
         for (json, expected) in cases {
             let parsed = fault(json).unwrap();
@@ -1064,6 +1125,8 @@ mod tests {
             r#"{"kind": "irregular_cadence", "spread": "1.47s"}"#,
             r#"{"kind": "malformed_playlist", "defect": "extinf_over_target"}"#,
             r#"{"kind": "malformed_playlist", "defect": "missing_target_duration"}"#,
+            r#"{"kind": "inflated_target", "target_duration": 5}"#,
+            r#"{"kind": "inflated_target", "target_duration": 60}"#,
         ] {
             assert!(fault(json).unwrap().validate(&stream).is_ok(), "{json}");
         }
@@ -1126,9 +1189,11 @@ mod tests {
                 r#"{"kind": "connection", "target": "segment", "mode": "reset", "rendition": "540p"}"#,
             ),
             active(r#"{"kind": "drift", "rate": 0.5}"#),
+            active(r#"{"kind": "inflated_target", "target_duration": 12}"#),
         ];
         let master = Effects::of(&faults, Request::Multivariant);
         assert_eq!(master.failure, None);
+        assert_eq!(master.target_duration, None);
         assert_eq!(master.dropped, [&name("540p")]);
         assert_eq!(master.gaps_from, None);
         assert_eq!(master.cadence, None);
@@ -1152,6 +1217,7 @@ mod tests {
             })
         );
         assert_eq!(low.defect, Some(Defect::Truncated));
+        assert_eq!(low.target_duration, Some(12));
         assert_eq!(low.gaps_from, None);
         assert_eq!(
             low.cadence,
@@ -1173,6 +1239,11 @@ mod tests {
             })
         );
         assert_eq!(Effects::of(&faults, Request::Segment("720p")).slow, None);
+        assert_eq!(
+            Effects::of(&faults, Request::Segment("720p")).target_duration,
+            None,
+            "a target duration is declared by media playlists only"
+        );
         assert_eq!(Effects::of(&faults, Request::Segment("720p")).failure, None);
         assert_eq!(
             Effects::of(&faults, Request::Segment("540p")).failure,

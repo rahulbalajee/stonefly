@@ -6,7 +6,7 @@
 use jiff::{SignedDuration, Timestamp};
 use stonefly_domain::probe::{
     CheckKind, CheckSet, EndpointState, FailureKind, FetchFailure, Judging, Level, Observations,
-    ReadOutcome, RenditionKey, RenditionRead, Status, Thresholds, Verdict,
+    ReadOutcome, RenditionKey, RenditionRead, Severity, Status, Thresholds, Verdict,
 };
 use stonefly_infra_media::hls::{Playlist, parse, rendition_snapshot};
 
@@ -310,5 +310,131 @@ fn delta_updates_read_in_time_measure_through_and_still_see_steps() {
         probe.live_edge(),
         Level::Fail,
         "falling behind real time: 85 s now, up from 25 s",
+    );
+}
+
+/// The advisories that read a playlist's own shape, judged through the parser from one read of
+/// `text`: the endpoint stays up, and only the checks in `warned` warn, each as an advisory.
+#[track_caller]
+fn judged_once(text: &str, warned: &[CheckKind]) -> EndpointState {
+    let parsed = parse(text.as_bytes()).unwrap();
+    let Playlist::Media(playlist) = &parsed.playlist else {
+        panic!("not a media playlist");
+    };
+    let snapshot = rendition_snapshot(playlist, &parsed.diagnostics);
+    let mut state = EndpointState::new();
+    state.apply(
+        &Observations {
+            rendition_reads: vec![RenditionRead {
+                rendition: RenditionKey::parse("720p.m3u8").unwrap(),
+                started_at: Server::epoch(),
+                elapsed: SignedDuration::from_millis(READ_MS),
+                outcome: ReadOutcome::Ok(snapshot),
+            }],
+            clock_offset: Some(SignedDuration::ZERO),
+            ..Observations::default()
+        },
+        &Judging::new(&CheckSet::transport(), &Thresholds::default()),
+    );
+    let advisories = [
+        CheckKind::WindowShort,
+        CheckKind::TargetDurationInflated,
+        CheckKind::SegmentExceedsTarget,
+        CheckKind::SpecBreach,
+    ];
+    for kind in advisories {
+        let result = state.result(kind).unwrap();
+        let expected = if warned.contains(&kind) {
+            Level::Warn
+        } else {
+            Level::Ok
+        };
+        assert_eq!(result.verdict.level, expected, "{kind}: {result:?}\n{text}");
+        assert_eq!(result.severity, Severity::Advisory);
+    }
+    assert_eq!(
+        state
+            .result(CheckKind::ManifestInvalid)
+            .unwrap()
+            .verdict
+            .level,
+        Level::Ok
+    );
+    assert_eq!(state.status(), Status::Up, "{}\n{text}", state.reason());
+    state
+}
+
+/// A live media playlist: `count` segments of `extinf` seconds under `target`, the first
+/// `skipped` of the window left out by a delta update, and `extra` header lines.
+fn shaped(target: u64, extinf: &str, count: u64, skipped: u64, extra: &str) -> String {
+    let mut text = format!(
+        "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:{target}\n{extra}\
+         #EXT-X-SERVER-CONTROL:CAN-SKIP-UNTIL={}\n#EXT-X-MEDIA-SEQUENCE:{FIRST}\n",
+        6 * target
+    );
+    if skipped > 0 {
+        text.push_str(&format!("#EXT-X-SKIP:SKIPPED-SEGMENTS={skipped}\n"));
+    }
+    for sequence in FIRST + skipped..FIRST + skipped + count {
+        text.push_str(&format!("#EXTINF:{extinf},\nseg{sequence}.ts\n"));
+    }
+    text
+}
+
+#[test]
+fn a_window_under_three_target_durations_is_an_advisory_unless_a_delta_update_skipped_it() {
+    // Two segments of 6 s, 12 s, under 18 s.
+    let short = judged_once(&shaped(6, "6.0", 2, 0, ""), &[CheckKind::WindowShort]);
+    assert!(
+        short
+            .result(CheckKind::WindowShort)
+            .unwrap()
+            .verdict
+            .summary
+            .contains("lists 12 s (2 segments), under 3 target durations (18 s)")
+    );
+    judged_once(&shaped(6, "6.0", 3, 0, ""), &[]);
+    // The same two listed in full by a delta update that skipped ten: 72 s.
+    let delta = judged_once(&shaped(6, "6.0", 2, 10, ""), &[]);
+    assert!(
+        delta
+            .result(CheckKind::WindowShort)
+            .unwrap()
+            .verdict
+            .summary
+            .contains("2 segments listed, 10 skipped")
+    );
+}
+
+#[test]
+fn a_target_far_above_the_longest_segment_is_an_advisory() {
+    // VBL-193's shape: a target of 12 on 6 s segments, five listed (30 s, under 36 s).
+    judged_once(
+        &shaped(12, "6.000", 5, 0, ""),
+        &[CheckKind::TargetDurationInflated, CheckKind::WindowShort],
+    );
+    // A target of the segment duration plus one is healthy.
+    judged_once(&shaped(7, "6.000", 5, 0, ""), &[]);
+}
+
+#[test]
+fn a_segment_over_the_target_and_other_breaches_are_each_one_advisory() {
+    // An EXTINF that rounds to 7 under a target of 6: segment_exceeds_target only.
+    judged_once(
+        &shaped(6, "6.6", 5, 0, ""),
+        &[CheckKind::SegmentExceedsTarget],
+    );
+    // A tag that may appear once appears twice: a breach players tolerate, spec_breach only.
+    let breached = judged_once(
+        &shaped(6, "6.0", 5, 0, "#EXT-X-TARGETDURATION:6\n"),
+        &[CheckKind::SpecBreach],
+    );
+    assert!(
+        breached
+            .result(CheckKind::SpecBreach)
+            .unwrap()
+            .verdict
+            .summary
+            .contains("1 specification breach(es) players tolerate, first at line 4")
     );
 }

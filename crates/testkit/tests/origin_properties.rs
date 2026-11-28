@@ -90,6 +90,8 @@ fn fault() -> impl Strategy<Value = Value> {
         pdt_skew(),
         Just(json!({"kind": "require_token", "token": "tok"})),
         (1i64..40_000).prop_map(|millis| json!({"kind": "stale_cache", "ttl": format!("{millis}ms")})),
+        // At or below the stream's own target duration it is refused, which must change nothing.
+        (1u64..20).prop_map(|target| json!({"kind": "inflated_target", "target_duration": target})),
     ]
 }
 
@@ -398,7 +400,8 @@ fn held(faults: &[ActiveFault], rendition: &str, epoch: Timestamp, now: Timestam
             | Fault::RequireToken { .. }
             | Fault::Gap { .. }
             | Fault::IrregularCadence { .. }
-            | Fault::MalformedPlaylist { .. } => {}
+            | Fault::MalformedPlaylist { .. }
+            | Fault::InflatedTarget { .. } => {}
         }
     }
     held

@@ -75,6 +75,8 @@ pub(crate) struct MediaInputs<'a> {
     pub(crate) gaps_from: Option<u64>,
     pub(crate) cadence: Option<Cadence>,
     pub(crate) defect: Option<Defect>,
+    /// Declared instead of the stream's own target duration.
+    pub(crate) target_duration: Option<u64>,
 }
 
 /// The media playlist as served: the model rendered, then broken as a
@@ -89,6 +91,7 @@ pub(crate) fn media_playlist(inputs: &MediaInputs<'_>) -> String {
             playlist.end_list = false;
             playlist.render()
         }
+        // Rendered after the model, so it wins over an inflated target.
         Some(Defect::ExtinfOverTarget) => {
             playlist.target_duration = rounded_seconds(inputs.timeline.segment_duration())
                 .saturating_sub(1)
@@ -138,7 +141,9 @@ fn media_model(inputs: &MediaInputs<'_>) -> MediaPlaylist {
         .collect();
     MediaPlaylist {
         version: Some(VERSION),
-        target_duration: inputs.timeline.target_duration(),
+        target_duration: inputs
+            .target_duration
+            .unwrap_or_else(|| inputs.timeline.target_duration()),
         media_sequence: published(inputs.window.first, inputs.sequence_offset).unwrap_or(0),
         discontinuity_sequence: inputs
             .steps
