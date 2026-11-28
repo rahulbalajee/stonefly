@@ -82,6 +82,11 @@ impl PlaybackUrl {
         self.0.as_str()
     }
 
+    /// The URL as parsed: its path, query and their pieces as the fetcher sends them.
+    pub fn as_url(&self) -> &Url {
+        &self.0
+    }
+
     /// The host as written in the URL, IPv6 literals in brackets. Safe to log and audit, unlike
     /// the path and query, which may carry tokens.
     pub fn host(&self) -> &str {

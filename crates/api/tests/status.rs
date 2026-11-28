@@ -25,8 +25,8 @@ use stonefly_application::agents::{AgentDirectory, ProbeTestService};
 use stonefly_application::audit::{AuditActor, AuditEntry};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::monitoring::{
-    AuthProfileService, ChannelService, CreateAuthProfile, EndpointService, ProbeProfileService,
-    RecordScrubber,
+    AuthProfileService, ChannelService, CreateAuthProfile, EndpointService, EndpointUrlService,
+    ProbeProfileService, RecordScrubber,
 };
 use stonefly_application::ports::{
     AgentCap, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository, Bucket,
@@ -42,6 +42,7 @@ use stonefly_domain::monitoring::{
     StaticCredential,
 };
 use stonefly_domain::probe::{CheckKind, CheckResult, Level, RenditionKey, Status, Verdict};
+use stonefly_infra_http::Redaction;
 use stonefly_protocol as protocol;
 use stonefly_testkit::{
     FakeCipher, FakeStatusFeed, FixedClock, InMemoryAgentStore, InMemoryIdentityStore,
@@ -139,6 +140,11 @@ impl Api {
                 monitoring.clone(),
                 self.clock.clone(),
                 self.ids.clone(),
+            )),
+            endpoint_urls: Arc::new(EndpointUrlService::new(
+                monitoring.clone(),
+                monitoring.clone(),
+                Arc::new(Redaction::new()),
             )),
             auth_profiles: Arc::new(AuthProfileService::new(
                 monitoring.clone(),

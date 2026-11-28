@@ -3,7 +3,7 @@ use std::sync::Arc;
 use stonefly_application::agents::{AgentDirectory, ProbeTestService};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::monitoring::{
-    AuthProfileService, ChannelService, EndpointService, ProbeProfileService,
+    AuthProfileService, ChannelService, EndpointService, EndpointUrlService, ProbeProfileService,
 };
 use stonefly_application::status::StatusService;
 
@@ -17,6 +17,8 @@ pub struct AppState {
     pub auth: Arc<dyn Authenticator>,
     pub channels: Arc<ChannelService>,
     pub endpoints: Arc<EndpointService>,
+    /// Copy full URL: a request log's URL filled back from its endpoint's.
+    pub endpoint_urls: Arc<EndpointUrlService>,
     pub auth_profiles: Arc<AuthProfileService>,
     pub probe_profiles: Arc<ProbeProfileService>,
     pub status: Arc<StatusService>,

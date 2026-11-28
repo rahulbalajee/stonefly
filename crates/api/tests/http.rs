@@ -21,10 +21,12 @@ use stonefly_api::{
 use stonefly_application::agents::{AgentDirectory, ProbeTestService};
 use stonefly_application::identity::{IdentityService, ProvisionUser};
 use stonefly_application::monitoring::{
-    AuthProfileService, ChannelService, EndpointService, ProbeProfileService, RecordScrubber,
+    AuthProfileService, ChannelService, EndpointService, EndpointUrlService, ProbeProfileService,
+    RecordScrubber,
 };
 use stonefly_application::status::{EventSettings, StatusEvents, StatusService, StatusSettings};
 use stonefly_domain::identity::{DisplayName, Email, Role, TenantName, TenantSlug};
+use stonefly_infra_http::Redaction;
 use stonefly_testkit::{
     FakeCipher, FakeStatusFeed, FixedClock, InMemoryAgentStore, InMemoryIdentityStore,
     InMemoryMonitoringStore, InMemoryStatusStore, SequentialIds, SwitchableCheck,
@@ -79,6 +81,11 @@ fn api() -> (Router, Arc<InMemoryIdentityStore>) {
             monitoring.clone(),
             clock.clone(),
             ids.clone(),
+        )),
+        endpoint_urls: Arc::new(EndpointUrlService::new(
+            monitoring.clone(),
+            monitoring.clone(),
+            Arc::new(Redaction::new()),
         )),
         auth_profiles: Arc::new(AuthProfileService::new(
             monitoring.clone(),
