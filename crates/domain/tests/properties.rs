@@ -39,10 +39,10 @@ use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 use stonefly_domain::probe::{
     CadenceIrregular, Check, CheckKind, CheckSet, CheckSeverities, EndpointState, FailureKind,
-    FetchFailure, Judging, Level, LiveEdge, ManifestInvalid, ManifestUnreachable, Observations,
-    PlaylistStalled, ProductionRate, ReadOutcome, RenditionMissing, RenditionRead,
+    FetchFailure, Judging, LatencyHigh, Level, LiveEdge, ManifestInvalid, ManifestUnreachable,
+    Observations, PlaylistStalled, ProductionRate, ReadOutcome, RenditionMissing, RenditionRead,
     RenditionSnapshot, SegmentMissing, SegmentSlow, Severity, Status, StatusChange, StreamEnded,
-    Thresholds,
+    Thresholds, TimestampsAhead,
 };
 use support::sim::{
     ClockStep, Origin, Pacing, Served, Slow, Spread, agent_reads, agent_reads_paced,
@@ -1085,6 +1085,8 @@ fn transport_checks() -> Vec<Box<dyn Check>> {
         Box::new(SegmentSlow),
         Box::new(RenditionMissing),
         Box::new(CadenceIrregular),
+        Box::new(TimestampsAhead),
+        Box::new(LatencyHigh),
     ];
     // A kind missing here would make the advisory property pass for it without trying it.
     let kinds: Vec<CheckKind> = checks.iter().map(|check| check.kind()).collect();

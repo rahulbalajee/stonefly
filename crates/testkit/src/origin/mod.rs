@@ -24,11 +24,13 @@
 //! | `stream_ended` | `end_list` |
 //! | `playlist_stalled` | `stall` (all or one rendition), `stale_cache` with a `ttl` over 2.5 target durations (warn) |
 //! | `production_rate` | `drift` below 0.4, a `sequence_jump` either way, clearing a long `drift` |
-//! | `live_edge` | `drift` (growing lag), `stall`, `pdt_skew` (a step: falling behind, then a steady lag, or ahead; with `discontinuity`, measured afresh, then a steady lag) |
+//! | `live_edge` | `drift` (growing lag), `stall`, `pdt_skew` (a step back: falling behind, then a steady lag; with `discontinuity`, measured afresh) |
 //! | `segment_missing` | `http_status` or `connection` (`reset`, `close_mid_body`) on segments, `gap` |
 //! | `segment_slow` | `slow_segments` (`first_byte` or `throttle`), `connection` `hang` on segments |
 //! | `rendition_missing` | `drop_rendition`, `http_status` or `connection` on one rendition |
 //! | `cadence_irregular` | `irregular_cadence` |
+//! | `timestamps_ahead` | `pdt_skew` ahead |
+//! | `latency_high` | `pdt_skew` back, once the lag holds steady above six segments |
 //!
 //! **Media routes**, on one listener:
 //!

@@ -144,9 +144,11 @@ pub struct Thresholds {
     /// Lag, in segment durations, above which growth fails the check. Below it the stream is
     /// tracking real time whatever the trend says.
     pub lag_behind_segments: f64,
-    /// A steady lag above this many segment durations: warn (unusual latency, not a stall).
+    /// A steady lag above this many segment durations: `latency_high` warns (unusual latency,
+    /// not a stall).
     pub lag_steady_warn_segments: f64,
-    /// Timestamps ahead of the clock by more than this many segment durations: warn.
+    /// Timestamps ahead of the clock by more than this many segment durations:
+    /// `timestamps_ahead` warns.
     pub lag_ahead_segments: f64,
     /// Live-edge lag is judged only when the agent's clock is within this of the server's.
     pub clock_offset_max: SignedDuration,

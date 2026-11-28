@@ -14,7 +14,7 @@ use std::ops::Range;
 use jiff::SignedDuration;
 use stonefly_domain::probe::{
     CheckKind, CheckSet, EndpointState, FailureKind, LadderOutcome, Level, Observations,
-    PlaylistStalled, SegmentGaps, SpecWarning, Status, StreamEnded, Thresholds,
+    PlaylistStalled, SegmentGaps, Severity, SpecWarning, Status, StreamEnded, Thresholds,
 };
 use support::{
     KEY, Probe, READ_TIME, assert_verdict, failed_read, known_from, ladder, ladder_failed, ok_read,
@@ -391,20 +391,17 @@ mod live_edge {
     }
 
     #[test]
-    fn timestamps_ahead_of_the_clock_warn_beyond_one_segment() {
+    fn timestamps_ahead_of_the_clock_are_not_the_live_edges_to_judge() {
+        // Ahead of the clock the live edge is not behind: timestamps_ahead says how far.
         let mut probe = Probe::default();
-        probe.read(ok_read(KEY, at(0.0), with_lag(snapshot(1), at(0.1), -3.0)));
+        probe.read(ok_read(KEY, at(0.0), with_lag(snapshot(1), at(0.1), -9.0)));
         assert_verdict(
             probe.verdict(CheckKind::LiveEdge),
             Level::Ok,
-            "within one segment",
+            "9 s ahead of the clock (judged by timestamps_ahead)",
         );
-        probe.read(ok_read(KEY, at(6.0), with_lag(snapshot(2), at(6.1), -9.0)));
-        assert_verdict(
-            probe.verdict(CheckKind::LiveEdge),
-            Level::Warn,
-            "9 s ahead of the clock",
-        );
+        assert_eq!(probe.verdict(CheckKind::TimestampsAhead).level, Level::Warn);
+        assert_eq!(probe.status(), Status::Up);
     }
 
     #[test]
@@ -445,14 +442,21 @@ mod live_edge {
         steady_lag(&mut probe, 0.0, 100, 30.0);
         probe.read(lagging(120.0, 120, 43.5));
         probe.read(lagging(126.0, 121, 43.5));
-        assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Warn, "steady");
+        assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Ok, "steady");
+        assert_verdict(probe.verdict(CheckKind::LatencyHigh), Level::Warn, "steady");
         probe.read(lagging(132.0, 122, 43.7));
-        assert_eq!(probe.verdict(CheckKind::LiveEdge).level, Level::Warn);
+        assert_eq!(probe.verdict(CheckKind::LiveEdge).level, Level::Ok);
         probe.read(lagging(138.0, 123, 43.7));
         assert_verdict(
             probe.verdict(CheckKind::LiveEdge),
             Level::Fail,
             "falling behind real time: 44 s now, up from 30 s 138 s ago",
+        );
+        // Not a steady latency once it grows: the live edge judges it.
+        assert_verdict(
+            probe.verdict(CheckKind::LatencyHigh),
+            Level::Unknown,
+            "growing (judged by live_edge)",
         );
         assert_eq!(probe.status(), Status::Down);
     }
@@ -542,8 +546,9 @@ mod live_edge {
         );
         // Once the new timeline spans the trend's minimum (48 s), its lag is a steady latency.
         after_break(&mut probe, 144.0, 124, 8, 85.0, 120, -60.0);
+        assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Ok, "steady");
         assert_verdict(
-            probe.verdict(CheckKind::LiveEdge),
+            probe.verdict(CheckKind::LatencyHigh),
             Level::Warn,
             "steady (85 to 85 s over the last 66 s)",
         );
@@ -556,7 +561,7 @@ mod live_edge {
         // timeline say nothing about the new one, so the trend no longer spans both.
         let mut probe = Probe::default();
         steady_lag(&mut probe, 0.0, 100, 60.0);
-        assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Warn, "steady");
+        assert_verdict(probe.verdict(CheckKind::LatencyHigh), Level::Warn, "steady");
         after_break(&mut probe, 120.0, 120, 4, 40.0, 120, 20.0);
         assert_verdict(
             probe.verdict(CheckKind::LiveEdge),
@@ -566,7 +571,7 @@ mod live_edge {
         );
         after_break(&mut probe, 144.0, 124, 8, 40.0, 120, 20.0);
         assert_verdict(
-            probe.verdict(CheckKind::LiveEdge),
+            probe.verdict(CheckKind::LatencyHigh),
             Level::Warn,
             "steady (40 to 40 s",
         );
@@ -649,7 +654,7 @@ mod live_edge {
             probe.read(ok_read(KEY, at(offset), long));
         }
         assert_verdict(
-            probe.verdict(CheckKind::LiveEdge),
+            probe.verdict(CheckKind::LatencyHigh),
             Level::Warn,
             "steady (85 to 85 s over the last 66 s)",
         );
@@ -688,7 +693,8 @@ mod live_edge {
         let mut probe = Probe::default();
         steady_lag(&mut probe, 0.0, 100, 25.0);
         after_break(&mut probe, 120.0, 120, 12, 85.0, 120, -60.0);
-        assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Warn, "steady");
+        assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Ok, "steady");
+        assert_verdict(probe.verdict(CheckKind::LatencyHigh), Level::Warn, "steady");
         assert!(probe.changes.iter().all(|change| change.to != Status::Down));
         // The lag now grows 2 s with every 6 s segment. A sighting is the lag less the 6.1 s
         // since the previous read; above 85 s plus a segment and the margin (92.5 s) at two
@@ -759,7 +765,7 @@ mod live_edge {
         );
         reads_after_refusal(&mut probe, 4..12, 85.0, 3);
         assert_verdict(
-            probe.verdict(CheckKind::LiveEdge),
+            probe.verdict(CheckKind::LatencyHigh),
             Level::Warn,
             "steady (85 to 85 s over the last 66 s)",
         );
@@ -849,17 +855,161 @@ mod live_edge {
                 assert!(!verdict.summary.contains(claim), "{offset}: {verdict:?}");
             }
             // Past the stall warning (2.5 target durations) nothing calls the lag steady.
+            let latency = probe.verdict(CheckKind::LatencyHigh);
             if offset - 114.0 > 15.0 {
                 assert!(!verdict.summary.contains("steady"), "{offset}: {verdict:?}");
+                assert!(!latency.summary.contains("steady"), "{offset}: {latency:?}");
+                assert_eq!(latency.level, Level::Unknown, "{offset}: {latency:?}");
             }
         }
         assert_verdict(
             probe.verdict(CheckKind::LiveEdge),
-            Level::Warn,
+            Level::Ok,
+            "live edge 76 s behind real time while the playlist has listed no new segment for \
+             51 s (judged by playlist_stalled)",
+        );
+        assert_verdict(
+            probe.verdict(CheckKind::LatencyHigh),
+            Level::Unknown,
             "live edge 76 s behind real time and rising: the playlist has listed no new segment \
              for 51 s (judged by playlist_stalled)",
         );
         assert_eq!(probe.verdict(CheckKind::PlaylistStalled).level, Level::Fail);
+    }
+}
+
+/// Timestamps that run ahead of the clock: split from the live edge, an advisory by default.
+mod timestamps_ahead {
+    use super::*;
+
+    #[test]
+    fn warns_only_beyond_one_segment_ahead() {
+        // 6 s segments: exactly one segment ahead is still within it.
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), with_lag(snapshot(1), at(0.1), -6.0)));
+        assert_verdict(
+            probe.verdict(CheckKind::TimestampsAhead),
+            Level::Ok,
+            "6 s ahead of the clock, within one segment",
+        );
+        probe.read(ok_read(KEY, at(6.0), with_lag(snapshot(2), at(6.1), -6.1)));
+        assert_verdict(
+            probe.verdict(CheckKind::TimestampsAhead),
+            Level::Warn,
+            "playlist timestamps run 6 s ahead of the clock",
+        );
+        probe.read(ok_read(KEY, at(12.0), with_lag(snapshot(3), at(12.1), 4.0)));
+        assert_verdict(
+            probe.verdict(CheckKind::TimestampsAhead),
+            Level::Ok,
+            "not ahead of the clock",
+        );
+    }
+
+    #[test]
+    fn an_advisory_by_default_that_leaves_the_stream_up() {
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), with_lag(snapshot(1), at(0.1), -9.0)));
+        let result = probe.state.result(CheckKind::TimestampsAhead).unwrap();
+        assert_eq!(result.severity, Severity::Advisory);
+        assert_eq!(probe.status(), Status::Up);
+        assert_eq!(probe.state.reason(), "all checks pass");
+        let advisories: Vec<_> = probe.state.advisories().map(|r| r.kind).collect();
+        assert_eq!(advisories, [CheckKind::TimestampsAhead]);
+    }
+
+    #[test]
+    fn without_a_measured_lag_it_cannot_judge() {
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        assert_verdict(
+            probe.verdict(CheckKind::TimestampsAhead),
+            Level::Unknown,
+            "no EXT-X-PROGRAM-DATE-TIME",
+        );
+        let mut probe = Probe {
+            clock_offset: Some(secs(-1.5)),
+            ..Probe::default()
+        };
+        probe.read(ok_read(KEY, at(0.0), with_lag(snapshot(1), at(0.1), -9.0)));
+        assert_verdict(
+            probe.verdict(CheckKind::TimestampsAhead),
+            Level::Unknown,
+            "-1.5 s off the server",
+        );
+        let mut ended = with_lag(snapshot(2), at(6.1), -9.0);
+        ended.ended = true;
+        probe.read(ok_read(KEY, at(6.0), ended));
+        assert_verdict(
+            probe.verdict(CheckKind::TimestampsAhead),
+            Level::Unknown,
+            "stream ended",
+        );
+    }
+}
+
+/// A steady lag above six segment durations: split from the live edge, an advisory by default.
+mod latency_high {
+    use super::*;
+
+    /// Twenty reads 6 s apart from 0 s, each listing a new segment, the lag steady at `lag`.
+    fn steady_at(lag: f64) -> Probe {
+        let mut probe = Probe::default();
+        for index in 0..20_u32 {
+            let offset = 6.0 * f64::from(index);
+            let completed = at(offset + READ_TIME);
+            probe.read(ok_read(
+                KEY,
+                at(offset),
+                with_lag(snapshot(100 + u64::from(index)), completed, lag),
+            ));
+        }
+        probe
+    }
+
+    #[test]
+    fn warns_only_above_six_segments_held_steady() {
+        // 6 s segments: 36 s is exactly six, 36.1 s just above.
+        let probe = steady_at(36.0);
+        assert_verdict(
+            probe.verdict(CheckKind::LatencyHigh),
+            Level::Ok,
+            "36 s behind real time, within 6 segments",
+        );
+        let probe = steady_at(36.1);
+        assert_verdict(
+            probe.verdict(CheckKind::LatencyHigh),
+            Level::Warn,
+            "live edge 36 s behind real time and steady (36 to 36 s over the last 114 s): \
+             unusually high latency",
+        );
+        assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Ok, "steady");
+        assert_eq!(probe.status(), Status::Up);
+        let result = probe.state.result(CheckKind::LatencyHigh).unwrap();
+        assert_eq!(result.severity, Severity::Advisory);
+        assert!(result.is_advisory());
+    }
+
+    #[test]
+    fn a_high_lag_is_measured_before_it_is_called_steady() {
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), with_lag(snapshot(1), at(0.1), 40.0)));
+        assert_verdict(
+            probe.verdict(CheckKind::LatencyHigh),
+            Level::Unknown,
+            "measuring whether it is steady",
+        );
+    }
+
+    #[test]
+    fn without_a_measured_lag_it_cannot_judge() {
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        assert_verdict(
+            probe.verdict(CheckKind::LatencyHigh),
+            Level::Unknown,
+            "no EXT-X-PROGRAM-DATE-TIME",
+        );
     }
 }
 
@@ -1357,6 +1507,20 @@ mod cadence {
             probe.verdict(CheckKind::CadenceIrregular).level,
             Level::Unknown
         );
+    }
+
+    #[test]
+    fn an_irregular_cadence_is_an_advisory_and_leaves_the_stream_up() {
+        // An ad cue split cuts a short segment and the next one long: viewers see nothing.
+        let mut probe = Probe::default();
+        let mut irregular = snapshot(1);
+        irregular.cadence_spread = Some(secs(2.336));
+        probe.read(ok_read(KEY, at(0.0), irregular));
+        let result = probe.state.result(CheckKind::CadenceIrregular).unwrap();
+        assert_eq!(result.verdict.level, Level::Warn);
+        assert_eq!(result.severity, Severity::Advisory);
+        assert_eq!(probe.status(), Status::Up);
+        assert_eq!(probe.state.reason(), "all checks pass");
     }
 }
 

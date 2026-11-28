@@ -190,7 +190,14 @@ fn recover_after_refused_reads(server: Server, last_before: u64, afresh: &str) -
             assert_verdict(probe.live_edge(), Level::Unknown, afresh);
         }
     }
-    assert_verdict(probe.live_edge(), Level::Warn, "steady (85 to 85 s");
+    // The new timeline's lag is a steady 85 s: no fault for the live edge, an advisory for
+    // latency_high.
+    assert_verdict(probe.live_edge(), Level::Ok, "steady");
+    assert_verdict(
+        &probe.state.result(CheckKind::LatencyHigh).unwrap().verdict,
+        Level::Warn,
+        "steady (85 to 85 s",
+    );
     probe
 }
 

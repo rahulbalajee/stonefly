@@ -36,12 +36,14 @@ pub enum CheckKind {
     SegmentSlow,
     RenditionMissing,
     CadenceIrregular,
+    TimestampsAhead,
+    LatencyHigh,
 }
 
 impl CheckKind {
-    /// In the order a status reason is chosen: the first failing (or warning) kind in this
-    /// list explains the status.
-    pub const ALL: [Self; 10] = [
+    /// In the order a status reason is chosen: the first kind in this list whose result causes
+    /// the status explains it. A new kind goes at the end, so no existing reason changes order.
+    pub const ALL: [Self; 12] = [
         Self::ManifestUnreachable,
         Self::ManifestInvalid,
         Self::StreamEnded,
@@ -52,6 +54,8 @@ impl CheckKind {
         Self::SegmentSlow,
         Self::RenditionMissing,
         Self::CadenceIrregular,
+        Self::TimestampsAhead,
+        Self::LatencyHigh,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -66,6 +70,8 @@ impl CheckKind {
             Self::SegmentSlow => "segment_slow",
             Self::RenditionMissing => "rendition_missing",
             Self::CadenceIrregular => "cadence_irregular",
+            Self::TimestampsAhead => "timestamps_ahead",
+            Self::LatencyHigh => "latency_high",
         }
     }
 
@@ -75,7 +81,9 @@ impl CheckKind {
 
     /// The worst its findings may do when no probe profile says otherwise (ADR 0012,
     /// "Severity"). `down` for what stops viewers watching, `degraded` for checks that only
-    /// warn of viewers affected now or soon.
+    /// warn of viewers affected now or soon, `advisory` for facts that do not hurt playback
+    /// today: an irregular cadence (ad cue splits cut segments on healthy streams), timestamps
+    /// ahead of the clock, a steady high latency.
     pub fn default_severity(self) -> Severity {
         match self {
             Self::ManifestUnreachable
@@ -84,9 +92,11 @@ impl CheckKind {
             | Self::PlaylistStalled
             | Self::LiveEdge
             | Self::SegmentMissing
-            | Self::SegmentSlow
-            | Self::CadenceIrregular => Severity::Down,
+            | Self::SegmentSlow => Severity::Down,
             Self::ProductionRate | Self::RenditionMissing => Severity::Degraded,
+            Self::CadenceIrregular | Self::TimestampsAhead | Self::LatencyHigh => {
+                Severity::Advisory
+            }
         }
     }
 }
@@ -406,14 +416,44 @@ mod tests {
     #[test]
     fn every_kind_has_a_default_severity() {
         let degraded = [CheckKind::ProductionRate, CheckKind::RenditionMissing];
+        let advisory = [
+            CheckKind::CadenceIrregular,
+            CheckKind::TimestampsAhead,
+            CheckKind::LatencyHigh,
+        ];
         for kind in CheckKind::ALL {
             let expected = if degraded.contains(&kind) {
                 Severity::Degraded
+            } else if advisory.contains(&kind) {
+                Severity::Advisory
             } else {
                 Severity::Down
             };
             assert_eq!(kind.default_severity(), expected, "{kind}");
         }
+    }
+
+    #[test]
+    fn new_kinds_follow_every_existing_one_in_reason_order() {
+        // Stored names and the order a reason is chosen in never change for existing kinds.
+        let names: Vec<_> = CheckKind::ALL.iter().map(|kind| kind.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "manifest_unreachable",
+                "manifest_invalid",
+                "stream_ended",
+                "playlist_stalled",
+                "production_rate",
+                "live_edge",
+                "segment_missing",
+                "segment_slow",
+                "rendition_missing",
+                "cadence_irregular",
+                "timestamps_ahead",
+                "latency_high",
+            ]
+        );
     }
 
     #[test]
