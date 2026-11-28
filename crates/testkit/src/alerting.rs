@@ -40,39 +40,80 @@ trait ConfigRow: Clone {
     fn unique_name(&self) -> Option<String>;
 }
 
-macro_rules! config_row {
-    ($type:ty, $name:expr) => {
-        impl ConfigRow for $type {
-            fn uuid(&self) -> Uuid {
-                self.id().as_uuid()
-            }
-            fn tenant(&self) -> TenantId {
-                self.tenant_id()
-            }
-            fn row_version(&self) -> i64 {
-                self.version()
-            }
-            fn unique_name(&self) -> Option<String> {
-                #[allow(clippy::redundant_closure_call, reason = "one macro for five tables")]
-                ($name)(self)
-            }
-        }
-    };
+impl ConfigRow for AlertRule {
+    fn uuid(&self) -> Uuid {
+        self.id().as_uuid()
+    }
+    fn tenant(&self) -> TenantId {
+        self.tenant_id()
+    }
+    fn row_version(&self) -> i64 {
+        self.version()
+    }
+    fn unique_name(&self) -> Option<String> {
+        Some(self.name().as_str().to_owned())
+    }
 }
 
-config_row!(AlertRule, |rule: &AlertRule| Some(
-    rule.name().as_str().to_owned()
-));
-config_row!(NotificationChannel, |channel: &NotificationChannel| Some(
-    channel.name().as_str().to_owned()
-));
-config_row!(Route, |route: &Route| Some(
-    route.name().as_str().to_owned()
-));
-config_row!(Mute, |_: &Mute| None);
-config_row!(Schedule, |schedule: &Schedule| Some(
-    schedule.name().as_str().to_owned()
-));
+impl ConfigRow for NotificationChannel {
+    fn uuid(&self) -> Uuid {
+        self.id().as_uuid()
+    }
+    fn tenant(&self) -> TenantId {
+        self.tenant_id()
+    }
+    fn row_version(&self) -> i64 {
+        self.version()
+    }
+    fn unique_name(&self) -> Option<String> {
+        Some(self.name().as_str().to_owned())
+    }
+}
+
+impl ConfigRow for Route {
+    fn uuid(&self) -> Uuid {
+        self.id().as_uuid()
+    }
+    fn tenant(&self) -> TenantId {
+        self.tenant_id()
+    }
+    fn row_version(&self) -> i64 {
+        self.version()
+    }
+    fn unique_name(&self) -> Option<String> {
+        Some(self.name().as_str().to_owned())
+    }
+}
+
+impl ConfigRow for Mute {
+    fn uuid(&self) -> Uuid {
+        self.id().as_uuid()
+    }
+    fn tenant(&self) -> TenantId {
+        self.tenant_id()
+    }
+    fn row_version(&self) -> i64 {
+        self.version()
+    }
+    fn unique_name(&self) -> Option<String> {
+        None
+    }
+}
+
+impl ConfigRow for Schedule {
+    fn uuid(&self) -> Uuid {
+        self.id().as_uuid()
+    }
+    fn tenant(&self) -> TenantId {
+        self.tenant_id()
+    }
+    fn row_version(&self) -> i64 {
+        self.version()
+    }
+    fn unique_name(&self) -> Option<String> {
+        Some(self.name().as_str().to_owned())
+    }
+}
 
 #[derive(Debug, Clone)]
 struct Row<T> {
