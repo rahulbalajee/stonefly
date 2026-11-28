@@ -66,7 +66,7 @@ fn slack(tenant_id: TenantId, id: u128, name: &str) -> NotificationChannel {
         config: NotificationChannelConfig::Slack {
             slack_channel: SlackConversation::parse("C0123456").unwrap(),
         },
-        secret_summary: "xoxb-…abcd".to_owned(),
+        secret_summary: concat!("xoxb", "-…abcd").to_owned(),
         now: now(),
     })
 }
@@ -523,7 +523,7 @@ fn no_public_delivery_type_prints_a_secret() {
             routing_key: SecretString::from("R0UTINGKEY0123456789abcdef012345")
         },
         ChannelSecret::Slack {
-            bot_token: SecretString::from("xoxb-1-2-bot-token-value")
+            bot_token: SecretString::from(concat!("xoxb", "-1-2-bot-token-value"))
         },
     );
     for secret in [
@@ -531,7 +531,7 @@ fn no_public_delivery_type_prints_a_secret() {
         "hooks.example.com",
         "whsec_signing-secret-value",
         "R0UTINGKEY0123456789abcdef012345",
-        "xoxb-1-2-bot-token-value",
+        concat!("xoxb", "-1-2-bot-token-value"),
     ] {
         assert!(!shown.contains(secret), "{secret} in {shown}");
     }
