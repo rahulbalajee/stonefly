@@ -39,8 +39,8 @@ fn hours(hours: i64) -> SignedDuration {
     SignedDuration::from_hours(hours)
 }
 
-fn weekly(days: &[Weekday], start: Time, length: SignedDuration) -> Window {
-    Window::weekly(Weekdays::new(days.iter().copied()), start, length).unwrap()
+fn weekly(days: &[Weekday], start: Time, duration: SignedDuration) -> Window {
+    Window::weekly(Weekdays::new(days.iter().copied()), start, duration).unwrap()
 }
 
 fn spec(zone_name: &str, windows: Vec<Window>, start_grace: i64, end_grace: i64) -> ScheduleSpec {
@@ -107,7 +107,7 @@ fn windows_are_checked() {
             Window::weekly(days, time(20, 0, 0, 0), bad)
                 .unwrap_err()
                 .field,
-            "length"
+            "duration"
         );
     }
     assert!(
@@ -434,7 +434,7 @@ fn a_change_beyond_the_lookahead_reads_as_none() {
 fn a_start_inside_a_spring_forward_gap_takes_the_later_instant() {
     // London, 2026-03-29: 01:00 GMT jumps to 02:00 BST, so 01:30 never happens. A window from
     // 01:30 starts at the first instant after the gap that reads 01:30 on the old clock:
-    // 02:30 BST. Its local end, 02:30, is then no later than its start, so it keeps its length.
+    // 02:30 BST. Its local end, 02:30, is then no later than its start, so it keeps its duration.
     let london = spec(
         "Europe/London",
         vec![weekly(&[Weekday::Sunday], time(1, 30, 0, 0), hours(1))],

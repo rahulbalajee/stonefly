@@ -31,7 +31,7 @@ schedule.rs`). A schedule has a name, a time zone named by the IANA database (ne
 offset, so its windows follow the zone's rules), 1 to 64 windows, a start grace (default 60 s)
 and an end grace (default 0), each at most an hour, together shorter than every window. A
 window is one-off (a start and an end instant, at most 31 days) or weekly (days of the week, a
-local start time and a local length of at most 7 days). The zone database is passed in (jiff's,
+local start time and a local duration of at most 7 days). The zone database is passed in (jiff's,
 ADR 0009); the domain reads none itself.
 
 **Weekly windows follow the wall clock.**
@@ -43,7 +43,7 @@ ADR 0009); the domain reads none itself.
   overlap, so a two-hour window across a change lasts one or three real hours, as the
   broadcast it describes does.
 - A short window starting in a gap whose local end would land at or before its start keeps
-  its length in real time instead, so no occurrence vanishes.
+  its duration in real time instead, so no occurrence vanishes.
 - Tested in Europe/London and America/New_York, around both changes of each.
 
 **Windows that overlap or touch are one span**, and the graces apply at its edges: two back to

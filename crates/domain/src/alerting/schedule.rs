@@ -1,7 +1,7 @@
 //! Schedules: when a channel is expected live, as windows in a time zone (D4 option 1).
 //!
 //! A window is one-off (two instants) or weekly (days of the week, a local start time and a
-//! local length). Weekly windows follow the zone's wall clock across daylight saving changes: a
+//! local duration). Weekly windows follow the zone's wall clock across daylight saving changes: a
 //! start inside a spring-forward gap takes the later instant (the first one that exists), one
 //! inside a fall-back overlap the earlier (the first of the two), and the window ends at its
 //! local end time, so a two-hour window over a change lasts one or three real hours, as the
@@ -124,11 +124,11 @@ fn bit(day: Weekday) -> u8 {
 pub enum Window {
     /// From `start` to `end`.
     Once { start: Timestamp, end: Timestamp },
-    /// On each of `days`, from `start` local time for `length` of local time.
+    /// On each of `days`, from `start` local time for `duration` of local time.
     Weekly {
         days: Weekdays,
         start: Time,
-        length: SignedDuration,
+        duration: SignedDuration,
     },
 }
 
@@ -152,11 +152,11 @@ impl Window {
         Ok(Self::Once { start, end })
     }
 
-    /// Errors name the window's own fields (`days`, `length`).
+    /// Errors name the window's own fields (`days`, `duration`).
     pub fn weekly(
         days: Weekdays,
         start: Time,
-        length: SignedDuration,
+        duration: SignedDuration,
     ) -> Result<Self, ValidationError> {
         if days.is_empty() {
             return Err(ValidationError::new(
@@ -164,16 +164,16 @@ impl Window {
                 "must name at least one day of the week",
             ));
         }
-        if !length.is_positive() || length > Self::MAX_WEEKLY {
+        if !duration.is_positive() || duration > Self::MAX_WEEKLY {
             return Err(ValidationError::new(
-                "length",
+                "duration",
                 "must be more than zero and at most 7 days",
             ));
         }
         Ok(Self::Weekly {
             days,
             start,
-            length,
+            duration,
         })
     }
 
@@ -182,7 +182,7 @@ impl Window {
     pub fn nominal_length(&self) -> SignedDuration {
         match self {
             Self::Once { start, end } => end.duration_since(*start),
-            Self::Weekly { length, .. } => *length,
+            Self::Weekly { duration, .. } => *duration,
         }
     }
 }
@@ -369,7 +369,7 @@ impl ScheduleSpec {
             Window::Weekly {
                 days,
                 start,
-                length,
+                duration,
             } => {
                 let zone = self.zone.time_zone();
                 // `from` already reaches a lookback behind any instant asked about, which a
@@ -381,7 +381,7 @@ impl ScheduleSpec {
                 let mut date = first;
                 while date <= last {
                     if days.contains(date.weekday()) {
-                        out.extend(occurrence(zone, date.to_datetime(*start), *length));
+                        out.extend(occurrence(zone, date.to_datetime(*start), *duration));
                     }
                     let Ok(next) = date.tomorrow() else { break };
                     date = next;
@@ -392,21 +392,21 @@ impl ScheduleSpec {
     }
 }
 
-/// The occurrence of a weekly window starting at local `start` for `length` of local time.
+/// The occurrence of a weekly window starting at local `start` for `duration` of local time.
 /// A start in a gap takes the later instant and one in an overlap the earlier (RFC 5545's
 /// "compatible"); an end in either takes the later, which keeps the stream expected live as
 /// long as its local end allows. An end that lands on or before the start (a short window
-/// starting in a gap) keeps the window's length in real time instead, so no occurrence
+/// starting in a gap) keeps the window's duration in real time instead, so no occurrence
 /// vanishes.
-fn occurrence(zone: &TimeZone, start: DateTime, length: SignedDuration) -> Option<LiveSpan> {
+fn occurrence(zone: &TimeZone, start: DateTime, duration: SignedDuration) -> Option<LiveSpan> {
     let begins = zone.to_ambiguous_timestamp(start).compatible().ok()?;
-    let local_end = start.checked_add(length).ok()?;
+    let local_end = start.checked_add(duration).ok()?;
     let ends = zone
         .to_ambiguous_timestamp(local_end)
         .later()
         .ok()
         .filter(|end| *end > begins)
-        .unwrap_or_else(|| after(begins, length));
+        .unwrap_or_else(|| after(begins, duration));
     Some(LiveSpan {
         start: begins,
         end: ends,
