@@ -12,6 +12,7 @@ import { ConfirmDialog } from "@/components/confirm-dialog";
 import { ConflictNotice, MergedNotice } from "@/components/conflict-notice";
 import { ErrorPanel } from "@/components/error-panel";
 import { Crumb, PageHeader } from "@/components/page-header";
+import { ReadFailed } from "@/components/read-failed";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -37,10 +38,13 @@ function AuthProfilePage() {
   if (profile.isPending) {
     return <Skeleton className="h-96 w-full max-w-3xl" />;
   }
-  if (profile.isError) {
-    return profile.error instanceof ApiError && profile.error.status === 404 ? (
-      <ProfileGone />
-    ) : (
+  if (profile.isError && profile.error instanceof ApiError && profile.error.status === 404) {
+    return <ProfileGone />;
+  }
+  // Only a first read that fails takes the page: after a good one, a failed re-read keeps the
+  // form and what is typed in it.
+  if (profile.data === undefined) {
+    return (
       <ErrorPanel
         title="Could not load this auth profile"
         error={profile.error}
@@ -52,6 +56,14 @@ function AuthProfilePage() {
   // resets what the operator is typing.
   return (
     <div className="flex max-w-3xl flex-col gap-6">
+      {profile.isRefetchError && (
+        <ReadFailed
+          subject="This auth profile"
+          shown="The profile below is"
+          error={profile.error}
+          readAt={profile.dataUpdatedAt}
+        />
+      )}
       <EditAuthProfile key={id} profile={profile.data} />
       <UsedBy profileId={id} />
     </div>
@@ -305,9 +317,19 @@ function UsedBy({ profileId }: { profileId: string }) {
         <CardDescription>Endpoints that send this credential.</CardDescription>
       </CardHeader>
       <CardContent>
+        {users.isRefetchError && (
+          <div className="pb-3">
+            <ReadFailed
+              subject="The endpoints using it"
+              shown="The list is"
+              error={users.error}
+              readAt={users.dataUpdatedAt}
+            />
+          </div>
+        )}
         {users.isPending ? (
           <Skeleton className="h-6 w-48" />
-        ) : users.isError ? (
+        ) : users.data === undefined ? (
           <ErrorPanel
             title="Could not load the endpoints"
             error={users.error}

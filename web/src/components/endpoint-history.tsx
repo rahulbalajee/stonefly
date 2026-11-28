@@ -229,7 +229,7 @@ function TimelineSection({
       </div>
       {timeline.isPending ? (
         <Skeleton className="h-6 w-full" />
-      ) : timeline.isError ? (
+      ) : timeline.data === undefined ? (
         <ErrorPanel
           title="Could not load the timeline"
           error={timeline.error}
@@ -237,6 +237,15 @@ function TimelineSection({
         />
       ) : (
         <>
+          {/* Read on its beat, without events: a failed read keeps the bar and says so. */}
+          {timeline.isRefetchError && (
+            <ReadFailed
+              subject="The timeline"
+              shown="The bar is"
+              error={timeline.error}
+              readAt={timeline.dataUpdatedAt}
+            />
+          )}
           <div
             role="img"
             aria-label={timelineSummary(timeline.data)}
@@ -275,16 +284,23 @@ function TimelineSection({
   );
 }
 
+/** The next page of a history list; one that cannot be read says so, with a retry. */
 function ShowOlder({
   query,
   noun,
 }: {
-  query: { hasNextPage: boolean; isFetchingNextPage: boolean; fetchNextPage: () => unknown };
+  query: {
+    hasNextPage: boolean;
+    isFetchingNextPage: boolean;
+    isFetchNextPageError: boolean;
+    error: unknown;
+    fetchNextPage: () => unknown;
+  };
   noun: string;
 }) {
   if (!query.hasNextPage) return null;
   return (
-    <div>
+    <div className="flex flex-col items-start gap-3">
       <Button
         size="sm"
         disabled={query.isFetchingNextPage}
@@ -292,6 +308,13 @@ function ShowOlder({
       >
         {query.isFetchingNextPage ? "Loading" : `Show older ${noun}`}
       </Button>
+      {query.isFetchNextPageError && (
+        <ErrorPanel
+          title={`Could not load older ${noun}`}
+          error={query.error}
+          onRetry={() => void query.fetchNextPage()}
+        />
+      )}
     </div>
   );
 }
@@ -313,38 +336,51 @@ function StatusChanges({ endpointId, name }: { endpointId: string; name: string 
           error={changes.error}
           onRetry={() => void changes.refetch()}
         />
-      ) : items.length === 0 ? (
-        <p className="text-sm text-muted">No changes in the last 24 hours.</p>
       ) : (
-        <ol
-          aria-label={`Status changes of ${name}, newest first`}
-          className="flex flex-col divide-y divide-line rounded-md border border-line"
-        >
-          {items.map((change) => (
-            <li
-              key={change.id}
-              className="flex flex-col gap-1 px-4 py-2.5 text-sm sm:flex-row sm:gap-4"
+        <>
+          {/* Live changes come with events; the rest of the list only with its reads. */}
+          {changes.isRefetchError && (
+            <ReadFailed
+              subject="The status changes"
+              shown="The changes below are"
+              error={changes.error}
+              readAt={changes.dataUpdatedAt}
+            />
+          )}
+          {items.length === 0 ? (
+            <p className="text-sm text-muted">No changes in the last 24 hours.</p>
+          ) : (
+            <ol
+              aria-label={`Status changes of ${name}, newest first`}
+              className="flex flex-col divide-y divide-line rounded-md border border-line"
             >
-              <time
-                dateTime={change.at}
-                className="shrink-0 whitespace-nowrap text-muted tabular-nums"
-              >
-                {formatDateTime(change.at)}
-              </time>
-              <span className="flex shrink-0 flex-wrap items-center gap-1.5">
-                <StatusBadge status={change.from} className="font-normal" />
-                <span className="text-muted">to</span>
-                <StatusBadge status={change.to} />
-              </span>
-              <span className="min-w-0 break-words">
-                {change.reason}
-                {change.source === "staleness" && (
-                  <span className="text-muted"> (no reports arrived)</span>
-                )}
-              </span>
-            </li>
-          ))}
-        </ol>
+              {items.map((change) => (
+                <li
+                  key={change.id}
+                  className="flex flex-col gap-1 px-4 py-2.5 text-sm sm:flex-row sm:gap-4"
+                >
+                  <time
+                    dateTime={change.at}
+                    className="shrink-0 whitespace-nowrap text-muted tabular-nums"
+                  >
+                    {formatDateTime(change.at)}
+                  </time>
+                  <span className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <StatusBadge status={change.from} className="font-normal" />
+                    <span className="text-muted">to</span>
+                    <StatusBadge status={change.to} />
+                  </span>
+                  <span className="min-w-0 break-words">
+                    {change.reason}
+                    {change.source === "staleness" && (
+                      <span className="text-muted"> (no reports arrived)</span>
+                    )}
+                  </span>
+                </li>
+              ))}
+            </ol>
+          )}
+        </>
       )}
       <ShowOlder query={changes} noun="changes" />
     </section>

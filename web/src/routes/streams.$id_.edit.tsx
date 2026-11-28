@@ -45,7 +45,10 @@ function EditStream() {
   if (channel.isError && channel.error instanceof ApiError && channel.error.status === 404) {
     return <StreamGone />;
   }
-  if (channel.isError || endpoints.isError) {
+  // Only a first read that fails takes the page. The form copies what was read once, so a
+  // failed re-read (a focus, a failover) changes nothing it shows; replacing it would throw
+  // away what the operator typed.
+  if (channel.data === undefined || endpoints.data === undefined) {
     return (
       <ErrorPanel
         title="Could not load this stream"
@@ -83,7 +86,7 @@ function EditStreamForm({
   const probeProfiles = useProbeProfiles();
   const canReadProfiles = useCan("auth_profiles:read");
   const authProfiles = useAuthProfilesAll(canReadProfiles);
-  const profileOptions = !canReadProfiles || authProfiles.isError ? [] : authProfiles.data;
+  const profileOptions = canReadProfiles ? authProfiles.data : [];
   const defaultProbe = probeProfiles.data?.find((p) => p.kind === "standard")?.id ?? "";
 
   const [state, setState] = useState(() => freshState(channel, endpoints));
@@ -216,6 +219,7 @@ function EditStreamForm({
           </Link>
         }
         authProfiles={profileOptions}
+        authProfilesRead={canReadProfiles ? authProfiles : undefined}
         probeProfiles={probeProfiles.data}
         defaultProbeProfileId={defaultProbe}
       />
