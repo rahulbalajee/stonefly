@@ -21,6 +21,7 @@ import {
 import { formatBytes, formatDateTime, formatMs, formatRatio, formatTime } from "@/lib/format";
 import { CELL_HEIGHT } from "@/lib/strip";
 import { cn } from "@/lib/utils";
+import { CopyFullUrl } from "./copy-full-url";
 import { ErrorPanel } from "./error-panel";
 import { NoData } from "./no-data";
 import { ReadFailed } from "./read-failed";
@@ -500,12 +501,16 @@ function PollLog({ endpointId }: { endpointId: string }) {
                   {poll.ladder?.request && (
                     <li>
                       <p className="font-medium">Ladder</p>
-                      <RequestDetail request={poll.ladder.request} failure={poll.ladder.failure} />
+                      <RequestDetail
+                        endpointId={endpointId}
+                        request={poll.ladder.request}
+                        failure={poll.ladder.failure}
+                      />
                     </li>
                   )}
                   {poll.renditions.map((read) => (
                     <li key={read.rendition}>
-                      <RenditionReadDetail read={read} />
+                      <RenditionReadDetail endpointId={endpointId} read={read} />
                     </li>
                   ))}
                 </ul>
@@ -519,7 +524,7 @@ function PollLog({ endpointId }: { endpointId: string }) {
   );
 }
 
-function RenditionReadDetail({ read }: { read: RenditionRead }) {
+function RenditionReadDetail({ endpointId, read }: { endpointId: string; read: RenditionRead }) {
   const playlist = read.playlist;
   return (
     <div className="flex flex-col gap-1">
@@ -532,7 +537,7 @@ function RenditionReadDetail({ read }: { read: RenditionRead }) {
         </p>
       )}
       {read.request !== null && read.request !== undefined ? (
-        <RequestDetail request={read.request} failure={read.failure} />
+        <RequestDetail endpointId={endpointId} request={read.request} failure={read.failure} />
       ) : (
         read.failure && <p className="text-xs text-danger">{read.failure.detail}</p>
       )}
@@ -542,16 +547,21 @@ function RenditionReadDetail({ read }: { read: RenditionRead }) {
 
 /** One request as recorded: which edge answered, how fast, and the cache headers kept. */
 function RequestDetail({
+  endpointId,
   request,
   failure,
 }: {
+  endpointId: string;
   request: RequestRecord;
   failure?: { detail: string } | null | undefined;
 }) {
   return (
     <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-xs">
       <dt className="text-muted">URL</dt>
-      <dd className="font-mono break-all">{request.url}</dd>
+      <dd className="flex flex-col items-start gap-1">
+        <span className="font-mono break-all">{request.url}</span>
+        <CopyFullUrl endpointId={endpointId} url={request.url} />
+      </dd>
       <dt className="text-muted">Answer</dt>
       <dd>
         {request.status === null || request.status === undefined
@@ -630,6 +640,7 @@ function SampleLog({ endpointId }: { endpointId: string }) {
           "Speed",
           "Edge",
           "Answer",
+          "URL",
         ]}
       >
         {items.map((sample) => (
@@ -669,6 +680,9 @@ function SampleLog({ endpointId }: { endpointId: string }) {
               ) : (
                 `HTTP ${sample.request.status}`
               )}
+            </td>
+            <td className="px-3 py-2">
+              {sample.request && <CopyFullUrl endpointId={endpointId} url={sample.request.url} />}
             </td>
           </tr>
         ))}
