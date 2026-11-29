@@ -12,18 +12,18 @@ use serde_json::json;
 use stonefly_application::audit::{AuditActor, AuditEntry};
 use stonefly_application::ports::{
     AlertDecision, AlertRuleRepository, AlertStore, AlertingReference, AlertingWriteOutcome,
-    AttemptOutcome, ChannelSecret, DecideOutcome, DeliveryAnchor, DeliveryError, Evidence,
-    EvidenceTooLarge, ExpectationSource, IncidentFilter, IncidentStore, MuteRepository,
-    Notification, NotificationChannelRepository, Notifier, NotifierRegistry, OpenedChannel,
-    OpenedIncident, Outbox, OutboxEntry, PageRequest, RecordOutcome, RouteRepository,
-    ScheduleRepository, SealedSecret, StoredAlertState,
+    AttemptOutcome, ChannelSecret, DecideOutcome, DeliveryAnchor, DeliveryError, DeliveryRow,
+    Evidence, EvidenceTooLarge, ExpectationSource, IncidentEvent, IncidentFilter, IncidentStore,
+    MuteRepository, Notification, NotificationChannelRepository, Notifier, NotifierRegistry,
+    OpenedChannel, OpenedIncident, Outbox, OutboxEntry, PageRequest, RecordOutcome,
+    RouteRepository, ScheduleRepository, SealedSecret, StoredAlertState,
 };
 use stonefly_domain::alerting::{
     AlertRuleId, AlertState, DeliveryState, EVIDENCE_MAX_BYTES, Expectation, ExpectationKind,
-    Incident, IncidentId, IncidentSeverity, NewNotificationChannel, NewRoute, NotificationAction,
-    NotificationChannel, NotificationChannelConfig, NotificationChannelId, NotificationChannelKind,
-    NotificationChannelName, Recipients, RouteId, RouteName, RouteTarget, SlackConversation,
-    default_rules,
+    Incident, IncidentEventKind, IncidentId, IncidentSeverity, NewNotificationChannel, NewRoute,
+    NotificationAction, NotificationChannel, NotificationChannelConfig, NotificationChannelId,
+    NotificationChannelKind, NotificationChannelName, Recipients, Resolution, RouteId, RouteName,
+    RouteTarget, SlackConversation, default_rules,
 };
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{ChannelId, LabelSelector};
@@ -437,6 +437,290 @@ async fn a_suppressed_notification_is_never_claimed() {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+// --- the outbox over an incident's life ---------------------------------------------------------
+
+fn pagerduty(tenant_id: TenantId, id: u128, name: &str) -> NotificationChannel {
+    NotificationChannel::new(NewNotificationChannel {
+        id: NotificationChannelId::from_uuid(Uuid::from_u128(id)),
+        tenant_id,
+        name: NotificationChannelName::parse(name).unwrap(),
+        config: NotificationChannelConfig::PagerDuty,
+        secret_summary: "…2345".to_owned(),
+        now: now(),
+    })
+}
+
+/// A store holding one open incident of tenant 1 and the notification channels given.
+async fn store_with(channels: &[NotificationChannel]) -> (InMemoryAlertingStore, Incident) {
+    let store = InMemoryAlertingStore::default();
+    let opened = incident(tenant(1), 50);
+    store.seed_incident(opened.clone());
+    for channel in channels {
+        assert_eq!(
+            NotificationChannelRepository::insert(&store, channel, &sealed(), &audit(tenant(1)))
+                .await
+                .unwrap(),
+            AlertingWriteOutcome::Written
+        );
+    }
+    (store, opened)
+}
+
+fn row(
+    incident: &Incident,
+    channel: NotificationChannelId,
+    id: u128,
+    action: NotificationAction,
+) -> OutboxEntry {
+    OutboxEntry {
+        incident: Some(incident.id),
+        channel,
+        state: DeliveryState::Pending,
+        notification: notification(incident, id, action),
+    }
+}
+
+fn resolved(incident: &Incident, id: u128, at: Timestamp) -> IncidentEvent {
+    IncidentEvent {
+        id: Uuid::from_u128(id),
+        incident_id: incident.id,
+        kind: IncidentEventKind::Resolved,
+        at,
+        resolution: Some(Resolution::Recovered),
+        evidence: None,
+    }
+}
+
+/// Writes the `n`th decision on tenant 1's one alert state: these events and outbox rows.
+async fn write(
+    store: &InMemoryAlertingStore,
+    n: i64,
+    events: Vec<IncidentEvent>,
+    outbox: Vec<OutboxEntry>,
+) {
+    let decision = AlertDecision {
+        state: state(tenant(1), n, None),
+        expected_version: n - 1,
+        opened: None,
+        events,
+        recipients: None,
+        outbox,
+    };
+    assert_eq!(
+        store.decide(&decision).await.unwrap(),
+        DecideOutcome::Written
+    );
+}
+
+const LEASE: SignedDuration = SignedDuration::from_secs(30);
+
+/// Claims at `at` and records `outcome` for every notification claimed; returns them.
+async fn attempt(
+    store: &InMemoryAlertingStore,
+    at: Timestamp,
+    outcome: &AttemptOutcome,
+) -> Vec<Uuid> {
+    let mut sent = Vec::new();
+    for claimed in store.claim(at, LEASE, 16).await.unwrap() {
+        assert_eq!(
+            store.record(claimed.lease, outcome).await.unwrap(),
+            RecordOutcome::Recorded
+        );
+        sent.push(claimed.notification.id);
+    }
+    sent
+}
+
+fn delivered(at: Timestamp) -> AttemptOutcome {
+    AttemptOutcome::Delivered { at, anchor: None }
+}
+
+fn failed(at: Timestamp) -> AttemptOutcome {
+    AttemptOutcome::Failed {
+        at,
+        error: "HTTP 400".to_owned(),
+    }
+}
+
+fn state_of(rows: &[DeliveryRow], id: u128) -> DeliveryState {
+    rows.iter()
+        .find(|row| row.id == Uuid::from_u128(id))
+        .map(|row| row.state)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_failed_trigger_cannot_be_retried_once_its_incident_resolved() {
+    // A bad routing key fails the trigger; the stream recovers and the resolve is delivered.
+    // Retrying the trigger now would open a PagerDuty incident that nothing closes.
+    let pd = pagerduty(tenant(1), 20, "Pages");
+    let (store, opened) = store_with(std::slice::from_ref(&pd)).await;
+    write(
+        &store,
+        1,
+        Vec::new(),
+        vec![row(&opened, pd.id(), 60, NotificationAction::Trigger)],
+    )
+    .await;
+    assert_eq!(
+        attempt(&store, now(), &failed(now())).await,
+        [Uuid::from_u128(60)]
+    );
+    let later = now() + SignedDuration::from_secs(120);
+    write(
+        &store,
+        2,
+        vec![resolved(&opened, 70, later)],
+        vec![row(&opened, pd.id(), 61, NotificationAction::Resolve)],
+    )
+    .await;
+    assert_eq!(
+        attempt(&store, later, &delivered(later)).await,
+        [Uuid::from_u128(61)],
+        "a failed trigger does not hold its resolve back"
+    );
+    assert_eq!(
+        store
+            .retry_now(tenant(1), opened.id, Uuid::from_u128(60), later)
+            .await
+            .unwrap(),
+        AlertingWriteOutcome::Outdated
+    );
+    assert!(store.claim(later, LEASE, 16).await.unwrap().is_empty());
+    let rows = store.deliveries(tenant(1), opened.id).await.unwrap();
+    assert_eq!(state_of(&rows, 60), DeliveryState::Failed, "left as it was");
+}
+
+#[tokio::test]
+async fn a_failed_trigger_cannot_be_retried_while_its_resolve_waits() {
+    // The resolve has not gone out either (PagerDuty answers 503): a retried trigger would
+    // still page on-call after the stream recovered.
+    let pd = pagerduty(tenant(1), 20, "Pages");
+    let (store, opened) = store_with(std::slice::from_ref(&pd)).await;
+    write(
+        &store,
+        1,
+        Vec::new(),
+        vec![row(&opened, pd.id(), 60, NotificationAction::Trigger)],
+    )
+    .await;
+    attempt(&store, now(), &failed(now())).await;
+    write(
+        &store,
+        2,
+        vec![resolved(&opened, 70, now())],
+        vec![row(&opened, pd.id(), 61, NotificationAction::Resolve)],
+    )
+    .await;
+    let retrying = AttemptOutcome::Retrying {
+        at: now(),
+        next_attempt_at: now() + SignedDuration::from_secs(5),
+        error: "HTTP 503".to_owned(),
+    };
+    assert_eq!(
+        attempt(&store, now(), &retrying).await,
+        [Uuid::from_u128(61)]
+    );
+    assert_eq!(
+        store
+            .retry_now(tenant(1), opened.id, Uuid::from_u128(60), now())
+            .await
+            .unwrap(),
+        AlertingWriteOutcome::Outdated
+    );
+}
+
+#[tokio::test]
+async fn a_failed_update_cannot_be_retried_after_a_later_one_was_delivered() {
+    let chat = slack(tenant(1), 20, "Ops chat");
+    let (store, opened) = store_with(std::slice::from_ref(&chat)).await;
+    write(
+        &store,
+        1,
+        Vec::new(),
+        vec![
+            row(&opened, chat.id(), 60, NotificationAction::Trigger),
+            row(&opened, chat.id(), 61, NotificationAction::Update),
+            row(&opened, chat.id(), 62, NotificationAction::Update),
+        ],
+    )
+    .await;
+    assert_eq!(attempt(&store, now(), &delivered(now())).await.len(), 1);
+    assert_eq!(
+        attempt(&store, now(), &failed(now())).await,
+        [Uuid::from_u128(61)]
+    );
+    assert_eq!(
+        attempt(&store, now(), &delivered(now())).await,
+        [Uuid::from_u128(62)]
+    );
+    assert_eq!(
+        store
+            .retry_now(tenant(1), opened.id, Uuid::from_u128(61), now())
+            .await
+            .unwrap(),
+        AlertingWriteOutcome::Outdated,
+        "it would land after newer news"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_trigger_of_an_open_incident_and_a_failed_resolve_can_be_retried() {
+    let pd = pagerduty(tenant(1), 20, "Pages");
+    let other = pagerduty(tenant(1), 21, "Other pages");
+    let (store, opened) = store_with(&[pd.clone(), other.clone()]).await;
+    write(
+        &store,
+        1,
+        Vec::new(),
+        vec![
+            row(&opened, pd.id(), 60, NotificationAction::Trigger),
+            row(&opened, other.id(), 62, NotificationAction::Trigger),
+        ],
+    )
+    .await;
+    assert_eq!(attempt(&store, now(), &failed(now())).await.len(), 2);
+    // The key is fixed while the incident is still open: the trigger goes again.
+    assert_eq!(
+        store
+            .retry_now(tenant(1), opened.id, Uuid::from_u128(60), now())
+            .await
+            .unwrap(),
+        AlertingWriteOutcome::Written
+    );
+    assert_eq!(
+        attempt(&store, now(), &delivered(now())).await,
+        [Uuid::from_u128(60)]
+    );
+    // A resolve that failed can always go again: closing what is not open is harmless.
+    write(
+        &store,
+        2,
+        vec![resolved(&opened, 70, now())],
+        vec![row(&opened, other.id(), 63, NotificationAction::Resolve)],
+    )
+    .await;
+    assert_eq!(
+        attempt(&store, now(), &failed(now())).await,
+        [Uuid::from_u128(63)]
+    );
+    assert_eq!(
+        store
+            .retry_now(tenant(1), opened.id, Uuid::from_u128(63), now())
+            .await
+            .unwrap(),
+        AlertingWriteOutcome::Written
+    );
+    assert_eq!(
+        store
+            .retry_now(tenant(1), opened.id, Uuid::from_u128(60), now())
+            .await
+            .unwrap(),
+        AlertingWriteOutcome::NotFound,
+        "delivered"
     );
 }
 

@@ -22,8 +22,9 @@ use stonefly_application::ports::{
 };
 use stonefly_domain::alerting::{
     AlertRule, AlertRuleId, DeliveryState, Expectation, ExpectationKind, Incident,
-    IncidentEventKind, IncidentId, Mute, MuteId, NotificationChannel, NotificationChannelId,
-    NotificationChannelKind, Recipients, Route, RouteId, Schedule, ScheduleId,
+    IncidentEventKind, IncidentId, Mute, MuteId, NotificationAction, NotificationChannel,
+    NotificationChannelId, NotificationChannelKind, Recipients, Route, RouteId, Schedule,
+    ScheduleId,
 };
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::ChannelId;
@@ -266,6 +267,14 @@ impl OutboxRow {
         let due = self.next_attempt_at.is_none_or(|at| at <= now);
         lease_free && due
     }
+
+    /// Whether the receiver has it, or may have it while an attempt holds its lease.
+    fn reached_or_reaching(&self) -> bool {
+        matches!(
+            self.state,
+            DeliveryState::Delivered | DeliveryState::Delivering
+        )
+    }
 }
 
 #[derive(Debug, Default)]
@@ -332,6 +341,29 @@ impl State {
             }
         }
         self.events.push(event.clone());
+    }
+
+    /// Whether "Retry now" must refuse the outbox row at `index`: a failed trigger or update
+    /// whose incident resolved, or that a later row of its pair has reached or is reaching.
+    fn outdated(&self, index: usize) -> bool {
+        let row = &self.outbox[index];
+        let trigger_or_update = matches!(
+            row.entry.notification.action,
+            NotificationAction::Trigger | NotificationAction::Update
+        );
+        if row.state != DeliveryState::Failed || !trigger_or_update {
+            return false;
+        }
+        let resolved = row.entry.incident.is_some_and(|incident| {
+            self.incidents
+                .get(&incident.as_uuid())
+                .is_some_and(|incident| incident.resolved_at.is_some())
+        });
+        let pair = row.pair();
+        let overtaken = self.outbox[index + 1..]
+            .iter()
+            .any(|later| later.pair() == pair && later.reached_or_reaching());
+        resolved || overtaken
     }
 }
 
@@ -1042,7 +1074,7 @@ impl Outbox for InMemoryAlertingStore {
     ) -> Result<AlertingWriteOutcome, RepoError> {
         self.check()?;
         let mut state = lock(&self.state);
-        let Some(row) = state.outbox.iter_mut().find(|row| {
+        let Some(index) = state.outbox.iter().position(|row| {
             row.entry.notification.id == delivery
                 && row.entry.incident == Some(incident)
                 && row.entry.notification.tenant_id == tenant
@@ -1050,6 +1082,10 @@ impl Outbox for InMemoryAlertingStore {
         }) else {
             return Ok(AlertingWriteOutcome::NotFound);
         };
+        if state.outdated(index) {
+            return Ok(AlertingWriteOutcome::Outdated);
+        }
+        let row = &mut state.outbox[index];
         row.state = DeliveryState::Retrying;
         row.next_attempt_at = Some(now);
         Ok(AlertingWriteOutcome::Written)

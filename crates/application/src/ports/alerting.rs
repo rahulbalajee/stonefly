@@ -67,6 +67,9 @@ pub enum AlertingWriteOutcome {
         by: AlertingReference,
         count: i64,
     },
+    /// A notification whose moment has passed, which "Retry now" refuses: see
+    /// [`Outbox::retry_now`].
+    Outdated,
 }
 
 /// Alert rules. Every write stores its audit entry in the same transaction; deletes are soft.
@@ -552,6 +555,12 @@ pub trait Outbox: Send + Sync {
 
     /// "Retry now": a failed or retrying notification becomes due at `now`. `NotFound` when the
     /// incident has no such delivery or it is not failed or retrying.
+    ///
+    /// A failed trigger or update is refused with `Outdated`, and left failed, once its
+    /// incident has resolved or once a later notification of the same incident to the same
+    /// channel was delivered or is being delivered. Sent then, a trigger would open a PagerDuty
+    /// incident that no resolve follows, and an update would land after newer news. A failed
+    /// resolve can always go again: closing what is not open is harmless.
     async fn retry_now(
         &self,
         tenant: TenantId,
