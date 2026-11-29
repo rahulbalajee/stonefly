@@ -675,10 +675,12 @@ impl fmt::Debug for OpenedChannel {
 pub enum DeliveryError {
     /// May pass on a later attempt: 429, 5xx, a timeout, a network error. `after` is the
     /// receiver's `Retry-After`, when it gave one. `may_have_arrived` is false only when the
-    /// receiver answered without taking the notification (429, 5xx) or the request never left
-    /// (no connection): after a timeout, or a connection lost once the request was sent, the
-    /// receiver may have it. Only a trigger no attempt may have delivered can be superseded
-    /// (see [`Outbox::claim`]).
+    /// receiver said it did not take the notification (429, 503) or the request never left
+    /// (no connection): after a timeout, a connection lost once the request was sent, or any
+    /// other 5xx (a 500, 502 or 504 can come from a proxy that gave up after the receiver took
+    /// it), the receiver may have it. Only a trigger no attempt may have delivered can be
+    /// superseded (see [`Outbox::claim`]); [`Self::retryable_answer`] applies the rule to a
+    /// status code.
     #[error("delivery failed, will retry: {detail}")]
     Retryable {
         after: Option<SignedDuration>,
@@ -688,6 +690,19 @@ pub enum DeliveryError {
     /// Will not pass as it is: 400, 401, 403, 404, 413, 422, a refused address.
     #[error("delivery failed: {detail}")]
     Permanent { detail: String },
+}
+
+impl DeliveryError {
+    /// A retryable answer with HTTP `status` (429 or 5xx), which may have arrived unless it
+    /// is a 429 or a 503. Guessing wrong one way sends a trigger and its resolve late, a brief
+    /// page; the other way supersedes a trigger PagerDuty took, an incident nothing closes.
+    pub fn retryable_answer(status: u16, after: Option<SignedDuration>, detail: String) -> Self {
+        Self::Retryable {
+            after,
+            detail,
+            may_have_arrived: !matches!(status, 429 | 503),
+        }
+    }
 }
 
 /// Delivers notifications to one kind of channel. Adapters live in `crates/infra-http` and

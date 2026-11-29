@@ -1456,6 +1456,32 @@ async fn a_fake_notifier_answers_as_scripted_and_records_what_it_was_sent() {
 }
 
 #[test]
+fn only_a_429_or_503_answer_says_a_notification_never_arrived() {
+    // A 500, 502 or 504 can come from a proxy that gave up after PagerDuty took the event, the
+    // same case as a timeout: superseding that trigger would leave its incident open.
+    let arrived = |status: u16| match DeliveryError::retryable_answer(status, None, String::new()) {
+        DeliveryError::Retryable {
+            may_have_arrived, ..
+        } => may_have_arrived,
+        DeliveryError::Permanent { .. } => panic!("{status} is retryable"),
+    };
+    assert_eq!([429, 503].map(arrived), [false; 2]);
+    assert_eq!([500, 502, 504, 507].map(arrived), [true; 4]);
+    assert_eq!(
+        DeliveryError::retryable_answer(
+            429,
+            Some(SignedDuration::from_secs(5)),
+            "HTTP 429".to_owned()
+        ),
+        DeliveryError::Retryable {
+            after: Some(SignedDuration::from_secs(5)),
+            detail: "HTTP 429".to_owned(),
+            may_have_arrived: false,
+        }
+    );
+}
+
+#[test]
 fn no_public_delivery_type_prints_a_secret() {
     let channel = opened_webhook();
     let shown = format!(
