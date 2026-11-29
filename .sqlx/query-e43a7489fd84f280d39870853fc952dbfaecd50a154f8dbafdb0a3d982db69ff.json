@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select e.id, e.channel_id, e.name, e.enabled,\n                coalesce(s.status, 'unknown') as \"status!\",\n                s.status_since as \"since?: Timestamp\", s.reason as \"reason?\",\n                coalesce(s.version, 0) as \"version!\",\n                s.last_observation_at as \"last_observation_at?: Timestamp\",\n                s.stale_after as \"stale_after?: Timestamp\",\n                case when $3 then s.checks end as \"checks?\",\n                a.agent_id as \"agent_id?\", a.unassigned_reason as \"unassigned_reason?\",\n                a.generation as \"generation?\",\n                a.changed_at as \"assigned_at?: Timestamp\", e.auth_profile_id\n           from endpoints e\n           left join endpoint_state s on s.endpoint_id = e.id\n           left join assignments a on a.endpoint_id = e.id\n          where e.tenant_id = $1 and e.channel_id = any($2) and e.deleted_at is null\n          order by e.channel_id, e.id",
+  "query": "select e.id, e.channel_id, e.name, e.enabled,\n                coalesce(s.status, 'unknown') as \"status!\",\n                s.status_since as \"since?: Timestamp\", s.reason as \"reason?\",\n                coalesce(s.version, 0) as \"version!\",\n                s.last_observation_at as \"last_observation_at?: Timestamp\",\n                s.stale_after as \"stale_after?: Timestamp\",\n                case when $3 then s.checks\n                     else jsonb_path_query_array(s.checks,\n                              '$[*] ? (@.verdict.level == \"warn\" || @.verdict.level == \"fail\")')\n                end as \"checks?\",\n                a.agent_id as \"agent_id?\", a.unassigned_reason as \"unassigned_reason?\",\n                a.generation as \"generation?\",\n                a.changed_at as \"assigned_at?: Timestamp\", e.auth_profile_id\n           from endpoints e\n           left join endpoint_state s on s.endpoint_id = e.id\n           left join assignments a on a.endpoint_id = e.id\n          where e.tenant_id = $1 and e.channel_id = any($2) and e.deleted_at is null\n          order by e.channel_id, e.id",
   "describe": {
     "columns": [
       {
@@ -191,5 +191,5 @@
       true
     ]
   },
-  "hash": "4f478424869994352f401f21748c77cb5362b2a1fb2598b75ac66db6a80228f3"
+  "hash": "e43a7489fd84f280d39870853fc952dbfaecd50a154f8dbafdb0a3d982db69ff"
 }

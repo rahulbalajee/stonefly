@@ -12,8 +12,10 @@ expression: shown
   },
   "items": [
     {
+      "advisory_count": 1,
       "endpoints": [
         {
+          "advisory_count": 0,
           "enabled": true,
           "id": "00000000-0000-0000-0000-000000000014",
           "live_edge_lag_ms": 9400,
@@ -32,6 +34,7 @@ expression: shown
           "version": 5
         },
         {
+          "advisory_count": 1,
           "enabled": true,
           "id": "00000000-0000-0000-0000-000000000015",
           "live_edge_lag_ms": null,
@@ -61,8 +64,10 @@ expression: shown
       "version": 3
     },
     {
+      "advisory_count": 0,
       "endpoints": [
         {
+          "advisory_count": 0,
           "enabled": true,
           "id": "00000000-0000-0000-0000-000000000016",
           "live_edge_lag_ms": null,

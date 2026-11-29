@@ -582,6 +582,11 @@ export interface components {
         };
         /** @description A channel in the overview: the worst status of its endpoints. */
         ChannelOverview: {
+            /**
+             * Format: int32
+             * @description The active advisories of all its endpoints. They never change the status.
+             */
+            advisory_count: number;
             endpoints: components["schemas"]["EndpointOverview"][];
             /** Format: uuid */
             id: string;
@@ -642,6 +647,8 @@ export interface components {
             level: components["schemas"]["CheckLevel"];
             /** @description The rendition it is about, when it is about one. */
             rendition?: string | null;
+            /** @description What its `warn` or `fail` does to the endpoint, as it was judged. */
+            severity: components["schemas"]["CheckSeverity"];
             /**
              * Format: date-time
              * @description Since when it has this level, RFC 3339, UTC.
@@ -651,10 +658,20 @@ export interface components {
             summary: string;
         };
         /**
-         * @description A check's verdict: `fail` makes the endpoint down, `warn` degraded.
+         * @description A check's own measurement. What a `warn` or a `fail` does to the endpoint is the check's
+         *     `severity`.
          * @enum {string}
          */
         CheckLevel: "ok" | "unknown" | "warn" | "fail";
+        /**
+         * @description The worst status a check's findings may cause. `down`: a `fail` makes the endpoint down
+         *     (viewers cannot watch), a `warn` degraded. `degraded`: a `fail` or a `warn` makes it degraded
+         *     (viewers can watch, but some are affected now or soon). `advisory`: worth knowing, harmless
+         *     to playback today; a `warn` or a `fail` is an advisory, which never changes the status, its
+         *     reason or its version, and never notifies.
+         * @enum {string}
+         */
+        CheckSeverity: "down" | "degraded" | "advisory";
         CreateAuthProfile: {
             /**
              * @description The hosts the credential may be sent to, 1 to 50: exact host names (`cdn.example.com`)
@@ -833,6 +850,12 @@ export interface components {
         };
         /** @description An endpoint in the overview. */
         EndpointOverview: {
+            /**
+             * Format: int32
+             * @description Its active advisories: checks of `advisory` severity that warn or fail. They never
+             *     change the status; the stream page lists them.
+             */
+            advisory_count: number;
             /** @description A disabled endpoint is not probed; it stays `unknown`. */
             enabled: boolean;
             /** Format: uuid */
@@ -1309,7 +1332,9 @@ export interface components {
             message: string;
         };
         /**
-         * @description A judged status. `unknown`: nothing to judge by (no recent reads, or not yet).
+         * @description A judged status. `down`: viewers cannot watch. `degraded`: viewers can watch, but some are
+         *     affected now or soon. `up`: no check that affects viewers finds anything (advisories may
+         *     stand). `unknown`: nothing to judge by (no recent reads, or not yet).
          * @enum {string}
          */
         Status: "up" | "degraded" | "down" | "unknown";

@@ -218,16 +218,23 @@ impl Api {
             home,
             endpoint(20, 10, "primary", Status::Up, "all checks pass"),
         );
-        status.add_endpoint(
-            home,
-            endpoint(
-                21,
-                10,
-                "backup",
-                Status::Down,
-                "playlist_stalled: no new segment for 31 s",
-            ),
+        // Down, with an advisory beside the failure: listed and counted, never the reason.
+        let mut backup = endpoint(
+            21,
+            10,
+            "backup",
+            Status::Down,
+            "playlist_stalled: no new segment for 31 s",
         );
+        backup.checks.push(CheckResult {
+            kind: CheckKind::TimestampsAhead,
+            verdict: Verdict::warn(
+                "playlist timestamps run 8 s ahead of the clock: playback is unaffected",
+            ),
+            since: at(-1_800),
+            severity: Severity::Advisory,
+        });
+        status.add_endpoint(home, backup);
         let mut fresh = endpoint(22, 11, "primary", Status::Unknown, "no successful read yet");
         fresh.status.since = None;
         fresh.status.last_observation_at = None;
@@ -670,6 +677,63 @@ async fn a_channel_and_an_endpoint_show_the_checks_behind_their_status() {
         "no live agent can probe it"
     );
     assert_eq!(unassigned["newest_poll"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_check_shows_the_severity_it_was_judged_at_not_its_kinds_default() {
+    let api = Api::new().await;
+    // Judged under overrides: a promoted cadence warning degrades, a demoted slow segment is an
+    // advisory. The response carries what was stored, so the page shows what the status used.
+    let mut judged = endpoint(
+        23,
+        11,
+        "backup",
+        Status::Degraded,
+        "cadence_irregular: spread",
+    );
+    judged.checks = vec![
+        CheckResult {
+            kind: CheckKind::CadenceIrregular,
+            verdict: Verdict::warn("segment durations spread 2.1 s around 6 s"),
+            since: at(-120),
+            severity: Severity::Degraded,
+        },
+        CheckResult {
+            kind: CheckKind::SegmentSlow,
+            verdict: Verdict::fail("a 6 s segment took 9.2 s"),
+            since: at(-60),
+            severity: Severity::Advisory,
+        },
+    ];
+    api.status.add_endpoint(tenant(HOME), judged);
+    let (status, body) = api
+        .get(&format!("/api/v1/endpoints/{}/status", Uuid::from_u128(23)))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let shown: Vec<(&str, &str, &str)> = body["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|check| {
+            (
+                check["kind"].as_str().unwrap(),
+                check["level"].as_str().unwrap(),
+                check["severity"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("cadence_irregular", "warn", "degraded"),
+            ("segment_slow", "fail", "advisory"),
+        ]
+    );
+    let (_, overview) = api.get("/api/v1/status").await;
+    let sports_2 = &overview["items"][1];
+    assert_eq!(sports_2["name"], "Sports 2");
+    assert_eq!(sports_2["advisory_count"], 1, "{sports_2}");
+    assert_eq!(sports_2["endpoints"][1]["advisory_count"], 1);
 }
 
 #[tokio::test]
