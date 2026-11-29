@@ -86,11 +86,18 @@ impl Meta {
 struct Held {
     meta: Meta,
     payload: Payload,
+    /// Put back at the front after a refusal (see [`Buffer::push_front`]): never sealed.
+    put_back: bool,
 }
 
 impl Held {
     fn is_plain(&self) -> bool {
         matches!(self.payload, Payload::Plain(_))
+    }
+
+    /// Whether sealing takes it: plain, and never put back.
+    fn sealable(&self) -> bool {
+        self.is_plain() && !self.put_back
     }
 }
 
@@ -158,7 +165,7 @@ pub(super) struct Buffer {
     blocks: HashMap<u64, Block>,
     next_block: u64,
     /// Observations that arrived and are not sealed yet, oldest first: those that have left
-    /// by the time they are reached are passed over.
+    /// or been put back by the time they are reached are passed over.
     unsealed: VecDeque<(u64, Uuid)>,
     /// Old enough to be sealed, waiting for a block's worth.
     staged: Vec<(u64, Uuid)>,
@@ -189,9 +196,15 @@ impl Buffer {
     }
 
     /// Puts an entry taken from the front back there: older than all its endpoint holds. It
-    /// stays plain: it has been in a batch, and goes again soon.
+    /// stays plain until it leaves, sealed before it was taken or not: it is what a refused
+    /// batch did not send first, and goes again soon in a new batch under a new id, so sealing
+    /// it would compress what is read back moments later. What is put back is never more than
+    /// one batch, which the bytes cap counts as plain.
     pub(super) fn push_front(&mut self, entry: Entry) {
-        let held = self.hold(entry);
+        let held = Held {
+            put_back: true,
+            ..self.hold(entry)
+        };
         let endpoint = held.meta.endpoint_id;
         let queue = self.queues.entry(endpoint).or_default();
         if let Some(front) = queue.front() {
@@ -225,7 +238,7 @@ impl Buffer {
         endpoint: Uuid,
         opened: &mut Opened,
     ) -> Option<Result<Entry, Unreadable>> {
-        let Held { meta, payload } = self.pop_front(endpoint)?;
+        let Held { meta, payload, .. } = self.pop_front(endpoint)?;
         Some(match payload {
             Payload::Plain(item) => Ok(meta.entry(*item)),
             Payload::Sealed(place) => {
@@ -277,12 +290,12 @@ impl Buffer {
     ) {
         while let Some(&(seq, endpoint)) = self.unsealed.front() {
             let found = find(&mut self.queues, endpoint, seq)
-                .map(|held| (held.meta.at, held.meta.count, held.is_plain()));
-            if let Some((at, count, plain)) = found {
+                .map(|held| (held.meta.at, held.meta.count, held.sealable()));
+            if let Some((at, count, sealable)) = found {
                 if now.saturating_duration_since(at) < seal_after {
                     return;
                 }
-                if plain {
+                if sealable {
                     self.staged.push((seq, endpoint));
                     self.staged_count += count;
                 }
@@ -294,8 +307,8 @@ impl Buffer {
         }
     }
 
-    /// Compresses what is staged into one block. An observation that has left meanwhile is
-    /// passed over.
+    /// Compresses what is staged into one block. An observation that has left or been put back
+    /// meanwhile is passed over.
     fn seal_staged(&mut self) {
         let staged = std::mem::take(&mut self.staged);
         self.staged_count = 0;
@@ -303,7 +316,8 @@ impl Buffer {
         self.json.clear();
         let mut places = Vec::with_capacity(staged.len());
         for (seq, endpoint) in staged {
-            let Some(held) = find(&mut self.queues, endpoint, seq) else {
+            let Some(held) = find(&mut self.queues, endpoint, seq).filter(|held| held.sealable())
+            else {
                 continue;
             };
             let Payload::Plain(item) = &held.payload else {
@@ -389,6 +403,7 @@ impl Buffer {
         let held = Held {
             meta: Meta::of(&entry),
             payload: Payload::Plain(Box::new(entry.observed.item)),
+            put_back: false,
         };
         self.totals.count = self.totals.count.saturating_add(held.meta.count);
         self.totals.json = self.totals.json.saturating_add(held.meta.bytes);
@@ -680,26 +695,88 @@ pub(super) mod tests {
         assert_eq!(opened.0.len(), 1, "opened once");
     }
 
+    /// The arrival order of what is held plain and of what is held sealed.
+    fn forms(buffer: &Buffer) -> (Vec<u64>, Vec<u64>) {
+        let (mut plain, mut sealed) = (Vec::new(), Vec::new());
+        for held in buffer.queues.values().flatten() {
+            if held.is_plain() {
+                plain.push(held.meta.seq);
+            } else {
+                sealed.push(held.meta.seq);
+            }
+        }
+        plain.sort_unstable();
+        sealed.sort_unstable();
+        (plain, sealed)
+    }
+
     #[tokio::test(start_paused = true)]
     async fn what_left_before_its_block_was_sealed_is_passed_over() {
         let start = Instant::now();
         let mut buffer = Buffer::default();
-        for seq in 0..4 {
-            buffer.push_back(entry(u128::from(seq), 1, sample(seq), start, seq));
+        let mut sizes = Vec::new();
+        for seq in 0..5 {
+            let at = start + Duration::from_secs(if seq < 3 { 0 } else { 5 });
+            let entry = entry(u128::from(seq), 1, sample(seq), at, seq);
+            sizes.push(entry.bytes);
+            buffer.push_back(entry);
         }
         let mut opened = Opened::default();
-        let taken = buffer.take_front(Uuid::from_u128(1), &mut opened).unwrap();
-        assert_eq!(taken.unwrap().seq, 1);
-        // Put back after a refusal: it stays plain, and the rest seal around it.
-        let back = entry(1, 1, sample(1), start, 1);
-        let one = back.bytes;
-        buffer.push_front(back);
+        // Delivered before it was old enough to be sealed.
+        let taken = buffer.take_front(Uuid::from_u128(0), &mut opened).unwrap();
+        assert_eq!(taken.unwrap().seq, 0);
         buffer.seal_due(start + SEAL_AFTER, SEAL_AFTER, 3);
+        assert!(buffer.blocks.is_empty(), "two wait for a third");
+        // Dropped as the oldest (one observation) while it waited for its block.
+        assert_eq!(buffer.drop_oldest(), Some(1));
+        buffer.seal_due(start + Duration::from_secs(15), SEAL_AFTER, 3);
         assert_eq!(buffer.blocks.len(), 1);
-        assert_eq!(buffer.blocks.values().next().unwrap().live, 3);
-        assert_eq!(buffer.totals().plain, one);
+        assert_eq!(buffer.blocks.values().next().unwrap().live, 2);
+        assert_eq!(forms(&buffer), (vec![4], vec![2, 3]));
+        assert_eq!(buffer.totals().plain, sizes[4]);
         let sequences: Vec<u64> = take_all(&mut buffer).iter().map(|e| e.seq).collect();
-        assert_eq!(sequences, [0, 1, 2, 3]);
+        assert_eq!(sequences, [2, 3, 4]);
+        assert_eq!(buffer.totals(), Totals::default());
+        assert!(buffer.blocks.is_empty(), "freed with the last it holds");
+    }
+
+    /// What a refused batch puts back goes in the next batch: it stays plain until it leaves,
+    /// whether its turn to be sealed had come, was waiting for a block's worth, or was over.
+    #[tokio::test(start_paused = true)]
+    async fn what_is_put_back_after_a_refusal_stays_plain() {
+        let start = Instant::now();
+        let mut buffer = Buffer::default();
+        let mut sizes = Vec::new();
+        for seq in 0..5 {
+            let at = start + Duration::from_secs(if seq < 4 { 0 } else { 5 });
+            // A round of three observations, so a block of two would differ if it took it.
+            let item = if seq == 1 { round(seq) } else { sample(seq) };
+            let entry = entry(u128::from(seq), 1, item, at, seq);
+            sizes.push(entry.bytes);
+            buffer.push_back(entry);
+        }
+        let mut opened = Opened::default();
+        let mut put_back = |buffer: &mut Buffer, endpoint: u128| {
+            let taken = buffer.take_front(Uuid::from_u128(endpoint), &mut opened);
+            buffer.push_front(taken.unwrap().unwrap());
+        };
+        // Before its turn to be sealed.
+        put_back(&mut buffer, 1);
+        buffer.seal_due(start + SEAL_AFTER, SEAL_AFTER, 2);
+        assert_eq!(forms(&buffer), (vec![1, 3, 4], vec![0, 2]));
+        // While it waited for a block's worth.
+        put_back(&mut buffer, 3);
+        buffer.seal_due(start + Duration::from_secs(15), SEAL_AFTER, 2);
+        // After it was sealed: read back, and held plain.
+        put_back(&mut buffer, 0);
+        assert_eq!(forms(&buffer), (vec![0, 1, 3], vec![2, 4]));
+        assert_eq!(buffer.totals().plain, sizes[0] + sizes[1] + sizes[3]);
+        assert_eq!(buffer.blocks.len(), 2);
+        assert!(buffer.blocks.values().all(|block| block.live == 1));
+        let sequences: Vec<u64> = take_all(&mut buffer).iter().map(|e| e.seq).collect();
+        assert_eq!(sequences, [0, 1, 2, 3, 4]);
+        assert_eq!(buffer.totals(), Totals::default());
+        assert!(buffer.blocks.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

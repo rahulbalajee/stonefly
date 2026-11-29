@@ -316,7 +316,8 @@ a batch opens one, once for the batch. A block is freed with the last observatio
 the caps and the age limit drop the oldest observation first, between sends, so the oldest
 block empties first. A healthy agent sends everything within a few seconds and compresses
 nothing. The batch id, the fences, the batch caps and the halving of refused batches are as
-before; a batch taken from blocks is sent again as it was.
+before, and what a halving puts back stays plain until it goes again (it is never more than a
+batch); a batch taken from blocks is sent again as it was.
 
 The codec was measured on 300 s of the worst case (374,700 observations, 367 MiB of JSON,
 blocks of about 1,000, numbers jittered as reads vary): LZ4 (`lz4_flex` 0.14, pure Rust, built
