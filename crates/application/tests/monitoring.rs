@@ -47,8 +47,8 @@ fn harness() -> Harness {
     Harness {
         channels: ChannelService::new(store.clone(), clock.clone(), ids.clone()),
         endpoints: EndpointService::new(store.clone(), clock.clone(), ids.clone()),
-        auth: AuthProfileService::new(store.clone(), cipher.clone(), clock.clone(), ids),
-        probes: ProbeProfileService::new(store.clone()),
+        auth: AuthProfileService::new(store.clone(), cipher.clone(), clock.clone(), ids.clone()),
+        probes: ProbeProfileService::new(store.clone(), clock.clone(), ids),
         secrets: ProbeSecrets::new(store.clone(), cipher.clone()),
         store,
         cipher,

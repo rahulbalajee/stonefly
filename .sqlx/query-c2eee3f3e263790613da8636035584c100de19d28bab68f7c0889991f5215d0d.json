@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select version from probe_profiles\n              where tenant_id = $1 and id = $2 and deleted_at is null\n              for update",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "probe_profiles",
+            "name": "version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c2eee3f3e263790613da8636035584c100de19d28bab68f7c0889991f5215d0d"
+}

@@ -76,8 +76,8 @@ impl From<NamedProbeProfile> for ProbeProfileResponse {
         let profile = named.profile();
         Self {
             id: named.id().as_uuid(),
-            name: named.name().to_owned(),
-            description: named.description().to_owned(),
+            name: named.name().as_str().to_owned(),
+            description: named.description().as_str().to_owned(),
             kind: named.kind().into(),
             builtin: named.is_builtin(),
             renditions: match profile.renditions {

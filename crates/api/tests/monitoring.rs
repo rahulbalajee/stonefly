@@ -112,7 +112,11 @@ impl Api {
                 self.clock.clone(),
                 self.ids.clone(),
             )),
-            probe_profiles: Arc::new(ProbeProfileService::new(self.store.clone())),
+            probe_profiles: Arc::new(ProbeProfileService::new(
+                self.store.clone(),
+                self.clock.clone(),
+                self.ids.clone(),
+            )),
             status: Arc::new(StatusService::new(
                 Arc::new(InMemoryStatusStore::default()),
                 scrubber.clone(),

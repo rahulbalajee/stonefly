@@ -5,6 +5,8 @@
 //! the values: they passed the domain rules when they were written, and a rule tightened later
 //! must not turn older rows into errors.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
@@ -15,6 +17,7 @@ use stonefly_domain::monitoring::{
     AllowedHosts, CredentialKind, CredentialSummary, Endpoint, EndpointSource, LabelSelector,
     Labels, PlaybackUrl, SourceKind,
 };
+use stonefly_domain::probe::{CheckKind, CheckSeverities, Severity};
 use uuid::Uuid;
 
 use crate::error::{corrupt, map_sqlx};
@@ -130,6 +133,44 @@ pub(crate) fn summary_from_columns(
     }
 }
 
+/// A profile's check severities as the jsonb object `probe_profiles.check_severities` keeps:
+/// each overridden kind's name to its severity's name.
+pub(crate) fn severities_to_json(severities: &CheckSeverities) -> Value {
+    Value::Object(
+        severities
+            .overrides()
+            .iter()
+            .map(|(kind, severity)| (kind.as_str().to_owned(), Value::from(severity.as_str())))
+            .collect::<Map<_, _>>(),
+    )
+}
+
+/// Check severities from their stored object, by structure: an object of strings, or the row
+/// is damaged. A kind or a severity this build does not know (a newer build wrote it, during a
+/// rollout) is skipped, so that kind keeps its default here instead of every read and every
+/// report of the profile's endpoints failing.
+pub(crate) fn severities_from_json(value: &Value) -> Result<CheckSeverities, RepoError> {
+    let Value::Object(map) = value else {
+        return Err(corrupt(ValidationError::new(
+            "check_severities",
+            "is not an object",
+        )));
+    };
+    let mut overrides = BTreeMap::new();
+    for (kind, severity) in map {
+        let Value::String(severity) = severity else {
+            return Err(corrupt(ValidationError::new(
+                "check_severities",
+                "a value is not a string",
+            )));
+        };
+        if let (Some(kind), Some(severity)) = (CheckKind::parse(kind), Severity::parse(severity)) {
+            overrides.insert(kind, severity);
+        }
+    }
+    Ok(CheckSeverities::new(overrides))
+}
+
 /// `limit + 1` rows were asked for; the extra one only says another page follows.
 pub(crate) fn page<T>(mut rows: Vec<(Uuid, T)>, limit: u32) -> Page<T> {
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -211,6 +252,10 @@ pub(crate) async fn refusal(
     Ok(None)
 }
 
+/// Whether the endpoint's tenant may use the probe profile: a built-in, or a live profile of its
+/// own. A found row stays locked FOR KEY SHARE until the transaction ends, so a delete of the
+/// profile (FOR UPDATE) waits for this write and then counts its endpoint, while a change of the
+/// profile's judgement (FOR NO KEY UPDATE) waits for nothing.
 async fn probe_profile_visible(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -218,7 +263,8 @@ async fn probe_profile_visible(
 ) -> Result<bool, RepoError> {
     let found = sqlx::query_scalar!(
         "select id from probe_profiles
-          where id = $2 and (tenant_id is null or tenant_id = $1)",
+          where id = $2 and (tenant_id is null or tenant_id = $1) and deleted_at is null
+          for key share",
         tenant.as_uuid(),
         id,
     )

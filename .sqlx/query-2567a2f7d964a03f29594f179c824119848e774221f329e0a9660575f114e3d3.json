@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "insert into probe_profiles\n                (id, tenant_id, name, description, kind, builtin, check_severities, version,\n                 created_at)\n             values ($1, $2, $3, $4, $5, false, $6, $7, $8)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Int8",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2567a2f7d964a03f29594f179c824119848e774221f329e0a9660575f114e3d3"
+}

@@ -1061,8 +1061,8 @@ fn builtin_probe_profiles_have_fixed_ids_and_follow_the_rule_profiles() {
     for named in &builtins {
         assert!(named.is_builtin());
         assert_eq!(named.tenant_id(), None);
-        assert_eq!(named.name(), named.kind().as_str());
-        assert!(!named.description().is_empty());
+        assert_eq!(named.name().as_str(), named.kind().as_str());
+        assert!(!named.description().as_str().is_empty());
         assert_eq!(named.profile(), ProbeProfile::builtin(named.kind()));
     }
     assert_eq!(

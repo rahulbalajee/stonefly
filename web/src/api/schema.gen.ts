@@ -1046,7 +1046,7 @@ export interface components {
          * @description One thing a user may do. Checks are always made on permissions, never on role names.
          * @enum {string}
          */
-        Permission: "view_monitoring" | "manage_monitoring" | "manage_alerting" | "administer" | "channels:read" | "channels:write" | "auth_profiles:read" | "auth_profiles:write" | "probe_tests:run" | "agents:read";
+        Permission: "view_monitoring" | "manage_monitoring" | "manage_alerting" | "administer" | "channels:read" | "channels:write" | "auth_profiles:read" | "auth_profiles:write" | "probe_tests:run" | "agents:read" | "probe_profiles:write";
         /** @description What a successful read of a rendition's playlist showed. */
         PlaylistSnapshot: {
             /**

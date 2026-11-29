@@ -4361,7 +4361,8 @@
           "auth_profiles:read",
           "auth_profiles:write",
           "probe_tests:run",
-          "agents:read"
+          "agents:read",
+          "probe_profiles:write"
         ]
       },
       "PlaylistSnapshot": {

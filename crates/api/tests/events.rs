@@ -284,7 +284,11 @@ impl Events {
                 clock.clone(),
                 ids.clone(),
             )),
-            probe_profiles: Arc::new(ProbeProfileService::new(monitoring)),
+            probe_profiles: Arc::new(ProbeProfileService::new(
+                monitoring,
+                clock.clone(),
+                ids.clone(),
+            )),
             status: Arc::new(StatusService::new(
                 Arc::new(InMemoryStatusStore::default()),
                 scrubber.clone(),

@@ -375,16 +375,52 @@ pub trait UrlRedaction: Send + Sync {
     fn redact(&self, url: &Url) -> String;
 }
 
-/// The probe profiles a tenant can choose from: the built-ins, which every tenant shares.
+/// The probe profiles a tenant can choose from: the built-ins, which every tenant shares and
+/// nobody changes, and the tenant's own live profiles. Writes concern a tenant's own profiles
+/// only, scoped by tenant in every statement, so a built-in is never found to change.
 #[async_trait]
 pub trait ProbeProfileRepository: Send + Sync {
+    /// The built-ins first, lightest first, then the tenant's live profiles in id order.
     async fn list(&self, tenant: TenantId) -> Result<Vec<NamedProbeProfile>, RepoError>;
 
+    /// A built-in, or a live profile of the tenant.
     async fn get(
         &self,
         tenant: TenantId,
         id: ProbeProfileId,
     ) -> Result<Option<NamedProbeProfile>, RepoError>;
+
+    /// Stores a tenant's new profile, created `at`. `NameTaken` when a live profile of the
+    /// tenant or a built-in has the name, as the store's `lower()` folds it.
+    async fn insert(
+        &self,
+        profile: &NamedProbeProfile,
+        at: Timestamp,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError>;
+
+    /// Stores `profile`'s name, description and check severities, whose version the caller
+    /// already advanced, if the stored version is still `expected_version`. Never its kind,
+    /// which is fixed, so the update changes how its endpoints are judged and nothing else: no
+    /// assignment's generation moves and no endpoint's measurements are set aside. Their next
+    /// report is judged by the new severities.
+    async fn update(
+        &self,
+        profile: &NamedProbeProfile,
+        expected_version: i64,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError>;
+
+    /// Refused with `InUse` while a live endpoint uses the profile. An endpoint write naming
+    /// the profile holds it until it commits, so the two never pass each other.
+    async fn delete(
+        &self,
+        tenant: TenantId,
+        id: ProbeProfileId,
+        expected_version: i64,
+        at: Timestamp,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError>;
 }
 
 // --- secrets ----------------------------------------------------------------------------------

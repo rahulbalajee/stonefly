@@ -31,10 +31,14 @@ pub enum Permission {
     /// Read the probe agents: region, last poll, streams assigned, clock offset. Nothing
     /// secret.
     AgentsRead,
+    /// Create, change and delete a tenant's own probe profiles, including the severity each
+    /// check's findings carry (demoting one that makes a stream down among them). Reading
+    /// probe profiles is `channels:read`.
+    ProbeProfilesWrite,
 }
 
 impl Permission {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::ViewMonitoring,
         Self::ManageMonitoring,
         Self::ManageAlerting,
@@ -45,6 +49,7 @@ impl Permission {
         Self::AuthProfilesWrite,
         Self::ProbeTestsRun,
         Self::AgentsRead,
+        Self::ProbeProfilesWrite,
     ];
 
     /// The resource permissions of the API plan (`channels:read`) are named resource then
@@ -61,6 +66,7 @@ impl Permission {
             Self::AuthProfilesWrite => "auth_profiles:write",
             Self::ProbeTestsRun => "probe_tests:run",
             Self::AgentsRead => "agents:read",
+            Self::ProbeProfilesWrite => "probe_profiles:write",
         }
     }
 }
@@ -102,6 +108,7 @@ impl Role {
             | Permission::ManageAlerting
             | Permission::ChannelsWrite
             | Permission::AuthProfilesWrite
+            | Permission::ProbeProfilesWrite
             | Permission::ProbeTestsRun => match self {
                 Self::Viewer => false,
                 Self::Operator | Self::Admin => true,
@@ -224,6 +231,7 @@ mod tests {
                     Permission::AuthProfilesWrite,
                     Permission::ProbeTestsRun,
                     Permission::AgentsRead,
+                    Permission::ProbeProfilesWrite,
                 ],
             ),
             (Role::Admin, Permission::ALL.to_vec()),
