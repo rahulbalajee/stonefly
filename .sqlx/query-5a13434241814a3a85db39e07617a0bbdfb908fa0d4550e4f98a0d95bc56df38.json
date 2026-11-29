@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select s.channel_id, s.status, s.status_since as \"status_since: Timestamp\",\n                s.last_observation_at as \"last_observation_at: Timestamp\",\n                s.last_heard_at as \"last_heard_at: Timestamp\",\n                s.memory_format, s.recent_batches, p.kind as profile\n           from endpoint_state s\n           join endpoints e on e.id = s.endpoint_id\n           join probe_profiles p on p.id = e.probe_profile_id\n          where s.tenant_id = $1 and s.endpoint_id = $2\n          for update of s",
+  "query": "select s.channel_id, s.status, s.status_since as \"status_since: Timestamp\",\n                s.last_observation_at as \"last_observation_at: Timestamp\",\n                s.last_heard_at as \"last_heard_at: Timestamp\",\n                s.memory_format, s.recent_batches, p.kind as profile, p.check_severities\n           from endpoint_state s\n           join endpoints e on e.id = s.endpoint_id\n           join probe_profiles p on p.id = e.probe_profile_id\n          where s.tenant_id = $1 and s.endpoint_id = $2\n          for update of s",
   "describe": {
     "columns": [
       {
@@ -90,6 +90,17 @@
             "name": "kind"
           }
         }
+      },
+      {
+        "ordinal": 8,
+        "name": "check_severities",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "probe_profiles",
+            "name": "check_severities"
+          }
+        }
       }
     ],
     "parameters": {
@@ -106,8 +117,9 @@
       true,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "8061592ecd370af6e3d7156d6271be3e6db1c90b29b0b4f95d851c40746895c1"
+  "hash": "5a13434241814a3a85db39e07617a0bbdfb908fa0d4550e4f98a0d95bc56df38"
 }

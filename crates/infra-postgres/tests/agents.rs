@@ -6,6 +6,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,25 +37,27 @@ use stonefly_application::ports::{
 };
 use stonefly_application::ports::{
     AuthProfileRepository, ChangeSource, ChannelRepository, EndpointRepository, Page, PageRequest,
-    StatusStore, TenantRepository, TimeRange,
+    ProbeProfileRepository, StatusStore, TenantRepository, TimeRange,
 };
 use stonefly_domain::agents::{AgentId, AgentName, AgentTokenId, Capabilities, Region};
 use stonefly_domain::identity::{Actor, Role, Tenant, TenantId, TenantName, TenantSlug, UserId};
 use stonefly_domain::monitoring::{
     AllowedHosts, AuthProfile, AuthProfileId, AuthProfileName, Channel, ChannelId, ChannelName,
     Credential, CredentialSummary, Endpoint, EndpointChanges, EndpointId, EndpointName,
-    EndpointSource, Labels, NewAuthProfile, NewChannel, NewEndpoint, PlaybackUrl, ProbeProfileId,
-    StaticCredential, StreamFormat,
+    EndpointSource, Labels, NamedProbeProfile, NewAuthProfile, NewChannel, NewEndpoint,
+    NewProbeProfile, PlaybackUrl, ProbeProfileChanges, ProbeProfileDescription, ProbeProfileId,
+    ProbeProfileName, StaticCredential, StreamFormat,
 };
 use stonefly_domain::probe::{
-    EndpointState, FailureKind, FetchFailure, ProbeProfile, ProfileKind, ReadOutcome, RenditionKey,
-    RenditionRead, RenditionSnapshot, SampleOutcome, SegmentSample, Status,
+    CheckKind, CheckSeverities, EndpointState, FailureKind, FetchFailure, ProbeProfile,
+    ProfileKind, ReadOutcome, RenditionKey, RenditionRead, RenditionSnapshot, SampleOutcome,
+    SegmentSample, Severity, Status,
 };
 use stonefly_infra_postgres::{
     MAX_PASS_ADVANCE, PARTITION_LOCK_TIMEOUT, PgAgentRepository, PgAgentTokenRepository,
     PgAuthProfileRepository, PgChannelRepository, PgEndpointRepository, PgEngineStore,
-    PgIngestStore, PgProbeTestRepository, PgStatusStore, PgTenantRepository,
-    STATUS_TRANSACTION_TIMEOUT,
+    PgIngestStore, PgProbeProfileRepository, PgProbeTestRepository, PgStatusStore,
+    PgTenantRepository, STATUS_TRANSACTION_TIMEOUT,
 };
 use stonefly_protocol as protocol;
 use stonefly_testkit::{FakeCipher, FixedClock, SequentialIds};
@@ -330,8 +333,13 @@ fn report(endpoint: u128, generation: i64, polls: Vec<ReadInput>) -> ReportInput
 struct Judge<'a>(&'a ReportInput);
 
 impl ReportJudge for Judge<'_> {
-    fn judge(&self, state: &mut EndpointState, profile: ProfileKind) -> Judgement {
-        judge_report(state, self.0, profile)
+    fn judge(
+        &self,
+        state: &mut EndpointState,
+        profile: ProfileKind,
+        severities: &CheckSeverities,
+    ) -> Judgement {
+        judge_report(state, self.0, profile, severities)
     }
 }
 
@@ -3318,6 +3326,166 @@ async fn a_report_written_while_its_endpoint_is_reconfigured_lands_before_the_re
     assert_eq!(
         assignment(&pool, ENDPOINT).await,
         (Some(Uuid::from_u128(AGENT_A)), 2)
+    );
+}
+
+// --- a probe profile's check severities (PR 2.0c) ---------------------------------------------
+
+/// A read whose newest segment ends about 10 s ahead of the agent's trusted clock, more than
+/// one 6 s segment: `timestamps_ahead` warns.
+fn ahead(at: f64, sequence: u64) -> ReadInput {
+    read(
+        at,
+        ReadOutcome::Ok(RenditionSnapshot {
+            newest_segment_start: Some(plus(at + 4.0)),
+            ..healthy(sequence)
+        }),
+    )
+}
+
+async fn memory_of(pool: &PgPool, endpoint: u128) -> (String, i32) {
+    sqlx::query_as("select memory::text, memory_format from endpoint_state where endpoint_id = $1")
+        .bind(Uuid::from_u128(endpoint))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The severity the stored `checks` projection gives a kind.
+async fn stored_severity(pool: &PgPool, endpoint: u128, kind: &str) -> String {
+    sqlx::query_scalar(
+        "select c ->> 'severity' from endpoint_state, jsonb_array_elements(checks) c
+          where endpoint_id = $1 and c ->> 'kind' = $2",
+    )
+    .bind(Uuid::from_u128(endpoint))
+    .bind(kind)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// A tenant's profile that promotes `timestamps_ahead` makes the next report of its endpoint
+/// degraded, where the built-in it probes like keeps the same stream up with an advisory.
+/// Changing the profile's severities moves no assignment's generation and sets no memory
+/// aside: the next report is judged by the new severities, from the same measurements.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_profiles_severities_judge_the_next_report_and_move_nothing(pool: PgPool) {
+    seed_assigned(&pool, 2).await;
+    let profiles = PgProbeProfileRepository::new(pool.clone());
+    let clock = NamedProbeProfile::new(NewProbeProfile {
+        id: ProbeProfileId::from_uuid(Uuid::from_u128(60)),
+        tenant_id: tenant(HOME),
+        name: ProbeProfileName::parse("Wall clock").unwrap(),
+        description: ProbeProfileDescription::parse("").unwrap(),
+        kind: ProfileKind::Standard,
+        check_severities: CheckSeverities::new(BTreeMap::from([(
+            CheckKind::TimestampsAhead,
+            Severity::Degraded,
+        )])),
+    });
+    profiles
+        .insert(
+            &clock,
+            now(),
+            &audit(300, tenant(HOME), "probe_profile.created"),
+        )
+        .await
+        .unwrap();
+    // The first endpoint on the profile before anything was reported; the second stays on
+    // the standard built-in.
+    sqlx::query("update endpoints set probe_profile_id = $2 where id = $1")
+        .bind(Uuid::from_u128(ENDPOINT))
+        .bind(clock.id().as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ids = SequentialIds::default();
+
+    for endpoint in [ENDPOINT, ENDPOINT + 1] {
+        let first = report(endpoint, 1, vec![ahead(0.0, 10)]);
+        assert!(matches!(
+            ingest(&pool, AGENT_A, 1, &first, &ids).await,
+            IngestOutcome::Stored { .. }
+        ));
+    }
+
+    let (status, reason, ..) = state_row(&pool, ENDPOINT).await;
+    assert_eq!(status, "degraded");
+    assert!(reason.starts_with("timestamps_ahead"), "{reason}");
+    assert_eq!(
+        stored_severity(&pool, ENDPOINT, "timestamps_ahead").await,
+        "degraded"
+    );
+    let (status, reason, ..) = state_row(&pool, ENDPOINT + 1).await;
+    assert_eq!(
+        (status.as_str(), reason.as_str()),
+        ("up", "all checks pass")
+    );
+    assert_eq!(
+        stored_severity(&pool, ENDPOINT + 1, "timestamps_ahead").await,
+        "advisory"
+    );
+
+    // Back to the defaults: judgement only.
+    let before = (
+        assignment(&pool, ENDPOINT).await,
+        memory_of(&pool, ENDPOINT).await,
+    );
+    let changes_before = changes_of(&pool, ENDPOINT).await;
+    let demoted = clock
+        .apply(ProbeProfileChanges {
+            check_severities: Some(CheckSeverities::default()),
+            ..ProbeProfileChanges::default()
+        })
+        .unwrap();
+    assert_eq!(
+        profiles
+            .update(
+                &demoted,
+                1,
+                &audit(301, tenant(HOME), "probe_profile.updated")
+            )
+            .await
+            .unwrap(),
+        WriteOutcome::Written
+    );
+    assert_eq!(
+        (
+            assignment(&pool, ENDPOINT).await,
+            memory_of(&pool, ENDPOINT).await
+        ),
+        before,
+        "a change of severities moved the assignment or set the memory aside"
+    );
+    assert_eq!(changes_of(&pool, ENDPOINT).await, changes_before);
+    assert_eq!(state_row(&pool, ENDPOINT).await.0, "degraded");
+
+    // The same session's next report, at the same generation, is judged by the defaults.
+    let next = report(ENDPOINT, 1, vec![ahead(6.0, 11)]);
+    assert!(matches!(
+        ingest(&pool, AGENT_A, 2, &next, &ids).await,
+        IngestOutcome::Stored { .. }
+    ));
+    let (status, reason, ..) = state_row(&pool, ENDPOINT).await;
+    assert_eq!(
+        (status.as_str(), reason.as_str()),
+        ("up", "all checks pass")
+    );
+    assert_eq!(
+        stored_severity(&pool, ENDPOINT, "timestamps_ahead").await,
+        "advisory"
+    );
+    let transitions: Vec<_> = changes_of(&pool, ENDPOINT)
+        .await
+        .into_iter()
+        .map(|(from, to, source, _, _)| (from, to, source))
+        .collect();
+    assert_eq!(
+        transitions,
+        [
+            ("unknown".into(), "degraded".into(), "ingest".into()),
+            ("degraded".into(), "up".into(), "ingest".into()),
+        ]
     );
 }
 

@@ -198,7 +198,7 @@ impl IngestStore for PgIngestStore {
             Some((reset, change)) => (Some(reset), change.into_iter().collect()),
             None => (None, Vec::new()),
         };
-        let judgement = judge.judge(&mut locked.state, locked.profile);
+        let judgement = judge.judge(&mut locked.state, locked.profile, &locked.severities);
         changes.extend(judgement.changes);
         locked.remember_batch(unit.batch_id);
         locked.reason = locked.state.reason();
