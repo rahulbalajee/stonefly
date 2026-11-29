@@ -29,10 +29,10 @@ export function ConflictNotice({ onKeepEdits, onDiscardEdits, busy, ref }: Confl
       role="alert"
       tabIndex={-1}
       aria-labelledby="conflict-title"
-      className="flex flex-col gap-3 rounded-lg border border-status-degraded/60 bg-status-degraded/10 p-4"
+      className="flex flex-col gap-3 rounded-md border border-status-degraded/60 border-l-4 border-l-status-degraded bg-tint-degraded p-4"
     >
       <div className="flex flex-col gap-1">
-        <p id="conflict-title" className="font-medium">
+        <p id="conflict-title" className="font-semibold">
           Someone else changed this while you were editing
         </p>
         <p className="text-sm text-muted">
@@ -66,9 +66,9 @@ export function MergedNotice({
       ref={ref}
       role="status"
       tabIndex={-1}
-      className="flex flex-col gap-1 rounded-lg border border-line bg-surface-raised p-4 text-sm"
+      className="flex flex-col gap-1 rounded-md border border-line border-l-4 border-l-accent bg-surface-raised p-4 text-sm"
     >
-      <p className="font-medium">Loaded the latest version with your edits on top.</p>
+      <p className="font-semibold">Loaded the latest version with your edits on top.</p>
       <p className="text-muted">Check the form, then save again.</p>
       {notes.length > 0 && (
         <ul className="list-disc pl-5">

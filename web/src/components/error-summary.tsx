@@ -25,11 +25,11 @@ export function ErrorSummary({ errors, labelFor, ref }: ErrorSummaryProps) {
       role="alert"
       tabIndex={-1}
       aria-labelledby="error-summary-title"
-      className="flex items-start gap-3 rounded-lg border border-danger/40 bg-danger/5 p-4"
+      className="flex items-start gap-3 rounded-md border border-danger/40 border-l-4 border-l-danger bg-tint-down p-4"
     >
       <CircleAlert className="mt-0.5 size-5 shrink-0 text-danger" aria-hidden="true" />
       <div className="flex min-w-0 flex-col gap-1">
-        <p id="error-summary-title" className="font-medium">
+        <p id="error-summary-title" className="font-semibold">
           This could not be saved
         </p>
         <ul className="flex flex-col gap-1 text-sm">

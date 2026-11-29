@@ -39,6 +39,17 @@ export const STATUS_FILL: Readonly<Record<Status, string>> = {
   unknown: "bg-status-unknown",
 };
 
+/**
+ * A status drawn as a pill: its tint behind, its colour around. Unknown's edge is dashed, so
+ * the pill's shape, not only its colour, sets it apart from a verdict.
+ */
+const STATUS_PILL: Readonly<Record<Status, string>> = {
+  up: "border-status-up bg-tint-up",
+  degraded: "border-status-degraded bg-tint-degraded",
+  down: "border-status-down bg-tint-down",
+  unknown: "border-dashed border-status-unknown bg-tint-unknown",
+};
+
 export function StatusIcon({ status, className }: { status: Status; className?: string }) {
   const Icon = STATUS_ICON[status];
   return (
@@ -47,15 +58,24 @@ export function StatusIcon({ status, className }: { status: Status; className?: 
 }
 
 /**
- * A status as its icon and word. Inside a region that is not live (`<NotLive>`) it is dimmed
- * and says, in words, the moment it is known as of.
+ * A status as its icon and word, or as a pill (`pill`) where it heads a card. Inside a region
+ * that is not live (`<NotLive>`) it is dimmed and says, in words, the moment it is known as of.
  */
-export function StatusBadge({ status, className }: { status: Status; className?: string }) {
+export function StatusBadge({
+  status,
+  className,
+  pill = false,
+}: {
+  status: Status;
+  className?: string;
+  pill?: boolean;
+}) {
   const asOf = useNotLiveAsOf();
   const badge = (
     <span
       className={cn(
-        "inline-flex items-center gap-1.5 font-medium whitespace-nowrap",
+        "inline-flex items-center gap-1.5 font-semibold whitespace-nowrap",
+        pill && ["rounded-full border px-2.5 py-0.5 text-sm", STATUS_PILL[status]],
         asOf !== undefined && "opacity-60 grayscale",
         className,
       )}

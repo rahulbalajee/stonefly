@@ -9,7 +9,7 @@ import { cn } from "@/lib/utils";
  */
 
 const controlClass =
-  "w-full min-w-0 rounded-md border border-line-strong bg-surface px-3 text-sm text-foreground shadow-xs transition-colors placeholder:text-muted aria-invalid:border-danger aria-invalid:ring-1 aria-invalid:ring-danger disabled:cursor-not-allowed disabled:opacity-60";
+  "w-full min-w-0 rounded-md border border-line-strong bg-surface px-3 text-sm text-foreground shadow-xs transition-colors placeholder:text-muted/85 aria-invalid:border-danger aria-invalid:ring-1 aria-invalid:ring-danger disabled:cursor-not-allowed disabled:opacity-60";
 
 export function Input({ className, ...props }: ComponentProps<"input">) {
   return <input data-slot="input" className={cn(controlClass, "h-9", className)} {...props} />;

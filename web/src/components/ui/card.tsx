@@ -15,9 +15,10 @@ export function Card({ className, ...props }: ComponentProps<"section">) {
   );
 }
 
-export function CardHeader({ className, ...props }: ComponentProps<"header">) {
+/** A div, not a header: only the app's own header is a landmark (`banner`). */
+export function CardHeader({ className, ...props }: ComponentProps<"div">) {
   return (
-    <header
+    <div
       data-slot="card-header"
       className={cn("flex flex-col gap-1 border-b border-line px-5 py-4", className)}
       {...props}

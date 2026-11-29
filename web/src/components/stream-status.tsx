@@ -5,6 +5,7 @@ import { formatDateTime, formatMs, formatRatio, formatTime } from "@/lib/format"
 import { cn } from "@/lib/utils";
 import { NoData } from "./no-data";
 import { StatusBadge } from "./status-badge";
+import { Badge } from "./ui/badge";
 import { Card, CardDescription, CardHeader, CardTitle } from "./ui/card";
 
 const LEVEL: Readonly<
@@ -47,15 +48,16 @@ function AdvisoryIcon({ className }: { className?: string }) {
 
 /**
  * A row's marker for its stream's active advisories (decision D5): how many, and nothing when
- * there are none. A count only: nothing sorts, filters or asks for attention by it.
+ * there are none. A count only: nothing sorts, filters or asks for attention by it, so it is a
+ * quiet outlined tag, never a status's tint.
  */
 export function AdvisoryCount({ count }: { count: number }) {
   if (count === 0) return null;
   return (
-    <span className="inline-flex items-center gap-1 text-xs text-muted">
+    <Badge className="self-start">
       <AdvisoryIcon className="size-3.5" />
       {count} {count === 1 ? "advisory" : "advisories"}
-    </span>
+    </Badge>
   );
 }
 

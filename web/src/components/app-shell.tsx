@@ -118,17 +118,20 @@ export function AppShell({ children }: { children: ReactNode }) {
         Skip to content
       </a>
       <div className="flex min-h-dvh flex-col @min-[76rem]/shell:grid @min-[76rem]/shell:grid-cols-[var(--spacing-sidebar)_minmax(0,1fr)]">
-        <header className="sticky top-0 z-40 flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-line bg-sidebar px-4 py-2 @min-[76rem]/shell:h-dvh @min-[76rem]/shell:flex-col @min-[76rem]/shell:flex-nowrap @min-[76rem]/shell:items-stretch @min-[76rem]/shell:gap-5 @min-[76rem]/shell:self-start @min-[76rem]/shell:overflow-y-auto @min-[76rem]/shell:border-r @min-[76rem]/shell:border-b-0 @min-[76rem]/shell:px-3 @min-[76rem]/shell:py-5">
-          <Wordmark />
-          <div className="order-2 empty:hidden @min-[76rem]/shell:order-none @min-[76rem]/shell:px-1">
-            <HeaderLiveIndicator />
-          </div>
-          <MainNav />
-          <div className="order-3 flex items-center gap-2 @min-[76rem]/shell:order-none @min-[76rem]/shell:mt-auto @min-[76rem]/shell:justify-between @min-[76rem]/shell:border-t @min-[76rem]/shell:border-line @min-[76rem]/shell:px-1 @min-[76rem]/shell:pt-4">
-            <UserBadge />
-            <DisplayMenu />
-          </div>
-        </header>
+        {/* The sidebar's column runs the page's height; the header in it sticks to the window. */}
+        <div className="contents @min-[76rem]/shell:block @min-[76rem]/shell:border-r @min-[76rem]/shell:border-line @min-[76rem]/shell:bg-sidebar">
+          <header className="sticky top-0 z-40 flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-line bg-sidebar px-4 py-2 @min-[76rem]/shell:h-dvh @min-[76rem]/shell:flex-col @min-[76rem]/shell:flex-nowrap @min-[76rem]/shell:items-stretch @min-[76rem]/shell:gap-5 @min-[76rem]/shell:overflow-y-auto @min-[76rem]/shell:border-b-0 @min-[76rem]/shell:px-3 @min-[76rem]/shell:py-5">
+            <Wordmark />
+            <div className="order-2 empty:hidden @min-[76rem]/shell:order-none @min-[76rem]/shell:px-1">
+              <HeaderLiveIndicator />
+            </div>
+            <MainNav />
+            <div className="order-3 flex items-center gap-2 @min-[76rem]/shell:order-none @min-[76rem]/shell:mt-auto @min-[76rem]/shell:justify-between @min-[76rem]/shell:border-t @min-[76rem]/shell:border-line @min-[76rem]/shell:px-1 @min-[76rem]/shell:pt-4">
+              <UserBadge />
+              <DisplayMenu />
+            </div>
+          </header>
+        </div>
         <main
           id="main"
           tabIndex={-1}
