@@ -539,7 +539,7 @@ const MAX_CODE_LENGTH: usize = 64;
 /// A warning's code as the server keeps it: a plain lowercase name (`[a-z][a-z0-9_]*`, at most
 /// [`MAX_CODE_LENGTH`] characters), or none. The code decides which check judges the warning
 /// and is stored with it, so anything else an agent puts there (a typo, a token from a broken
-/// agent) is dropped, and the warning is judged as a plain specification breach.
+/// agent) is dropped, and the warning is judged as one without a code.
 fn plain_code(code: &str) -> Option<String> {
     let mut chars = code.chars();
     let plain = code.len() <= MAX_CODE_LENGTH

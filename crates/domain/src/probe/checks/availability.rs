@@ -1,7 +1,7 @@
 use super::{list, secs};
 use crate::probe::{
-    Check, CheckKind, EndpointHistory, FailureKind, FailureRun, Level, RenditionKey, SpecWarning,
-    Thresholds, Verdict,
+    Check, CheckKind, EndpointHistory, FailureKind, FailureRun, Level, PlaylistKind, RenditionKey,
+    SpecWarning, Thresholds, Verdict,
 };
 
 /// Playlists cannot be fetched.
@@ -19,8 +19,9 @@ pub struct ManifestUnreachable;
 
 /// Playlists arrive but cannot be used (fatal parse failures), or the agent left renditions of
 /// a ladder over its limit unread ([`SpecWarning::LADDER_TRUNCATED`], a warning that keeps the
-/// endpoint degraded). Breaches of the specification that players tolerate are advisories of
-/// their own: `segment_exceeds_target` and `spec_breach` ([`SpecWarning::judged_by`]).
+/// endpoint degraded, as does a ladder warning without a code from an agent older than the
+/// codes). Breaches of the specification that players tolerate are advisories of their own:
+/// `segment_exceeds_target` and `spec_breach` ([`SpecWarning::judged_by`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ManifestInvalid;
 
@@ -79,23 +80,24 @@ pub(super) fn warned<'a>(
     let on_ladder = ladder
         .failures()
         .is_none()
-        .then(|| describe(&judged(ladder.spec_warnings(), kind)))
+        .then(|| describe(&judged(ladder.spec_warnings(), PlaylistKind::Ladder, kind)))
         .flatten()
         .map(|message| Verdict::warn(format!("multivariant playlist: {message}")));
     let on_renditions = history.renditions().filter_map(move |(key, rendition)| {
         if rendition.failures().is_some() {
             return None;
         }
-        let message = describe(&judged(&rendition.latest()?.spec_warnings, kind))?;
+        let warnings = &rendition.latest()?.spec_warnings;
+        let message = describe(&judged(warnings, PlaylistKind::Rendition, kind))?;
         Some(Verdict::warn(message).on(key))
     });
     on_ladder.into_iter().chain(on_renditions)
 }
 
-fn judged(warnings: &[SpecWarning], kind: CheckKind) -> Vec<&SpecWarning> {
+fn judged(warnings: &[SpecWarning], on: PlaylistKind, kind: CheckKind) -> Vec<&SpecWarning> {
     warnings
         .iter()
-        .filter(|warning| warning.judged_by() == kind)
+        .filter(|warning| warning.judged_by(on) == kind)
         .collect()
 }
 

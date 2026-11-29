@@ -25,8 +25,8 @@ impl Check for SegmentExceedsTarget {
     }
 }
 
-/// Every other breach of the specification that players tolerate, and any warning without a
-/// code (from an agent that sends none): advisories by default (decision D8).
+/// Every other breach of the specification that players tolerate, and a rendition's warning
+/// without a code (from an agent that sends none): advisories by default (decision D8).
 ///
 /// Each warning is judged by exactly one check ([`SpecWarning::judged_by`]), so none is
 /// reported twice.

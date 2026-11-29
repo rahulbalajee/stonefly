@@ -141,9 +141,12 @@ edge's lag reading and trend, so the three agree on when the lag can be judged a
 The parser's warnings reach the server with their stable codes (ADR 0011), and each is judged
 by exactly one check: `segment_exceeds_target` by the check of that name, the agent's
 `ladder_truncated` (a ladder longer than the agent reads) by `manifest_invalid`, which warns
-of it as before (degraded), and every other code, or a warning without one, by `spec_breach`.
-`manifest_invalid` keeps the fatal failures and that one warning, so no breach is reported
-twice.
+of it as before (degraded), and every other code, or a rendition's warning without one, by
+`spec_breach`. `manifest_invalid` keeps the fatal failures and that one warning, so no breach
+is reported twice. A ladder's warning without a code stays `manifest_invalid`'s (degraded), as
+every ladder warning was before the codes, for compatibility with agents that send no codes:
+they send the truncation warning that way, and a server upgraded before them must not read a
+ladder they only partly watch as up.
 
 ### Thresholds and their sources
 
@@ -170,7 +173,7 @@ duration.
 | Window | `window_short` (advisory) warns when a live playlist lists less than `window_min_targets`, 3, target durations: the mean segment duration times the segments listed plus those a delta update skipped (`EXT-X-SKIP`). Unknown when the agent does not report skipped segments; an ended playlist may be of any length | RFC 8216 6.2.2 |
 | Target duration inflated | `target_duration_inflated` (advisory) warns when the declared TD is at least `target_inflation_factor`, 1.5, times the longest segment listed and at least `target_inflation_min`, 2 s, more. Unknown when the agent does not report the longest segment | ours (below) |
 | Segment over the target | `segment_exceeds_target` (advisory) warns on an `EXTINF` that rounds above the TD, the parser's warning of that code | RFC 8216 4.3.3.1 |
-| Spec breaches | `spec_breach` (advisory) warns on every other breach the parser tolerates, and on any warning without a code | ADR 0011 |
+| Spec breaches | `spec_breach` (advisory) warns on every other breach the parser tolerates, and on a rendition's warning without a code | ADR 0011 |
 | Ladder change | a rendition gone from the ladder for 5 min, timed per rendition, is accepted as removed | ours |
 
 ### Deliberate differences from the rules we port

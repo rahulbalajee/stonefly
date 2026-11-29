@@ -35,8 +35,8 @@ pub use history::{
 };
 pub use observation::{
     FailureKind, FetchFailure, LadderOutcome, LadderRead, LadderSnapshot, Observations,
-    ReadOutcome, RenditionRead, RenditionSnapshot, SampleOutcome, SegmentGaps, SegmentSample,
-    SpecWarning, TimelineBreak,
+    PlaylistKind, ReadOutcome, RenditionRead, RenditionSnapshot, SampleOutcome, SegmentGaps,
+    SegmentSample, SpecWarning, TimelineBreak,
 };
 pub use profile::{ProbeProfile, ProfileKind, RenditionSelection, SegmentSampling, Thresholds};
 pub use rendition::RenditionKey;

@@ -1853,6 +1853,30 @@ mod validity {
         assert_eq!(probe.verdict(CheckKind::ManifestInvalid).level, Level::Ok);
         assert_eq!(probe.status(), Status::Up);
     }
+
+    #[test]
+    fn an_older_agents_ladder_warning_without_a_code_keeps_the_stream_degraded() {
+        // An agent older than the warning codes sends its truncation warning, like every
+        // ladder warning, without one. Read as a harmless breach, a ladder only partly watched
+        // would read up while the renditions past the limit are never probed.
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        probe.ladder(warned_ladder(
+            at(1.0),
+            warning(
+                None,
+                "the ladder lists 80 renditions, more than the 64 an agent reads",
+                None,
+            ),
+        ));
+        assert_verdict(
+            probe.verdict(CheckKind::ManifestInvalid),
+            Level::Warn,
+            "multivariant playlist: the ladder lists 80 renditions, more than the 64",
+        );
+        assert_eq!(probe.status(), Status::Degraded);
+        assert_eq!(probe.verdict(CheckKind::SpecBreach).level, Level::Ok);
+    }
 }
 
 /// Breaches of the specification that players tolerate: advisories, each judged by exactly one
@@ -1912,7 +1936,11 @@ mod spec {
         probe.read(ok_read(KEY, at(0.0), snapshot(1)));
         probe.ladder(warned_ladder(
             at(1.0),
-            warning(Some(3), "EXT-X-STREAM-INF has no BANDWIDTH", None),
+            warning(
+                Some(3),
+                "EXT-X-STREAM-INF has no BANDWIDTH",
+                Some("missing_attribute"),
+            ),
         ));
         assert_verdict(
             probe.verdict(CheckKind::SpecBreach),
@@ -1949,7 +1977,9 @@ mod spec {
     }
 
     /// Every code the parser gives a warning, the agent's own, an unknown one and none: each
-    /// warning is judged by exactly one check, on a rendition as on the ladder.
+    /// warning is judged by exactly one check, on a rendition as on the ladder. A warning
+    /// without a code is a breach on a rendition and, from an agent older than the codes, its
+    /// truncation warning on the ladder.
     #[test]
     fn no_warning_is_judged_twice() {
         let parser = [
@@ -1981,9 +2011,10 @@ mod spec {
             CheckKind::SpecBreach,
         ];
         for code in codes {
-            let expected = match code {
+            let expected = |ladder_warned: bool| match code {
                 Some("segment_exceeds_target") => CheckKind::SegmentExceedsTarget,
                 Some(SpecWarning::LADDER_TRUNCATED) => CheckKind::ManifestInvalid,
+                None if ladder_warned => CheckKind::ManifestInvalid,
                 _ => CheckKind::SpecBreach,
             };
             let mut on_rendition = Probe::default();
@@ -1995,12 +2026,16 @@ mod spec {
             let mut on_ladder = Probe::default();
             on_ladder.read(ok_read(KEY, at(0.0), snapshot(1)));
             on_ladder.ladder(warned_ladder(at(1.0), warning(Some(5), "breach", code)));
-            for probe in [&on_rendition, &on_ladder] {
+            for (probe, ladder_warned) in [(&on_rendition, false), (&on_ladder, true)] {
                 let warned: Vec<CheckKind> = judges
                     .into_iter()
                     .filter(|kind| probe.verdict(*kind).level == Level::Warn)
                     .collect();
-                assert_eq!(warned, [expected], "{code:?}");
+                assert_eq!(
+                    warned,
+                    [expected(ladder_warned)],
+                    "{code:?} on the ladder: {ladder_warned}"
+                );
             }
         }
     }
