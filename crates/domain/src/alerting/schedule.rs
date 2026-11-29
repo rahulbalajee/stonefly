@@ -50,16 +50,25 @@ pub struct ScheduleZone {
 }
 
 impl ScheduleZone {
+    /// The longest name looked up: twice the longest IANA name.
+    pub const MAX_NAME_LEN: usize = 64;
+
     /// The zone `raw` names in `db`, by its canonical name (`europe/london` is
     /// `Europe/London`).
     pub fn parse(raw: &str, db: &TimeZoneDatabase) -> Result<Self, ValidationError> {
-        let zone = db.get(raw.trim()).map_err(|_| {
+        let refused = || {
             ValidationError::new(
                 "time_zone",
                 "must be an IANA time zone name, for example Europe/London",
             )
-        })?;
-        Self::of(zone)
+        };
+        let name = raw.trim();
+        // The name comes from the API, and the system database keeps a zone as a file under
+        // its directory: nothing that could name another file, or flood the lookup, reaches it.
+        if !well_formed(name) {
+            return Err(refused());
+        }
+        Self::of(db.get(name).map_err(|_| refused())?)
     }
 
     /// `zone`, if it is an IANA zone.
@@ -80,6 +89,17 @@ impl ScheduleZone {
     pub fn time_zone(&self) -> &TimeZone {
         &self.zone
     }
+}
+
+/// The shape of an IANA zone name: ASCII letters, digits, `_`, `+`, `-` and `/`, at most
+/// [`ScheduleZone::MAX_NAME_LEN`] bytes, and no empty segment. `.` is outside the set, so no
+/// segment is `.` or `..`.
+fn well_formed(name: &str) -> bool {
+    name.len() <= ScheduleZone::MAX_NAME_LEN
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'+' | b'-' | b'/'))
+        && name.split('/').all(|segment| !segment.is_empty())
 }
 
 /// A set of days of the week.

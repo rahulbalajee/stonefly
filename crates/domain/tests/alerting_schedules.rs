@@ -85,6 +85,69 @@ fn a_zone_is_an_iana_name_by_its_canonical_spelling() {
 }
 
 #[test]
+fn a_zone_name_is_checked_before_the_database_reads_it() {
+    // The name comes from the API; with the system database it maps to a file under the
+    // zoneinfo directory, so nothing that could walk out of it reaches the lookup.
+    let long = "A".repeat(10 * 1024);
+    let longest_allowed = format!("Europe/{}", "x".repeat(57));
+    for hostile in [
+        "../../etc/passwd",
+        "/etc/localtime",
+        "Europe/London\0",
+        long.as_str(),
+        "",
+        "Europe//London",
+        "Europe/",
+        "Europe/./London",
+        "Europe/../Europe/London",
+        "Europe\\London",
+        "Europe/London;",
+        &format!("{longest_allowed}x"),
+    ] {
+        let shown = hostile.chars().take(40).collect::<String>();
+        let error = ScheduleZone::parse(hostile, db()).map(|zone| zone.name().to_owned());
+        assert!(
+            error
+                .as_ref()
+                .is_err_and(|error| error.field == "time_zone"),
+            "{shown:?} ({} bytes): {error:?}",
+            hostile.len()
+        );
+    }
+    assert_eq!(longest_allowed.len(), 64);
+    for fine in [
+        "Etc/GMT+5",
+        "America/Port-au-Prince",
+        "America/Argentina/Buenos_Aires",
+    ] {
+        assert_eq!(zone(fine).name(), fine);
+    }
+}
+
+#[test]
+fn a_zone_name_out_of_shape_is_refused_even_where_the_database_has_it() {
+    // jiff's own lookup refuses the names above already. This database holds a zone under
+    // each of these names, so only the check before the lookup refuses them.
+    let dir = std::env::temp_dir().join(format!("stonefly-zones-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let london = std::path::Path::new("/usr/share/zoneinfo/Europe/London");
+    let long = "L".repeat(65);
+    let names = ["Good_Zone", "Bad.Zone", "Bad Zone", long.as_str()];
+    for name in names {
+        std::fs::copy(london, dir.join(name)).unwrap();
+    }
+    let local = jiff::tz::TimeZoneDatabase::from_dir(&dir).unwrap();
+    let parsed: Vec<bool> = names
+        .iter()
+        .map(|name| ScheduleZone::parse(name, &local).is_ok())
+        .collect();
+    let known = names.map(|name| local.get(name).is_ok());
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(known, [true; 4], "the database has each of them");
+    assert_eq!(parsed, [true, false, false, false]);
+}
+
+#[test]
 fn windows_are_checked() {
     let start = ts("2026-12-01T20:00:00Z");
     assert!(Window::once(start, start.checked_add(hours(2)).unwrap()).is_ok());
