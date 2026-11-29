@@ -96,16 +96,24 @@ step, logged and counted in `stonefly_state_memory_resets_total{cause="config_ch
 source="config"}`. The same transaction moves the assignment's generation on (ADR 0013), so
 reports of sessions still running the old configuration, a batch in flight included, are
 fenced instead of being judged into the fresh memory; the agent restarts the session on the
-new assignment. Probe-relevant (`Endpoint::probes_differently`) are:
+new assignment. Probe-relevant (`Endpoint::probing_change`) are:
 
 - the source: its kind and its configuration, the stream URL among them. Another URL may be
   another stream, origin or CDN, and nothing tells the server when it is not, so sequence
   numbers, lag history and failure runs read from the old one say nothing of it;
 - the format: another reader, another snapshot (fixed when the endpoint is created today, and
   listed so that an update path added later cannot miss it);
-- the probe profile: it decides which renditions are read and every threshold the memory was
-  judged against, and one profile's verdicts over another's history is how a Light profile
-  once counted renditions it never read.
+- the probe profile's kind: it decides which renditions are read and every threshold the
+  memory was judged against, and one profile's verdicts over another's history is how a Light
+  profile once counted renditions it never read.
+
+A move between two probe profiles of one kind (a built-in and a tenant's profile of its kind,
+or two of a tenant's) is judgement only, as a change of a profile's severities is (PR 2.0c):
+both fetch alike and use the same thresholds, and differ in check severities only, so the
+memory and the generation stay and the next report is judged by the new profile's severities.
+The agent is sent the same probe settings, which carry the kind alone; the assignment's
+`config_version` moves with the endpoint's version, as for a rename. The repository reads both
+kinds under the endpoint's row lock before it writes the row; a kind is fixed once created.
 
 Not probe-relevant, so the measurements and the generation stay: the name and labels (what
 people call and group it), `enabled` (disabling stops the reports, and the staleness pass
