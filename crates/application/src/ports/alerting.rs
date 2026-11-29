@@ -535,7 +535,8 @@ pub struct ClaimedNotification {
     pub anchor: Option<DeliveryAnchor>,
 }
 
-/// How an attempt ended, to record.
+/// How an attempt ended, to record. `may_have_arrived` describes this attempt only; the store
+/// keeps what every attempt said (see [`Outbox::record`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttemptOutcome {
     Delivered {
@@ -549,8 +550,8 @@ pub enum AttemptOutcome {
         error: String,
         may_have_arrived: bool,
     },
-    /// `may_have_arrived` is false for a permanent refusal; after a day of retrying, whether any
-    /// of those attempts may have arrived.
+    /// After a permanent refusal, `may_have_arrived` is false; after a day of retrying, it is
+    /// what the last attempt's [`DeliveryError::Retryable`] said.
     Failed {
         at: Timestamp,
         error: String,
@@ -594,6 +595,10 @@ pub trait Outbox: Send + Sync {
         limit: u32,
     ) -> Result<Vec<ClaimedNotification>, RepoError>;
 
+    /// Records how the attempt holding `lease` ended. The store keeps, per notification,
+    /// whether any attempt may have arrived: the OR of every recorded `may_have_arrived` and of
+    /// every abandoned lease (see [`Self::claim`]). A later attempt the receiver refused never
+    /// clears it, because the receiver may still hold what an earlier one sent.
     async fn record(
         &self,
         lease: Uuid,

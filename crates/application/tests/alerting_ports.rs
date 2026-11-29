@@ -1241,56 +1241,77 @@ async fn a_pagerduty_trigger_that_never_arrived_is_superseded_by_its_resolve() {
 
 #[tokio::test]
 async fn a_pagerduty_trigger_that_may_have_arrived_is_sent_and_resolved() {
-    // A timeout: PagerDuty may have opened the incident, so only the resolve can close it.
+    // A timeout: PagerDuty may have opened the incident, so only the resolve can close it. A
+    // 503 after it says nothing about the attempt that timed out: the store keeps whether any
+    // attempt may have arrived, not what the last one said.
     let pd = pagerduty(tenant(1), 20, "Pages");
-    let (_, _, sent) = resolve_after_retries(&pd, &[false, true]).await;
-    assert_eq!(
-        sent,
-        [NotificationAction::Trigger, NotificationAction::Resolve]
-    );
+    for attempts in [&[false, true][..], &[true, false][..]] {
+        let (_, _, sent) = resolve_after_retries(&pd, attempts).await;
+        assert_eq!(
+            sent,
+            [NotificationAction::Trigger, NotificationAction::Resolve],
+            "{attempts:?}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn a_retried_trigger_whose_earlier_attempts_may_have_arrived_is_sent() {
-    // A day of timeouts failed the trigger; an operator retried it while the incident was
-    // open, and the stream recovered before the retry went out.
-    let pd = pagerduty(tenant(1), 20, "Pages");
-    let (store, opened) = store_with(std::slice::from_ref(&pd)).await;
-    write(
-        &store,
-        1,
-        Vec::new(),
-        vec![row(&opened, pd.id(), 60, NotificationAction::Trigger)],
-    )
-    .await;
-    let timed_out = AttemptOutcome::Failed {
-        at: now(),
+    // A day of timeouts failed the trigger, or a timeout and then a refusal did; an operator
+    // retried it while the incident was open, and the stream recovered before the retry went
+    // out.
+    let timed_out = |at| AttemptOutcome::Failed {
+        at,
         error: "timed out".to_owned(),
         may_have_arrived: true,
     };
-    attempt(&store, now(), &timed_out).await;
-    assert_eq!(
-        store
-            .retry_now(tenant(1), opened.id, Uuid::from_u128(60), now())
-            .await
-            .unwrap(),
-        AlertingWriteOutcome::Written
-    );
-    write(
-        &store,
-        2,
-        vec![resolved(&opened, 70, now())],
-        vec![row(&opened, pd.id(), 61, NotificationAction::Resolve)],
-    )
-    .await;
-    assert_eq!(
-        attempt(&store, now(), &delivered(now())).await,
-        [Uuid::from_u128(60)]
-    );
-    assert_eq!(
-        attempt(&store, now(), &delivered(now())).await,
-        [Uuid::from_u128(61)]
-    );
+    let refused = |at| AttemptOutcome::Failed {
+        at,
+        error: "HTTP 400".to_owned(),
+        may_have_arrived: false,
+    };
+    let start = now();
+    let later = start + SignedDuration::from_secs(5);
+    for earlier in [
+        vec![timed_out(start)],
+        vec![retrying(start, true), refused(later)],
+    ] {
+        let pd = pagerduty(tenant(1), 20, "Pages");
+        let (store, opened) = store_with(std::slice::from_ref(&pd)).await;
+        write(
+            &store,
+            1,
+            Vec::new(),
+            vec![row(&opened, pd.id(), 60, NotificationAction::Trigger)],
+        )
+        .await;
+        for (at, outcome) in [start, later].into_iter().zip(&earlier) {
+            assert_eq!(attempt(&store, at, outcome).await, [Uuid::from_u128(60)]);
+        }
+        assert_eq!(
+            store
+                .retry_now(tenant(1), opened.id, Uuid::from_u128(60), later)
+                .await
+                .unwrap(),
+            AlertingWriteOutcome::Written
+        );
+        write(
+            &store,
+            2,
+            vec![resolved(&opened, 70, later)],
+            vec![row(&opened, pd.id(), 61, NotificationAction::Resolve)],
+        )
+        .await;
+        assert_eq!(
+            attempt(&store, later, &delivered(later)).await,
+            [Uuid::from_u128(60)],
+            "{earlier:?}"
+        );
+        assert_eq!(
+            attempt(&store, later, &delivered(later)).await,
+            [Uuid::from_u128(61)]
+        );
+    }
 }
 
 #[tokio::test]
