@@ -144,9 +144,11 @@ pub struct Thresholds {
     /// Lag, in segment durations, above which growth fails the check. Below it the stream is
     /// tracking real time whatever the trend says.
     pub lag_behind_segments: f64,
-    /// A steady lag above this many segment durations: warn (unusual latency, not a stall).
+    /// A steady lag above this many segment durations: `latency_high` warns (unusual latency,
+    /// not a stall).
     pub lag_steady_warn_segments: f64,
-    /// Timestamps ahead of the clock by more than this many segment durations: warn.
+    /// Timestamps ahead of the clock by more than this many segment durations:
+    /// `timestamps_ahead` warns.
     pub lag_ahead_segments: f64,
     /// Live-edge lag is judged only when the agent's clock is within this of the server's.
     pub clock_offset_max: SignedDuration,
@@ -172,6 +174,17 @@ pub struct Thresholds {
     /// durations: the endpoint becomes unknown.
     pub staleness_min: SignedDuration,
     pub staleness_factor: f64,
+    /// A live playlist listing less than this many target durations: `window_short` warns.
+    /// RFC 8216 section 6.2.2 requires at least three.
+    pub window_min_targets: f64,
+    /// A target duration at least this many times the longest segment listed, and at least
+    /// `target_inflation_min` more: `target_duration_inflated` warns. Between healthy
+    /// encoders (a target of the segment duration plus one, 1.17 at 6 s) and the inflated
+    /// target seen live (12 on 6 s segments, 2.0).
+    pub target_inflation_factor: f64,
+    /// The least a target duration must exceed the longest segment by to be inflated, so short
+    /// segments under a rounded-up target (3 on 2 s) stay quiet.
+    pub target_inflation_min: SignedDuration,
 }
 
 impl Default for Thresholds {
@@ -203,6 +216,9 @@ impl Default for Thresholds {
             rendition_retention: SignedDuration::from_mins(2),
             staleness_min: SignedDuration::from_secs(15),
             staleness_factor: 3.0,
+            window_min_targets: 3.0,
+            target_inflation_factor: 1.5,
+            target_inflation_min: SignedDuration::from_secs(2),
         }
     }
 }
@@ -323,6 +339,8 @@ impl Thresholds {
             ("speed_warn_ratio", self.speed_warn_ratio),
             ("speed_fail_ratio", self.speed_fail_ratio),
             ("staleness_factor", self.staleness_factor),
+            ("window_min_targets", self.window_min_targets),
+            ("target_inflation_factor", self.target_inflation_factor),
         ];
         for (field, value) in positive {
             if !value.is_finite() || value <= 0.0 {
@@ -338,6 +356,7 @@ impl Thresholds {
             ("ladder_change_accept", self.ladder_change_accept),
             ("rendition_retention", self.rendition_retention),
             ("staleness_min", self.staleness_min),
+            ("target_inflation_min", self.target_inflation_min),
         ];
         for (field, value) in durations {
             if value <= SignedDuration::ZERO {
@@ -374,13 +393,19 @@ impl Thresholds {
                 self.speed_warn_ratio <= self.speed_fail_ratio,
             ),
             ("lag_window", self.lag_trend_min_span < self.lag_window),
+            // At or below 1, every target duration would be inflated.
+            (
+                "target_inflation_factor",
+                self.target_inflation_factor > 1.0,
+            ),
         ];
         for (field, holds) in ordered {
             if !holds {
                 return Err(ValidationError::new(
                     field,
                     "is inconsistent with its paired threshold (warn must stay below fail, \
-                     the rate band must contain 1, the trend span must fit in its window)",
+                     the rate band must contain 1, the trend span must fit in its window, an \
+                     inflation factor must exceed 1)",
                 ));
             }
         }
@@ -625,6 +650,34 @@ mod tests {
                 "lag_window",
                 Thresholds {
                     lag_trend_min_span: SignedDuration::from_mins(3),
+                    ..defaults()
+                },
+            ),
+            (
+                "window_min_targets",
+                Thresholds {
+                    window_min_targets: 0.0,
+                    ..defaults()
+                },
+            ),
+            (
+                "target_inflation_factor",
+                Thresholds {
+                    target_inflation_factor: f64::INFINITY,
+                    ..defaults()
+                },
+            ),
+            (
+                "target_inflation_factor",
+                Thresholds {
+                    target_inflation_factor: 1.0,
+                    ..defaults()
+                },
+            ),
+            (
+                "target_inflation_min",
+                Thresholds {
+                    target_inflation_min: SignedDuration::ZERO,
                     ..defaults()
                 },
             ),

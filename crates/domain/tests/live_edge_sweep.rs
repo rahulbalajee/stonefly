@@ -30,7 +30,7 @@ use std::fmt::Write as _;
 
 use jiff::{SignedDuration, Timestamp};
 use stonefly_domain::probe::{
-    CheckSet, EndpointState, Observations, Status, StatusChange, Thresholds,
+    CheckSet, EndpointState, Judging, Observations, Status, StatusChange, Thresholds,
 };
 use support::sim::{Origin, Pacing, Slow, agent_reads_paced, batches};
 use support::{plus, ts};
@@ -44,7 +44,7 @@ fn run(reports: &[Observations], thresholds: &Thresholds) -> Vec<StatusChange> {
     let mut state = EndpointState::new();
     reports
         .iter()
-        .flat_map(|report| state.apply(report, &checks, thresholds))
+        .flat_map(|report| state.apply(report, &Judging::new(&checks, thresholds)))
         .collect()
 }
 

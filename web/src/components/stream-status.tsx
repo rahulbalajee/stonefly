@@ -1,6 +1,6 @@
-import { CircleCheck, CircleQuestionMark, CircleX, TriangleAlert } from "lucide-react";
+import { CircleCheck, CircleQuestionMark, CircleX, Info, TriangleAlert } from "lucide-react";
 import type { ReactNode } from "react";
-import type { ChannelStatus, CheckLevel, EndpointCurrentStatus } from "@/api/client";
+import type { ChannelStatus, Check, CheckLevel, EndpointCurrentStatus } from "@/api/client";
 import { formatDateTime, formatMs, formatRatio, formatTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { NoData } from "./no-data";
@@ -32,6 +32,33 @@ export function checkName(kind: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
+/**
+ * Whether a check is an active advisory: of `advisory` severity, and warning or failing. An
+ * advisory is worth knowing and harmless to playback today: it never changes the status.
+ */
+export function isAdvisory(check: Check): boolean {
+  return check.severity === "advisory" && (check.level === "warn" || check.level === "fail");
+}
+
+/** The advisory hue's icon: its own shape and colour, never a status's. */
+function AdvisoryIcon({ className }: { className?: string }) {
+  return <Info aria-hidden="true" className={cn("size-4 shrink-0 text-advisory", className)} />;
+}
+
+/**
+ * A row's marker for its stream's active advisories (decision D5): how many, and nothing when
+ * there are none. A count only: nothing sorts, filters or asks for attention by it.
+ */
+export function AdvisoryCount({ count }: { count: number }) {
+  if (count === 0) return null;
+  return (
+    <span className="inline-flex items-center gap-1 text-xs text-muted">
+      <AdvisoryIcon className="size-3.5" />
+      {count} {count === 1 ? "advisory" : "advisories"}
+    </span>
+  );
+}
+
 function When({ at, children }: { at: string | null | undefined; children?: ReactNode }) {
   if (at === null || at === undefined)
     return <span className="text-muted">{children ?? "Not yet"}</span>;
@@ -60,11 +87,14 @@ export function StreamStatusCard({ status }: { status: ChannelStatus }) {
 
 /**
  * One endpoint's status and the checks behind it, each with its evidence, in the order the
- * server picks a reason from them.
+ * server picks a reason from them. Active advisories are listed apart, below the checks: they
+ * never bear on the status, so they never appear beside the checks that do.
  */
 export function EndpointHealth({ endpoint }: { endpoint: EndpointCurrentStatus }) {
   const headingId = `health-${endpoint.id}`;
   const agent = endpoint.assignment.agent_id;
+  const advisories = endpoint.checks.filter(isAdvisory);
+  const checks = endpoint.checks.filter((check) => !isAdvisory(check));
   return (
     <Card aria-labelledby={headingId}>
       <CardHeader className="pb-3">
@@ -128,53 +158,126 @@ export function EndpointHealth({ endpoint }: { endpoint: EndpointCurrentStatus }
           No checks yet: they appear with the first report.
         </p>
       ) : (
-        <div className="overflow-x-auto border-t border-line">
-          <table className="w-full border-collapse text-left text-sm">
-            <caption className="sr-only">Checks of endpoint {endpoint.name}</caption>
-            <thead>
-              <tr className="border-b border-line text-xs text-muted">
-                <th scope="col" className="px-5 py-2.5 font-medium">
-                  Check
-                </th>
-                <th scope="col" className="px-5 py-2.5 font-medium">
-                  Verdict
-                </th>
-                <th scope="col" className="px-5 py-2.5 font-medium">
-                  Evidence
-                </th>
-                <th scope="col" className="px-5 py-2.5 font-medium">
-                  Since
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {endpoint.checks.map((check) => (
-                <tr
-                  key={`${check.kind}-${check.rendition ?? ""}`}
-                  className="border-b border-line last:border-b-0"
-                >
-                  <th scope="row" className="px-5 py-2.5 align-top font-medium">
-                    {checkName(check.kind)}
-                    {check.rendition !== null && check.rendition !== undefined && (
-                      <span className="block font-mono text-xs font-normal text-muted break-all">
-                        {check.rendition}
-                      </span>
-                    )}
+        checks.length > 0 && (
+          <div className="overflow-x-auto border-t border-line">
+            <table className="w-full border-collapse text-left text-sm">
+              <caption className="sr-only">Checks of endpoint {endpoint.name}</caption>
+              <thead>
+                <tr className="border-b border-line text-xs text-muted">
+                  <th scope="col" className="px-5 py-2.5 font-medium">
+                    Check
                   </th>
-                  <td className="px-5 py-2.5 align-top">
-                    <CheckVerdict level={check.level} />
-                  </td>
-                  <td className="max-w-md px-5 py-2.5 align-top break-words">{check.summary}</td>
-                  <td className="px-5 py-2.5 align-top whitespace-nowrap text-muted">
-                    <time dateTime={check.since}>{formatTime(check.since)}</time>
-                  </td>
+                  <th scope="col" className="px-5 py-2.5 font-medium">
+                    Verdict
+                  </th>
+                  <th scope="col" className="px-5 py-2.5 font-medium">
+                    Evidence
+                  </th>
+                  <th scope="col" className="px-5 py-2.5 font-medium">
+                    Since
+                  </th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                {checks.map((check) => (
+                  <tr
+                    key={`${check.kind}-${check.rendition ?? ""}`}
+                    className="border-b border-line last:border-b-0"
+                  >
+                    <th scope="row" className="px-5 py-2.5 align-top font-medium">
+                      {checkName(check.kind)}
+                      {check.rendition !== null && check.rendition !== undefined && (
+                        <span className="block font-mono text-xs font-normal text-muted break-all">
+                          {check.rendition}
+                        </span>
+                      )}
+                    </th>
+                    <td className="px-5 py-2.5 align-top">
+                      <CheckVerdict level={check.level} />
+                    </td>
+                    <td className="max-w-md px-5 py-2.5 align-top break-words">{check.summary}</td>
+                    <td className="px-5 py-2.5 align-top whitespace-nowrap text-muted">
+                      <time dateTime={check.since}>{formatTime(check.since)}</time>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )
+      )}
+      {advisories.length > 0 && (
+        <Advisories endpointId={endpoint.id} endpointName={endpoint.name} advisories={advisories} />
       )}
     </Card>
+  );
+}
+
+/** An endpoint's active advisories, each with its evidence, in the server's order. */
+function Advisories({
+  endpointId,
+  endpointName,
+  advisories,
+}: {
+  endpointId: string;
+  endpointName: string;
+  advisories: readonly Check[];
+}) {
+  const headingId = `advisories-${endpointId}`;
+  return (
+    <section aria-labelledby={headingId} className="border-t border-line">
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-5 pt-4 pb-2">
+        <h3 id={headingId} className="inline-flex items-center gap-1.5 text-sm font-semibold">
+          <AdvisoryIcon />
+          Advisories
+        </h3>
+        <p className="text-sm text-muted">
+          Worth knowing, harmless to playback today. They never change the status and never notify.
+        </p>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full border-collapse text-left text-sm">
+          <caption className="sr-only">Advisories of endpoint {endpointName}</caption>
+          <thead>
+            <tr className="border-b border-line text-xs text-muted">
+              <th scope="col" className="px-5 py-2.5 font-medium">
+                Advisory
+              </th>
+              <th scope="col" className="px-5 py-2.5 font-medium">
+                Evidence
+              </th>
+              <th scope="col" className="px-5 py-2.5 font-medium">
+                Since
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {advisories.map((check) => (
+              <tr
+                key={`${check.kind}-${check.rendition ?? ""}`}
+                className="border-b border-line last:border-b-0"
+              >
+                <th scope="row" className="px-5 py-2.5 align-top font-medium">
+                  <span className="inline-flex items-center gap-1.5">
+                    <AdvisoryIcon />
+                    {checkName(check.kind)}
+                  </span>
+                  {check.rendition !== null && check.rendition !== undefined && (
+                    <span className="block font-mono text-xs font-normal text-muted break-all">
+                      {check.rendition}
+                    </span>
+                  )}
+                </th>
+                <td className="max-w-md px-5 py-2.5 align-top break-words">{check.summary}</td>
+                <td className="px-5 py-2.5 align-top whitespace-nowrap text-muted">
+                  <time dateTime={check.since}>{formatTime(check.since)}</time>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
   );
 }
 

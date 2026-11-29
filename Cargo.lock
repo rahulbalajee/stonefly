@@ -2864,6 +2864,7 @@ dependencies = [
  "serde_path_to_error",
  "stonefly-application",
  "stonefly-domain",
+ "stonefly-infra-http",
  "stonefly-protocol",
  "stonefly-testkit",
  "thiserror",
@@ -2892,6 +2893,7 @@ dependencies = [
  "stonefly-testkit",
  "thiserror",
  "tokio",
+ "url",
  "uuid",
 ]
 
@@ -3019,6 +3021,7 @@ dependencies = [
  "stonefly-application",
  "stonefly-domain",
  "stonefly-infra-crypto",
+ "stonefly-infra-http",
  "stonefly-infra-postgres",
  "stonefly-telemetry",
  "stonefly-testkit",

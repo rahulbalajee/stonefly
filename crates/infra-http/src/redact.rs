@@ -36,6 +36,7 @@ use std::fmt;
 use std::ops::Range;
 
 use secrecy::SecretString;
+use stonefly_application::ports::UrlRedaction;
 use url::Url;
 
 use crate::scrub::Secrets;
@@ -167,6 +168,15 @@ impl Redaction {
             (true, Some(name)) => format!("{name}={REDACTED}"),
             (true, None) => REDACTED.to_owned(),
         }
+    }
+}
+
+/// The server reads records by the same rules: it fills a recorded URL back from its endpoint's
+/// URL and accepts the fill only when these rules turn it back into the URL recorded
+/// (`stonefly_application::monitoring::fill_url`), so the two cannot drift apart.
+impl UrlRedaction for Redaction {
+    fn redact(&self, url: &Url) -> String {
+        self.url(url).0
     }
 }
 
@@ -405,6 +415,7 @@ impl fmt::Display for RedactedUrl {
 #[cfg(test)]
 mod tests {
     use secrecy::ExposeSecret;
+    use stonefly_application::monitoring::{FillRefused, fill_url};
 
     use super::*;
 
@@ -420,7 +431,28 @@ mod tests {
 
     fn redact(raw: &str, redaction: &Redaction) -> String {
         let url = Url::parse(raw).unwrap();
-        redaction.url(&url).to_string()
+        let shown = redaction.url(&url).to_string();
+        // Every case goes the way back too: the server fills what a record shows from the URL
+        // itself and must get that URL again, exactly.
+        assert_fills_back(&shown, &url, redaction);
+        shown
+    }
+
+    /// Filling `shown` from `url` gives `url` as the fetcher sends it, without the user
+    /// information and fragment that redaction drops and a request never carries. A short
+    /// message: some cases are half a megabyte long.
+    fn assert_fills_back(shown: &str, url: &Url, redaction: &Redaction) {
+        let mut sent = url.clone();
+        sent.set_fragment(None);
+        let _ = sent.set_username("");
+        let _ = sent.set_password(None);
+        let filled = fill_url(shown, url, Some(&[]), redaction);
+        assert!(
+            filled.as_ref().is_ok_and(|filled| filled == &sent),
+            "{} bytes not filled back: {:?}",
+            shown.len(),
+            filled.as_ref().err()
+        );
     }
 
     #[test]
@@ -846,6 +878,7 @@ mod tests {
         );
         let hidden: Vec<&str> = hidden.iter().map(ExposeSecret::expose_secret).collect();
         assert_eq!(hidden, [JWT, "ab/cd", "s v", JWT]);
+        assert_fills_back(shown.as_str(), &url, &redaction);
     }
 
     #[test]
@@ -855,6 +888,221 @@ mod tests {
         assert_eq!(
             format!("{url:?}"),
             "RedactedUrl(\"https://example.com/a?b=REDACTED\")"
+        );
+    }
+
+    // --- the way back: a recorded URL filled from its endpoint's URL --------------------------
+
+    /// What the server answers when asked to fill `shown`, a URL of the endpoint at `endpoint`
+    /// whose auth profile sets the query parameters `credential`.
+    fn fill(shown: &str, endpoint: &str, credential: &[&str]) -> Result<String, FillRefused> {
+        let names: Vec<String> = credential.iter().map(|&name| name.to_owned()).collect();
+        let endpoint = Url::parse(endpoint).unwrap();
+        fill_url(shown, &endpoint, Some(&names), &Redaction::new()).map(String::from)
+    }
+
+    /// `raw` as the agent's records show it.
+    fn recorded(raw: &str) -> String {
+        Redaction::new().url(&Url::parse(raw).unwrap()).to_string()
+    }
+
+    #[test]
+    fn renditions_and_segments_under_the_endpoint_take_its_pieces_back() {
+        // A ladder lists its renditions, and a rendition its segments, relative to the
+        // playlist: the endpoint's directory, token and all, is theirs too.
+        let pathmap = format!("https://live.example.com/job1/us-east-1/acct1/{JWT}");
+        let params = "https://cdn.example.com/token=s3cr3t-value/hdntl=exp=1~hmac=ab%2Fcd/live";
+        let watermark = format!("https://live.example.com/job1/wmt:{JWT}");
+        let encoded = format!("https://cdn.example.com/job%2F{JWT}");
+        for (endpoint, requested) in [
+            (
+                format!("{pathmap}/playlist.m3u8"),
+                format!("{pathmap}/720p/index.m3u8"),
+            ),
+            (
+                format!("{pathmap}/playlist.m3u8"),
+                format!("{pathmap}/720p/segment_18452.ts"),
+            ),
+            (
+                format!("{params}/master.m3u8"),
+                format!("{params}/720p.m3u8"),
+            ),
+            (
+                format!("{watermark}/master.m3u8"),
+                format!("{watermark}/rendition_1.m3u8"),
+            ),
+            (
+                format!("{encoded}/master.m3u8"),
+                format!("{encoded}/v1.m3u8"),
+            ),
+            // A query the endpoint's URL carries, carried on by the ladder under its name.
+            (
+                "https://cdn.example.com/live/master.m3u8?token=abc123&r=1".to_owned(),
+                "https://cdn.example.com/live/720p.m3u8?token=abc123".to_owned(),
+            ),
+        ] {
+            assert_eq!(
+                fill(&recorded(&requested), &endpoint, &[]),
+                Ok(requested.clone()),
+                "{requested}"
+            );
+        }
+        // Nothing redacted: the URL as shown, which is the URL itself.
+        assert_eq!(
+            fill(
+                "https://cdn.example.com/live/720p/segment_1.ts",
+                "https://cdn.example.com/live/master.m3u8?token=abc123",
+                &[]
+            ),
+            Ok("https://cdn.example.com/live/720p/segment_1.ts".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_url_of_another_origin_is_refused_whatever_it_holds() {
+        let endpoint = format!("https://live.example.com/job1/{JWT}/master.m3u8");
+        for requested in [
+            // A redirect to an edge: its pieces are the edge's, not the endpoint's.
+            format!("https://edge.example.com/job1/{JWT}/v1.m3u8"),
+            format!("http://live.example.com/job1/{JWT}/v1.m3u8"),
+            format!("https://live.example.com:8443/job1/{JWT}/v1.m3u8"),
+            "https://edge.example.com/job1/v1.m3u8".to_owned(),
+        ] {
+            assert_eq!(
+                fill(&recorded(&requested), &endpoint, &[]),
+                Err(FillRefused::OtherOrigin),
+                "{requested}"
+            );
+        }
+        assert_eq!(fill("not a url", &endpoint, &[]), Err(FillRefused::NotAUrl));
+    }
+
+    #[test]
+    fn a_redacted_piece_that_does_not_line_up_is_refused_never_guessed() {
+        let endpoint = format!("https://cdn.example.com/live/{JWT}/master.m3u8");
+        for (requested, refused) in [
+            // A redirect within the host moved the token deeper.
+            (
+                format!("https://cdn.example.com/session/abc/{JWT}/v1.m3u8"),
+                FillRefused::Path(3),
+            ),
+            // The rendition's own token, past what the endpoint's URL holds.
+            (
+                format!("https://cdn.example.com/live/{JWT}/v1/{JWT}.m3u8"),
+                FillRefused::Path(4),
+            ),
+            // A token where the endpoint's URL has a plain name.
+            (
+                format!("https://cdn.example.com/{JWT}/x/v1.m3u8"),
+                FillRefused::Path(1),
+            ),
+        ] {
+            assert_eq!(
+                fill(&recorded(&requested), &endpoint, &[]),
+                Err(refused),
+                "{requested}"
+            );
+        }
+        // The endpoint's file name is replaced in every URL relative to it: only the
+        // endpoint's URL itself gets it back.
+        let named = format!("https://cdn.example.com/live/{JWT}.m3u8");
+        assert_eq!(
+            fill(
+                "https://cdn.example.com/live/REDACTED.m3u8/segment_1.ts",
+                &named,
+                &[]
+            ),
+            Err(FillRefused::Path(2))
+        );
+        assert_eq!(fill(&recorded(&named), &named, &[]), Ok(named.clone()));
+        // A piece only a scrub hid (a hidden query value found in a rendition's path): where
+        // the endpoint's URL holds no secret, nothing is put back.
+        assert_eq!(
+            fill(
+                "https://cdn.example.com/live/REDACTED/v1.m3u8",
+                "https://cdn.example.com/live/master.m3u8?t=abcdefgh123",
+                &[]
+            ),
+            Err(FillRefused::Path(2))
+        );
+        // Not as the records show it (they lowercase the host): no fill can redact back to it.
+        assert_eq!(
+            fill(
+                "https://CDN.example.com/live/REDACTED/v1.m3u8",
+                &endpoint,
+                &[]
+            ),
+            Err(FillRefused::NotExact)
+        );
+    }
+
+    #[test]
+    fn a_value_the_credential_sets_is_never_filled_even_from_a_stale_copy() {
+        // The credential replaces `token` on the wire: the endpoint's URL holds an old value.
+        let endpoint = "https://cdn.example.com/live/master.m3u8?a=1&token=stale-value";
+        let requested = "https://cdn.example.com/live/master.m3u8?a=1&token=current-value";
+        assert_eq!(
+            fill(&recorded(requested), endpoint, &["token"]),
+            Err(FillRefused::Credential(2))
+        );
+        // Its name as any encoding or case spells it.
+        assert_eq!(
+            fill(
+                "https://cdn.example.com/live/master.m3u8?a=REDACTED&TOK%2545N=REDACTED",
+                endpoint,
+                &["token"]
+            ),
+            Err(FillRefused::Credential(2))
+        );
+        // Names not known: no named value is filled, a bare one still is.
+        let names = None;
+        let bare = "https://cdn.example.com/live/master.m3u8?s3cr3t-signature";
+        assert_eq!(
+            fill_url(
+                &recorded(endpoint),
+                &Url::parse(endpoint).unwrap(),
+                names,
+                &Redaction::new()
+            ),
+            Err(FillRefused::Credential(1))
+        );
+        assert_eq!(
+            fill_url(
+                &recorded(bare),
+                &Url::parse(bare).unwrap(),
+                names,
+                &Redaction::new()
+            )
+            .map(String::from),
+            Ok(bare.to_owned())
+        );
+    }
+
+    #[test]
+    fn a_query_value_the_endpoint_does_not_carry_once_is_refused() {
+        let endpoint = "https://cdn.example.com/live/master.m3u8?t=1&t=2&a=1";
+        for (requested, refused) in [
+            // A value the ladder handed its rendition under a name of its own.
+            (
+                "https://cdn.example.com/live/v1.m3u8?session=abc",
+                FillRefused::Query(1),
+            ),
+            // Two values under the name: which one is not known.
+            (
+                "https://cdn.example.com/live/v1.m3u8?a=1&t=1",
+                FillRefused::Query(2),
+            ),
+        ] {
+            assert_eq!(
+                fill(&recorded(requested), endpoint, &[]),
+                Err(refused),
+                "{requested}"
+            );
+        }
+        // The endpoint's own request: each value at its place.
+        assert_eq!(
+            fill(&recorded(endpoint), endpoint, &[]),
+            Ok(endpoint.to_owned())
         );
     }
 }

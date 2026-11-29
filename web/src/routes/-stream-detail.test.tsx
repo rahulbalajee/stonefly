@@ -42,6 +42,7 @@ function seed() {
       {
         kind: "playlist_stalled",
         level: "fail",
+        severity: "down",
         rendition: "720p/index.m3u8",
         summary: "no new segment for 24 s (4 s target duration)",
         since: "2027-01-15T07:59:40Z",
@@ -49,6 +50,7 @@ function seed() {
       {
         kind: "segment_slow",
         level: "ok",
+        severity: "down",
         rendition: null,
         summary: "downloads take 0.31x their duration",
         since: "2027-01-15T07:40:00Z",
@@ -215,6 +217,7 @@ describe("a stream's page", () => {
         {
           kind: "segment_slow",
           level: "warn",
+          severity: "down",
           rendition: null,
           summary: "downloads take 1.3x their duration",
           since: "2027-01-15T08:00:20Z",

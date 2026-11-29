@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { authProfileFailure } from "@/api/auth-profile-save";
 import { ApiError, type AuthProfile, type UpdateAuthProfile, unwrap } from "@/api/client";
 import { useApiClient } from "@/api/context";
@@ -9,14 +9,16 @@ import { authProfileQuery, monitoringKeys, profileEndpointsQuery, useCan } from 
 import { useVersionedDelete } from "@/api/versioned-delete";
 import { AuthProfileForm } from "@/components/auth-profile-form";
 import { ConfirmDialog } from "@/components/confirm-dialog";
-import { ConflictNotice, MergedNotice } from "@/components/conflict-notice";
+import { ConflictNotice, EDITS_KEPT, MergedNotice } from "@/components/conflict-notice";
 import { ErrorPanel } from "@/components/error-panel";
 import { Crumb, PageHeader } from "@/components/page-header";
+import { ReadFailed } from "@/components/read-failed";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   type AuthProfileDraft,
+  authProfileEditsMadeWhileSaving,
   draftFromProfile,
   mergeAuthProfileAfterConflict,
   toUpdateAuthProfile,
@@ -37,10 +39,13 @@ function AuthProfilePage() {
   if (profile.isPending) {
     return <Skeleton className="h-96 w-full max-w-3xl" />;
   }
-  if (profile.isError) {
-    return profile.error instanceof ApiError && profile.error.status === 404 ? (
-      <ProfileGone />
-    ) : (
+  if (profile.isError && profile.error instanceof ApiError && profile.error.status === 404) {
+    return <ProfileGone />;
+  }
+  // Only a first read that fails takes the page: after a good one, a failed re-read keeps the
+  // form and what is typed in it.
+  if (profile.data === undefined) {
+    return (
       <ErrorPanel
         title="Could not load this auth profile"
         error={profile.error}
@@ -52,6 +57,14 @@ function AuthProfilePage() {
   // resets what the operator is typing.
   return (
     <div className="flex max-w-3xl flex-col gap-6">
+      {profile.isRefetchError && (
+        <ReadFailed
+          subject="This auth profile"
+          shown="The profile below is"
+          error={profile.error}
+          readAt={profile.dataUpdatedAt}
+        />
+      )}
       <EditAuthProfile key={id} profile={profile.data} />
       <UsedBy profileId={id} />
     </div>
@@ -82,7 +95,10 @@ function EditAuthProfile({ profile }: { profile: AuthProfile }) {
   const [draft, setDraft] = useState(() => draftFromProfile(profile));
   const [errors, setErrors] = useState<FormErrors>({});
   const [conflict, setConflict] = useState(false);
-  const [notice, setNotice] = useState<"saved" | "unchanged" | "merged" | null>(null);
+  const [notice, setNotice] = useState<"saved" | "kept" | "unchanged" | "merged" | null>(null);
+  // The draft as it is now, for a save that comes back after the operator typed more.
+  const draftNow = useRef(draft);
+  draftNow.current = draft;
   const [busy, setBusy] = useState(false);
   const [summaryRef, focusSummary] = useFocusRequest<HTMLDivElement>();
   const [conflictRef, focusConflict] = useFocusRequest<HTMLDivElement>();
@@ -121,12 +137,23 @@ function EditAuthProfile({ profile }: { profile: AuthProfile }) {
       focusNotice();
       return;
     }
+    const sent = draft;
     update.mutate(body, {
       onSuccess: async (stored) => {
         update.reset();
-        settle(stored);
-        setNotice("saved");
-        focusNotice();
+        const kept = authProfileEditsMadeWhileSaving(sent, draftNow.current, stored);
+        if (kept === null) {
+          settle(stored);
+          setNotice("saved");
+          focusNotice();
+        } else {
+          // What was typed while it saved stays, as unsaved changes. Focus stays where the
+          // operator is typing; the notice is a status, read out without moving it.
+          setBase(stored);
+          setDraft(kept);
+          queryClient.setQueryData(monitoringKeys.authProfile(stored.id), stored);
+          setNotice("kept");
+        }
         await queryClient.invalidateQueries({ queryKey: monitoringKeys.authProfiles });
       },
       onError: (error) => {
@@ -174,9 +201,13 @@ function EditAuthProfile({ profile }: { profile: AuthProfile }) {
         }
         actions={canWrite ? <DeleteAuthProfile profile={base} /> : undefined}
       />
-      {notice === "saved" || notice === "unchanged" ? (
+      {notice === "saved" || notice === "kept" || notice === "unchanged" ? (
         <div ref={noticeRef} role="status" tabIndex={-1} className="text-sm">
-          {notice === "saved" ? "Saved." : "Nothing changed, so nothing was saved."}
+          {notice === "saved"
+            ? "Saved."
+            : notice === "kept"
+              ? EDITS_KEPT
+              : "Nothing changed, so nothing was saved."}
         </div>
       ) : null}
       <AuthProfileForm
@@ -305,9 +336,19 @@ function UsedBy({ profileId }: { profileId: string }) {
         <CardDescription>Endpoints that send this credential.</CardDescription>
       </CardHeader>
       <CardContent>
+        {users.isRefetchError && (
+          <div className="pb-3">
+            <ReadFailed
+              subject="The endpoints using it"
+              shown="The list is"
+              error={users.error}
+              readAt={users.dataUpdatedAt}
+            />
+          </div>
+        )}
         {users.isPending ? (
           <Skeleton className="h-6 w-48" />
-        ) : users.isError ? (
+        ) : users.data === undefined ? (
           <ErrorPanel
             title="Could not load the endpoints"
             error={users.error}

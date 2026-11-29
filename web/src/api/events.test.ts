@@ -36,6 +36,7 @@ function row(status: ChannelOverview["status"], version: number, endpointVersion
     since: null,
     version,
     reason: `primary: ${status}`,
+    advisory_count: 0,
     endpoints: [
       {
         id: ENDPOINT,
@@ -46,6 +47,7 @@ function row(status: ChannelOverview["status"], version: number, endpointVersion
         since: null,
         version: endpointVersion,
         strip: [],
+        advisory_count: 0,
       },
     ],
   } satisfies ChannelOverview;

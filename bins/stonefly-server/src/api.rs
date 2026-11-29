@@ -17,13 +17,14 @@ use stonefly_application::agents::{
 use stonefly_application::identity::IdentityService;
 use stonefly_application::ingest::{IngestService, IngestWindow};
 use stonefly_application::monitoring::{
-    AuthProfileService, ChannelService, EndpointService, IngestScrubber, ProbeProfileService,
-    ProbeSecrets, RecordScrubber,
+    AuthProfileService, ChannelService, EndpointService, EndpointUrlService, IngestScrubber,
+    ProbeProfileService, ProbeSecrets, RecordScrubber,
 };
 use stonefly_application::ports::{Cipher, Clock, IdGenerator};
 use stonefly_application::status::{EventSettings, StatusEvents, StatusService, StatusSettings};
 use stonefly_application::system::{SystemClock, UuidV7Generator};
 use stonefly_infra_crypto::RandomTokenMinter;
+use stonefly_infra_http::Redaction;
 use stonefly_infra_postgres::{
     FeedPools, PgAgentRepository, PgAgentTokenRepository, PgAuthProfileRepository,
     PgChannelRepository, PgEndpointRepository, PgIngestStore, PgPool, PgProbeProfileRepository,
@@ -278,6 +279,13 @@ fn state(
             Arc::new(PgEndpointRepository::new(pool.clone())),
             clock.clone(),
             ids.clone(),
+        )),
+        // The agents' record redaction (every query value hidden, which also covers any name a
+        // credential sets): a fill must redact back to what they recorded.
+        endpoint_urls: Arc::new(EndpointUrlService::new(
+            Arc::new(PgEndpointRepository::new(pool.clone())),
+            Arc::new(PgAuthProfileRepository::new(pool.clone())),
+            Arc::new(Redaction::new()),
         )),
         auth_profiles: Arc::new(AuthProfileService::new(
             Arc::new(PgAuthProfileRepository::new(pool.clone())),

@@ -131,6 +131,15 @@ function AuthProfiles() {
                 </Button>
               </div>
             )}
+            {list.isFetchNextPageError && (
+              <div className="px-5 pb-5">
+                <ErrorPanel
+                  title="Could not load more auth profiles"
+                  error={list.error}
+                  onRetry={() => void list.fetchNextPage()}
+                />
+              </div>
+            )}
           </>
         )}
       </Card>

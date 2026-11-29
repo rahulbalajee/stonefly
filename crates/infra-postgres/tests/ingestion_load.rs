@@ -315,6 +315,8 @@ fn snapshot(t: f64) -> RenditionSnapshot {
         timeline_breaks: Vec::new(),
         timeline_breaks_known_from: newest - 5,
         spec_warnings: Vec::new(),
+        longest_segment_duration: None,
+        skipped_segments: None,
     }
 }
 

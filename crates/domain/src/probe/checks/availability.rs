@@ -17,7 +17,10 @@ use crate::probe::{
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ManifestUnreachable;
 
-/// Playlists arrive but cannot be used, or breach the specification in ways players tolerate.
+/// Playlists arrive but cannot be used (fatal parse failures), or the agent left renditions of
+/// a ladder over its limit unread ([`SpecWarning::LADDER_TRUNCATED`], a warning that keeps the
+/// endpoint degraded). Breaches of the specification that players tolerate are advisories of
+/// their own: `segment_exceeds_target` and `spec_breach` ([`SpecWarning::judged_by`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ManifestInvalid;
 
@@ -56,38 +59,44 @@ impl Check for ManifestInvalid {
             .filter(|run| run.last.kind == FailureKind::Invalid)
             .map(|run| judge_run("multivariant playlist", run, thresholds));
         let renditions = failing.everywhere(true);
-        let ladder_breaches = history
-            .ladder()
-            .failures()
-            .is_none()
-            .then(|| breaches(history.ladder().spec_warnings()))
-            .flatten()
-            .map(|message| Verdict::warn(format!("multivariant playlist: {message}")));
-        let rendition_breaches = history.renditions().filter_map(|(key, rendition)| {
-            if rendition.failures().is_some() {
-                return None;
-            }
-            let message = breaches(&rendition.latest()?.spec_warnings)?;
-            Some(Verdict::warn(message).on(key))
+        let truncated = warned(history, CheckKind::ManifestInvalid, |warnings| {
+            warnings.first().map(|first| first.message.clone())
         });
-        Verdict::worst(
-            ladder
-                .into_iter()
-                .chain(renditions)
-                .chain(ladder_breaches)
-                .chain(rendition_breaches),
-        )
-        .unwrap_or_else(|| baseline(history, "playlists valid"))
+        Verdict::worst(ladder.into_iter().chain(renditions).chain(truncated))
+            .unwrap_or_else(|| baseline(history, "playlists valid"))
     }
 }
 
-/// Describes tolerated breaches, or `None` when there are none.
-fn breaches(warnings: &[SpecWarning]) -> Option<String> {
-    let first = warnings.first()?;
-    let count = warnings.len();
-    Some(format!(
-        "{count} specification breach(es) players tolerate, first at {first}"
-    ))
+/// A warning for each playlist whose latest successful read carries warnings judged by
+/// `kind`, described by `describe`: the multivariant playlist's first, then each rendition's.
+/// A playlist whose reads now fail is judged by its failures, not by an older read's warnings.
+pub(super) fn warned<'a>(
+    history: &'a EndpointHistory,
+    kind: CheckKind,
+    describe: impl Fn(&[&SpecWarning]) -> Option<String> + 'a,
+) -> impl Iterator<Item = Verdict> + 'a {
+    let ladder = history.ladder();
+    let on_ladder = ladder
+        .failures()
+        .is_none()
+        .then(|| describe(&judged(ladder.spec_warnings(), kind)))
+        .flatten()
+        .map(|message| Verdict::warn(format!("multivariant playlist: {message}")));
+    let on_renditions = history.renditions().filter_map(move |(key, rendition)| {
+        if rendition.failures().is_some() {
+            return None;
+        }
+        let message = describe(&judged(&rendition.latest()?.spec_warnings, kind))?;
+        Some(Verdict::warn(message).on(key))
+    });
+    on_ladder.into_iter().chain(on_renditions)
+}
+
+fn judged(warnings: &[SpecWarning], kind: CheckKind) -> Vec<&SpecWarning> {
+    warnings
+        .iter()
+        .filter(|warning| warning.judged_by() == kind)
+        .collect()
 }
 
 impl Check for RenditionMissing {
@@ -130,7 +139,7 @@ impl Check for RenditionMissing {
     }
 }
 
-fn baseline(history: &EndpointHistory, healthy: &str) -> Verdict {
+pub(super) fn baseline(history: &EndpointHistory, healthy: &str) -> Verdict {
     if history.has_successful_read() {
         Verdict::ok(healthy)
     } else {

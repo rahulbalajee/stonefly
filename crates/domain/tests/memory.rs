@@ -19,9 +19,9 @@ use jiff::{SignedDuration, Timestamp};
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 use stonefly_domain::probe::{
-    CheckSet, EndpointState, FailureKind, FetchFailure, LadderOutcome, LadderRead, LadderSnapshot,
-    Observations, ReadOutcome, RenditionRead, RenditionSnapshot, SampleOutcome, SegmentGaps,
-    SegmentSample, SpecWarning, Status, StatusChange, Thresholds, TimelineBreak,
+    CheckSet, EndpointState, FailureKind, FetchFailure, Judging, LadderOutcome, LadderRead,
+    LadderSnapshot, Observations, ReadOutcome, RenditionRead, RenditionSnapshot, SampleOutcome,
+    SegmentGaps, SegmentSample, SpecWarning, Status, StatusChange, Thresholds, TimelineBreak,
 };
 use support::sim::{
     ClockStep, Origin, Pacing, Slow, Spread, agent_reads, agent_reads_through, batches,
@@ -61,8 +61,8 @@ fn assert_same_judgement(reports: &[Observations]) -> Result<(), TestCaseError> 
     let mut stored = EndpointState::new();
     for report in reports {
         stored = saved_and_restored(&stored);
-        let kept_changes = kept.apply(report, &checks, &thresholds);
-        let stored_changes = stored.apply(report, &checks, &thresholds);
+        let kept_changes = kept.apply(report, &Judging::new(&checks, &thresholds));
+        let stored_changes = stored.apply(report, &Judging::new(&checks, &thresholds));
         prop_assert_eq!(kept_changes, stored_changes);
         prop_assert_eq!(&kept, &stored);
     }
@@ -183,7 +183,10 @@ fn a_stale_copy_and_what_it_was_compared_with_survive_the_round_trip() {
     let mut state = EndpointState::new();
     let mut stale_copies = 0;
     for report in batches(epoch(), reads, 2.0, SignedDuration::ZERO) {
-        state.apply(&report, &CheckSet::transport(), &Thresholds::default());
+        state.apply(
+            &report,
+            &Judging::new(&CheckSet::transport(), &Thresholds::default()),
+        );
         let rendition = state.history().rendition(&key("v.m3u8")).expect("read");
         if rendition.stale_copy().is_none() {
             continue;
@@ -277,8 +280,7 @@ fn a_state_resumed_without_memory_reads_unknown_and_measures_afresh() {
             clock_offset: Some(SignedDuration::ZERO),
             ..Observations::default()
         },
-        &CheckSet::transport(),
-        &thresholds,
+        &Judging::new(&CheckSet::transport(), &thresholds),
     );
     assert_eq!(
         changes
@@ -346,8 +348,7 @@ fn a_reconfigured_state_reads_unknown_from_the_change_and_measures_afresh() {
             clock_offset: Some(SignedDuration::ZERO),
             ..Observations::default()
         },
-        &CheckSet::transport(),
-        &Thresholds::default(),
+        &Judging::new(&CheckSet::transport(), &Thresholds::default()),
     );
     assert_eq!(
         changes
@@ -382,6 +383,8 @@ fn healthy(sequence: u64) -> RenditionSnapshot {
         timeline_breaks: Vec::new(),
         timeline_breaks_known_from: sequence.saturating_sub(4),
         spec_warnings: Vec::new(),
+        longest_segment_duration: Some(secs(6.0)),
+        skipped_segments: Some(0),
     }
 }
 
@@ -410,9 +413,22 @@ fn arbitrary_snapshot() -> impl Strategy<Value = RenditionSnapshot> {
         any::<bool>(),
         prop::collection::vec((0_u64..40, prop::option::of(-60.0..60.0_f64)), 0..3),
         0_u64..40,
+        prop::option::of((0.0..12.0_f64, 0_u64..20)),
     )
         .prop_map(
-            |(target, sequence, duration, start, ended, spread, gaps, warned, breaks, known)| {
+            |(
+                target,
+                sequence,
+                duration,
+                start,
+                ended,
+                spread,
+                gaps,
+                warned,
+                breaks,
+                known,
+                window,
+            )| {
                 RenditionSnapshot {
                     target_duration: secs(target),
                     newest_sequence: sequence,
@@ -438,10 +454,13 @@ fn arbitrary_snapshot() -> impl Strategy<Value = RenditionSnapshot> {
                         vec![SpecWarning {
                             line: Some(4),
                             message: "EXTINF 6.6 rounds above the target duration 6".to_owned(),
+                            code: (sequence % 2 == 0).then(|| "segment_exceeds_target".to_owned()),
                         }]
                     } else {
                         Vec::new()
                     },
+                    longest_segment_duration: window.map(|(longest, _)| secs(longest)),
+                    skipped_segments: window.map(|(_, skipped)| skipped),
                 }
             },
         )

@@ -19,8 +19,8 @@ use stonefly_domain::agents::AgentId;
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{AuthProfileId, EndpointId};
 use stonefly_domain::probe::{
-    CheckSet, EndpointState, FailureKind, LadderOutcome, Observations, ProbeProfile, ProfileKind,
-    ReadOutcome, SampleOutcome, SpecWarning, Status, StatusChange,
+    CheckSet, EndpointState, FailureKind, Judging, LadderOutcome, Observations, ProbeProfile,
+    ProfileKind, ReadOutcome, SampleOutcome, SpecWarning, Status, StatusChange,
 };
 use uuid::Uuid;
 
@@ -523,7 +523,10 @@ pub fn judge_report(
         clock_offset: report.clock_offset,
     };
     let before = state.status();
-    let changes = state.apply(&observations, &CheckSet::transport(), &thresholds);
+    let changes = state.apply(
+        &observations,
+        &Judging::new(&CheckSet::transport(), &thresholds),
+    );
     // The status in force once an observation at `at` was judged. Changes are stamped with the
     // time of the observation that caused them, never earlier than the one before.
     let status_at = |at: Timestamp| -> Status {

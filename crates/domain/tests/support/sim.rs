@@ -183,6 +183,8 @@ impl Origin {
             timeline_breaks,
             timeline_breaks_known_from,
             spec_warnings: Vec::new(),
+            longest_segment_duration: Some(secs(self.segment)),
+            skipped_segments: Some(0),
         })
     }
 }

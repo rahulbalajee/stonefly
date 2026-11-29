@@ -32,7 +32,8 @@ use stonefly_application::engine::{RendezvousPlanner, RetentionPlan};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::ingest::{heard_at, judge_report};
 use stonefly_application::monitoring::{
-    AuthProfileService, ChannelService, EndpointService, ProbeProfileService, RecordScrubber,
+    AuthProfileService, ChannelService, EndpointService, EndpointUrlService, ProbeProfileService,
+    RecordScrubber,
 };
 use stonefly_application::ports::{
     AgentCap, AgentRegistration, AgentRepository, AgentToken, AgentTokenRepository,
@@ -52,6 +53,7 @@ use stonefly_domain::probe::{
     EndpointState, FailureKind, FetchFailure, ProfileKind, ReadOutcome, RenditionKey,
     RenditionRead, RenditionSnapshot,
 };
+use stonefly_infra_http::Redaction;
 use stonefly_infra_postgres::{
     PgAgentRepository, PgAgentTokenRepository, PgAuthProfileRepository, PgChannelRepository,
     PgEndpointRepository, PgEngineStore, PgIngestStore, PgProbeProfileRepository,
@@ -218,6 +220,8 @@ fn ok(at: Timestamp, sequence: u64) -> ReadInput {
             timeline_breaks: Vec::new(),
             timeline_breaks_known_from: sequence.saturating_sub(4),
             spec_warnings: Vec::new(),
+            longest_segment_duration: None,
+            skipped_segments: None,
         }),
     )
 }
@@ -335,6 +339,11 @@ fn server(pool: &PgPool) -> Server {
             Arc::new(PgEndpointRepository::new(pool.clone())),
             clock.clone(),
             ids.clone(),
+        )),
+        endpoint_urls: Arc::new(EndpointUrlService::new(
+            Arc::new(PgEndpointRepository::new(pool.clone())),
+            Arc::new(PgAuthProfileRepository::new(pool.clone())),
+            Arc::new(Redaction::new()),
         )),
         auth_profiles: Arc::new(AuthProfileService::new(
             Arc::new(PgAuthProfileRepository::new(pool.clone())),

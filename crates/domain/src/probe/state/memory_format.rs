@@ -24,55 +24,75 @@ use serde_json::{Value, json};
 use super::EndpointState;
 use crate::probe::history::representative::{at, history, key};
 use crate::probe::{
-    CheckKind, CheckResult, FailureKind, LagReading, Level, Progress, Status, TimelineReset,
-    TimelineStep, UnseenSegments, Verdict,
+    CheckKind, CheckResult, FailureKind, LagReading, Level, Progress, Severity, Status,
+    TimelineReset, TimelineStep, UnseenSegments, Verdict,
 };
 
 /// Every memory format this repository has written, with the FNV-1a digest of its pinned form
 /// (the compact JSON of [`pinned`]). Append a line when raising `MEMORY_FORMAT`; never edit
 /// one, because rows of that format may exist.
-const FORMATS: [(u32, u64); 4] = [
+const FORMATS: [(u32, u64); 5] = [
     (1, 0x85cd_9896_7340_ca12),
     (2, 0x52b9_59d6_24f6_a794),
     (3, 0xd8d5_d161_7f18_1610),
     (4, 0xcfdc_065a_045a_8bd3),
+    (5, 0xb7fd_765a_59fd_a773),
 ];
 
 fn representative() -> EndpointState {
+    // One result of each severity, the advisory and the degraded one warning.
     let results = [
         (
             CheckKind::PlaylistStalled,
             Verdict::fail("no new segment for 26.0 s (4.3 target durations)")
                 .on(&key("video/720p.m3u8")),
             at(56),
+            Severity::Down,
         ),
         (
             CheckKind::SegmentSlow,
             Verdict::warn("a segment took 0.9 of its duration to download"),
             at(57),
+            Severity::Down,
         ),
         (
             CheckKind::LiveEdge,
             Verdict::unknown("measuring: the agent's clock is not trusted"),
             at(59),
+            Severity::Down,
         ),
         (
             CheckKind::ManifestUnreachable,
             Verdict::ok("reachable"),
             at(0),
+            Severity::Down,
+        ),
+        (
+            CheckKind::ProductionRate,
+            Verdict::warn("1 new segment in 18 s, slower than real time"),
+            at(58),
+            Severity::Degraded,
+        ),
+        (
+            CheckKind::CadenceIrregular,
+            Verdict::warn("segment durations vary by 2.17 s across the playlist")
+                .on(&key("video/360p.m3u8")),
+            at(41),
+            Severity::Advisory,
         ),
     ];
     EndpointState {
         history: history(),
         results: results
             .into_iter()
-            .map(|(kind, verdict, since)| {
+            .map(|(kind, verdict, since, severity)| {
                 (
                     kind,
                     CheckResult {
                         kind,
                         verdict,
                         since,
+                        severity,
                     },
                 )
             })
@@ -148,6 +168,11 @@ fn stored_enum_variants() -> Value {
             Status::Up | Status::Degraded | Status::Down | Status::Unknown => {}
         }
     }
+    for severity in Severity::ALL {
+        match severity {
+            Severity::Down | Severity::Degraded | Severity::Advisory => {}
+        }
+    }
     for kind in CheckKind::ALL {
         match kind {
             CheckKind::ManifestUnreachable
@@ -159,7 +184,13 @@ fn stored_enum_variants() -> Value {
             | CheckKind::SegmentMissing
             | CheckKind::SegmentSlow
             | CheckKind::RenditionMissing
-            | CheckKind::CadenceIrregular => {}
+            | CheckKind::CadenceIrregular
+            | CheckKind::TimestampsAhead
+            | CheckKind::LatencyHigh
+            | CheckKind::WindowShort
+            | CheckKind::TargetDurationInflated
+            | CheckKind::SegmentExceedsTarget
+            | CheckKind::SpecBreach => {}
         }
     }
     json!({
@@ -168,6 +199,7 @@ fn stored_enum_variants() -> Value {
         "timeline_reset": timeline_resets,
         "level": levels,
         "status": Status::ALL,
+        "severity": Severity::ALL,
         "check_kind": CheckKind::ALL,
     })
 }

@@ -4,7 +4,7 @@ description: "The stored form of EndpointState for one MEMORY_FORMAT. If this ch
 expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
 ---
 {
-  "memory_format": 4,
+  "memory_format": 5,
   "state": {
     "history": {
       "ladder": {
@@ -32,8 +32,9 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
         "last_read_at": "2027-01-15T08:00:56.25Z",
         "spec_warnings": [
           {
+            "code": "ladder_truncated",
             "line": null,
-            "message": "no EXT-X-VERSION"
+            "message": "the ladder lists 80 renditions, more than the 64 an agent reads"
           }
         ]
       },
@@ -81,13 +82,16 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
               "count": 1,
               "newest_sequence": 219
             },
+            "longest_segment_duration": "PT6.173S",
             "mean_segment_duration": "PT5.994S",
             "newest_segment_duration": "PT6.006S",
             "newest_segment_start": "2027-01-15T08:00:54.25Z",
             "newest_sequence": 220,
             "segment_count": 5,
+            "skipped_segments": 12,
             "spec_warnings": [
               {
+                "code": "segment_exceeds_target",
                 "line": 7,
                 "message": "EXTINF 6.6 rounds above the target duration 6"
               }
@@ -180,13 +184,16 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
               "count": 1,
               "newest_sequence": 100
             },
+            "longest_segment_duration": "PT6.173S",
             "mean_segment_duration": "PT5.994S",
             "newest_segment_duration": "PT6.006S",
             "newest_segment_start": "2027-01-15T08:00:54.25Z",
             "newest_sequence": 101,
             "segment_count": 5,
+            "skipped_segments": 12,
             "spec_warnings": [
               {
+                "code": "segment_exceeds_target",
                 "line": 7,
                 "message": "EXTINF 6.6 rounds above the target duration 6"
               }
@@ -257,8 +264,19 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
     },
     "last_observation_at": "2027-01-15T08:01:00.25Z",
     "results": {
+      "cadence_irregular": {
+        "kind": "cadence_irregular",
+        "severity": "advisory",
+        "since": "2027-01-15T08:00:41.25Z",
+        "verdict": {
+          "level": "warn",
+          "rendition": "video/360p.m3u8",
+          "summary": "segment durations vary by 2.17 s across the playlist"
+        }
+      },
       "live_edge": {
         "kind": "live_edge",
+        "severity": "down",
         "since": "2027-01-15T08:00:59.25Z",
         "verdict": {
           "level": "unknown",
@@ -268,6 +286,7 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
       },
       "manifest_unreachable": {
         "kind": "manifest_unreachable",
+        "severity": "down",
         "since": "2027-01-15T08:00:00.25Z",
         "verdict": {
           "level": "ok",
@@ -277,6 +296,7 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
       },
       "playlist_stalled": {
         "kind": "playlist_stalled",
+        "severity": "down",
         "since": "2027-01-15T08:00:56.25Z",
         "verdict": {
           "level": "fail",
@@ -284,8 +304,19 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
           "summary": "no new segment for 26.0 s (4.3 target durations)"
         }
       },
+      "production_rate": {
+        "kind": "production_rate",
+        "severity": "degraded",
+        "since": "2027-01-15T08:00:58.25Z",
+        "verdict": {
+          "level": "warn",
+          "rendition": null,
+          "summary": "1 new segment in 18 s, slower than real time"
+        }
+      },
       "segment_slow": {
         "kind": "segment_slow",
+        "severity": "down",
         "since": "2027-01-15T08:00:57.25Z",
         "verdict": {
           "level": "warn",
@@ -308,7 +339,13 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
       "segment_missing",
       "segment_slow",
       "rendition_missing",
-      "cadence_irregular"
+      "cadence_irregular",
+      "timestamps_ahead",
+      "latency_high",
+      "window_short",
+      "target_duration_inflated",
+      "segment_exceeds_target",
+      "spec_breach"
     ],
     "failure_kind": [
       {
@@ -339,6 +376,11 @@ expression: "serde_json::to_string_pretty(&pinned).expect(\"serialises\")"
       "unknown",
       "warn",
       "fail"
+    ],
+    "severity": [
+      "down",
+      "degraded",
+      "advisory"
     ],
     "status": [
       "up",
