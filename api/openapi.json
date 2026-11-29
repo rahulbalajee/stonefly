@@ -1686,6 +1686,119 @@
         }
       }
     },
+    "/api/v1/endpoints/{id}/full-url": {
+      "post": {
+        "tags": [
+          "endpoints"
+        ],
+        "summary": "The full URL of a request in this endpoint's request log: each piece redaction hid is put\nback from the endpoint's own URL, at the same place, at view time. Records keep only the\nredacted URL. A URL of another host, a redacted piece the endpoint's URL does not hold at\nthat place, or a query value the auth profile sets (its credential is write-only) is\nrefused with 422 on `url`, naming the part by position; nothing is guessed.",
+        "operationId": "fillEndpointUrl",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Endpoint id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FullUrlRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The URL filled back",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FullUrl"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The body is not `application/json`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The URL cannot be filled exactly from the endpoint's URL (`validation_failed` on `url`, naming the part by position): another host, a redacted piece the endpoint's URL does not hold at that place, or a value the auth profile sets",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/endpoints/{id}/polls": {
       "get": {
         "tags": [
@@ -4040,6 +4153,32 @@
             "description": "The rule it broke, in words an operator can act on. Never echoes a secret."
           }
         }
+      },
+      "FullUrl": {
+        "type": "object",
+        "description": "The URL with every redacted piece put back.",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "FullUrlRequest": {
+        "type": "object",
+        "description": "A URL of an endpoint's request log, as the log shows it.",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "The URL as recorded, with `REDACTED` where redaction hid a piece."
+          }
+        },
+        "additionalProperties": false
       },
       "LadderRead": {
         "type": "object",

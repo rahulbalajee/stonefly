@@ -157,6 +157,8 @@ const HOST_NOT_ALLOWED =
   "the URL's host is not one of the auth profile's allowed_hosts, so its credential would be sent where it is not meant to go; add the host to the profile or use another profile";
 const LABEL_KEY = /^[a-z0-9](?:[a-z0-9._/-]{0,61}[a-z0-9])?$/;
 const API = "/api/v1";
+/** What the server's redaction puts where a secret was. */
+const REDACTED = "REDACTED";
 
 interface Override {
   method: string;
@@ -570,6 +572,8 @@ export class FakeApi {
       if (method === "PATCH") return this.updateEndpoint(endpoint, asRecord(body));
       if (method === "DELETE") return this.deleteEndpoint(endpoint, query);
     }
+    const fullUrl = new RegExp(`^${API}/endpoints/([^/]+)/full-url$`).exec(path)?.[1];
+    if (method === "POST" && fullUrl !== undefined) return this.fillUrl(fullUrl, asRecord(body));
 
     if (path === `${API}/auth-profiles`) {
       if (method === "GET") return this.page([...this.authProfiles.values()], query);
@@ -589,6 +593,57 @@ export class FakeApi {
     return found === undefined
       ? problem(404, "not_found", `${entity} not found`)
       : { status: 200, body: found };
+  }
+
+  /**
+   * `POST /endpoints/{id}/full-url`, in short: each `REDACTED` comes back from the endpoint's
+   * URL at the same place (a path segment at its position, a query value by its name), on the
+   * endpoint's origin only. The server's rules are stricter (`fill_url`); the console needs
+   * only the shape of its answers and refusals.
+   */
+  private fillUrl(id: string, body: Record<string, unknown>): FakeResponse {
+    const endpoint = this.endpoints.get(id);
+    if (endpoint === undefined) return problem(404, "not_found", "endpoint not found");
+    const refuse = (reason: string) => validation([{ field: "url", reason }]);
+    let shown: URL;
+    try {
+      shown = new URL(String(body["url"] ?? ""));
+    } catch {
+      return refuse("is not a URL");
+    }
+    const theirs = new URL(endpoint.source.url);
+    if (shown.origin !== theirs.origin) {
+      return refuse(
+        "is not on the scheme, host and port of the endpoint's URL, so none of its pieces come from there",
+      );
+    }
+    const own = theirs.pathname.split("/");
+    const segments = shown.pathname.split("/");
+    for (const [at, segment] of segments.entries()) {
+      if (!segment.includes(REDACTED)) continue;
+      const piece = own[at];
+      if (piece === undefined) {
+        return refuse(
+          `has a redacted piece in path segment ${at} that does not line up with the endpoint's URL`,
+        );
+      }
+      segments[at] = piece;
+    }
+    const query = [...shown.searchParams];
+    for (const [at, [name, value]] of query.entries()) {
+      if (value !== REDACTED) continue;
+      const piece = theirs.searchParams.get(name);
+      if (piece === null) {
+        return refuse(
+          `has a redacted value in query parameter ${at + 1} that the endpoint's URL does not carry`,
+        );
+      }
+      query[at] = [name, piece];
+    }
+    const filled = new URL(shown);
+    filled.pathname = segments.join("/");
+    filled.search = new URLSearchParams(query).toString();
+    return { status: 200, body: { url: filled.toString() } };
   }
 
   /**

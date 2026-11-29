@@ -10,6 +10,7 @@ mod auth_profiles;
 mod channels;
 mod credential_codec;
 mod details;
+mod endpoint_urls;
 mod endpoints;
 mod probe_profiles;
 mod probe_secrets;
@@ -17,12 +18,13 @@ mod redaction;
 
 pub use auth_profiles::{AuthProfileService, CreateAuthProfile, UpdateAuthProfile};
 pub use channels::{ChannelService, CreateChannel, UpdateChannel};
+pub use endpoint_urls::EndpointUrlService;
 pub use endpoints::{EndpointService, EndpointSpec, UpdateEndpoint, UpdatedEndpoint};
 pub use probe_profiles::ProbeProfileService;
 pub use probe_secrets::ProbeSecrets;
 pub use redaction::{
-    IngestScrubber, MIN_SCRUBBED_CHARS, REDACTED, RETIRED_CREDENTIAL_KEPT, RecordScrubber,
-    Redactor, Scrub, UNOPENED_CREDENTIAL_RETRY, withhold_record,
+    FillRefused, IngestScrubber, MIN_SCRUBBED_CHARS, REDACTED, RETIRED_CREDENTIAL_KEPT,
+    RecordScrubber, Redactor, Scrub, UNOPENED_CREDENTIAL_RETRY, fill_url, withhold_record,
 };
 
 use stonefly_domain::ValidationError;

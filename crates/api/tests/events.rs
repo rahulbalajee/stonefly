@@ -29,7 +29,8 @@ use stonefly_api::{
 use stonefly_application::agents::{AgentDirectory, ProbeTestService};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::monitoring::{
-    AuthProfileService, ChannelService, EndpointService, ProbeProfileService, RecordScrubber,
+    AuthProfileService, ChannelService, EndpointService, EndpointUrlService, ProbeProfileService,
+    RecordScrubber,
 };
 use stonefly_application::ports::{
     Announcement, ChangeRow, ChangeSource, ChannelChangeCause, ChannelChangeRow, ChannelEvent,
@@ -39,6 +40,7 @@ use stonefly_application::status::{EventSettings, StatusEvents, StatusService, S
 use stonefly_domain::identity::{Actor, Role, TenantId, UserId};
 use stonefly_domain::monitoring::{ChannelId, EndpointId};
 use stonefly_domain::probe::Status;
+use stonefly_infra_http::Redaction;
 use stonefly_testkit::{
     FakeCipher, FakeStatusFeed, InMemoryAgentStore, InMemoryIdentityStore, InMemoryMonitoringStore,
     InMemoryStatusStore, SequentialIds,
@@ -270,6 +272,11 @@ impl Events {
                 monitoring.clone(),
                 clock.clone(),
                 ids.clone(),
+            )),
+            endpoint_urls: Arc::new(EndpointUrlService::new(
+                monitoring.clone(),
+                monitoring.clone(),
+                Arc::new(Redaction::new()),
             )),
             auth_profiles: Arc::new(AuthProfileService::new(
                 monitoring.clone(),

@@ -16,6 +16,7 @@ import type {
 import { unwrap } from "./client";
 import { mergeChannelStatus, mergeOverview } from "./live-cache";
 import { LIST_PAGE_SIZE, monitoringKeys } from "./monitoring";
+import { STATUS_READ } from "./queries";
 
 type Overview = InfiniteData<StatusOverview, string | undefined>;
 
@@ -72,6 +73,7 @@ export const statusOverviewQuery = (
     structuralSharing: (shown: unknown, fresh: unknown) =>
       mergeOverview(shown as Overview | undefined, fresh as Overview),
     refetchInterval: OVERVIEW_REFRESH_MS,
+    ...STATUS_READ,
   });
 };
 
@@ -131,6 +133,7 @@ export const attentionQuery = (api: ApiClient, labels: string) =>
     structuralSharing: (shown: unknown, fresh: unknown) =>
       mergeOverview(shown as AttentionOverview | undefined, fresh as AttentionOverview),
     refetchInterval: OVERVIEW_REFRESH_MS,
+    ...STATUS_READ,
   });
 
 /**
@@ -160,6 +163,7 @@ export const channelStatusQuery = (api: ApiClient, id: string) =>
     structuralSharing: (shown: unknown, fresh: unknown) =>
       mergeChannelStatus(shown as ChannelStatus | undefined, fresh as ChannelStatus),
     refetchInterval: DETAIL_REFRESH_MS,
+    ...STATUS_READ,
   });
 
 /** What each timeline resolution covers (the API's default span) and how often it moves. */
@@ -185,6 +189,7 @@ export const timelineQuery = (api: ApiClient, endpointId: string, resolution: Ti
         }),
       ),
     refetchInterval: RESOLUTIONS[resolution].refetchMs,
+    ...STATUS_READ,
   });
 
 /** Pages of history an operator reads a screen at a time. */
@@ -218,6 +223,7 @@ export const statusChangesQuery = (api: ApiClient, endpointId: string) =>
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (page) => page.next_cursor ?? undefined,
     refetchInterval: HISTORY_REFRESH_MS,
+    ...STATUS_READ,
   });
 
 /** The request log's reload rounds, newest first. */
@@ -234,6 +240,7 @@ export const pollsQuery = (api: ApiClient, endpointId: string) =>
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (page) => page.next_cursor ?? undefined,
     refetchInterval: HISTORY_REFRESH_MS,
+    ...STATUS_READ,
   });
 
 /** The request log's timed segment downloads, newest first. */
@@ -250,4 +257,5 @@ export const samplesQuery = (api: ApiClient, endpointId: string) =>
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (page) => page.next_cursor ?? undefined,
     refetchInterval: HISTORY_REFRESH_MS,
+    ...STATUS_READ,
   });

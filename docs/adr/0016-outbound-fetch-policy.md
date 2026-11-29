@@ -200,6 +200,34 @@ shape (`/a1b2c3d4/`), or one in the host name. An endpoint whose CDN works that 
 its token from a credential scheme at request time, so the stored URL holds none; if that is
 not possible, it needs a redaction rule of its own, decided when such a stream appears.
 
+**The way back (Copy full URL).** Records keep only redacted URLs (owner decision 20), so an
+operator who needs one whole asks the server: `POST /api/v1/endpoints/{id}/full-url` with the
+URL as the request log shows it. The server puts each hidden piece back from the endpoint's own
+stored URL, at view time, and only from the place that holds it
+(`stonefly_application::monitoring::fill_url`, beside the server's record scrubber):
+
+- the URL must be on the endpoint's scheme, host and port; a redirect to an edge has pieces of
+  its own, so it is refused;
+- a path segment holding `REDACTED` takes the endpoint's segment at the same position, when
+  every segment up to the last one filled is the endpoint's as redacted. A URL relative to the
+  endpoint's keeps its directory, so renditions and segments under it are filled; the
+  endpoint's own file name comes back only into the endpoint's URL itself;
+- a query part takes the endpoint's whole query when the query shown is it as redacted, or else
+  the one part of it that redacts the same way. A part whose name the auth profile's credential
+  sets is refused: the credential replaces it on the wire, and its values are write-only. Names
+  come from the profile's clear summary; the sealed values are never opened;
+- last, these redaction rules, through the application's `UrlRedaction` port, must turn the
+  result back into the URL shown, exactly. So the fill cannot drift from the rules: a fill they
+  would not redact back is refused, and the redaction tests check the way back for every case
+  they hold. A piece only a scrub hid (a credential's value found in a path) is refused the same
+  way.
+
+Every refusal is a 422 on `url` that names the part by position, never by its text. What no rule
+can see is a URL a ladder lists with a token of its own where the endpoint's URL holds one that
+redacts alike: it gets the endpoint's. The route reveals nothing `channels:read` does not
+already show (the endpoint's URL whole, decision 9), so that is its permission until Phase 3
+gives reveals their own (`endpoint_urls:reveal`) and an audit entry each.
+
 **Rendition keys.** A rendition is named by its key wherever it appears: in the agent's reads,
 samples and ladder lists, in `probe_polls`, `segment_samples` and the endpoint's stored memory,
 in check reasons, and in what the API returns. The key is not a URL and never goes through

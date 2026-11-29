@@ -21,6 +21,7 @@ import {
 import { formatBytes, formatDateTime, formatMs, formatRatio, formatTime } from "@/lib/format";
 import { CELL_HEIGHT } from "@/lib/strip";
 import { cn } from "@/lib/utils";
+import { CopyFullUrl } from "./copy-full-url";
 import { ErrorPanel } from "./error-panel";
 import { NoData } from "./no-data";
 import { ReadFailed } from "./read-failed";
@@ -228,7 +229,7 @@ function TimelineSection({
       </div>
       {timeline.isPending ? (
         <Skeleton className="h-6 w-full" />
-      ) : timeline.isError ? (
+      ) : timeline.data === undefined ? (
         <ErrorPanel
           title="Could not load the timeline"
           error={timeline.error}
@@ -236,6 +237,15 @@ function TimelineSection({
         />
       ) : (
         <>
+          {/* Read on its beat, without events: a failed read keeps the bar and says so. */}
+          {timeline.isRefetchError && (
+            <ReadFailed
+              subject="The timeline"
+              shown="The bar is"
+              error={timeline.error}
+              readAt={timeline.dataUpdatedAt}
+            />
+          )}
           <div
             role="img"
             aria-label={timelineSummary(timeline.data)}
@@ -274,16 +284,23 @@ function TimelineSection({
   );
 }
 
+/** The next page of a history list; one that cannot be read says so, with a retry. */
 function ShowOlder({
   query,
   noun,
 }: {
-  query: { hasNextPage: boolean; isFetchingNextPage: boolean; fetchNextPage: () => unknown };
+  query: {
+    hasNextPage: boolean;
+    isFetchingNextPage: boolean;
+    isFetchNextPageError: boolean;
+    error: unknown;
+    fetchNextPage: () => unknown;
+  };
   noun: string;
 }) {
   if (!query.hasNextPage) return null;
   return (
-    <div>
+    <div className="flex flex-col items-start gap-3">
       <Button
         size="sm"
         disabled={query.isFetchingNextPage}
@@ -291,6 +308,13 @@ function ShowOlder({
       >
         {query.isFetchingNextPage ? "Loading" : `Show older ${noun}`}
       </Button>
+      {query.isFetchNextPageError && (
+        <ErrorPanel
+          title={`Could not load older ${noun}`}
+          error={query.error}
+          onRetry={() => void query.fetchNextPage()}
+        />
+      )}
     </div>
   );
 }
@@ -312,38 +336,51 @@ function StatusChanges({ endpointId, name }: { endpointId: string; name: string 
           error={changes.error}
           onRetry={() => void changes.refetch()}
         />
-      ) : items.length === 0 ? (
-        <p className="text-sm text-muted">No changes in the last 24 hours.</p>
       ) : (
-        <ol
-          aria-label={`Status changes of ${name}, newest first`}
-          className="flex flex-col divide-y divide-line rounded-md border border-line"
-        >
-          {items.map((change) => (
-            <li
-              key={change.id}
-              className="flex flex-col gap-1 px-4 py-2.5 text-sm sm:flex-row sm:gap-4"
+        <>
+          {/* Live changes come with events; the rest of the list only with its reads. */}
+          {changes.isRefetchError && (
+            <ReadFailed
+              subject="The status changes"
+              shown="The changes below are"
+              error={changes.error}
+              readAt={changes.dataUpdatedAt}
+            />
+          )}
+          {items.length === 0 ? (
+            <p className="text-sm text-muted">No changes in the last 24 hours.</p>
+          ) : (
+            <ol
+              aria-label={`Status changes of ${name}, newest first`}
+              className="flex flex-col divide-y divide-line rounded-md border border-line"
             >
-              <time
-                dateTime={change.at}
-                className="shrink-0 whitespace-nowrap text-muted tabular-nums"
-              >
-                {formatDateTime(change.at)}
-              </time>
-              <span className="flex shrink-0 flex-wrap items-center gap-1.5">
-                <StatusBadge status={change.from} className="font-normal" />
-                <span className="text-muted">to</span>
-                <StatusBadge status={change.to} />
-              </span>
-              <span className="min-w-0 break-words">
-                {change.reason}
-                {change.source === "staleness" && (
-                  <span className="text-muted"> (no reports arrived)</span>
-                )}
-              </span>
-            </li>
-          ))}
-        </ol>
+              {items.map((change) => (
+                <li
+                  key={change.id}
+                  className="flex flex-col gap-1 px-4 py-2.5 text-sm sm:flex-row sm:gap-4"
+                >
+                  <time
+                    dateTime={change.at}
+                    className="shrink-0 whitespace-nowrap text-muted tabular-nums"
+                  >
+                    {formatDateTime(change.at)}
+                  </time>
+                  <span className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <StatusBadge status={change.from} className="font-normal" />
+                    <span className="text-muted">to</span>
+                    <StatusBadge status={change.to} />
+                  </span>
+                  <span className="min-w-0 break-words">
+                    {change.reason}
+                    {change.source === "staleness" && (
+                      <span className="text-muted"> (no reports arrived)</span>
+                    )}
+                  </span>
+                </li>
+              ))}
+            </ol>
+          )}
+        </>
       )}
       <ShowOlder query={changes} noun="changes" />
     </section>
@@ -500,12 +537,16 @@ function PollLog({ endpointId }: { endpointId: string }) {
                   {poll.ladder?.request && (
                     <li>
                       <p className="font-medium">Ladder</p>
-                      <RequestDetail request={poll.ladder.request} failure={poll.ladder.failure} />
+                      <RequestDetail
+                        endpointId={endpointId}
+                        request={poll.ladder.request}
+                        failure={poll.ladder.failure}
+                      />
                     </li>
                   )}
                   {poll.renditions.map((read) => (
                     <li key={read.rendition}>
-                      <RenditionReadDetail read={read} />
+                      <RenditionReadDetail endpointId={endpointId} read={read} />
                     </li>
                   ))}
                 </ul>
@@ -519,7 +560,7 @@ function PollLog({ endpointId }: { endpointId: string }) {
   );
 }
 
-function RenditionReadDetail({ read }: { read: RenditionRead }) {
+function RenditionReadDetail({ endpointId, read }: { endpointId: string; read: RenditionRead }) {
   const playlist = read.playlist;
   return (
     <div className="flex flex-col gap-1">
@@ -532,7 +573,7 @@ function RenditionReadDetail({ read }: { read: RenditionRead }) {
         </p>
       )}
       {read.request !== null && read.request !== undefined ? (
-        <RequestDetail request={read.request} failure={read.failure} />
+        <RequestDetail endpointId={endpointId} request={read.request} failure={read.failure} />
       ) : (
         read.failure && <p className="text-xs text-danger">{read.failure.detail}</p>
       )}
@@ -542,16 +583,21 @@ function RenditionReadDetail({ read }: { read: RenditionRead }) {
 
 /** One request as recorded: which edge answered, how fast, and the cache headers kept. */
 function RequestDetail({
+  endpointId,
   request,
   failure,
 }: {
+  endpointId: string;
   request: RequestRecord;
   failure?: { detail: string } | null | undefined;
 }) {
   return (
     <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-xs">
       <dt className="text-muted">URL</dt>
-      <dd className="font-mono break-all">{request.url}</dd>
+      <dd className="flex flex-col items-start gap-1">
+        <span className="font-mono break-all">{request.url}</span>
+        <CopyFullUrl endpointId={endpointId} url={request.url} />
+      </dd>
       <dt className="text-muted">Answer</dt>
       <dd>
         {request.status === null || request.status === undefined
@@ -630,6 +676,7 @@ function SampleLog({ endpointId }: { endpointId: string }) {
           "Speed",
           "Edge",
           "Answer",
+          "URL",
         ]}
       >
         {items.map((sample) => (
@@ -669,6 +716,9 @@ function SampleLog({ endpointId }: { endpointId: string }) {
               ) : (
                 `HTTP ${sample.request.status}`
               )}
+            </td>
+            <td className="px-3 py-2">
+              {sample.request && <CopyFullUrl endpointId={endpointId} url={sample.request.url} />}
             </td>
           </tr>
         ))}

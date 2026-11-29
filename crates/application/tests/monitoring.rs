@@ -8,19 +8,22 @@ use std::sync::Arc;
 use jiff::SignedDuration;
 use secrecy::{ExposeSecret, SecretString};
 use stonefly_application::AppError;
+use stonefly_application::audit::AuditEntry;
 use stonefly_application::monitoring::{
     AuthProfileService, ChannelService, CreateAuthProfile, CreateChannel, EndpointService,
-    EndpointSpec, ProbeProfileService, ProbeSecrets, UpdateAuthProfile, UpdateChannel,
-    UpdateEndpoint,
+    EndpointSpec, EndpointUrlService, ProbeProfileService, ProbeSecrets, UpdateAuthProfile,
+    UpdateChannel, UpdateEndpoint,
 };
 use stonefly_application::ports::{
-    AuthProfileRepository, CipherError, EndpointFilter, PageRequest, SecretContext,
+    AuthProfileRepository, CipherError, EndpointFilter, Page, PageRequest, RepoError, SealedSecret,
+    SecretContext, StoredSecret, UrlRedaction, WriteOutcome,
 };
 use stonefly_domain::identity::{Actor, Forbidden, Permission, Role, TenantId, UserId};
 use stonefly_domain::monitoring::{
-    AllowedHosts, AuthProfileId, AuthProfileName, ChannelChanges, ChannelId, ChannelName,
-    Credential, CredentialSummary, EndpointChanges, EndpointName, EndpointSource, LabelSelector,
-    Labels, PlaybackUrl, ProbeProfileId, StaticCredential, StreamFormat,
+    AllowedHosts, AuthProfile, AuthProfileId, AuthProfileName, ChannelChanges, ChannelId,
+    ChannelName, Credential, CredentialSummary, EndpointChanges, EndpointId, EndpointName,
+    EndpointSource, LabelSelector, Labels, PlaybackUrl, ProbeProfileId, StaticCredential,
+    StreamFormat,
 };
 use stonefly_testkit::{FakeCipher, FixedClock, InMemoryMonitoringStore, SequentialIds};
 use uuid::Uuid;
@@ -709,7 +712,7 @@ async fn lists_filter_by_labels_and_page_by_cursor() {
         .await
         .unwrap();
 
-    let names = |page: &stonefly_application::ports::Page<_>| -> Vec<String> {
+    let names = |page: &Page<_>| -> Vec<String> {
         page.items
             .iter()
             .map(|c: &stonefly_domain::monitoring::Channel| c.name().as_str().to_owned())
@@ -1648,4 +1651,209 @@ impl Harness {
         use stonefly_application::ports::Clock;
         self.clock.now()
     }
+}
+
+// --- copy full URL ----------------------------------------------------------------------------
+
+/// Redaction as the agents' in its two simplest rules, enough for the service's own tests (the
+/// real rules, and the fill against every case of them, are tested in the fetcher crate): a path
+/// segment starting `eyJ` and every query value become `REDACTED`.
+struct TestRedaction;
+
+impl UrlRedaction for TestRedaction {
+    fn redact(&self, url: &url::Url) -> String {
+        let path: Vec<&str> = url
+            .path()
+            .split('/')
+            .map(|segment| {
+                if segment.starts_with("eyJ") {
+                    "REDACTED"
+                } else {
+                    segment
+                }
+            })
+            .collect();
+        let mut shown = format!(
+            "{}://{}{}",
+            url.scheme(),
+            url.host_str().unwrap(),
+            path.join("/")
+        );
+        if let Some(query) = url.query() {
+            let parts: Vec<String> = query
+                .split('&')
+                .map(|part| match part.split_once('=') {
+                    Some((name, _)) => format!("{name}=REDACTED"),
+                    None => "REDACTED".to_owned(),
+                })
+                .collect();
+            shown.push('?');
+            shown.push_str(&parts.join("&"));
+        }
+        shown
+    }
+}
+
+/// The store's auth profiles, except that every one reads as gone: a profile deleted between
+/// reading its endpoint and reading it.
+struct ProfilesGone(Arc<InMemoryMonitoringStore>);
+
+#[async_trait::async_trait]
+impl AuthProfileRepository for ProfilesGone {
+    async fn get(
+        &self,
+        _tenant: TenantId,
+        _id: AuthProfileId,
+    ) -> Result<Option<AuthProfile>, RepoError> {
+        Ok(None)
+    }
+
+    async fn list(
+        &self,
+        tenant: TenantId,
+        page: PageRequest,
+    ) -> Result<Page<AuthProfile>, RepoError> {
+        self.0.list(tenant, page).await
+    }
+
+    async fn insert(
+        &self,
+        profile: &AuthProfile,
+        credential: &SealedSecret,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError> {
+        self.0.insert(profile, credential, audit).await
+    }
+
+    async fn update(
+        &self,
+        profile: &AuthProfile,
+        credential: Option<&SealedSecret>,
+        expected_version: i64,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError> {
+        AuthProfileRepository::update(
+            self.0.as_ref(),
+            profile,
+            credential,
+            expected_version,
+            audit,
+        )
+        .await
+    }
+
+    async fn delete(
+        &self,
+        tenant: TenantId,
+        id: AuthProfileId,
+        expected_version: i64,
+        at: jiff::Timestamp,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError> {
+        AuthProfileRepository::delete(self.0.as_ref(), tenant, id, expected_version, at, audit)
+            .await
+    }
+
+    async fn sealed_credential(
+        &self,
+        tenant: TenantId,
+        id: AuthProfileId,
+    ) -> Result<Option<StoredSecret>, RepoError> {
+        self.0.sealed_credential(tenant, id).await
+    }
+}
+
+/// A JWT-shaped path token, in pieces so no source line holds one.
+const PATH_TOKEN: &str = concat!(
+    "eyJ",
+    "hbGciOiJub25lIn0",
+    ".",
+    "eyJ",
+    "zdWIiOiJ4In0",
+    ".",
+    "c2ln"
+);
+
+#[tokio::test]
+async fn copy_full_url_fills_no_named_query_value_when_the_profile_is_gone() {
+    let h = harness();
+    let profile = h
+        .auth
+        .create(
+            &operator(),
+            CreateAuthProfile {
+                name: AuthProfileName::parse("CDN token").unwrap(),
+                allowed_hosts: allowed(&["cdn.example.com"]),
+                credential: credential(SECRET_VALUE),
+            },
+        )
+        .await
+        .unwrap();
+    let mut with_profile = spec(
+        "primary",
+        &format!("https://cdn.example.com/live/{PATH_TOKEN}/master.m3u8?session=abc123"),
+    );
+    with_profile.auth_profile_id = Some(profile.id());
+    h.channels
+        .create(&operator(), create_channel("Sports 1", vec![with_profile]))
+        .await
+        .unwrap();
+    let endpoint = h
+        .endpoints
+        .list(&viewer(), &EndpointFilter::default(), first_page())
+        .await
+        .unwrap()
+        .items[0]
+        .id();
+    let present =
+        EndpointUrlService::new(h.store.clone(), h.store.clone(), Arc::new(TestRedaction));
+    let gone = EndpointUrlService::new(
+        h.store.clone(),
+        Arc::new(ProfilesGone(h.store.clone())),
+        Arc::new(TestRedaction),
+    );
+    let shown = "https://cdn.example.com/live/REDACTED/master.m3u8?session=REDACTED";
+
+    // The profile sets only a header: the query value is the endpoint URL's.
+    assert_eq!(
+        present
+            .full_url(&viewer(), endpoint, shown)
+            .await
+            .unwrap()
+            .as_str(),
+        format!("https://cdn.example.com/live/{PATH_TOKEN}/master.m3u8?session=abc123")
+    );
+    // Gone, which names it set is not known: a named query value may be the credential's.
+    match gone.full_url(&viewer(), endpoint, shown).await {
+        Err(AppError::Validation(errors)) => {
+            let [error] = errors.as_slice() else {
+                panic!("{errors:?}")
+            };
+            assert_eq!(error.field, "url");
+            assert!(
+                error
+                    .reason
+                    .starts_with("has query parameter 1, which the auth profile sets")
+            );
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    // A path piece is still the endpoint URL's own.
+    let rendition = "https://cdn.example.com/live/REDACTED/720p/index.m3u8";
+    assert_eq!(
+        gone.full_url(&viewer(), endpoint, rendition)
+            .await
+            .unwrap()
+            .as_str(),
+        format!("https://cdn.example.com/live/{PATH_TOKEN}/720p/index.m3u8")
+    );
+    assert!(matches!(
+        gone.full_url(
+            &viewer(),
+            EndpointId::from_uuid(Uuid::from_u128(9)),
+            rendition
+        )
+        .await,
+        Err(AppError::NotFound { entity: "endpoint" })
+    ));
 }
