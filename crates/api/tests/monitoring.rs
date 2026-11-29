@@ -1324,6 +1324,44 @@ async fn copy_full_url_refuses_what_its_endpoint_url_does_not_hold_and_says_wher
     assert_eq!(response.status(), StatusCode::NOT_FOUND, "{body}");
 }
 
+#[tokio::test]
+async fn another_tenant_cannot_copy_a_full_url_and_gets_404() {
+    let api = Api::new();
+    let id = endpoint_with_tokens(&api, None).await;
+    let path = format!("/api/v1/endpoints/{id}/full-url");
+    let stranger = Actor::new(
+        TenantId::from_uuid(Uuid::from_u128(0xcccc)),
+        UserId::from_uuid(Uuid::from_u128(0xdddd)),
+        Role::Viewer,
+    );
+
+    // Each URL fills for the endpoint's own tenant, so only the tenant stops the stranger.
+    for shown in [
+        "https://cdn.example.com/job1/REDACTED/720p/index.m3u8",
+        "https://cdn.example.com/job1/REDACTED/master.m3u8?t=REDACTED",
+    ] {
+        let (own, _, text) = api
+            .call(
+                Role::Viewer,
+                request("POST", &path, Some(json!({ "url": shown }))),
+            )
+            .await;
+        assert_eq!(own.status(), StatusCode::OK, "{text}");
+
+        let (response, body, text) = api
+            .call_as(
+                stranger.clone(),
+                request("POST", &path, Some(json!({ "url": shown }))),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{text}");
+        assert_eq!(problem_code(&body), "not_found");
+        for secret in [PATH_TOKEN, "stale-copy-value"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+}
+
 // --- probe profiles and the document ----------------------------------------------------------
 
 #[tokio::test]
