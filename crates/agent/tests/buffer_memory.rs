@@ -21,6 +21,11 @@
 //!     -p stonefly-agent-core --test buffer_memory -- --ignored --exact <test> --nocapture
 //! ```
 //!
+//! The observations are made on 4 session threads, or on as many as
+//! `BUFFER_MEMORY_SESSION_THREADS` says (`-e BUFFER_MEMORY_SESSION_THREADS=16`): the agent's
+//! runtime has a worker per CPU it sees and the chart sets no CPU limit, so on a large node its
+//! sessions run on more threads, and glibc may give each its own arena.
+//!
 //! Resident memory is what `ps` reports. On macOS it leaves out pages the system has
 //! compressed, so on a loaded machine it can read well under the heap; the heap itself was
 //! measured with a counting global allocator in a copy of this test outside the workspace,
@@ -342,6 +347,8 @@ fn resident() -> u64 {
 #[derive(Debug)]
 struct Held {
     outage: Duration,
+    /// The session threads the observations were made on.
+    threads: u64,
     emitted: u64,
     held: u64,
     /// The JSON of everything made during the outage, as the uploader counts it.
@@ -377,8 +384,19 @@ impl Held {
     }
 }
 
-/// The threads the sessions' observations are made on.
-const SESSION_THREADS: u64 = 4;
+/// The threads the sessions' observations are made on: 4, or `BUFFER_MEMORY_SESSION_THREADS`.
+/// The agent's runtime has a worker per CPU it sees, and each worker that allocates may get
+/// an arena of glibc's own, so an agent on a larger node makes them on more threads than this.
+fn session_threads() -> u64 {
+    match std::env::var("BUFFER_MEMORY_SESSION_THREADS") {
+        Err(_) => 4,
+        Ok(threads) => threads
+            .parse()
+            .ok()
+            .filter(|&count| count > 0)
+            .unwrap_or_else(|| panic!("BUFFER_MEMORY_SESSION_THREADS={threads} is no count")),
+    }
+}
 
 /// What one 2 s tick of one endpoint observes: its video round (the ladder every 30 s), its
 /// audio round, and a sample every 7.5 s; how many observations, and their JSON.
@@ -416,16 +434,16 @@ struct SessionThread {
 }
 
 impl Sessions {
-    /// Each thread observes every `SESSION_THREADS`-th endpoint.
-    fn start(sink: &ObservationSink) -> Self {
-        let threads = (0..SESSION_THREADS)
+    /// Each of `threads` threads observes every `threads`-th endpoint.
+    fn start(sink: &ObservationSink, threads: u64) -> Self {
+        let step = usize::try_from(threads).unwrap();
+        let threads = (0..threads)
             .map(|first| {
                 let (ticks, tick_rx) = std::sync::mpsc::channel::<(u64, Timestamp)>();
                 let (made_tx, made) = std::sync::mpsc::channel();
                 let sink = sink.clone();
                 let thread = std::thread::spawn(move || {
                     while let Ok((tick, at)) = tick_rx.recv() {
-                        let step = usize::try_from(SESSION_THREADS).unwrap();
                         let observed = (first..ENDPOINTS)
                             .step_by(step)
                             .map(|endpoint| observe(&sink, endpoint, tick, at))
@@ -468,6 +486,7 @@ impl Sessions {
 /// endpoint every 2 s, 1,250 a second for 300. The plane is down throughout; the buffer is
 /// read at the end, when the oldest it holds are just under the 5-minute age limit.
 async fn fill(settings: UploaderSettings, outage: Duration) -> Held {
+    let threads = session_threads();
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     let _local = metrics::set_default_local_recorder(&recorder);
@@ -492,7 +511,7 @@ async fn fill(settings: UploaderSettings, outage: Duration) -> Held {
     let uploader = Uploader::new(link, events, settings);
     let stop = CancellationToken::new();
     let task = tokio::spawn(uploader.clone().run(receiver, stop.clone()));
-    let sessions = Sessions::start(&sink);
+    let sessions = Sessions::start(&sink, threads);
     tokio::time::sleep(Duration::from_millis(10)).await;
     let resident_before = resident();
 
@@ -529,6 +548,7 @@ async fn fill(settings: UploaderSettings, outage: Duration) -> Held {
     let _ = task.await;
     Held {
         outage,
+        threads,
         emitted,
         held: emitted - stats.dropped - stats.delivered,
         json_made,
@@ -550,9 +570,11 @@ fn report(what: &str, held: &Held) {
     #[expect(clippy::cast_precision_loss, reason = "a printed measurement")]
     let json_each = held.json_made as f64 / held.emitted.max(1) as f64;
     eprintln!(
-        "{what}: {} observations made in {} s ({json_each:.0} B of JSON each), {} held \
-         ({seconds:.0} s of the load) in {:.1} MiB plain and {:.1} MiB compressed ({:.0} B \
-         each held); resident {:.1} MiB before, {:.1} MiB after, +{:.1} MiB ({:.0} B each held)",
+        "{what}, {} session threads: {} observations made in {} s ({json_each:.0} B of JSON \
+         each), {} held ({seconds:.0} s of the load) in {:.1} MiB plain and {:.1} MiB \
+         compressed ({:.0} B each held); resident {:.1} MiB before, {:.1} MiB after, +{:.1} MiB \
+         ({:.0} B each held)",
+        held.threads,
         held.emitted,
         held.outage.as_secs(),
         held.held,
