@@ -55,9 +55,10 @@ export const test = base.extend<Fixtures>({
     await use(liveEvents(page));
   },
   // Any script error or console error fails the test, including Content Security Policy
-  // violations when running against the real web server. The browser logs every 4xx answer
-  // as a console error; against the fake those are the answers a test asked for (a refused
-  // field, a version conflict), and any request the fake could not answer fails above.
+  // violations: the preview server sends the production policy (vite.config.ts), as the real
+  // web server does. The browser logs every 4xx answer as a console error; against the fake
+  // those are the answers a test asked for (a refused field, a version conflict), and any
+  // request the fake could not answer fails above.
   noBrowserErrors: [
     async ({ page }, use) => {
       const errors: string[] = [];

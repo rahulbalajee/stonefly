@@ -3,6 +3,7 @@ import tailwindcss from "@tailwindcss/vite";
 import { tanstackRouter } from "@tanstack/router-plugin/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vitest/config";
+import { productionCsp } from "./e2e/production-csp.ts";
 
 // The API listens on 8080 under `just run-api`. Same-origin `/api` calls in every
 // environment: Vite proxies them here, the Gateway routes them in a cluster.
@@ -26,6 +27,9 @@ export default defineConfig({
   preview: {
     port: 4173,
     strictPort: true,
+    // The production policy, so the browser tests run the build under it: a script or a style
+    // the policy blocks is a browser error there, and fails them as it would fail in a cluster.
+    headers: { "Content-Security-Policy": productionCsp() },
   },
   build: {
     sourcemap: true,
