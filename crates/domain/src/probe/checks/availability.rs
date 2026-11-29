@@ -73,10 +73,10 @@ impl Check for ManifestInvalid {
 
 /// A warning for each playlist whose latest successful read carries warnings judged by
 /// `kind`, described by `describe`: the multivariant playlist's first, then each rendition's.
-/// A playlist whose reads now fail is judged by its failures, not by an older read's warnings:
-/// a rendition from its first failed read, the multivariant playlist once its failures are a
-/// warning themselves ([`run_warns`]). Through one dropped request its warnings stand, so a
-/// ladder over the agent's limit stays degraded instead of reading up for one reload.
+/// A playlist whose failed reads are a warning themselves ([`run_warns`]) is judged by them,
+/// not by an older read's warnings. Through one dropped request its warnings stand, so a
+/// ladder over the agent's limit stays degraded instead of reading up for one reload, and an
+/// advisory keeps its `since`.
 pub(super) fn warned<'a>(
     history: &'a EndpointHistory,
     thresholds: &'a Thresholds,
@@ -94,7 +94,10 @@ pub(super) fn warned<'a>(
             .map(|message| Verdict::warn(format!("multivariant playlist: {message}")))
     };
     let on_renditions = history.renditions().filter_map(move |(key, rendition)| {
-        if rendition.failures().is_some() {
+        if rendition
+            .failures()
+            .is_some_and(|run| run_warns(run, thresholds))
+        {
             return None;
         }
         let warnings = &rendition.latest()?.spec_warnings;

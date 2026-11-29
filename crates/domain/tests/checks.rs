@@ -2056,6 +2056,7 @@ mod spec {
 
     #[test]
     fn a_failing_rendition_is_judged_by_its_failures_not_an_older_reads_breaches() {
+        let judged = [CheckKind::SegmentExceedsTarget, CheckKind::SpecBreach];
         let mut probe = Probe::default();
         let mut breached = snapshot(1);
         breached.spec_warnings.push(warning(
@@ -2067,17 +2068,23 @@ mod spec {
             .spec_warnings
             .push(warning(Some(2), "no EXT-X-VERSION", None));
         probe.read(ok_read(KEY, at(0.0), breached));
+        let since = judged.map(|kind| probe.result(kind).since);
+        // One dropped request is no warning: the last good read's breaches stand through it.
         probe.read(failed_read(KEY, at(6.0), FailureKind::Network));
-        assert_eq!(
-            probe.verdict(CheckKind::SegmentExceedsTarget).level,
-            Level::Ok
-        );
-        assert_eq!(probe.verdict(CheckKind::SpecBreach).level, Level::Ok);
+        for (kind, since) in judged.into_iter().zip(since) {
+            assert_eq!(probe.verdict(kind).level, Level::Warn, "{kind}");
+            assert_eq!(probe.result(kind).since, since, "{kind}");
+        }
+        probe.read(failed_read(KEY, at(12.0), FailureKind::Network));
+        for kind in judged {
+            assert_eq!(probe.verdict(kind).level, Level::Ok, "{kind}");
+        }
     }
 
-    /// The advisories that read a rendition's latest successful read report nothing of it once
-    /// its reads fail: that read is no longer a current fact, and the failures are judged by
-    /// the checks of availability. They read it again once the playlist does.
+    /// The advisories that read a rendition's latest successful read stand through one dropped
+    /// request, with their since: it is no warning. Once its failures are one, that read is no
+    /// longer a current fact, so they report nothing of it, and the failures are judged by the
+    /// checks of availability. They read it again once the playlist does.
     #[test]
     fn a_failing_rendition_reports_no_advisory_from_an_older_read() {
         let read_from = [
@@ -2095,7 +2102,9 @@ mod spec {
             with_lag(read, at(offset + READ_TIME), -13.0)
         };
         let mut probe = Probe::default();
-        // Before any read succeeded there is no older read to speak of.
+        // Before any read succeeded there is no older read to speak of, however long the
+        // failures run.
+        probe.read(failed_read(KEY, at(-12.0), FailureKind::HttpStatus(404)));
         probe.read(failed_read(KEY, at(-6.0), FailureKind::HttpStatus(404)));
         for kind in read_from {
             assert_verdict(
@@ -2108,7 +2117,15 @@ mod spec {
         for kind in read_from {
             assert_eq!(probe.verdict(kind).level, Level::Warn, "{kind}");
         }
+        let since = read_from.map(|kind| probe.result(kind).since);
+        let advisories = probe.state.advisories().count();
         probe.read(failed_read(KEY, at(6.0), FailureKind::HttpStatus(404)));
+        for (kind, since) in read_from.into_iter().zip(since) {
+            assert_eq!(probe.verdict(kind).level, Level::Warn, "{kind}");
+            assert_eq!(probe.result(kind).since, since, "{kind}");
+        }
+        assert_eq!(probe.state.advisories().count(), advisories);
+        probe.read(failed_read(KEY, at(12.0), FailureKind::HttpStatus(404)));
         for kind in read_from {
             assert_verdict(
                 probe.verdict(kind),
@@ -2117,21 +2134,23 @@ mod spec {
             );
         }
         assert_eq!(probe.state.advisories().count(), 0);
-        probe.read(ok_read(KEY, at(12.0), findings(2, 12.0)));
+        probe.read(ok_read(KEY, at(18.0), findings(2, 18.0)));
         for kind in read_from {
             assert_eq!(probe.verdict(kind).level, Level::Warn, "{kind}");
         }
         // A failing rendition never hides another one's finding.
         let other = "360p.m3u8";
-        probe.read(failed_read(KEY, at(18.0), FailureKind::HttpStatus(404)));
-        probe.read(ok_read(other, at(18.0), findings(3, 18.0)));
+        for (sequence, offset) in [(3, 24.0), (4, 30.0)] {
+            probe.read(failed_read(KEY, at(offset), FailureKind::HttpStatus(404)));
+            probe.read(ok_read(other, at(offset), findings(sequence, offset)));
+        }
         for kind in read_from {
             let verdict = probe.verdict(kind);
             let on = verdict.rendition.as_ref().map(|key| key.as_str());
             assert_eq!((verdict.level, on), (Level::Warn, Some(other)), "{kind}");
         }
 
-        // A lag held steady at 40 s over 20 reads, then a failed read.
+        // A lag held steady at 40 s over 20 reads, then failed reads.
         let mut probe = Probe::default();
         for index in 0..20_u32 {
             let offset = 6.0 * f64::from(index);
@@ -2143,7 +2162,11 @@ mod spec {
             probe.read(ok_read(KEY, at(offset), steady));
         }
         assert_eq!(probe.verdict(CheckKind::LatencyHigh).level, Level::Warn);
+        let since = probe.result(CheckKind::LatencyHigh).since;
         probe.read(failed_read(KEY, at(120.0), FailureKind::Timeout));
+        assert_eq!(probe.verdict(CheckKind::LatencyHigh).level, Level::Warn);
+        assert_eq!(probe.result(CheckKind::LatencyHigh).since, since);
+        probe.read(failed_read(KEY, at(126.0), FailureKind::Timeout));
         assert_verdict(
             probe.verdict(CheckKind::LatencyHigh),
             Level::Unknown,

@@ -19,7 +19,7 @@ impl Check for TimestampsAhead {
     }
 
     fn evaluate(&self, history: &EndpointHistory, thresholds: &Thresholds) -> Verdict {
-        per_current_read(history, "no successful read yet", |rendition| {
+        per_current_read(history, thresholds, "no successful read yet", |rendition| {
             Some(match lag_of(rendition)? {
                 Err(unknown) => unknown,
                 Ok(Lag { snapshot, lag, .. }) => {

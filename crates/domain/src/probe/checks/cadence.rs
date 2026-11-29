@@ -16,7 +16,7 @@ impl Check for CadenceIrregular {
     }
 
     fn evaluate(&self, history: &EndpointHistory, thresholds: &Thresholds) -> Verdict {
-        per_current_read(history, "no successful read yet", |rendition| {
+        per_current_read(history, thresholds, "no successful read yet", |rendition| {
             let snapshot = rendition.latest()?;
             let verdict = match snapshot.cadence_spread {
                 None => Verdict::unknown("fewer than two comparable segments"),

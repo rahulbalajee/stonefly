@@ -129,9 +129,13 @@ degraded) or demote one without the check changing; the overrides arrive with PR
 property test (`an_advisory_never_changes_a_simulated_streams_transitions` in
 `crates/domain/tests/properties.rs`) feeds the same streams with and without the advisory kinds
 and requires the same status, reason and sequence of changes. The advisories report what each
-playlist's latest successful read showed, so none speaks for a playlist whose reads now fail:
-it reads unknown there until the playlist reads again, and the failures are the availability
-checks' to judge.
+playlist's latest successful read showed, so none speaks for a playlist whose failed reads are
+a warning themselves (two in a row, or a span over 15 s, as for failed reads below): the
+failures are then the availability checks' to judge, and no advisory reports the older read
+(those measuring a rendition's read show it unknown) until the playlist reads again. One
+dropped request is no warning, so through it an advisory stands with its `since`. A ladder's
+warnings follow the same rule, so a ladder over the agent's limit stays degraded through one
+failed ladder read.
 
 Advisories are the reason the live edge was split. Its two warnings are checks of their own:
 `timestamps_ahead` (the newest segment ends more than 1 segdur ahead of the clock) and
