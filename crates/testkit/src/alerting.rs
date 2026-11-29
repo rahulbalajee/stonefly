@@ -905,6 +905,12 @@ impl AlertStore for InMemoryAlertingStore {
         if current != decision.expected_version {
             return Ok(DecideOutcome::VersionConflict { current });
         }
+        // The store owns the version: a caller that forgot to move it must not let the next
+        // decider through on the same one.
+        let stored = StoredAlertState {
+            version: current + 1,
+            ..stored
+        };
         if let Some(opened) = &decision.opened {
             let incident = &opened.incident;
             // Stands in for the partial unique index: one open incident per rule and channel.

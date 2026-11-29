@@ -439,6 +439,49 @@ async fn two_deciders_on_one_state_write_one_decision() {
 }
 
 #[tokio::test]
+async fn the_store_owns_the_state_version() {
+    // An engine that forgets to bump the version must not let a second decider through.
+    let store = InMemoryAlertingStore::default();
+    let a = tenant(1);
+    let decide = |stated: i64, expected_version: i64| AlertDecision {
+        state: state(a, stated, None),
+        expected_version,
+        opened: None,
+        events: Vec::new(),
+        recipients: None,
+        outbox: Vec::new(),
+    };
+    let rule = AlertRuleId::from_uuid(Uuid::from_u128(10));
+    let channel = ChannelId::from_uuid(Uuid::from_u128(40));
+    let stored = || async {
+        store
+            .state(a, rule, channel)
+            .await
+            .unwrap()
+            .unwrap()
+            .version
+    };
+    assert_eq!(
+        store.decide(&decide(0, 0)).await.unwrap(),
+        DecideOutcome::Written
+    );
+    assert_eq!(
+        stored().await,
+        1,
+        "expected_version + 1, not the decision's 0"
+    );
+    assert_eq!(
+        store.decide(&decide(0, 0)).await.unwrap(),
+        DecideOutcome::VersionConflict { current: 1 }
+    );
+    assert_eq!(
+        store.decide(&decide(7, 1)).await.unwrap(),
+        DecideOutcome::Written
+    );
+    assert_eq!(stored().await, 2);
+}
+
+#[tokio::test]
 async fn the_outbox_hands_out_one_notification_per_pair_in_order_and_fences_lost_leases() {
     let store = InMemoryAlertingStore::default();
     let a = tenant(1);

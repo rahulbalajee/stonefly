@@ -339,7 +339,9 @@ pub struct StoredAlertState {
     /// When the alerts loop must look again with no status change: the earliest of the end
     /// of the rule's hold, the channel's next schedule boundary and its next mute change.
     pub due_at: Option<Timestamp>,
-    /// Moves on every write. 0 for a state never stored.
+    /// Owned by the store: every write moves it by one (the adapter sets `version = version +
+    /// 1` under its version guard), whatever a decision's state says. 0 for a state never
+    /// stored.
     pub version: i64,
 }
 
@@ -413,6 +415,7 @@ pub struct OutboxEntry {
 /// leaves exactly these.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlertDecision {
+    /// The state to store. Its `version` is ignored: the store writes `expected_version + 1`.
     pub state: StoredAlertState,
     /// The version the decision read: refused if the stored state moved since, so two engines
     /// deciding the same state write one decision.
@@ -448,6 +451,8 @@ pub trait AlertStore: Send + Sync {
     /// tenant: the alerts loop's work.
     async fn due(&self, now: Timestamp, limit: u32) -> Result<Vec<StoredAlertState>, RepoError>;
 
+    /// Writes `decision` all or nothing if the stored version is still `expected_version`,
+    /// storing the state at `expected_version + 1`.
     async fn decide(&self, decision: &AlertDecision) -> Result<DecideOutcome, RepoError>;
 }
 
