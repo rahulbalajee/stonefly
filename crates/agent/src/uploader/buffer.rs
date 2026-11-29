@@ -19,8 +19,8 @@
 //!
 //! Blocks are LZ4 (`lz4_flex`, pure Rust, built with its safe code only): measured on the
 //! worst-case load with the codecs available in pure Rust and with zstd (C), it compresses this
-//! JSON about 6 times at about 1.3 GB/s and opens it at about 6 GB/s, the fastest of them, and
-//! 5 minutes of the worst case fit the agent's memory limit with most of it to spare (ADR 0015,
+//! JSON about 6 times at about 1.3 GB/s and opens it at about 6 GB/s, the fastest of them; held
+//! so, 5 minutes of the worst case add about 90 MiB of resident memory on glibc (ADR 0015,
 //! "The agent's upload buffer").
 //!
 //! [`seal_after`]: super::UploaderSettings::seal_after

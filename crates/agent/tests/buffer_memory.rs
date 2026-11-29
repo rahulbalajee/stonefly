@@ -1,21 +1,35 @@
 //! What the upload buffer costs in memory, measured rather than estimated: the agent's
-//! worst-case load (300 busy endpoints, about 1,250 observations a second, ADR 0015) against a
-//! control plane that is down, with observations shaped as a session reports them (good reads
-//! with their snapshot and request record, a CloudFront-like URL and the response headers the
-//! fetcher keeps, every number jittered as real reads are). Each test reads the process's
-//! resident memory before and after and prints what the buffer holds, plain and compressed;
-//! under the default caps the buffer must hold 5 minutes of the load and, with the 150 MiB
-//! the sessions of 300 streams take (E5), stay inside the chart's 512Mi memory limit with room
-//! to spare. Ignored: run in release, one test a process, as nextest does:
+//! worst-case load (300 busy endpoints of eight renditions at a 2 s target, about 1,250
+//! observations a second, ADR 0015) against a control plane that is down, with observations
+//! shaped as a session reports them (good reads with their snapshot and request record, a
+//! CloudFront-like URL and the response headers the fetcher keeps, every number jittered as
+//! real reads are), made on session threads and freed on the uploader's. Each test reads the
+//! process's resident memory before and after and prints what the buffer holds, plain and
+//! compressed; under the default caps the buffer must hold 5 minutes of the load and fit the
+//! chart's 512Mi memory limit beside `SESSIONS` and `HEADROOM`. Ignored, so CI never runs it:
+//! run it in release, one test a process, as nextest does:
 //!
 //! ```text
 //! cargo nextest run --release -p stonefly-agent-core --test buffer_memory --run-ignored only --no-capture
 //! ```
 //!
+//! and on Linux with glibc, as the agent image runs, one test at a time from a checkout:
+//!
+//! ```text
+//! docker run --rm -v "$PWD":/src:ro -w /src -e CARGO_TARGET_DIR=/tmp/target \
+//!     -e RUSTUP_TOOLCHAIN=1.100.0 rust:1.100.0-trixie cargo test --release --locked \
+//!     -p stonefly-agent-core --test buffer_memory -- --ignored --exact <test> --nocapture
+//! ```
+//!
 //! Resident memory is what `ps` reports. On macOS it leaves out pages the system has
 //! compressed, so on a loaded machine it can read well under the heap; the heap itself was
 //! measured with a counting global allocator in a copy of this test outside the workspace,
-//! which forbids unsafe code. The figures are in ADR 0015 ("The agent's upload buffer").
+//! which forbids unsafe code. The figures, on glibc and on macOS, are in ADR 0015 ("The
+//! agent's upload buffer").
+//!
+//! What it does not measure is the sessions: `SESSIONS` is what E5 measured for streams of
+//! three renditions at 4 s, lighter than this load's, so passing `fits` says the buffer leaves
+//! the sessions at least that much, not that an agent of this load fits.
 
 #![allow(
     clippy::unwrap_used,
@@ -49,8 +63,9 @@ use uuid::Uuid;
 /// The worst case ADR 0015 prices: 300 endpoints of eight renditions at a 2 s target duration.
 const ENDPOINTS: u64 = 300;
 
-/// The sessions' own working set at 300 streams, as E5 measured it on kind (the chart's
-/// `agent.resources` comment).
+/// The agent's working set at 300 streams as E5 measured it on kind, on glibc (the chart's
+/// `agent.resources` comment): streams of three renditions at a 4 s target. The sessions of
+/// this file's load, eight renditions at 2 s, have not been measured, and likely hold more.
 const SESSIONS: u64 = 150 * 1024 * 1024;
 
 /// The chart's memory limit for an agent.
@@ -345,7 +360,7 @@ impl Held {
     }
 
     /// Whether the agent fits its memory limit holding this: the sessions' working set, the
-    /// buffer as resident memory grew with it, and headroom.
+    /// buffer as resident memory grew with it, and headroom. A floor: see `SESSIONS`.
     fn fits(&self) {
         assert!(
             SESSIONS + self.resident_growth() + HEADROOM <= LIMIT,
