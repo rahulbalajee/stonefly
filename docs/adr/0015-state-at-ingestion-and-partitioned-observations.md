@@ -354,9 +354,10 @@ On macOS's allocator, 99 to 102 and 139 to 144 MiB on four threads (100 to 124 a
 MiB on the uploader's thread). The sessions are not measured with it: E5's 150 MiB is the
 working set of an agent of 300 streams of three renditions at 4 s, and the worst case's are
 eight renditions at 2 s, which likely take more. With E5's figure an agent holding a full
-buffer is at about 244 MiB on glibc with its sessions on 16 threads: within its 512Mi limit,
-but above its 192Mi request, so for as long as an outage lasts it is a Burstable pod over its
-request, which the kubelet evicts first on a node under memory pressure, losing what it holds.
+buffer is at about 244 MiB on glibc with its sessions on 16 threads: within its 512Mi limit and
+its 256Mi request (raised from 192Mi for this, by the owner's choice), so an outage does not
+make it a Burstable pod over its request, which the kubelet evicts first on a node under memory
+pressure, losing what it holds.
 An agent of 300 worst-case streams needs that plus whatever its heavier sessions take beyond
 E5's, which only an outage of that load on kind would measure (the container working set
 `deploy/kind/load.sh` reads). The bytes cap binds only when observations are several
