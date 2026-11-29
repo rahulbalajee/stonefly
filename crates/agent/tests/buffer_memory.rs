@@ -24,7 +24,8 @@
 //! The observations are made on 4 session threads, or on as many as
 //! `BUFFER_MEMORY_SESSION_THREADS` says (`-e BUFFER_MEMORY_SESSION_THREADS=16`): the agent's
 //! runtime has a worker per CPU it sees and the chart sets no CPU limit, so on a large node its
-//! sessions run on more threads, and glibc may give each its own arena.
+//! sessions run on more threads, and glibc may give each its own arena. Measured on glibc at 1,
+//! 4, 8, 16 and 32 threads, resident memory grew about 0.3 MiB a thread.
 //!
 //! Resident memory is what `ps` reports. On macOS it leaves out pages the system has
 //! compressed, so on a loaded machine it can read well under the heap; the heap itself was

@@ -93,7 +93,8 @@ pub(crate) struct Cli {
     /// are dropped and counted. Observations older than 5 minutes are dropped anyway: ingestion
     /// refuses them. Those that have waited 10 s are held compressed. The default holds 5
     /// minutes of the worst case, 300 busy endpoints at 1,250 a second (375,000 observations),
-    /// in about 50 MiB of buffer and 90 MiB more resident memory on Linux with glibc.
+    /// in about 50 MiB of buffer and 83 to 94 MiB more resident memory on Linux with glibc, on
+    /// 4 to 16 CPUs.
     #[arg(long, env = "STONEFLY_AGENT_UPLOAD_BUFFER", default_value_t = 400_000,
           value_parser = clap::value_parser!(u32).range(1_000..=10_000_000))]
     pub(crate) upload_buffer: u32,

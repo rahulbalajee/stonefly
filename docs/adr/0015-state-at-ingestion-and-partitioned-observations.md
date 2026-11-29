@@ -332,20 +332,34 @@ reads on the send path, so the agent uses it; zstd's better ratio is not needed.
 
 The defaults, 400,000 observations and 128 MiB, hold the whole 5 minutes of the worst case,
 the age limit binding first. Measured with the `buffer_memory` test (its observations
-jittered, 1,022 B of JSON each, made on four session threads and freed on the uploader's): the
+jittered, 1,022 B of JSON each, made on session threads and freed on the uploader's): the
 buffer holds 375,000 observations in 13 MiB of plain JSON (the newest 10 s) and 37 MiB of
 blocks, about 107 B an observation compressed (9.6 times), and 73 MiB of heap with the
 observations' metadata (a counting allocator). The resident memory that adds, over four runs
-each: on Linux with glibc 2.41, as the agent image runs (`rust:1.100.0-trixie`, arm64), 83 to
-84 MiB as it fills and 89 to 91 MiB once the oldest age out while new ones arrive (77 to 78 and
-83 to 84 MiB with every observation made on the uploader's thread); on macOS's allocator, 99 to
-102 and 139 to 144 MiB (100 to 124 and 124 to 162 MiB on the uploader's thread). The sessions
-are not measured with it: E5's 150 MiB is the working set of an agent of 300 streams of three
-renditions at 4 s, and the worst case's are eight renditions at 2 s, which likely take more.
-With E5's figure an agent holding a full buffer is at about 241 MiB of its 512Mi limit on
-glibc. An agent of 300 worst-case streams needs that plus whatever its heavier sessions take
-beyond E5's, which only an outage of that load on kind would measure (the container working
-set `deploy/kind/load.sh` reads). The bytes cap binds only when observations are several
+each, on Linux with glibc 2.41 as the agent image runs (`rust:1.100.0-trixie`, arm64, 11
+CPUs), as it fills and then once the oldest age out while new ones arrive:
+
+| Session threads | 5 minutes | 10 minute outage |
+|---|---|---|
+| 1 (every observation made on the uploader's thread) | 77 to 78 MiB | 83 to 84 MiB |
+| 4 | 83 to 84 MiB | 89 to 91 MiB |
+| 8 | 85 MiB | 91 MiB |
+| 16 | 87 to 88 MiB | 92 to 94 MiB |
+| 32 | 90 to 91 MiB | 96 to 99 MiB |
+
+The agent's runtime has a worker per CPU it sees and the chart sets no CPU limit, so the
+sessions of an agent on a larger node run on more threads, and glibc gives threads arenas of
+their own (up to eight per CPU): resident memory grew by about 0.3 MiB a thread in these runs.
+On macOS's allocator, 99 to 102 and 139 to 144 MiB on four threads (100 to 124 and 124 to 162
+MiB on the uploader's thread). The sessions are not measured with it: E5's 150 MiB is the
+working set of an agent of 300 streams of three renditions at 4 s, and the worst case's are
+eight renditions at 2 s, which likely take more. With E5's figure an agent holding a full
+buffer is at about 244 MiB on glibc with its sessions on 16 threads: within its 512Mi limit,
+but above its 192Mi request, so for as long as an outage lasts it is a Burstable pod over its
+request, which the kubelet evicts first on a node under memory pressure, losing what it holds.
+An agent of 300 worst-case streams needs that plus whatever its heavier sessions take beyond
+E5's, which only an outage of that load on kind would measure (the container working set
+`deploy/kind/load.sh` reads). The bytes cap binds only when observations are several
 times larger than these: 5 minutes of the worst case take 50 MiB of it at the test's ratio
 and about 75 MiB at the codec measurement's. An agent run with larger caps needs a memory
 limit above them.
