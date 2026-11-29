@@ -1033,6 +1033,134 @@ async fn a_failed_trigger_of_an_open_incident_and_a_failed_resolve_can_be_retrie
     );
 }
 
+// --- the outbox's order, limit and anchors (ADR 0018) -----------------------------------------
+
+#[tokio::test]
+async fn a_failed_trigger_does_not_hold_its_resolve_back() {
+    // A PagerDuty resolve of a key it never saw is harmless; one held forever behind a failed
+    // trigger would leave the pair stuck.
+    let chat = slack(tenant(1), 20, "Ops chat");
+    let (store, opened) = store_with(std::slice::from_ref(&chat)).await;
+    write(
+        &store,
+        1,
+        Vec::new(),
+        vec![
+            row(&opened, chat.id(), 60, NotificationAction::Trigger),
+            row(&opened, chat.id(), 61, NotificationAction::Resolve),
+        ],
+    )
+    .await;
+    assert_eq!(
+        attempt(&store, now(), &failed(now())).await,
+        [Uuid::from_u128(60)]
+    );
+    assert_eq!(
+        attempt(&store, now(), &delivered(now())).await,
+        [Uuid::from_u128(61)]
+    );
+}
+
+#[tokio::test]
+async fn a_retrying_trigger_holds_its_pair_until_its_next_attempt() {
+    let chat = slack(tenant(1), 20, "Ops chat");
+    let (store, opened) = store_with(std::slice::from_ref(&chat)).await;
+    write(
+        &store,
+        1,
+        Vec::new(),
+        vec![
+            row(&opened, chat.id(), 60, NotificationAction::Trigger),
+            row(&opened, chat.id(), 61, NotificationAction::Resolve),
+        ],
+    )
+    .await;
+    // Retried 5 s later; until then neither it nor the resolve behind it goes.
+    attempt(&store, now(), &retrying(now(), false)).await;
+    let before = now() + SignedDuration::from_millis(4_999);
+    assert!(store.claim(before, LEASE, 16).await.unwrap().is_empty());
+    let due = now() + SignedDuration::from_secs(5);
+    let claimed = store.claim(due, LEASE, 16).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].notification.id, Uuid::from_u128(60));
+    assert_eq!(claimed[0].attempts, 1);
+}
+
+#[tokio::test]
+async fn a_claim_takes_at_most_its_limit_across_pairs() {
+    let a = slack(tenant(1), 20, "Ops chat");
+    let b = slack(tenant(1), 21, "Other chat");
+    let (store, opened) = store_with(&[a.clone(), b.clone()]).await;
+    write(
+        &store,
+        1,
+        Vec::new(),
+        vec![
+            row(&opened, a.id(), 60, NotificationAction::Trigger),
+            row(&opened, b.id(), 61, NotificationAction::Trigger),
+        ],
+    )
+    .await;
+    let first = store.claim(now(), LEASE, 1).await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        first[0].notification.id,
+        Uuid::from_u128(60),
+        "oldest first"
+    );
+    let second = store.claim(now(), LEASE, 1).await.unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].notification.id, Uuid::from_u128(61));
+    assert!(store.claim(now(), LEASE, 1).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_anchor_reaches_only_its_own_incident_and_channel() {
+    // Slack's message ts addresses the thread replies of one incident in one conversation; a
+    // reply sent under another's ts would land in the wrong thread.
+    let a = slack(tenant(1), 20, "Ops chat");
+    let b = slack(tenant(1), 21, "Other chat");
+    let (store, opened) = store_with(&[a.clone(), b.clone()]).await;
+    let mut other = incident(tenant(1), 51);
+    other.channel_id = ChannelId::from_uuid(Uuid::from_u128(41));
+    store.seed_incident(other.clone());
+    write(
+        &store,
+        1,
+        Vec::new(),
+        vec![
+            row(&opened, a.id(), 60, NotificationAction::Trigger),
+            row(&opened, b.id(), 61, NotificationAction::Trigger),
+            row(&other, a.id(), 62, NotificationAction::Trigger),
+            row(&opened, a.id(), 63, NotificationAction::Update),
+            row(&opened, b.id(), 64, NotificationAction::Update),
+            row(&other, a.id(), 65, NotificationAction::Update),
+        ],
+    )
+    .await;
+    let ts = DeliveryAnchor("1700000000.000100".to_owned());
+    for claimed in store.claim(now(), LEASE, 16).await.unwrap() {
+        let anchor = (claimed.notification.id == Uuid::from_u128(60)).then(|| ts.clone());
+        let outcome = AttemptOutcome::Delivered { at: now(), anchor };
+        store.record(claimed.lease, &outcome).await.unwrap();
+    }
+    let updates: Vec<(Uuid, Option<DeliveryAnchor>)> = store
+        .claim(now(), LEASE, 16)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|claimed| (claimed.notification.id, claimed.anchor))
+        .collect();
+    assert_eq!(
+        updates,
+        [
+            (Uuid::from_u128(63), Some(ts)),
+            (Uuid::from_u128(64), None),
+            (Uuid::from_u128(65), None),
+        ]
+    );
+}
+
 // --- a resolve behind a trigger that never arrived (ADR 0018) -----------------------------------
 
 /// A trigger to `channel` whose attempts are all retried, each with its `may_have_arrived`,
