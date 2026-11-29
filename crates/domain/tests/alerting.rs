@@ -62,6 +62,30 @@ fn a_status_condition_is_true_at_its_statuses_and_unknown_when_the_channel_is() 
 }
 
 #[test]
+fn a_stored_status_condition_is_restored_by_its_structure_only() {
+    // Repositories rebuild with `restore`, never `new` (CONTRIBUTING, Database): a status the
+    // validator refuses today, or a later one, reads back as stored instead of failing the
+    // tenant's rules.
+    let restored = StatusCondition::restore([Status::Down, Status::Degraded, Status::Down]);
+    assert_eq!(restored.statuses(), [Status::Degraded, Status::Down]);
+    assert_eq!(
+        Some(restored),
+        StatusCondition::new([Status::Degraded, Status::Down]).ok()
+    );
+    let refused_now = StatusCondition::restore([Status::Up]);
+    assert_eq!(refused_now.statuses(), [Status::Up]);
+    assert!(StatusCondition::restore([]).statuses().is_empty());
+    assert_eq!(
+        Condition::restore_status([Status::Down, Status::Degraded]),
+        Condition::status([Status::Degraded, Status::Down]).unwrap()
+    );
+    assert_eq!(
+        Condition::restore_status([Status::Up]).kind(),
+        ConditionKind::Status
+    );
+}
+
+#[test]
 fn a_status_condition_refuses_up_unknown_and_nothing() {
     for (statuses, words) in [
         (vec![Status::Up], "cannot include up"),
