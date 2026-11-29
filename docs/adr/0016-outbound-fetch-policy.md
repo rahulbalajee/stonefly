@@ -234,7 +234,10 @@ the URL it sent held `REDACTED`, so after such a copy it says that the hidden pi
 the endpoint's URL and that a token of the request's own would not be in it. The route reveals
 nothing `channels:read` does not already show (the endpoint's URL whole, decision 9), so that is
 its permission until Phase 3 gives reveals their own (`endpoint_urls:reveal`) and an audit entry
-each.
+each. Copy full URL assumes the default redaction, every query value hidden (the server wires
+`Redaction::new()`, and `keep_query_values` is used only in tests today), so when an endpoint can
+opt in to keeping query values the fill must take that endpoint's redaction, or every fill of
+its URLs is refused as not exact.
 
 **Rendition keys.** A rendition is named by its key wherever it appears: in the agent's reads,
 samples and ladder lists, in `probe_polls`, `segment_samples` and the endpoint's stored memory,
