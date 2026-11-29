@@ -278,6 +278,16 @@ async fn a_viewer_reads_but_cannot_write() {
             request("POST", "/api/v1/auth-profiles", Some(profile_body("Token"))),
         )
         .await;
+    let (probe, probe_body, _) = api
+        .call(
+            Role::Viewer,
+            request(
+                "POST",
+                "/api/v1/probe-profiles",
+                Some(json!({ "name": "Mine", "kind": "light", "check_severities": {} })),
+            ),
+        )
+        .await;
 
     assert_eq!(read.status(), StatusCode::OK);
     assert_eq!(write.status(), StatusCode::FORBIDDEN);
@@ -286,6 +296,11 @@ async fn a_viewer_reads_but_cannot_write() {
     assert_eq!(
         profile_body_json["detail"],
         "missing permission auth_profiles:write"
+    );
+    assert_eq!(probe.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        probe_body["detail"],
+        "missing permission probe_profiles:write"
     );
 }
 
@@ -323,9 +338,24 @@ async fn a_caller_without_the_write_permission_learns_nothing_from_the_body() {
         (
             "PATCH",
             format!("/api/v1/auth-profiles/{id}"),
-            Some(invalid),
+            Some(invalid.clone()),
         ),
         ("DELETE", format!("/api/v1/auth-profiles/{id}"), None),
+        (
+            "POST",
+            "/api/v1/probe-profiles".to_owned(),
+            Some(invalid.clone()),
+        ),
+        (
+            "PATCH",
+            format!("/api/v1/probe-profiles/{id}"),
+            Some(invalid),
+        ),
+        (
+            "DELETE",
+            format!("/api/v1/probe-profiles/{id}?version=x"),
+            None,
+        ),
     ];
     for (method, path, body) in cases {
         let (response, json, text) = api.call(Role::Viewer, request(method, &path, body)).await;
@@ -414,6 +444,7 @@ async fn another_tenant_cannot_change_or_delete_anything_and_gets_404() {
     let (_, profile) = api
         .send("POST", "/api/v1/auth-profiles", Some(profile_body("Token")))
         .await;
+    let (_, probe) = probe_profile(&api, "Wall clock").await;
     let (_, channel) = api
         .send("POST", "/api/v1/channels", Some(channel_body("Sports 1")))
         .await;
@@ -439,6 +470,7 @@ async fn another_tenant_cannot_change_or_delete_anything_and_gets_404() {
             endpoints["items"][0]["id"].as_str().unwrap()
         ),
         format!("/api/v1/auth-profiles/{}", profile["id"].as_str().unwrap()),
+        probe,
     ];
     let audit_before = api.store.audit_entries().len();
 
@@ -1341,6 +1373,309 @@ async fn the_built_in_probe_profiles_are_listed() {
     insta::assert_json_snapshot!("probe_profiles", body);
 }
 
+fn probe_profile_body(name: &str) -> Value {
+    json!({
+        "name": name,
+        "description": "Judged by the wall clock",
+        "kind": "standard",
+        // The second entry is the kind's default: dropped, not refused.
+        "check_severities": { "timestamps_ahead": "degraded", "manifest_unreachable": "down" }
+    })
+}
+
+/// The tenant's probe profile `name`, created: its id and its path.
+async fn probe_profile(api: &Api, name: &str) -> (Value, String) {
+    let (response, body) = api
+        .send(
+            "POST",
+            "/api/v1/probe-profiles",
+            Some(probe_profile_body(name)),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED, "{body}");
+    let path = format!("/api/v1/probe-profiles/{}", body["id"].as_str().unwrap());
+    (body["id"].clone(), path)
+}
+
+#[tokio::test]
+async fn a_probe_profile_is_created_with_its_overrides_only_and_listed_after_the_built_ins() {
+    let api = Api::new();
+
+    let (response, created) = api
+        .send(
+            "POST",
+            "/api/v1/probe-profiles",
+            Some(probe_profile_body("Wall clock")),
+        )
+        .await;
+
+    assert_eq!(response.status(), StatusCode::CREATED, "{created}");
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!("/api/v1/probe-profiles/{}", created["id"].as_str().unwrap())
+    );
+    insta::assert_json_snapshot!("probe_profile_created", created);
+    let (_, listed, _) = api
+        .call(Role::Viewer, request("GET", "/api/v1/probe-profiles", None))
+        .await;
+    let names: Vec<_> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|profile| profile["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["light", "standard", "full", "Wall clock"]);
+    let entries = api.store.audit_entries();
+    let entry = entries.last().unwrap();
+    assert_eq!(entry.action, "probe_profile.created");
+}
+
+#[tokio::test]
+async fn a_probe_profile_update_replaces_its_severities_and_cannot_change_its_kind() {
+    let api = Api::new();
+    let (_, path) = probe_profile(&api, "Wall clock").await;
+
+    let (response, updated) = api
+        .send(
+            "PATCH",
+            &path,
+            Some(json!({
+                "version": 1,
+                "description": "Demoted",
+                "check_severities": { "live_edge": "degraded" }
+            })),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK, "{updated}");
+    assert_eq!(updated["version"], 2);
+    assert_eq!(updated["name"], "Wall clock", "a name left out stays");
+    assert_eq!(updated["kind"], "standard");
+    assert_eq!(
+        updated["check_severities"],
+        json!({ "live_edge": "degraded" })
+    );
+    // The audit entry says which severities changed: a demoted `down` check stands out.
+    let entries = api.store.audit_entries();
+    let entry = entries.last().unwrap();
+    assert_eq!(entry.action, "probe_profile.updated");
+    insta::assert_json_snapshot!("probe_profile_update_audit", entry.details);
+
+    // The kind is fixed once created: an update that names one is refused as it is read.
+    let (response, body) = api
+        .send(
+            "PATCH",
+            &path,
+            Some(json!({ "version": 2, "kind": "full" })),
+        )
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{body}"
+    );
+    let (_, still) = api.send("GET", &path, None).await;
+    assert_eq!(
+        (still["kind"].clone(), still["version"].clone()),
+        (json!("standard"), json!(2))
+    );
+
+    let (stale, conflict) = api
+        .send(
+            "PATCH",
+            &path,
+            Some(json!({ "version": 1, "name": "Late" })),
+        )
+        .await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(problem_code(&conflict), "version_conflict");
+}
+
+#[tokio::test]
+async fn every_invalid_probe_profile_field_is_listed_in_one_422() {
+    let api = Api::new();
+
+    let (response, body) = api
+        .send(
+            "POST",
+            "/api/v1/probe-profiles",
+            Some(json!({
+                "name": " ",
+                "description": "x".repeat(501),
+                "kind": "standard",
+                "check_severities": { "not_a_check": "down" }
+            })),
+        )
+        .await;
+
+    assert_eq!(
+        response.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{body}"
+    );
+    let fields: Vec<_> = body["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|error| error["field"].as_str().unwrap())
+        .collect();
+    assert_eq!(fields, ["name", "description", "check_severities"]);
+    assert!(!body.to_string().contains("not_a_check"), "{body}");
+    for invalid in [
+        json!({ "name": "A", "kind": "huge", "check_severities": {} }),
+        json!({ "name": "A", "kind": "full", "check_severities": { "live_edge": "fatal" } }),
+    ] {
+        let (response, body) = api
+            .send("POST", "/api/v1/probe-profiles", Some(invalid))
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}"
+        );
+        assert_eq!(problem_code(&body), "validation_failed");
+    }
+    let (response, body) = api
+        .send(
+            "POST",
+            "/api/v1/probe-profiles",
+            Some(probe_profile_body("standard")),
+        )
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::CONFLICT,
+        "a built-in's name: {body}"
+    );
+    assert_eq!(problem_code(&body), "conflict");
+}
+
+#[tokio::test]
+async fn the_built_in_probe_profiles_cannot_be_changed_or_deleted() {
+    let api = Api::new();
+    let path = "/api/v1/probe-profiles/00000000-0000-0000-0000-000000000b02";
+
+    let (patched, body) = api
+        .send(
+            "PATCH",
+            path,
+            Some(json!({ "version": 1, "check_severities": { "live_edge": "advisory" } })),
+        )
+        .await;
+    assert_eq!(patched.status(), StatusCode::CONFLICT, "{body}");
+    assert_eq!(problem_code(&body), "conflict");
+    let (deleted, body) = api.send("DELETE", &format!("{path}?version=1"), None).await;
+    assert_eq!(deleted.status(), StatusCode::CONFLICT, "{body}");
+    assert_eq!(api.store.audit_entries().len(), 0);
+    let (_, standard) = api.send("GET", path, None).await;
+    assert_eq!(standard["check_severities"], json!({}));
+}
+
+#[tokio::test]
+async fn a_probe_profile_in_use_is_not_deleted_and_an_unused_one_is() {
+    let api = Api::new();
+    let (id, path) = probe_profile(&api, "Wall clock").await;
+    let mut channel = channel_body("Sports 1");
+    channel["endpoints"][0]["probe_profile_id"] = id.clone();
+    let (created, body) = api.send("POST", "/api/v1/channels", Some(channel)).await;
+    assert_eq!(created.status(), StatusCode::CREATED, "{body}");
+
+    let (in_use, body) = api.send("DELETE", &format!("{path}?version=1"), None).await;
+    assert_eq!(in_use.status(), StatusCode::CONFLICT, "{body}");
+    assert_eq!(problem_code(&body), "conflict");
+    assert!(
+        !body["detail"].as_str().unwrap().contains("auth_profile_id"),
+        "{body}"
+    );
+
+    let (_, unused) = probe_profile(&api, "Unused").await;
+    let (stale, _) = api
+        .send("DELETE", &format!("{unused}?version=9"), None)
+        .await;
+    let (done, _) = api
+        .send("DELETE", &format!("{unused}?version=1"), None)
+        .await;
+    let (gone, _) = api.send("GET", &unused, None).await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(done.status(), StatusCode::NO_CONTENT);
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    let entries = api.store.audit_entries();
+    assert_eq!(entries.last().unwrap().action, "probe_profile.deleted");
+}
+
+#[tokio::test]
+async fn another_tenants_probe_profile_is_neither_seen_nor_used() {
+    let api = Api::new();
+    let (id, path) = probe_profile(&api, "Wall clock").await;
+    let stranger = Actor::new(
+        TenantId::from_uuid(Uuid::from_u128(0xcccc)),
+        UserId::from_uuid(Uuid::from_u128(0xdddd)),
+        Role::Admin,
+    );
+
+    let (read, _, _) = api
+        .call_as(stranger.clone(), request("GET", &path, None))
+        .await;
+    let (_, listed, _) = api
+        .call_as(
+            stranger.clone(),
+            request("GET", "/api/v1/probe-profiles", None),
+        )
+        .await;
+    let (_, channel, _) = api
+        .call_as(
+            stranger.clone(),
+            request(
+                "POST",
+                "/api/v1/channels",
+                Some(json!({ "name": "Theirs" })),
+            ),
+        )
+        .await;
+    let (used, body, _) = api
+        .call_as(
+            stranger,
+            request(
+                "POST",
+                "/api/v1/endpoints",
+                Some(json!({
+                    "channel_id": channel["id"],
+                    "name": "primary",
+                    "source": { "kind": "static", "url": "https://cdn.example.com/live.m3u8" },
+                    "probe_profile_id": id
+                })),
+            ),
+        )
+        .await;
+
+    assert_eq!(read.status(), StatusCode::NOT_FOUND);
+    assert_eq!(listed.as_array().unwrap().len(), 3, "{listed}");
+    assert_eq!(used.status(), StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["errors"][0]["field"], "probe_profile_id");
+}
+
+#[tokio::test]
+async fn every_check_kind_is_listed_with_its_default_severity() {
+    let api = Api::new();
+
+    let (response, body, _) = api
+        .call(Role::Viewer, request("GET", "/api/v1/check-kinds", None))
+        .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let kinds: Vec<_> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|info| info["kind"].as_str().unwrap())
+        .collect();
+    let expected: Vec<_> = stonefly_domain::probe::CheckKind::ALL
+        .iter()
+        .map(|kind| kind.as_str())
+        .collect();
+    assert_eq!(kinds, expected);
+    insta::assert_json_snapshot!("check_kinds", body);
+}
+
 #[tokio::test]
 async fn the_openapi_document_describes_the_new_routes_and_write_only_secrets() {
     let api = Api::new();
@@ -1358,13 +1693,56 @@ async fn the_openapi_document_describes_the_new_routes_and_write_only_secrets() 
             "/api/v1/auth-profiles/{id}",
             &["get", "patch", "delete"][..],
         ),
-        ("/api/v1/probe-profiles", &["get"][..]),
-        ("/api/v1/probe-profiles/{id}", &["get"][..]),
+        ("/api/v1/probe-profiles", &["get", "post"][..]),
+        (
+            "/api/v1/probe-profiles/{id}",
+            &["get", "patch", "delete"][..],
+        ),
+        ("/api/v1/check-kinds", &["get"][..]),
     ] {
         for method in methods {
             assert!(doc["paths"][path][method].is_object(), "{method} {path}");
         }
     }
+    for (path, method, operation) in [
+        ("/api/v1/probe-profiles", "post", "createProbeProfile"),
+        ("/api/v1/probe-profiles/{id}", "patch", "updateProbeProfile"),
+        (
+            "/api/v1/probe-profiles/{id}",
+            "delete",
+            "deleteProbeProfile",
+        ),
+        ("/api/v1/check-kinds", "get", "listCheckKinds"),
+    ] {
+        assert_eq!(doc["paths"][path][method]["operationId"], operation);
+    }
+    let schemas = &doc["components"]["schemas"];
+    for (schema, fields) in [
+        (
+            "CreateProbeProfile",
+            &["name", "description", "kind", "check_severities"][..],
+        ),
+        (
+            "UpdateProbeProfile",
+            &["version", "name", "description", "check_severities"][..],
+        ),
+        (
+            "CheckKindInfo",
+            &["kind", "default_severity", "description"][..],
+        ),
+        ("ProbeProfile", &["version", "check_severities"][..]),
+    ] {
+        for field in fields {
+            assert!(
+                schemas[schema]["properties"][field].is_object(),
+                "{schema}.{field}"
+            );
+        }
+    }
+    assert!(
+        schemas["UpdateProbeProfile"]["properties"]["kind"].is_null(),
+        "the kind is fixed once created"
+    );
     let input = doc["components"]["schemas"]["CredentialInput"].to_string();
     assert!(input.contains("\"writeOnly\":true"), "{input}");
 }

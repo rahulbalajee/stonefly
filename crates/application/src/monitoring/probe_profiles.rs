@@ -6,7 +6,7 @@ use stonefly_domain::monitoring::{
     NamedProbeProfile, NewProbeProfile, ProbeProfileChanges, ProbeProfileDescription,
     ProbeProfileId, ProbeProfileName,
 };
-use stonefly_domain::probe::{CheckSeverities, ProfileKind};
+use stonefly_domain::probe::{CheckKind, CheckSeverities, ProfileKind};
 
 use super::{Fields, details, written};
 use crate::AppError;
@@ -79,6 +79,13 @@ impl ProbeProfileService {
     ) -> Result<NamedProbeProfile, AppError> {
         actor.require(Permission::ChannelsRead)?;
         self.find(actor, id).await
+    }
+
+    /// Every check kind a profile's severities can name, in the order a status reason is
+    /// chosen. Read as the probe profiles are.
+    pub fn check_kinds(&self, actor: &Actor) -> Result<&'static [CheckKind], AppError> {
+        actor.require(Permission::ChannelsRead)?;
+        Ok(&CheckKind::ALL)
     }
 
     pub async fn create(

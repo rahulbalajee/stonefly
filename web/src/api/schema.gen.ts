@@ -112,6 +112,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/check-kinds": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every check kind, with its default severity and what it looks for: what a probe profile's
+         *     `check_severities` can name. In the order a status reason is chosen.
+         */
+        get: operations["listCheckKinds"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/endpoints": {
         parameters: {
             query?: never;
@@ -324,10 +344,17 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The probe profiles an endpoint can select: the three built-ins, lightest first. */
+        /**
+         * The probe profiles an endpoint can select: the three built-ins, lightest first, then the
+         *     tenant's own, oldest first.
+         */
         get: operations["listProbeProfiles"];
         put?: never;
-        post?: never;
+        /**
+         * Create a probe profile of the tenant's own: a built-in kind's probing, judged by its own
+         *     check severities.
+         */
+        post: operations["createProbeProfile"];
         delete?: never;
         options?: never;
         head?: never;
@@ -345,10 +372,19 @@ export interface paths {
         get: operations["getProbeProfile"];
         put?: never;
         post?: never;
-        delete?: never;
+        /**
+         * Delete a probe profile of the tenant's own. Refused with 409 while an endpoint uses it, and
+         *     for a built-in.
+         */
+        delete: operations["deleteProbeProfile"];
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Change a probe profile's name, description or check severities. Send the version you read.
+         *     Its endpoints are judged by the new severities from their next report on; their probing
+         *     does not restart. A built-in is 409.
+         */
+        patch: operations["updateProbeProfile"];
         trace?: never;
     };
     "/api/v1/probe-tests": {
@@ -680,6 +716,15 @@ export interface components {
             /** @description The evidence, in words. */
             summary: string;
         };
+        /** @description A check kind a probe profile's `check_severities` can name. */
+        CheckKindInfo: {
+            /** @description What its findings do when no probe profile says otherwise. */
+            default_severity: components["schemas"]["CheckSeverity"];
+            /** @description What it looks for, in plain words. */
+            description: string;
+            /** @description The name `check_severities` and a status's `checks[].kind` use. */
+            kind: string;
+        };
         /**
          * @description A check's own measurement. What a `warn` or a `fail` does to the endpoint is the check's
          *     `severity`.
@@ -743,6 +788,27 @@ export interface components {
              */
             probe_profile_id?: string | null;
             source: components["schemas"]["EndpointSource"];
+        };
+        CreateProbeProfile: {
+            /**
+             * @description Check kind (see `listCheckKinds`) to the severity its findings should carry. A kind left
+             *     out keeps its default; an entry equal to the default is dropped, not refused.
+             */
+            check_severities?: {
+                [key: string]: components["schemas"]["CheckSeverity"];
+            };
+            /** @description Up to 500 characters on one line. Empty when left out. */
+            description?: string;
+            /**
+             * @description The built-in whose probing it uses: which renditions and segments agents fetch. Fixed
+             *     once created.
+             */
+            kind: components["schemas"]["ProbeProfileKind"];
+            /**
+             * @description 1 to 100 characters, unique among the tenant's profiles and the built-ins, ignoring
+             *     case.
+             */
+            name: string;
         };
         /**
          * @description A credential to store. `kind` picks what it adds to each request. Every value is write-only:
@@ -1117,16 +1183,29 @@ export interface components {
         ProbeProfile: {
             /** @description Built-ins are shared by every tenant and cannot be changed. */
             builtin: boolean;
+            /**
+             * @description The check kinds judged other than by their default severity (see `listCheckKinds`),
+             *     each to the severity its findings carry. Empty for the built-ins.
+             */
+            check_severities: {
+                [key: string]: components["schemas"]["CheckSeverity"];
+            };
             description: string;
             /** Format: uuid */
             id: string;
+            /** @description The built-in whose probing it uses. Fixed once created. */
             kind: components["schemas"]["ProbeProfileKind"];
             name: string;
             renditions: components["schemas"]["RenditionSelection"];
             segment_sampling: components["schemas"]["SegmentSampling"];
+            /**
+             * Format: int64
+             * @description Send it back with an update or delete; it moves on every change.
+             */
+            version: number;
         };
         /**
-         * @description The rule profile a probe profile is built on.
+         * @description The rule profile a probe profile is built on: the built-in whose probing it uses.
          * @enum {string}
          */
         ProbeProfileKind: "light" | "standard" | "full";
@@ -1667,6 +1746,26 @@ export interface components {
             /** Format: uuid */
             probe_profile_id?: string | null;
             source?: components["schemas"]["EndpointSource"] | null;
+            /**
+             * Format: int64
+             * @description The version you read.
+             */
+            version: number;
+        };
+        /**
+         * @description The fields to change; a field left out stays as it is. There is no `kind`: it is fixed
+         *     once created, so an update changes how endpoints are judged and never what is fetched.
+         */
+        UpdateProbeProfile: {
+            /**
+             * @description Replaces every override; `{}` puts every kind back to its default. Demoting a check
+             *     that makes a stream down is allowed, and the audit log records it.
+             */
+            check_severities?: {
+                [key: string]: components["schemas"]["CheckSeverity"];
+            } | null;
+            description?: string | null;
+            name?: string | null;
             /**
              * Format: int64
              * @description The version you read.
@@ -2577,6 +2676,62 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ChannelStatus"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listCheckKinds: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every check kind */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CheckKindInfo"][];
                 };
             };
             /** @description Not signed in */
@@ -3695,6 +3850,95 @@ export interface operations {
             };
         };
     };
+    createProbeProfile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateProbeProfile"];
+            };
+        };
+        responses: {
+            /** @description Created; `Location` names it */
+            201: {
+                headers: {
+                    /** @description The probe profile's URL */
+                    Location?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeProfile"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name is taken (`conflict`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The body is not `application/json` */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getProbeProfile: {
         parameters: {
             query?: never;
@@ -3736,6 +3980,186 @@ export interface operations {
             };
             /** @description No such resource in the caller's tenant */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteProbeProfile: {
+        parameters: {
+            query: {
+                /**
+                 * @description The version you read. The delete happens only while it is still current; otherwise the
+                 *     answer is 409 `version_conflict`.
+                 */
+                version: number;
+            };
+            header?: never;
+            path: {
+                /** @description Probe profile id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The `version` query parameter is missing or not a number */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The version sent is not current (`version_conflict`), or the resource is still in use (`conflict`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateProbeProfile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Probe profile id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateProbeProfile"];
+            };
+        };
+        responses: {
+            /** @description The probe profile as stored */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeProfile"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The version sent is not current (`version_conflict`: reload and retry), the new name is taken, or new allowed hosts would leave out an endpoint's host (`conflict`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The body is not `application/json` */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

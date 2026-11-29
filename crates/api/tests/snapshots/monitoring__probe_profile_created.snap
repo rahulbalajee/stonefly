@@ -1,0 +1,20 @@
+---
+source: crates/api/tests/monitoring.rs
+expression: created
+---
+{
+  "builtin": false,
+  "check_severities": {
+    "timestamps_ahead": "degraded"
+  },
+  "description": "Judged by the wall clock",
+  "id": "00000000-0000-0000-0000-000000000001",
+  "kind": "standard",
+  "name": "Wall clock",
+  "renditions": "all",
+  "segment_sampling": {
+    "interval_seconds": 60,
+    "mode": "each_rendition_every"
+  },
+  "version": 1
+}

@@ -1,0 +1,86 @@
+---
+source: crates/api/tests/monitoring.rs
+expression: body
+---
+[
+  {
+    "default_severity": "down",
+    "description": "The playlists cannot be fetched: the multivariant playlist, or every rendition, fails to load.",
+    "kind": "manifest_unreachable"
+  },
+  {
+    "default_severity": "down",
+    "description": "The playlists arrive but cannot be used: they do not parse, or renditions over the agent's limit were left unread.",
+    "kind": "manifest_invalid"
+  },
+  {
+    "default_severity": "down",
+    "description": "The server marked the stream as finished (EXT-X-ENDLIST).",
+    "kind": "stream_ended"
+  },
+  {
+    "default_severity": "down",
+    "description": "The newest segment has not changed for too long: nothing new reaches viewers.",
+    "kind": "playlist_stalled"
+  },
+  {
+    "default_severity": "degraded",
+    "description": "New segments do not appear at the rate real time demands: far fewer (the origin falls behind) or far more (a backlog flushing), or the sequence went backwards.",
+    "kind": "production_rate"
+  },
+  {
+    "default_severity": "down",
+    "description": "The live edge is falling behind the wall clock: the lag is high and still growing, so the origin receives segments slower than real time.",
+    "kind": "live_edge"
+  },
+  {
+    "default_severity": "down",
+    "description": "Segments are missing: a sampled segment could not be downloaded, or the playlist declares a gap (EXT-X-GAP) near the live edge.",
+    "kind": "segment_missing"
+  },
+  {
+    "default_severity": "down",
+    "description": "Segments download slower than they play: a player on that rendition would rebuffer.",
+    "kind": "segment_slow"
+  },
+  {
+    "default_severity": "degraded",
+    "description": "Renditions the stream had are gone: missing from the ladder, or failing while others work.",
+    "kind": "rendition_missing"
+  },
+  {
+    "default_severity": "advisory",
+    "description": "Segment durations vary more than a steady encoder's do. Harmless by default: ad cue splits do this on healthy streams.",
+    "kind": "cadence_irregular"
+  },
+  {
+    "default_severity": "advisory",
+    "description": "The playlist's timestamps (EXT-X-PROGRAM-DATE-TIME) run ahead of the clock. Playback is unaffected; anything timed by the wall clock (DVR positions, clips, ad timing) is shifted.",
+    "kind": "timestamps_ahead"
+  },
+  {
+    "default_severity": "advisory",
+    "description": "The live edge is held steadily far behind real time: every viewer watches the same long delay, unusual latency on the contribution path rather than a fault.",
+    "kind": "latency_high"
+  },
+  {
+    "default_severity": "advisory",
+    "description": "A live playlist lists fewer than three target durations of segments, leaving players no room before the live edge (RFC 8216 requires three).",
+    "kind": "window_short"
+  },
+  {
+    "default_severity": "advisory",
+    "description": "The declared target duration is far above the longest segment: stalls are noticed later and players sit further behind the live edge.",
+    "kind": "target_duration_inflated"
+  },
+  {
+    "default_severity": "advisory",
+    "description": "A segment's duration, rounded, exceeds the target duration (RFC 8216 4.3.3.1). Players tolerate it.",
+    "kind": "segment_exceeds_target"
+  },
+  {
+    "default_severity": "advisory",
+    "description": "Any other breach of the HLS specification that players tolerate.",
+    "kind": "spec_breach"
+  }
+]

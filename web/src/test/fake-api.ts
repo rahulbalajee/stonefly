@@ -130,6 +130,8 @@ export const PROBE_PROFILES: ProbeProfile[] = [
       "Top and bottom rendition, one segment a minute from the lowest. For fleet-wide coverage at the least CDN egress.",
     renditions: "top_and_bottom",
     segment_sampling: { mode: "lowest_every", interval_seconds: 60 },
+    version: 1,
+    check_severities: {},
   },
   {
     id: STANDARD_PROFILE_ID,
@@ -139,6 +141,8 @@ export const PROBE_PROFILES: ProbeProfile[] = [
     description: "Every rendition, one segment per rendition a minute, staggered. The default.",
     renditions: "all",
     segment_sampling: { mode: "each_rendition_every", interval_seconds: 60 },
+    version: 1,
+    check_severities: {},
   },
   {
     id: FULL_PROFILE_ID,
@@ -148,6 +152,8 @@ export const PROBE_PROFILES: ProbeProfile[] = [
     description: "Every rendition, every new segment. For premium events.",
     renditions: "all",
     segment_sampling: { mode: "every_new_segment" },
+    version: 1,
+    check_severities: {},
   },
 ];
 
