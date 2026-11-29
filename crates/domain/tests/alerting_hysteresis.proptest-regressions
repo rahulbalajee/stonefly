@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d035daf48cb8ce6762ffd9adcaf3d94d162ea245b864830d423d976111309998 # shrinks to hold = Hold { open_after: 1s, resolve_after: 2s }, first_true = 0.0, flaps = [(0.0, 0.01, false)], tail = 0.0
+cc add6ce92ffba0900eec2ab448ed16b9418470a504640ec667a8dcf908bf66bdf # shrinks to timeline = [(0.001, True), (0.002, False)], hold = Hold { open_after: 0s, resolve_after: 1s }
+cc dd1e18458cc75fded7a5b4c8d1fa9f9db0274bfca5e2865a1b2e3f0fa2252807 # shrinks to timeline = [(0.001, True)], hold = Hold { open_after: 1s, resolve_after: 0s }

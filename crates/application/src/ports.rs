@@ -19,9 +19,11 @@ use uuid::Uuid;
 use crate::audit::AuditEntry;
 
 mod agents;
+mod alerting;
 mod status;
 
 pub use agents::*;
+pub use alerting::*;
 pub use status::*;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -369,7 +371,7 @@ pub trait AuthProfileRepository: Send + Sync {
 /// How a probe agent's fetcher shows a URL in the records it sends (ADR 0016): the rules that
 /// put `REDACTED` where a URL may carry a secret. The server holds them to fill a recorded URL
 /// back from its endpoint's URL ([`crate::monitoring::fill_url`]), which accepts a fill only
-/// when these rules turn it back into the URL shown, so the fill cannot drift from them.
+/// when these rules turn it back into the URL shown, so one they would show otherwise is refused.
 pub trait UrlRedaction: Send + Sync {
     /// `url` as a record shows it.
     fn redact(&self, url: &Url) -> String;
