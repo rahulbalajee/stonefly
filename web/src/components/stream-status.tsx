@@ -213,25 +213,36 @@ export function EndpointHealth({ endpoint }: { endpoint: EndpointCurrentStatus }
         )
       )}
       {advisories.length > 0 && (
-        <Advisories endpointId={endpoint.id} endpointName={endpoint.name} advisories={advisories} />
+        <Advisories
+          endpointId={endpoint.id}
+          endpointName={endpoint.name}
+          endpointHeadingId={headingId}
+          advisories={advisories}
+        />
       )}
     </Card>
   );
 }
 
-/** An endpoint's active advisories, each with its evidence, in the server's order. */
+/**
+ * An endpoint's active advisories, each with its evidence, in the server's order. The region
+ * is named by its own heading and its endpoint's ("Advisories Endpoint primary"): every
+ * endpoint on the page has one, and a landmark list must tell them apart.
+ */
 function Advisories({
   endpointId,
   endpointName,
+  endpointHeadingId,
   advisories,
 }: {
   endpointId: string;
   endpointName: string;
+  endpointHeadingId: string;
   advisories: readonly Check[];
 }) {
   const headingId = `advisories-${endpointId}`;
   return (
-    <section aria-labelledby={headingId} className="border-t border-line">
+    <section aria-labelledby={`${headingId} ${endpointHeadingId}`} className="border-t border-line">
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-5 pt-4 pb-3">
         <h3 id={headingId} className="inline-flex items-center gap-1.5 self-center font-semibold">
           <AdvisoryIcon />
