@@ -529,3 +529,13 @@ async fn changing_a_profile_restarts_no_endpoints_probing() {
 
     assert!(h.store.restarted().is_empty());
 }
+
+#[test]
+fn a_viewer_lists_every_check_kind_in_the_order_reasons_are_chosen() {
+    let h = harness();
+
+    let kinds = h.profiles.check_kinds(&viewer()).unwrap();
+
+    assert_eq!(kinds, CheckKind::ALL);
+    assert!(format!("{:?}", h.profiles).starts_with("ProbeProfileService"));
+}

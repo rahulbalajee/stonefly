@@ -241,3 +241,20 @@ fn writing_probe_profiles_is_an_operators_permission() {
         );
     }
 }
+
+#[test]
+fn every_check_kind_is_described_on_one_line_and_none_alike() {
+    let mut seen = std::collections::BTreeSet::new();
+    for kind in CheckKind::ALL {
+        let description = kind.description();
+        assert!(
+            description.ends_with('.') && !description.contains('\n'),
+            "{kind}: {description:?}"
+        );
+        assert!(
+            (20..=300).contains(&description.len()),
+            "{kind}: {description:?}"
+        );
+        assert!(seen.insert(description), "{kind} shares its description");
+    }
+}
