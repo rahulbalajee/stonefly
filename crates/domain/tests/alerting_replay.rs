@@ -9,7 +9,9 @@
 //!   of step take the probe down for one read (ADR 0012 option A), which the hold absorbs;
 //! - exactly one "Stream down" incident, opened and resolved, on each broken session: a stall,
 //!   an unreachable origin, and a 0.85x starve that an encoder restart ends; and no "Stream
-//!   degraded" incident from any of them.
+//!   degraded" incident from any of them;
+//! - exactly one "Stream degraded" incident, held 120 s each way, on a degraded spell of five
+//!   minutes (an encoder 2.5 times faster than real time), and no "Stream down".
 //!
 //! Reports are uploaded every 2 s and ingested 0.3 s after their last read, as the agent's
 //! uploader does; the alerts loop ticks every second. Two models of the loop are replayed: it
