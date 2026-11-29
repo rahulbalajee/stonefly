@@ -321,6 +321,42 @@ impl State {
         i64::try_from(count).unwrap_or(i64::MAX)
     }
 
+    /// The tenant's open incidents whose recipients name `channel`.
+    fn open_incidents_naming(&self, tenant: TenantId, channel: NotificationChannelId) -> i64 {
+        let count = self
+            .incidents
+            .values()
+            .filter(|incident| incident.tenant_id == tenant && incident.resolved_at.is_none())
+            .filter(|incident| {
+                self.recipients
+                    .get(&incident.id.as_uuid())
+                    .is_some_and(|recipients| {
+                        recipients
+                            .as_slice()
+                            .iter()
+                            .any(|recipient| recipient.channel == channel)
+                    })
+            })
+            .count();
+        i64::try_from(count).unwrap_or(i64::MAX)
+    }
+
+    /// The tenant's incident notifications to `channel` still to be sent: a channel test has
+    /// nothing to close, so it does not count.
+    fn deliveries_to(&self, tenant: TenantId, channel: NotificationChannelId) -> i64 {
+        let count = self
+            .outbox
+            .iter()
+            .filter(|row| {
+                row.entry.channel == channel
+                    && row.entry.notification.tenant_id == tenant
+                    && row.entry.incident.is_some()
+                    && row.undelivered()
+            })
+            .count();
+        i64::try_from(count).unwrap_or(i64::MAX)
+    }
+
     fn route_references_missing(&self, route: &Route) -> bool {
         route.target().channels().any(|channel| {
             self.channels
@@ -598,12 +634,17 @@ impl NotificationChannelRepository for InMemoryAlertingStore {
         if let Some(refused) = state.channels.guard(tenant, id.as_uuid(), expected_version) {
             return Ok(refused);
         }
-        let count = state.routes_naming(tenant, id);
-        if count > 0 {
-            return Ok(AlertingWriteOutcome::InUse {
-                by: AlertingReference::Route,
-                count,
-            });
+        for (by, count) in [
+            (AlertingReference::Route, state.routes_naming(tenant, id)),
+            (
+                AlertingReference::Incident,
+                state.open_incidents_naming(tenant, id),
+            ),
+            (AlertingReference::Delivery, state.deliveries_to(tenant, id)),
+        ] {
+            if count > 0 {
+                return Ok(AlertingWriteOutcome::InUse { by, count });
+            }
         }
         let outcome = state
             .channels

@@ -250,6 +250,97 @@ async fn a_notification_channel_named_by_a_route_cannot_be_deleted() {
     );
 }
 
+#[tokio::test]
+async fn a_notification_channel_an_incident_still_needs_cannot_be_deleted() {
+    // Rotating the PagerDuty service: the route moves to a new channel while an incident
+    // opened through the old one is still open. Deleting the old one would erase the secret
+    // its resolve needs.
+    let a = tenant(1);
+    let old = pagerduty(a, 20, "Old pages");
+    let store = InMemoryAlertingStore::default();
+    NotificationChannelRepository::insert(&store, &old, &sealed(), &audit(a))
+        .await
+        .unwrap();
+    let opened = incident(a, 50);
+    let decision = AlertDecision {
+        state: state(a, 1, None),
+        expected_version: 0,
+        opened: Some(OpenedIncident {
+            incident: opened.clone(),
+            evidence: Evidence::new(json!({"status": "down"})).unwrap(),
+            recipients: Recipients::open([(old.id(), NotificationChannelKind::PagerDuty)], false).0,
+        }),
+        events: Vec::new(),
+        recipients: None,
+        outbox: vec![row(&opened, old.id(), 60, NotificationAction::Trigger)],
+    };
+    assert_eq!(
+        store.decide(&decision).await.unwrap(),
+        DecideOutcome::Written
+    );
+    let in_use = |by| AlertingWriteOutcome::InUse { by, count: 1 };
+    let entry = audit(a);
+    let delete = || NotificationChannelRepository::delete(&store, a, old.id(), 1, now(), &entry);
+    assert_eq!(delete().await.unwrap(), in_use(AlertingReference::Incident));
+    assert_eq!(attempt(&store, now(), &delivered(now())).await.len(), 1);
+    assert_eq!(
+        delete().await.unwrap(),
+        in_use(AlertingReference::Incident),
+        "open, with nothing to send"
+    );
+
+    // The incident resolves; its resolve still has to reach the old service.
+    write(
+        &store,
+        2,
+        vec![resolved(&opened, 70, now())],
+        vec![row(&opened, old.id(), 61, NotificationAction::Resolve)],
+    )
+    .await;
+    assert_eq!(delete().await.unwrap(), in_use(AlertingReference::Delivery));
+    assert_eq!(
+        attempt(&store, now(), &retrying(now(), false)).await.len(),
+        1
+    );
+    assert_eq!(
+        delete().await.unwrap(),
+        in_use(AlertingReference::Delivery),
+        "retrying"
+    );
+    let later = now() + SignedDuration::from_secs(10);
+    assert_eq!(attempt(&store, later, &delivered(later)).await.len(), 1);
+    assert_eq!(delete().await.unwrap(), AlertingWriteOutcome::Written);
+    assert!(store.sealed_secret(a, old.id()).await.unwrap().is_none());
+    assert_eq!(
+        store.audit_entries().len(),
+        2,
+        "the insert and the delete; no refusal"
+    );
+}
+
+#[tokio::test]
+async fn a_channel_test_waiting_to_be_sent_does_not_hold_the_delete() {
+    let a = tenant(1);
+    let chat = slack(a, 20, "Ops chat");
+    let store = InMemoryAlertingStore::default();
+    NotificationChannelRepository::insert(&store, &chat, &sealed(), &audit(a))
+        .await
+        .unwrap();
+    let test = OutboxEntry {
+        incident: None,
+        channel: chat.id(),
+        state: DeliveryState::Pending,
+        notification: notification(&incident(a, 50), 60, NotificationAction::Test),
+    };
+    write(&store, 1, Vec::new(), vec![test]).await;
+    assert_eq!(
+        NotificationChannelRepository::delete(&store, a, chat.id(), 1, now(), &audit(a))
+            .await
+            .unwrap(),
+        AlertingWriteOutcome::Written
+    );
+}
+
 // --- alert states, incidents, outbox ----------------------------------------------------------
 
 fn incident(tenant_id: TenantId, id: u128) -> Incident {

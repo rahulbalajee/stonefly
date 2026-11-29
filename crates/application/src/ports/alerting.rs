@@ -44,6 +44,11 @@ pub enum AlertingReference {
     Route,
     /// A stream channel that follows the schedule being deleted.
     Channel,
+    /// An open incident whose recipients name the notification channel being deleted.
+    Incident,
+    /// A notification of an incident not yet delivered, failed or superseded, to the
+    /// notification channel being deleted.
+    Delivery,
 }
 
 /// What a guarded alerting configuration write did. As [`super::WriteOutcome`]: refusals the
@@ -62,7 +67,8 @@ pub enum AlertingWriteOutcome {
     /// The row names one that does not exist, belongs to another tenant, or was deleted.
     MissingReference(AlertingReference),
     /// The row is still named by `count` live rows of `by` and cannot be deleted: a
-    /// notification channel by routes, a schedule by stream channels.
+    /// notification channel by routes, open incidents or undelivered notifications, a schedule
+    /// by stream channels.
     InUse {
         by: AlertingReference,
         count: i64,
@@ -146,9 +152,16 @@ pub trait NotificationChannelRepository: Send + Sync {
         audit: &AuditEntry,
     ) -> Result<AlertingWriteOutcome, RepoError>;
 
-    /// Refused with `InUse { by: Route, .. }` while a live route sends to the channel, so an
-    /// incident's recipients never name a channel that is gone. A deleted channel's ciphertext
-    /// is erased.
+    /// Refused with `InUse` while anything could still send to the channel, checked in this
+    /// order: a live route sends to it (`by: Route`); an open incident's recipients name it
+    /// (`Incident`), so its resolve, or the trigger a mute's end releases, can still go
+    /// out; or a notification of an incident to it is pending, being delivered or retrying
+    /// (`Delivery`), such as the resolve of an incident that has just closed. Without this the
+    /// channel's secret would be gone and a PagerDuty incident it opened could never be
+    /// resolved. A channel test waiting to be sent does not hold the delete: it has nothing to
+    /// close, and fails once the secret is gone. The check and the delete hold the channel's
+    /// row, and [`AlertStore::decide`] holds the channels its rows name, so no notification is
+    /// written to a channel being deleted. A deleted channel's ciphertext is erased.
     async fn delete(
         &self,
         tenant: TenantId,

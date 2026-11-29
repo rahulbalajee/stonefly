@@ -128,8 +128,10 @@ webhooks; PagerDuty keeps one incident and no detail).
 **Notification channels** are a registry of kinds too (`pagerduty`, `slack`, `webhook`), each
 with its non-secret configuration; the kind never changes. The secret (routing key, bot token,
 webhook URL and signing secret) is sealed as auth profile credentials are (ADR 0014, purpose
-`notification_channel`); a replaced secret moves the channel's secret generation. ADR 0019
-(PR 2.5) records the delivery side.
+`notification_channel`); a replaced secret moves the channel's secret generation. A channel
+cannot be deleted while a route sends to it, an open incident's recipients name it, or a
+notification of an incident to it is still to be sent, so a page it opened can always be
+resolved with its secret. ADR 0019 (PR 2.5) records the delivery side.
 
 ## Consequences
 
