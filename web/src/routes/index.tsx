@@ -24,6 +24,7 @@ import { ReadFailed } from "@/components/read-failed";
 import { StatusAnnouncer, shownStatuses } from "@/components/status-announcer";
 import { STATUS_WORD, StatusBadge, StatusIcon } from "@/components/status-badge";
 import { StatusStrip, StripLegend } from "@/components/status-strip";
+import { AdvisoryCount } from "@/components/stream-status";
 import { type StreamColumn, StreamTable } from "@/components/stream-table";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -259,6 +260,7 @@ function overviewColumns(page: StatusOverview): StreamColumn<ChannelOverview>[] 
             {channel.name}
           </Link>
           {Object.keys(channel.labels).length > 0 && <LabelChips labels={channel.labels} />}
+          <AdvisoryCount count={channel.advisory_count} />
         </div>
       ),
     },
