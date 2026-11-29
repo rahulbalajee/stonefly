@@ -173,7 +173,8 @@ impl Redaction {
 
 /// The server reads records by the same rules: it fills a recorded URL back from its endpoint's
 /// URL and accepts the fill only when these rules turn it back into the URL recorded
-/// (`stonefly_application::monitoring::fill_url`), so the two cannot drift apart.
+/// (`stonefly_application::monitoring::fill_url`), so a fill they would show otherwise is
+/// refused.
 impl UrlRedaction for Redaction {
     fn redact(&self, url: &Url) -> String {
         self.url(url).0

@@ -280,13 +280,15 @@ pub enum FillRefused {
 ///   query is indexed once, each part shown is one lookup, and a query of more parts than an
 ///   endpoint's URL can hold is refused before any is read.
 /// - Last, `redaction`, the agent's own rules, must turn the result back into `shown`, exactly.
-///   A piece hidden by a scrub (a credential's value found in a path) or text that is not what a
-///   record holds then refuses the fill, and so would any change to the rules this function did
-///   not follow.
+///   A result they would show otherwise is refused: a piece hidden by a scrub (a credential's
+///   value found in a path), text that is not what a record holds, or a change to the rules
+///   this function did not follow. One they show the same way passes, whatever its hidden
+///   places hold.
 ///
 /// What no rule can see: a URL that a ladder lists with a token of its own, at a place where the
 /// endpoint's URL holds one that redacts the same way, gets the endpoint's. Only a record of the
-/// hidden values could tell, and keeping none is the point.
+/// hidden values could tell, and keeping none is the point, so the console says where the hidden
+/// pieces of a copy came from.
 pub fn fill_url(
     shown: &str,
     endpoint: &Url,
@@ -438,8 +440,9 @@ fn query_index<'a>(endpoint: &'a str, redacted: &'a str) -> HashMap<&'a str, Opt
 }
 
 /// A query's parts as written, each with the separator after it (empty for the last), cut at
-/// `&` and `;` as the fetcher's redaction cuts a query. A cut that ever differed from the
-/// fetcher's would make fills fail [`fill_url`]'s last check, never come out wrong.
+/// `&` and `;` as the fetcher's redaction cuts a query. The two must cut alike: a different cut
+/// mostly makes fills fail [`fill_url`]'s last check, but it could also take a value from a part
+/// the fetcher's cut would find ambiguous, which that check cannot see.
 fn query_parts(query: &str) -> impl Iterator<Item = (&str, &str)> {
     const SEPARATORS: [char; 2] = ['&', ';'];
     query.split_inclusive(SEPARATORS).map(|chunk| {

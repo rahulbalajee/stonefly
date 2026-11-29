@@ -32,21 +32,29 @@ function notCopied(error: unknown): string {
 }
 
 /**
+ * What a copy says. A URL the server filled took its hidden pieces from the endpoint's URL,
+ * and the check behind the fill (ADR 0016) cannot tell a token this request had of its own
+ * from the endpoint's when both are hidden alike, so the copy says where its pieces came from.
+ */
+const COPIED = "Copied the full URL to the clipboard.";
+const FILLED = `${COPIED} Its hidden pieces came from the endpoint's URL, so if this request had a token of its own, the copy has the endpoint's instead.`;
+
+/**
  * "Copy full URL" for one request of an endpoint's request log. The log keeps URLs redacted
  * (owner decision 20); the server fills each hidden piece back from the endpoint's own URL
  * when asked, and the result goes straight to the clipboard. It is never shown and never
- * kept: not in state, not in the query cache (the mutation returns nothing). A URL with
- * nothing redacted is already whole, so it is copied as it is.
+ * kept: not in state, not in the query cache (the mutation returns only whether the server
+ * filled it). A URL with nothing redacted is already whole, so it is copied as it is.
  */
 export function CopyFullUrl({ endpointId, url }: { endpointId: string; url: string }) {
   const api = useApiClient();
   // Each copy is said once: the region stays, its words are keyed by copy.
-  const [copies, setCopies] = useState(0);
+  const [said, setSaid] = useState({ copies: 0, filled: false });
   const copy = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (): Promise<boolean> => {
       if (!url.includes(REDACTED)) {
         await toClipboard(url);
-        return;
+        return false;
       }
       const filled = unwrap(
         await api.POST("/api/v1/endpoints/{id}/full-url", {
@@ -55,9 +63,10 @@ export function CopyFullUrl({ endpointId, url }: { endpointId: string; url: stri
         }),
       );
       await toClipboard(filled.url);
+      return true;
     },
-    onSuccess: () => setCopies((count) => count + 1),
-    onError: () => setCopies(0),
+    onSuccess: (filled) => setSaid(({ copies }) => ({ copies: copies + 1, filled })),
+    onError: () => setSaid({ copies: 0, filled: false }),
     gcTime: 0,
   });
   return (
@@ -67,7 +76,7 @@ export function CopyFullUrl({ endpointId, url }: { endpointId: string; url: stri
         Copy full URL
       </Button>
       <span role="status" className="text-xs text-muted">
-        {copies > 0 && <span key={copies}>Copied the full URL to the clipboard.</span>}
+        {said.copies > 0 && <span key={said.copies}>{said.filled ? FILLED : COPIED}</span>}
       </span>
       {copy.isError && (
         <span role="alert" className="text-xs text-danger">

@@ -23,11 +23,15 @@ function occurrences(text: string): number {
   return document.documentElement.outerHTML.split(text).length - 1;
 }
 
-/** "Copied" said in a live region, inside `container`. */
-async function saidCopied(container: HTMLElement): Promise<void> {
-  const said = await within(container).findByText("Copied the full URL to the clipboard.");
+/** "Copied" said in a live region, inside `container`, in these words. */
+async function saidCopied(container: HTMLElement, words: string): Promise<void> {
+  const said = await within(container).findByText(words);
   expect(said.closest('[role="status"]')).not.toBeNull();
 }
+
+/** What a copy the server filled says: its hidden pieces are the endpoint URL's. */
+const FILLED =
+  "Copied the full URL to the clipboard. Its hidden pieces came from the endpoint's URL, so if this request had a token of its own, the copy has the endpoint's instead.";
 
 function history(): HTMLElement {
   return screen.getByRole("region", { name: "History" });
@@ -51,7 +55,7 @@ describe("Copy full URL", () => {
     if (first === undefined) throw new Error("no Copy full URL button");
     await user.click(first);
 
-    await saidCopied(round);
+    await saidCopied(round, FILLED);
     expect(await navigator.clipboard.readText()).toBe(
       `https://cdn.example.net/live/720p/index.m3u8?token=${TOKEN}`,
     );
@@ -73,7 +77,7 @@ describe("Copy full URL", () => {
     const downloads = await screen.findByRole("table", { name: "Segment downloads, newest first" });
     const row = within(downloads).getAllByRole("row")[1] as HTMLElement;
     await user.click(within(row).getByRole("button", { name: "Copy full URL" }));
-    await saidCopied(row);
+    await saidCopied(row, FILLED);
     expect(await navigator.clipboard.readText()).toBe(
       `https://cdn.example.net/live/360p/segment_18451.ts?token=${TOKEN}`,
     );
@@ -134,7 +138,9 @@ describe("Copy full URL", () => {
         "https://edge.example.org/live/720p/index.m3u8",
       ),
     );
-    await saidCopied(round);
+    // Nothing was filled, so nothing in it came from the endpoint's URL.
+    await saidCopied(round, "Copied the full URL to the clipboard.");
+    expect(within(round).queryByText(/hidden pieces/)).not.toBeInTheDocument();
     expect(fake.requests.some((r) => r.url.endsWith("/full-url"))).toBe(false);
   });
 });

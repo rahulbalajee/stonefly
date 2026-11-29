@@ -220,16 +220,21 @@ stored URL, at view time, and only from the place that holds it
   is one lookup, and a query of more parts than an endpoint's URL can hold
   (`PlaybackUrl::MAX_LEN`) is refused before any is read;
 - last, these redaction rules, through the application's `UrlRedaction` port, must turn the
-  result back into the URL shown, exactly. So the fill cannot drift from the rules: a fill they
-  would not redact back is refused, and the redaction tests check the way back for every case
-  they hold. A piece only a scrub hid (a credential's value found in a path) is refused the same
-  way.
+  result back into the URL shown, exactly. That proves the copy is a URL its record could show,
+  not that it is the URL that was requested. A fill the rules would show otherwise is refused,
+  whatever caused it: a drift between the fill and the rules, an edited record, or a piece only
+  a scrub hid (a credential's value found in a path). The redaction tests check the way back for
+  every case they hold. A fill the rules show the same way passes, so a token swapped for
+  another of the same shape is not detected.
 
 Every refusal is a 422 on `url` that names the part by position, never by its text. What no rule
 can see is a URL a ladder lists with a token of its own where the endpoint's URL holds one that
-redacts alike: it gets the endpoint's. The route reveals nothing `channels:read` does not
-already show (the endpoint's URL whole, decision 9), so that is its permission until Phase 3
-gives reveals their own (`endpoint_urls:reveal`) and an audit entry each.
+redacts alike: it gets the endpoint's. The console knows a copy went through the server, because
+the URL it sent held `REDACTED`, so after such a copy it says that the hidden pieces came from
+the endpoint's URL and that a token of the request's own would not be in it. The route reveals
+nothing `channels:read` does not already show (the endpoint's URL whole, decision 9), so that is
+its permission until Phase 3 gives reveals their own (`endpoint_urls:reveal`) and an audit entry
+each.
 
 **Rendition keys.** A rendition is named by its key wherever it appears: in the agent's reads,
 samples and ladder lists, in `probe_polls`, `segment_samples` and the endpoint's stored memory,
