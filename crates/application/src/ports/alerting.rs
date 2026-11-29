@@ -574,6 +574,10 @@ pub trait Outbox: Send + Sync {
     /// incident and channel pair, so a resolve never overtakes its trigger. Each is leased for
     /// `lease`.
     ///
+    /// A row still delivering whose lease ran out is claimed again, and the attempt it was
+    /// left in counts as one that may have arrived: its deliverer may have sent it and died
+    /// before recording, so whatever the next attempts say, the row is never superseded.
+    ///
     /// A pair's oldest undelivered row that is a trigger no attempt may have delivered (pending,
     /// or retrying with every attempt's `may_have_arrived` false), to a channel whose kind
     /// [supersedes an unsent trigger](NotificationChannelKind::supersedes_unsent_trigger)
@@ -581,8 +585,8 @@ pub trait Outbox: Send + Sync {
     /// it, the resolve and anything between end `superseded`, in the same transaction, and
     /// nothing of the pair is sent. Paging on-call after the stream has recovered is a false
     /// page, and PagerDuty has nothing to close. A trigger that may have arrived (being
-    /// delivered, or after a timeout) is sent and its resolve follows. Slack and webhook
-    /// channels get both, late but informative.
+    /// delivered, left by a deliverer whose lease ran out, or after a timeout) is sent and its
+    /// resolve follows. Slack and webhook channels get both, late but informative.
     async fn claim(
         &self,
         now: Timestamp,

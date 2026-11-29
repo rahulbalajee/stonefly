@@ -244,7 +244,8 @@ struct OutboxRow {
     entry: OutboxEntry,
     state: DeliveryState,
     attempts: u32,
-    /// Whether any attempt may have reached the receiver: a supersedable trigger has none.
+    /// Whether any attempt may have reached the receiver, one whose lease ran out included: a
+    /// supersedable trigger has none.
     may_have_arrived: bool,
     lease: Option<(Uuid, Timestamp)>,
     next_attempt_at: Option<Timestamp>,
@@ -1158,6 +1159,10 @@ impl Outbox for InMemoryAlertingStore {
             let pair = state.outbox[index].pair();
             let anchor = state.anchors.get(&pair).cloned();
             let row = &mut state.outbox[index];
+            // A row still delivering lost its deliverer, which may have sent it before dying.
+            if row.state == DeliveryState::Delivering {
+                row.may_have_arrived = true;
+            }
             row.lease = Some((token, until));
             row.state = DeliveryState::Delivering;
             claimed.push(ClaimedNotification {

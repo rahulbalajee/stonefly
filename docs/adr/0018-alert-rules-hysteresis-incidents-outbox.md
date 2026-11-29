@@ -111,8 +111,9 @@ trigger, the resolve and anything between end `superseded` and neither is sent, 
 paging on-call after the stream has recovered is a false page and PagerDuty has nothing to
 close. "Never delivered" means pending, or retrying with no attempt that may have arrived: the
 adapter says whether a failed attempt may have reached the receiver (a 429 or 5xx answer has
-not, a timeout may have), and a trigger that may have arrived is sent so its resolve can close
-it. Slack and webhook channels still get both, late but informative. The rule belongs to the
+not, a timeout may have), an attempt whose deliverer died holding the lease may have, and a
+trigger that may have arrived is sent so its resolve can close it. Slack and webhook channels
+still get both, late but informative. The rule belongs to the
 kind (`NotificationChannelKind::supersedes_unsent_trigger`) and the outbox applies it in the
 claim's transaction, the one place that knows what was sent.
 

@@ -1193,6 +1193,15 @@ async fn resolve_after_retries(
         vec![row(&opened, channel.id(), 61, NotificationAction::Resolve)],
     )
     .await;
+    let sent = delivered_over_a_minute(&store, at).await;
+    (store, opened, sent)
+}
+
+/// What the claims every 10 s of the minute after `at` hand out, each delivered.
+async fn delivered_over_a_minute(
+    store: &InMemoryAlertingStore,
+    mut at: Timestamp,
+) -> Vec<NotificationAction> {
     let mut sent = Vec::new();
     for _ in 0..6 {
         at += SignedDuration::from_secs(10);
@@ -1201,7 +1210,7 @@ async fn resolve_after_retries(
             sent.push(claimed.notification.action);
         }
     }
-    (store, opened, sent)
+    sent
 }
 
 #[tokio::test]
@@ -1336,6 +1345,40 @@ async fn a_resolve_written_while_its_trigger_is_in_flight_waits_for_the_attempt(
             assert_eq!(state_of(&rows, 61), DeliveryState::Superseded);
         }
     }
+}
+
+#[tokio::test]
+async fn a_trigger_whose_deliverer_died_may_have_arrived_and_is_resolved() {
+    // The first deliverer posted the trigger and died before recording it, so PagerDuty may
+    // hold the incident. A 503 on the next attempt does not undo that: superseded, the
+    // incident would stay open with nothing to close it.
+    let pd = pagerduty(tenant(1), 20, "Pages");
+    let (store, opened) = store_with(std::slice::from_ref(&pd)).await;
+    write(
+        &store,
+        1,
+        Vec::new(),
+        vec![row(&opened, pd.id(), 60, NotificationAction::Trigger)],
+    )
+    .await;
+    assert_eq!(store.claim(now(), LEASE, 16).await.unwrap().len(), 1);
+    let expired = now() + LEASE;
+    assert_eq!(
+        attempt(&store, expired, &retrying(expired, false)).await,
+        [Uuid::from_u128(60)],
+        "the lease ran out: the next deliverer takes the row"
+    );
+    write(
+        &store,
+        2,
+        vec![resolved(&opened, 70, expired)],
+        vec![row(&opened, pd.id(), 61, NotificationAction::Resolve)],
+    )
+    .await;
+    assert_eq!(
+        delivered_over_a_minute(&store, expired).await,
+        [NotificationAction::Trigger, NotificationAction::Resolve]
+    );
 }
 
 // --- expected state ---------------------------------------------------------------------------
