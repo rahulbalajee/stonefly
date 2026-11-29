@@ -5,6 +5,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1263,9 +1264,11 @@ async fn a_batch_that_is_not_json_is_400() {
     assert!(!problem.to_string().contains("echo-me"), "{problem}");
 }
 
-/// A body past the listener's limit is 413 whether its length is declared (refused before it
-/// is read) or not (refused as it is read, never buffered whole). Its padding is a field the
-/// protocol ignores, so the same batch under the limit is taken: only the size is refused.
+/// A body past the listener's limit is 413 whether its length is declared (refused by the
+/// declared length) or not (refused as it is read, never buffered whole), and a body of exactly
+/// the limit is taken either way: the agent's client always declares the length, so that is
+/// the boundary production meets. The padding is a field the protocol ignores, so only the
+/// size is refused.
 #[tokio::test]
 async fn a_body_over_the_limit_is_413_before_it_is_parsed() {
     let l = registered(quick()).await;
@@ -1286,9 +1289,38 @@ async fn a_body_over_the_limit_is_413_before_it_is_parsed() {
         let detail = problem["detail"].as_str().unwrap();
         assert!(!detail.contains("observations"), "{detail}");
     }
-    let under = padded(2, LIMITS.body_limit_bytes);
-    let (status, _, receipt) = send(&l.app, raw(&l, "application/json", under, false)).await;
-    assert_eq!(status, StatusCode::OK, "{receipt}");
+    for (id, declared) in [(2, true), (3, false)] {
+        let at_the_limit = padded(id, LIMITS.body_limit_bytes);
+        let (status, _, receipt) =
+            send(&l.app, raw(&l, "application/json", at_the_limit, declared)).await;
+        assert_eq!(status, StatusCode::OK, "declared {declared}: {receipt}");
+    }
+}
+
+/// A declared length past the limit is refused before any of the body is read, so a client
+/// that declares too much is turned away without the listener taking its bytes; the extractor's
+/// own limit would answer 413 too, but only after reading up to the limit.
+#[tokio::test]
+async fn a_declared_length_over_the_limit_is_refused_unread() {
+    let l = registered(quick()).await;
+    let over = vec![b' '; LIMITS.body_limit_bytes + 1];
+    let length = over.len();
+    let read = Arc::new(AtomicBool::new(false));
+    let reading = read.clone();
+    let body = Body::from_stream(futures_util::stream::once(async move {
+        reading.store(true, Ordering::SeqCst);
+        Ok::<_, std::io::Error>(over)
+    }));
+    let request = Request::post("/agent/v1/observations")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {}", l.token))
+        .header(header::CONTENT_LENGTH, length)
+        .body(body)
+        .unwrap();
+    let (status, _, problem) = send(&l.app, request).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{problem}");
+    assert_eq!(problem["code"], "payload_too_large");
+    assert!(!read.load(Ordering::SeqCst), "the body was read");
 }
 
 #[tokio::test]
