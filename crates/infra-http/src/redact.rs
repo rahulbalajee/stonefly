@@ -1105,4 +1105,30 @@ mod tests {
             Ok(endpoint.to_owned())
         );
     }
+
+    #[test]
+    fn a_query_with_more_parts_than_an_endpoint_url_can_hold_is_refused() {
+        use stonefly_domain::monitoring::PlaybackUrl;
+        let endpoint = "https://cdn.example.com/live/master.m3u8?t=abc123";
+        let url = |parts: usize, part: &str| {
+            format!(
+                "https://cdn.example.com/live/v1.m3u8?{}",
+                vec![part; parts].join("&")
+            )
+        };
+        // No endpoint's URL holds more parts than characters, and up to that many still fill.
+        let most = PlaybackUrl::MAX_LEN;
+        assert!(
+            fill(&url(most, "t=REDACTED"), endpoint, &[]) == Ok(url(most, "t=abc123")),
+            "{most} parts not filled"
+        );
+        let refused = fill(&url(most + 1, "t=REDACTED"), endpoint, &[]).map_err(|r| r.to_string());
+        assert!(
+            refused.as_ref().is_err_and(
+                |reason| reason == "has more query parameters than an endpoint's URL can hold"
+            ),
+            "{:?}",
+            refused.map(|filled| filled.len())
+        );
+    }
 }
