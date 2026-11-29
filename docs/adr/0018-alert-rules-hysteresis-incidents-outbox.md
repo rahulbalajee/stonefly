@@ -101,6 +101,21 @@ sends again, which PagerDuty's dedup key and the webhook's `Idempotency-Key` (th
 absorb, and Slack, which has none, may show twice. A failed trigger does not hold its resolve
 back.
 
+**A notification whose moment passed is not sent.** "Retry now" refuses a failed trigger or
+update once its incident has resolved, or once a later notification of its incident and
+channel pair has been delivered or is being delivered (`Outbox::retry_now`, `Outdated`): a
+trigger sent then would open a PagerDuty incident that no resolve follows, and an update would
+land after newer news. A failed resolve can always go again. And a resolve that finds its
+PagerDuty trigger never delivered supersedes it: when the deliverer claims the pair, the
+trigger, the resolve and anything between end `superseded` and neither is sent, because
+paging on-call after the stream has recovered is a false page and PagerDuty has nothing to
+close. "Never delivered" means pending, or retrying with no attempt that may have arrived: the
+adapter says whether a failed attempt may have reached the receiver (a 429 or 5xx answer has
+not, a timeout may have), and a trigger that may have arrived is sent so its resolve can close
+it. Slack and webhook channels still get both, late but informative. The rule belongs to the
+kind (`NotificationChannelKind::supersedes_unsent_trigger`) and the outbox applies it in the
+claim's transaction, the one place that knows what was sent.
+
 **Routes and mutes.** Every route matching an incident's severity and channel labels applies,
 and the union of their notification channels receives it, fixed when it opens: a route edited
 later applies to the next incident, so a resolve goes where its trigger went. A mute (a

@@ -3,7 +3,8 @@
 //! rows, references checked on every write, soft deletes, versions and audit entries written
 //! with the change; one decision per alert state version; and the outbox's claim of only the
 //! oldest undelivered notification of each incident and channel pair, with leases that fence
-//! a deliverer whose lease another took over.
+//! a deliverer whose lease another took over, a resolve that supersedes a PagerDuty trigger
+//! that never arrived, and "Retry now" refusing a notification whose moment passed.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
@@ -237,6 +238,8 @@ struct OutboxRow {
     entry: OutboxEntry,
     state: DeliveryState,
     attempts: u32,
+    /// Whether any attempt may have reached the receiver: a supersedable trigger has none.
+    may_have_arrived: bool,
     lease: Option<(Uuid, Timestamp)>,
     next_attempt_at: Option<Timestamp>,
     delivered_at: Option<Timestamp>,
@@ -364,6 +367,45 @@ impl State {
             .iter()
             .any(|later| later.pair() == pair && later.reached_or_reaching());
         resolved || overtaken
+    }
+
+    /// `Outbox::claim`'s rule for the pair whose oldest undelivered row is at `head`: a trigger
+    /// no attempt may have delivered, to a kind that supersedes unsent triggers, with the
+    /// incident's resolve written behind it, ends superseded with everything unsent behind it.
+    /// True when it did.
+    fn supersede(&mut self, head: usize) -> bool {
+        let row = &self.outbox[head];
+        let unsent_trigger = row.entry.notification.action == NotificationAction::Trigger
+            && matches!(row.state, DeliveryState::Pending | DeliveryState::Retrying)
+            && !row.may_have_arrived;
+        let kind_supersedes = self
+            .channels
+            .get(
+                row.entry.notification.tenant_id,
+                row.entry.channel.as_uuid(),
+            )
+            .is_some_and(|channel| channel.kind().supersedes_unsent_trigger());
+        let pair = row.pair();
+        let unsent = |other: &OutboxRow| {
+            other.pair() == pair
+                && matches!(
+                    other.state,
+                    DeliveryState::Pending | DeliveryState::Retrying
+                )
+        };
+        let resolve_behind = self.outbox[head + 1..].iter().any(|later| {
+            unsent(later) && later.entry.notification.action == NotificationAction::Resolve
+        });
+        if !(unsent_trigger && kind_supersedes && resolve_behind) {
+            return false;
+        }
+        for later in &mut self.outbox[head..] {
+            if unsent(later) {
+                later.state = DeliveryState::Superseded;
+                later.next_attempt_at = None;
+            }
+        }
+        true
     }
 }
 
@@ -856,6 +898,7 @@ impl AlertStore for InMemoryAlertingStore {
                 entry: entry.clone(),
                 state: entry.state,
                 attempts: 0,
+                may_have_arrived: false,
                 lease: None,
                 next_attempt_at: None,
                 delivered_at: None,
@@ -996,7 +1039,7 @@ impl Outbox for InMemoryAlertingStore {
             if claimed.len() == limit {
                 break;
             }
-            if !state.outbox[index].claimable(now) {
+            if state.supersede(index) || !state.outbox[index].claimable(now) {
                 continue;
             }
             state.leases += 1;
@@ -1047,16 +1090,23 @@ impl Outbox for InMemoryAlertingStore {
             AttemptOutcome::Retrying {
                 next_attempt_at,
                 error,
+                may_have_arrived,
                 ..
             } => {
                 row.state = DeliveryState::Retrying;
                 row.next_attempt_at = Some(*next_attempt_at);
                 row.last_error = Some(error.clone());
+                row.may_have_arrived |= *may_have_arrived;
             }
-            AttemptOutcome::Failed { error, .. } => {
+            AttemptOutcome::Failed {
+                error,
+                may_have_arrived,
+                ..
+            } => {
                 row.state = DeliveryState::Failed;
                 row.next_attempt_at = None;
                 row.last_error = Some(error.clone());
+                row.may_have_arrived |= *may_have_arrived;
             }
         }
         if let Some(anchor) = anchor {

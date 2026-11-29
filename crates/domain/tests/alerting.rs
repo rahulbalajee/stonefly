@@ -504,6 +504,11 @@ fn notification_channel_kinds_have_stable_names_and_pagerduty_takes_no_updates()
     assert!(!NotificationChannelKind::PagerDuty.takes_updates());
     assert!(NotificationChannelKind::Slack.takes_updates());
     assert!(NotificationChannelKind::Webhook.takes_updates());
+    // A late PagerDuty trigger pages for a stream that already recovered; a late Slack post
+    // or webhook call only informs.
+    assert!(NotificationChannelKind::PagerDuty.supersedes_unsent_trigger());
+    assert!(!NotificationChannelKind::Slack.supersedes_unsent_trigger());
+    assert!(!NotificationChannelKind::Webhook.supersedes_unsent_trigger());
 }
 
 #[test]
@@ -751,7 +756,7 @@ fn alerting_names_are_stable() {
     );
     assert_eq!(
         names(&DeliveryState::ALL.map(DeliveryState::as_str)),
-        "pending,delivering,delivered,retrying,failed,suppressed"
+        "pending,delivering,delivered,retrying,failed,suppressed,superseded"
     );
     assert_eq!(
         names(&NotificationAction::ALL.map(NotificationAction::as_str)),

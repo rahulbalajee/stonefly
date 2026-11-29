@@ -542,6 +542,22 @@ fn failed(at: Timestamp) -> AttemptOutcome {
     AttemptOutcome::Failed {
         at,
         error: "HTTP 400".to_owned(),
+        may_have_arrived: false,
+    }
+}
+
+/// An attempt the receiver answered without taking it (`may_have_arrived` false), or one that
+/// timed out (true), to retry after 5 s.
+fn retrying(at: Timestamp, may_have_arrived: bool) -> AttemptOutcome {
+    AttemptOutcome::Retrying {
+        at,
+        next_attempt_at: at + SignedDuration::from_secs(5),
+        error: if may_have_arrived {
+            "timed out".to_owned()
+        } else {
+            "HTTP 503".to_owned()
+        },
+        may_have_arrived,
     }
 }
 
@@ -615,13 +631,8 @@ async fn a_failed_trigger_cannot_be_retried_while_its_resolve_waits() {
         vec![row(&opened, pd.id(), 61, NotificationAction::Resolve)],
     )
     .await;
-    let retrying = AttemptOutcome::Retrying {
-        at: now(),
-        next_attempt_at: now() + SignedDuration::from_secs(5),
-        error: "HTTP 503".to_owned(),
-    };
     assert_eq!(
-        attempt(&store, now(), &retrying).await,
+        attempt(&store, now(), &retrying(now(), false)).await,
         [Uuid::from_u128(61)]
     );
     assert_eq!(
@@ -724,6 +735,183 @@ async fn a_failed_trigger_of_an_open_incident_and_a_failed_resolve_can_be_retrie
     );
 }
 
+// --- a resolve behind a trigger that never arrived (ADR 0018) -----------------------------------
+
+/// A trigger to `channel` whose attempts are all retried, each with its `may_have_arrived`,
+/// then the incident resolves and its resolve is written behind the trigger. Returns the
+/// store, the incident, and what the claims of the next minute hand out, each delivered.
+async fn resolve_after_retries(
+    channel: &NotificationChannel,
+    attempts: &[bool],
+) -> (InMemoryAlertingStore, Incident, Vec<NotificationAction>) {
+    let (store, opened) = store_with(std::slice::from_ref(channel)).await;
+    write(
+        &store,
+        1,
+        Vec::new(),
+        vec![row(&opened, channel.id(), 60, NotificationAction::Trigger)],
+    )
+    .await;
+    let mut at = now();
+    for may_have_arrived in attempts {
+        assert_eq!(
+            attempt(&store, at, &retrying(at, *may_have_arrived)).await,
+            [Uuid::from_u128(60)]
+        );
+        at += SignedDuration::from_secs(10);
+    }
+    write(
+        &store,
+        2,
+        vec![resolved(&opened, 70, at)],
+        vec![row(&opened, channel.id(), 61, NotificationAction::Resolve)],
+    )
+    .await;
+    let mut sent = Vec::new();
+    for _ in 0..6 {
+        at += SignedDuration::from_secs(10);
+        for claimed in store.claim(at, LEASE, 16).await.unwrap() {
+            store.record(claimed.lease, &delivered(at)).await.unwrap();
+            sent.push(claimed.notification.action);
+        }
+    }
+    (store, opened, sent)
+}
+
+#[tokio::test]
+async fn a_pagerduty_trigger_that_never_arrived_is_superseded_by_its_resolve() {
+    // PagerDuty answered 503 while the stream was down; it recovered before PagerDuty did.
+    // Sending the trigger now would page on-call for a stream that is fine.
+    let pd = pagerduty(tenant(1), 20, "Pages");
+    for attempts in [&[][..], &[false, false][..]] {
+        let (store, opened, sent) = resolve_after_retries(&pd, attempts).await;
+        assert!(
+            sent.is_empty(),
+            "after {} attempts: {sent:?}",
+            attempts.len()
+        );
+        let rows = store.deliveries(tenant(1), opened.id).await.unwrap();
+        assert_eq!(state_of(&rows, 60), DeliveryState::Superseded);
+        assert_eq!(state_of(&rows, 61), DeliveryState::Superseded);
+        assert_eq!(
+            store
+                .retry_now(tenant(1), opened.id, Uuid::from_u128(60), now())
+                .await
+                .unwrap(),
+            AlertingWriteOutcome::NotFound,
+            "a superseded trigger is not retried"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_pagerduty_trigger_that_may_have_arrived_is_sent_and_resolved() {
+    // A timeout: PagerDuty may have opened the incident, so only the resolve can close it.
+    let pd = pagerduty(tenant(1), 20, "Pages");
+    let (_, _, sent) = resolve_after_retries(&pd, &[false, true]).await;
+    assert_eq!(
+        sent,
+        [NotificationAction::Trigger, NotificationAction::Resolve]
+    );
+}
+
+#[tokio::test]
+async fn a_retried_trigger_whose_earlier_attempts_may_have_arrived_is_sent() {
+    // A day of timeouts failed the trigger; an operator retried it while the incident was
+    // open, and the stream recovered before the retry went out.
+    let pd = pagerduty(tenant(1), 20, "Pages");
+    let (store, opened) = store_with(std::slice::from_ref(&pd)).await;
+    write(
+        &store,
+        1,
+        Vec::new(),
+        vec![row(&opened, pd.id(), 60, NotificationAction::Trigger)],
+    )
+    .await;
+    let timed_out = AttemptOutcome::Failed {
+        at: now(),
+        error: "timed out".to_owned(),
+        may_have_arrived: true,
+    };
+    attempt(&store, now(), &timed_out).await;
+    assert_eq!(
+        store
+            .retry_now(tenant(1), opened.id, Uuid::from_u128(60), now())
+            .await
+            .unwrap(),
+        AlertingWriteOutcome::Written
+    );
+    write(
+        &store,
+        2,
+        vec![resolved(&opened, 70, now())],
+        vec![row(&opened, pd.id(), 61, NotificationAction::Resolve)],
+    )
+    .await;
+    assert_eq!(
+        attempt(&store, now(), &delivered(now())).await,
+        [Uuid::from_u128(60)]
+    );
+    assert_eq!(
+        attempt(&store, now(), &delivered(now())).await,
+        [Uuid::from_u128(61)]
+    );
+}
+
+#[tokio::test]
+async fn slack_gets_a_late_trigger_and_its_resolve() {
+    let chat = slack(tenant(1), 20, "Ops chat");
+    let (_, _, sent) = resolve_after_retries(&chat, &[false]).await;
+    assert_eq!(
+        sent,
+        [NotificationAction::Trigger, NotificationAction::Resolve]
+    );
+}
+
+#[tokio::test]
+async fn a_resolve_written_while_its_trigger_is_in_flight_waits_for_the_attempt() {
+    // Delivered, the trigger is followed by its resolve; refused, both are superseded.
+    for arrived in [true, false] {
+        let pd = pagerduty(tenant(1), 20, "Pages");
+        let (store, opened) = store_with(std::slice::from_ref(&pd)).await;
+        write(
+            &store,
+            1,
+            Vec::new(),
+            vec![row(&opened, pd.id(), 60, NotificationAction::Trigger)],
+        )
+        .await;
+        let in_flight = store.claim(now(), LEASE, 16).await.unwrap();
+        write(
+            &store,
+            2,
+            vec![resolved(&opened, 70, now())],
+            vec![row(&opened, pd.id(), 61, NotificationAction::Resolve)],
+        )
+        .await;
+        assert!(
+            store.claim(now(), LEASE, 16).await.unwrap().is_empty(),
+            "the trigger may arrive: the resolve waits"
+        );
+        let outcome = if arrived {
+            delivered(now())
+        } else {
+            retrying(now(), false)
+        };
+        store.record(in_flight[0].lease, &outcome).await.unwrap();
+        let later = now() + SignedDuration::from_secs(10);
+        let next: Vec<Uuid> = attempt(&store, later, &delivered(later)).await;
+        let rows = store.deliveries(tenant(1), opened.id).await.unwrap();
+        if arrived {
+            assert_eq!(next, [Uuid::from_u128(61)]);
+        } else {
+            assert!(next.is_empty(), "{next:?}");
+            assert_eq!(state_of(&rows, 60), DeliveryState::Superseded);
+            assert_eq!(state_of(&rows, 61), DeliveryState::Superseded);
+        }
+    }
+}
+
 // --- expected state ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -782,6 +970,7 @@ async fn a_fake_notifier_answers_as_scripted_and_records_what_it_was_sent() {
     notifier.answer(Err(DeliveryError::Retryable {
         after: Some(SignedDuration::from_secs(5)),
         detail: "HTTP 503".to_owned(),
+        may_have_arrived: false,
     }));
     let channel = opened_webhook();
     let sent = notification(&incident(tenant(1), 50), 60, NotificationAction::Trigger);

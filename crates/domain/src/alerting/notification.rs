@@ -52,6 +52,17 @@ impl NotificationChannelKind {
             Self::Slack | Self::Webhook => true,
         }
     }
+
+    /// Whether an incident's resolve, written while its trigger has not reached the channel,
+    /// supersedes that trigger so neither is sent (ADR 0018). PagerDuty does: a trigger sent
+    /// after the stream recovered pages on-call for nothing. Slack and webhooks get both, late
+    /// but informative.
+    pub fn supersedes_unsent_trigger(self) -> bool {
+        match self {
+            Self::PagerDuty => true,
+            Self::Slack | Self::Webhook => false,
+        }
+    }
 }
 
 impl fmt::Display for NotificationChannelKind {
@@ -110,16 +121,22 @@ pub enum DeliveryState {
     Failed,
     /// Not sent, because a mute covered the incident's channel.
     Suppressed,
+    /// Not sent, and never will be: the incident resolved before its trigger reached a channel
+    /// whose kind [supersedes an unsent
+    /// trigger](NotificationChannelKind::supersedes_unsent_trigger), so the trigger and the
+    /// resolve both end here.
+    Superseded,
 }
 
 impl DeliveryState {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Pending,
         Self::Delivering,
         Self::Delivered,
         Self::Retrying,
         Self::Failed,
         Self::Suppressed,
+        Self::Superseded,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -130,6 +147,7 @@ impl DeliveryState {
             Self::Retrying => "retrying",
             Self::Failed => "failed",
             Self::Suppressed => "suppressed",
+            Self::Superseded => "superseded",
         }
     }
 
@@ -262,7 +280,10 @@ impl Recipients {
 
     /// The incident resolved: a resolve to each recipient, muted or not, so an incident a
     /// pager holds open is always closed. One whose trigger was held back gets its resolve
-    /// held back too, so the incident's deliveries show both as not sent.
+    /// held back too, so the incident's deliveries show both as not sent. Where the trigger
+    /// was queued but has not reached its channel, the outbox decides at delivery whether the
+    /// resolve supersedes it (`Outbox::claim`, ADR 0018): only it knows, in the same
+    /// transaction, what was sent.
     pub fn resolve(&self) -> Vec<NotificationIntent> {
         self.0
             .iter()

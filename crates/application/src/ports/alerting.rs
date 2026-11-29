@@ -514,14 +514,19 @@ pub enum AttemptOutcome {
         at: Timestamp,
         anchor: Option<DeliveryAnchor>,
     },
+    /// `may_have_arrived` as [`DeliveryError::Retryable`] says it.
     Retrying {
         at: Timestamp,
         next_attempt_at: Timestamp,
         error: String,
+        may_have_arrived: bool,
     },
+    /// `may_have_arrived` is false for a permanent refusal; after a day of retrying, whether any
+    /// of those attempts may have arrived.
     Failed {
         at: Timestamp,
         error: String,
+        may_have_arrived: bool,
     },
 }
 
@@ -540,6 +545,16 @@ pub trait Outbox: Send + Sync {
     /// Claims up to `limit` notifications due at `now`, only the oldest undelivered one of each
     /// incident and channel pair, so a resolve never overtakes its trigger. Each is leased for
     /// `lease`.
+    ///
+    /// A pair's oldest undelivered row that is a trigger no attempt may have delivered (pending,
+    /// or retrying with every attempt's `may_have_arrived` false), to a channel whose kind
+    /// [supersedes an unsent trigger](NotificationChannelKind::supersedes_unsent_trigger)
+    /// (PagerDuty), with the incident's resolve already written behind it, is not handed out:
+    /// it, the resolve and anything between end `superseded`, in the same transaction, and
+    /// nothing of the pair is sent. Paging on-call after the stream has recovered is a false
+    /// page, and PagerDuty has nothing to close. A trigger that may have arrived (being
+    /// delivered, or after a timeout) is sent and its resolve follows. Slack and webhook
+    /// channels get both, late but informative.
     async fn claim(
         &self,
         now: Timestamp,
@@ -627,11 +642,16 @@ impl fmt::Debug for OpenedChannel {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DeliveryError {
     /// May pass on a later attempt: 429, 5xx, a timeout, a network error. `after` is the
-    /// receiver's `Retry-After`, when it gave one.
+    /// receiver's `Retry-After`, when it gave one. `may_have_arrived` is false only when the
+    /// receiver answered without taking the notification (429, 5xx) or the request never left
+    /// (no connection): after a timeout, or a connection lost once the request was sent, the
+    /// receiver may have it. Only a trigger no attempt may have delivered can be superseded
+    /// (see [`Outbox::claim`]).
     #[error("delivery failed, will retry: {detail}")]
     Retryable {
         after: Option<SignedDuration>,
         detail: String,
+        may_have_arrived: bool,
     },
     /// Will not pass as it is: 400, 401, 403, 404, 413, 422, a refused address.
     #[error("delivery failed: {detail}")]
