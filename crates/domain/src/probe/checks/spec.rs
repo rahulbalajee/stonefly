@@ -16,8 +16,8 @@ impl Check for SegmentExceedsTarget {
         CheckKind::SegmentExceedsTarget
     }
 
-    fn evaluate(&self, history: &EndpointHistory, _thresholds: &Thresholds) -> Verdict {
-        let found = warned(history, self.kind(), |warnings| {
+    fn evaluate(&self, history: &EndpointHistory, thresholds: &Thresholds) -> Verdict {
+        let found = warned(history, thresholds, self.kind(), |warnings| {
             describe(warnings, "segment(s) longer than the target duration")
         });
         Verdict::worst(found)
@@ -38,8 +38,8 @@ impl Check for SpecBreach {
         CheckKind::SpecBreach
     }
 
-    fn evaluate(&self, history: &EndpointHistory, _thresholds: &Thresholds) -> Verdict {
-        let found = warned(history, self.kind(), |warnings| {
+    fn evaluate(&self, history: &EndpointHistory, thresholds: &Thresholds) -> Verdict {
+        let found = warned(history, thresholds, self.kind(), |warnings| {
             describe(warnings, "specification breach(es) players tolerate")
         });
         Verdict::worst(found).unwrap_or_else(|| baseline(history, "no breach of the specification"))
