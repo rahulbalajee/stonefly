@@ -18,6 +18,8 @@ async-trait.workspace = true
 # Jitter for retry backoff (already in the tree through aes-gcm).
 getrandom.workspace = true
 jiff.workspace = true
+# The upload buffer's compressed blocks.
+lz4_flex.workspace = true
 metrics.workspace = true
 # The control-plane client: a plain client for the one trusted URL of the agent listener. Stream
 # URLs never go through it; they go through the hardened fetcher.
