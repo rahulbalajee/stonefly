@@ -5,15 +5,18 @@ use std::fmt;
 
 use jiff::Timestamp;
 
-/// What an endpoint's checks add up to.
+/// What an endpoint's checks add up to, for viewers. Each check's [`super::Severity`] decides
+/// which of these a warning or a failure of its kind can cause; an advisory causes none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
-    /// Every check that can judge passes.
+    /// No check that affects viewers finds anything: every one that can judge passes, though
+    /// advisories may stand.
     Up,
-    /// At least one check warns.
+    /// Viewers can watch, but some are affected now or soon: a check of severity `down` warns,
+    /// or one of severity `degraded` warns or fails.
     Degraded,
-    /// At least one check fails.
+    /// Viewers cannot watch: a check of severity `down` fails.
     Down,
     /// Nothing to judge by: no successful read yet, or observations stopped arriving. Never
     /// treated as down: a blind monitor is its own problem, not the stream's.

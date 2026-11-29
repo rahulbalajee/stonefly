@@ -286,8 +286,9 @@ pub struct OverviewRows {
     /// How many live channels matching the filter's labels are at each status, over all pages
     /// (the status filter does not narrow them).
     pub counts: StatusCounts,
-    /// The live endpoints of the page's channels, by channel and then id, without their
-    /// checks, which keeps the read small.
+    /// The live endpoints of the page's channels, by channel and then id, with only their
+    /// results that warn or fail, which keeps the read small and is all the overview counts
+    /// advisories from.
     pub endpoints: Vec<EndpointDetailRow>,
 }
 

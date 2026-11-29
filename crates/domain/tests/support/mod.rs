@@ -9,9 +9,10 @@ pub mod sim;
 
 use jiff::{SignedDuration, Timestamp};
 use stonefly_domain::probe::{
-    CheckKind, CheckSet, EndpointState, FailureKind, FetchFailure, LadderOutcome, LadderRead,
-    LadderSnapshot, Observations, ReadOutcome, RenditionKey, RenditionRead, RenditionSnapshot,
-    SampleOutcome, SegmentSample, Status, StatusChange, Thresholds, TimelineBreak, Verdict,
+    CheckKind, CheckResult, CheckSet, CheckSeverities, EndpointState, FailureKind, FetchFailure,
+    Judging, LadderOutcome, LadderRead, LadderSnapshot, Observations, ReadOutcome, RenditionKey,
+    RenditionRead, RenditionSnapshot, SampleOutcome, SegmentSample, Status, StatusChange,
+    Thresholds, TimelineBreak, Verdict,
 };
 
 pub const KEY: &str = "720p.m3u8";
@@ -50,6 +51,8 @@ pub fn snapshot(sequence: u64) -> RenditionSnapshot {
         timeline_breaks: Vec::new(),
         timeline_breaks_known_from: sequence.saturating_sub(4),
         spec_warnings: Vec::new(),
+        longest_segment_duration: Some(secs(6.0)),
+        skipped_segments: Some(0),
     }
 }
 
@@ -172,12 +175,13 @@ pub fn sample_failed(
     }
 }
 
-/// An endpoint under test with the transport checks and default thresholds, and a trusted
-/// agent clock unless a test says otherwise.
+/// An endpoint under test with the transport checks, default thresholds and severities, and a
+/// trusted agent clock unless a test says otherwise.
 pub struct Probe {
     pub state: EndpointState,
     pub checks: CheckSet,
     pub thresholds: Thresholds,
+    pub severities: CheckSeverities,
     pub clock_offset: Option<SignedDuration>,
     pub changes: Vec<StatusChange>,
 }
@@ -188,6 +192,7 @@ impl Default for Probe {
             state: EndpointState::new(),
             checks: CheckSet::transport(),
             thresholds: Thresholds::default(),
+            severities: CheckSeverities::default(),
             clock_offset: Some(SignedDuration::ZERO),
             changes: Vec::new(),
         }
@@ -196,9 +201,12 @@ impl Default for Probe {
 
 impl Probe {
     pub fn report(&mut self, observations: &Observations) -> Vec<StatusChange> {
-        let change = self
-            .state
-            .apply(observations, &self.checks, &self.thresholds);
+        let judging = Judging {
+            checks: &self.checks,
+            thresholds: &self.thresholds,
+            severities: &self.severities,
+        };
+        let change = self.state.apply(observations, &judging);
         self.changes.extend(change.iter().cloned());
         change
     }
@@ -232,11 +240,20 @@ impl Probe {
     }
 
     pub fn verdict(&self, kind: CheckKind) -> &Verdict {
-        &self.state.result(kind).unwrap().verdict
+        &self.result(kind).verdict
+    }
+
+    /// The check's result, with the severity it was judged at.
+    pub fn result(&self, kind: CheckKind) -> &CheckResult {
+        self.state.result(kind).unwrap()
     }
 
     pub fn status(&self) -> Status {
         self.state.status()
+    }
+
+    pub fn reason(&self) -> String {
+        self.state.reason()
     }
 }
 

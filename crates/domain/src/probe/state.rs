@@ -6,9 +6,29 @@ use std::collections::BTreeMap;
 use jiff::{SignedDuration, Timestamp};
 
 use super::{
-    CheckKind, CheckResult, CheckSet, EndpointHistory, LadderRead, Level, Observations,
+    CheckKind, CheckResult, CheckSet, CheckSeverities, EndpointHistory, LadderRead, Observations,
     RenditionRead, SegmentSample, Status, StatusChange, Thresholds,
 };
+
+/// What an endpoint is judged by: its checks, the thresholds they judge by, and the severity
+/// each kind's findings carry.
+#[derive(Debug, Clone, Copy)]
+pub struct Judging<'a> {
+    pub checks: &'a CheckSet,
+    pub thresholds: &'a Thresholds,
+    pub severities: &'a CheckSeverities,
+}
+
+impl<'a> Judging<'a> {
+    /// `checks` and `thresholds` with every kind at its default severity.
+    pub fn new(checks: &'a CheckSet, thresholds: &'a Thresholds) -> Self {
+        Self {
+            checks,
+            thresholds,
+            severities: CheckSeverities::defaults(),
+        }
+    }
+}
 
 /// Everything known about one endpoint as seen from one region.
 ///
@@ -48,7 +68,10 @@ impl EndpointState {
     /// segments with any that may carry a credential replaced ([`super::RenditionKey`]), so a
     /// memory of format 3 names renditions by keys this build never makes, and may hold a path
     /// token in them.
-    pub const MEMORY_FORMAT: u32 = 4;
+    ///
+    /// 5: each check result keeps the [`super::Severity`] it was judged with, which decides
+    /// what its verdict does to the status.
+    pub const MEMORY_FORMAT: u32 = 5;
 
     pub fn new() -> Self {
         Self {
@@ -147,11 +170,13 @@ impl EndpointState {
         self.last_observation_at
     }
 
-    /// Why the current results add up to the current status: the first failing check, else
-    /// the first warning one, else that every check passes (or nothing was read yet). The
-    /// reason can change while the status holds (down for a stall, then down because the
-    /// playlist is unreachable), which the console shows. After [`Self::expire`] the results
-    /// are gone and the expiry's own [`StatusChange`] carries the reason.
+    /// Why the current results add up to the current status: the first result, in reason
+    /// order, that causes it through its severity, else that every check passes (or nothing
+    /// was read yet). An advisory never causes a status, so it is never the reason: "all
+    /// checks pass" stands beside advisories. The reason can change while the status holds
+    /// (down for a stall, then down because the playlist is unreachable), which the console
+    /// shows. After [`Self::expire`] the results are gone and the expiry's own
+    /// [`StatusChange`] carries the reason.
     pub fn reason(&self) -> String {
         self.derive_status().1
     }
@@ -169,6 +194,12 @@ impl EndpointState {
         self.results.get(&kind)
     }
 
+    /// The active advisories, in reason order: results of kinds judged as advisories that warn
+    /// or fail. They are facts for the stream page; the status never counts them.
+    pub fn advisories(&self) -> impl Iterator<Item = &CheckResult> {
+        self.results.values().filter(|result| result.is_advisory())
+    }
+
     /// Records a report and judges the endpoint after each observation in it, in time order.
     /// Returns every status change the report caused, each stamped with the time of the
     /// observation that caused it, so a stall that starts and clears inside one report is
@@ -176,9 +207,9 @@ impl EndpointState {
     pub fn apply(
         &mut self,
         observations: &Observations,
-        checks: &CheckSet,
-        thresholds: &Thresholds,
+        judging: &Judging<'_>,
     ) -> Vec<StatusChange> {
+        let thresholds = judging.thresholds;
         let mut events: Vec<(Timestamp, u8, Event<'_>)> = Vec::new();
         events.extend(
             observations
@@ -211,17 +242,17 @@ impl EndpointState {
                 }
                 Event::Sample(sample) => self.history.record_sample(sample, thresholds),
             }
-            changes.extend(self.judge(at, checks, thresholds));
+            changes.extend(self.judge(at, judging));
         }
         changes
     }
 
-    fn judge(
-        &mut self,
-        at: Timestamp,
-        checks: &CheckSet,
-        thresholds: &Thresholds,
-    ) -> Option<StatusChange> {
+    fn judge(&mut self, at: Timestamp, judging: &Judging<'_>) -> Option<StatusChange> {
+        let Judging {
+            checks,
+            thresholds,
+            severities,
+        } = *judging;
         // A late observation is recorded (the history ignores what it already superseded) but
         // never moves the endpoint's clock backwards.
         let at = self
@@ -246,6 +277,7 @@ impl EndpointState {
                     kind,
                     verdict,
                     since,
+                    severity: severities.of(kind),
                 },
             );
         }
@@ -309,11 +341,12 @@ impl EndpointState {
     }
 
     fn derive_status(&self) -> (Status, String) {
-        for (level, status) in [(Level::Fail, Status::Down), (Level::Warn, Status::Degraded)] {
+        // The worst status any result causes, explained by the first result that causes it.
+        for status in [Status::Down, Status::Degraded] {
             if let Some(result) = self
                 .results
                 .values()
-                .find(|result| result.verdict.level == level)
+                .find(|result| result.causes() == Some(status))
             {
                 return (status, describe(result));
             }

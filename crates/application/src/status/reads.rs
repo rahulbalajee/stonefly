@@ -7,7 +7,7 @@ use std::sync::Arc;
 use jiff::{SignedDuration, Timestamp};
 use stonefly_domain::identity::{Actor, Permission, TenantId};
 use stonefly_domain::monitoring::{ChannelId, EndpointId};
-use stonefly_domain::probe::Status;
+use stonefly_domain::probe::{CheckResult, Status};
 use stonefly_domain::{ValidationError, ValidationErrors};
 use uuid::Uuid;
 
@@ -80,6 +80,9 @@ pub struct EndpointOverview {
     /// The worst status of each minute of the strip, oldest first; `None` for a minute
     /// without observations.
     pub strip: Vec<Option<Status>>,
+    /// Its active advisories: results judged as advisories that warn or fail. A count only
+    /// (decision D5): the stream page lists them, and nothing sorts or filters by it.
+    pub advisory_count: u32,
 }
 
 /// A channel in the overview.
@@ -88,6 +91,8 @@ pub struct ChannelOverview {
     pub channel: ChannelStatusRow,
     /// Why the channel has its status: its worst endpoint's name and reason.
     pub reason: String,
+    /// The active advisories of all its endpoints.
+    pub advisory_count: u32,
     pub endpoints: Vec<EndpointOverview>,
 }
 
@@ -266,6 +271,12 @@ fn time_range(
     Ok(TimeRange { from, to })
 }
 
+/// How many of `checks` are active advisories.
+fn advisories(checks: &[CheckResult]) -> u32 {
+    let count = checks.iter().filter(|check| check.is_advisory()).count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
 /// Why a channel has its status: its worst endpoint's name and reason.
 fn reason_of(endpoints: &[EndpointStatusRow]) -> String {
     worst_endpoint(endpoints).map_or_else(
@@ -399,6 +410,7 @@ impl StatusService {
                     strip: strips.remove(&id).unwrap_or_else(|| {
                         vec![None; usize::try_from(strip_len).unwrap_or(usize::MAX)]
                     }),
+                    advisory_count: advisories(&endpoint.checks),
                     status: endpoint.status,
                 });
         }
@@ -410,6 +422,9 @@ impl StatusService {
                     endpoints.iter().map(|e| e.status.clone()).collect();
                 ChannelOverview {
                     reason: reason_of(&rows),
+                    advisory_count: endpoints
+                        .iter()
+                        .fold(0, |count, e| count.saturating_add(e.advisory_count)),
                     channel,
                     endpoints,
                 }

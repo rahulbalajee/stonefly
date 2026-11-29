@@ -43,6 +43,7 @@ pub(crate) fn within(mut view: LadderView, most: usize) -> LadderView {
              first {most} are probed and the other {} are not",
             listed - most
         ),
+        code: Some(SpecWarning::LADDER_TRUNCATED.to_owned()),
     });
     metrics::counter!("stonefly_agent_ladders_over_limit_total").increment(1);
     view
@@ -74,6 +75,7 @@ mod tests {
                 spec_warnings: vec![SpecWarning {
                     line: Some(2),
                     message: "EXT-X-STREAM-INF has no BANDWIDTH".to_owned(),
+                    code: Some("missing_attribute".to_owned()),
                 }],
             },
             renditions,
@@ -95,6 +97,13 @@ mod tests {
             "the ladder lists 100 renditions, more than the 64 an agent reads: the first 64 \
              are probed and the other 36 are not"
         );
+        // Its code tells the server it is the agent's cap, which keeps the stream degraded,
+        // not a breach of the specification.
+        assert_eq!(
+            capped.snapshot.spec_warnings[1].code.as_deref(),
+            Some(SpecWarning::LADDER_TRUNCATED)
+        );
+        assert_eq!(SpecWarning::LADDER_TRUNCATED, "ladder_truncated");
     }
 
     #[test]

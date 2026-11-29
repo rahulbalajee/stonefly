@@ -1,5 +1,5 @@
 //! Conformance with the rules Stonefly ports (ADR 0012 lists their sources). Each test names the
-//! case it ports. Three differences are deliberate, and tested as such here or in `properties.rs`:
+//! case it ports. Six differences are deliberate, and tested as such here or in `properties.rs`:
 //!
 //! - The console calls a sequence frozen over one 16 s pair of pulls red. Stonefly follows the
 //!   playback monitor page: warn past 2.5 and fail past 4 target durations, because a playlist
@@ -16,6 +16,13 @@
 //!   a ramp that rises for minutes, which failed the console's rule and then a least-squares
 //!   trend on healthy streams (ADR 0012, "Why the lag aliases"). Every growth case in
 //!   `TestAssessEgress` is still caught.
+//! - The console calls timestamps more than a segment ahead of the clock amber. Stonefly calls
+//!   it an advisory (`timestamps_ahead`): players time by media timestamps, so viewers are not
+//!   affected, while anything keyed to wall-clock time is shifted.
+//! - The console calls a lag held steady above six segments amber. Stonefly calls it an
+//!   advisory (`latency_high`): viewers watch a constant delay, not a fault.
+//! - The console calls a spread of segment durations of a second or more amber. Stonefly calls
+//!   it an advisory (`cadence_irregular`): ad cue splits cause it on healthy streams.
 //!
 //! Not ported: the MediaPackage active-input switch (`TestAssessEgress`, "switched"), which
 //! needs the `x-amzn-mediapackage-*` headers and arrives with the platform signals in Phase 8.
@@ -30,7 +37,7 @@
 mod support;
 
 use stonefly_domain::probe::{CheckKind, FailureKind, Level, Status};
-use support::{KEY, Probe, READ_TIME, assert_verdict, ok_read, plus, snapshot, ts, with_lag};
+use support::{KEY, Probe, READ_TIME, assert_verdict, ok_read, plus, secs, snapshot, ts, with_lag};
 
 /// `TestAssessEgress` uses `now = 2026-10-14T10:01:00Z` and 6 s segments.
 fn now() -> jiff::Timestamp {
@@ -125,13 +132,49 @@ fn a_big_lag_without_a_trend_is_measured_not_judged() {
 }
 
 #[test]
-fn steady_high_latency_warns_and_is_not_a_stall() {
-    // TestAssessEgress "steady": 39 s (6.5 segments) for two minutes is amber, not red.
+fn steady_high_latency_is_an_advisory_and_not_a_stall() {
+    // TestAssessEgress "steady": 39 s (6.5 segments) for two minutes is amber, not red. In
+    // Stonefly it is up with an advisory: a constant delay, not a fault.
     let mut probe = Probe::default();
     lag_history(&mut probe, 39.0, 0.0);
     probe.read(read_with_lag(0.0, 120, 39.0));
-    assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Warn, "steady");
-    assert_eq!(probe.status(), Status::Degraded);
+    assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Ok, "steady");
+    assert_verdict(probe.verdict(CheckKind::LatencyHigh), Level::Warn, "steady");
+    assert_eq!(probe.status(), Status::Up);
+    let advisories: Vec<_> = probe.state.advisories().map(|result| result.kind).collect();
+    assert_eq!(advisories, [CheckKind::LatencyHigh]);
+}
+
+#[test]
+fn timestamps_ahead_of_the_clock_are_an_advisory() {
+    // The console's egress rule (`lag < -segdur`) calls a newest segment that ends more than a
+    // segment in the future amber; `TestAssessEgress` has no case for it. In Stonefly it is up
+    // with an advisory.
+    let mut probe = Probe::default();
+    probe.read(read_with_lag(-16.0, 100, -8.0));
+    probe.read(read_with_lag(0.0, 103, -8.0));
+    assert_verdict(
+        probe.verdict(CheckKind::TimestampsAhead),
+        Level::Warn,
+        "8 s ahead of the clock",
+    );
+    assert_eq!(probe.status(), Status::Up);
+}
+
+#[test]
+fn a_cadence_spread_is_an_advisory() {
+    // The console's egress rule: an EXTINF spread of a second or more is amber. In Stonefly it
+    // is up with an advisory.
+    let mut probe = Probe::default();
+    let mut irregular = snapshot(100);
+    irregular.cadence_spread = Some(secs(1.0));
+    probe.read(ok_read(KEY, now(), irregular));
+    assert_verdict(
+        probe.verdict(CheckKind::CadenceIrregular),
+        Level::Warn,
+        "vary by 1.00 s",
+    );
+    assert_eq!(probe.status(), Status::Up);
 }
 
 #[test]

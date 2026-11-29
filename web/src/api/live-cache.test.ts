@@ -29,6 +29,7 @@ function channelRow(overrides: Partial<ChannelOverview> = {}): ChannelOverview {
     since: "2027-01-15T07:00:00Z",
     version: 5,
     reason: "primary: all checks pass",
+    advisory_count: 0,
     endpoints: [
       {
         id: PRIMARY,
@@ -39,6 +40,7 @@ function channelRow(overrides: Partial<ChannelOverview> = {}): ChannelOverview {
         since: "2027-01-15T07:00:00Z",
         version: 7,
         strip: [],
+        advisory_count: 0,
       },
       {
         id: BACKUP,
@@ -49,6 +51,7 @@ function channelRow(overrides: Partial<ChannelOverview> = {}): ChannelOverview {
         since: "2027-01-15T07:00:00Z",
         version: 3,
         strip: [],
+        advisory_count: 0,
       },
     ],
     ...overrides,

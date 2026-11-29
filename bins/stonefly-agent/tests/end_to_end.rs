@@ -908,6 +908,8 @@ fn observation(report: &mut EndpointReport, index: u64, at: Timestamp) {
                 timeline_breaks: Vec::new(),
                 timeline_breaks_known_from: sequence - 5,
                 spec_warnings: Vec::new(),
+                longest_segment_duration: None,
+                skipped_segments: None,
             }),
             request: None,
         }],

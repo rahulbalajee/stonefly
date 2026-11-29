@@ -150,6 +150,8 @@ fn snapshot(newest: u64, at: Timestamp) -> Snapshot {
         timeline_breaks: Vec::new(),
         timeline_breaks_known_from: newest - 9,
         spec_warnings: Vec::new(),
+        longest_segment_duration: None,
+        skipped_segments: None,
     }
 }
 

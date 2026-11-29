@@ -27,6 +27,8 @@
   --status-degraded: oklch(0.64 0.15 75);
   --status-down: oklch(0.57 0.21 27);
   --status-unknown: oklch(0.62 0.02 260);
+  /* Advisories: worth knowing, never a status, so a hue none of the statuses use. */
+  --advisory: oklch(0.52 0.13 265);
 }
 
 .dark {
@@ -45,6 +47,7 @@
   --status-degraded: oklch(0.8 0.14 75);
   --status-down: oklch(0.66 0.2 27);
   --status-unknown: oklch(0.6 0.015 260);
+  --advisory: oklch(0.76 0.1 265);
 }
 
 @theme inline {
@@ -66,6 +69,7 @@
   --color-status-degraded: var(--status-degraded);
   --color-status-down: var(--status-down);
   --color-status-unknown: var(--status-unknown);
+  --color-advisory: var(--advisory);
 }
 
 /*

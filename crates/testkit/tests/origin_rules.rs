@@ -21,9 +21,9 @@ use http_body_util::BodyExt;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use stonefly_domain::probe::{
-    CheckKind, CheckResult, CheckSet, EndpointState, FailureKind, FetchFailure, LadderOutcome,
-    LadderRead, Level, Observations, ReadOutcome, RenditionKey, RenditionRead, SampleOutcome,
-    SegmentSample, Thresholds,
+    CheckKind, CheckResult, CheckSet, EndpointState, FailureKind, FetchFailure, Judging,
+    LadderOutcome, LadderRead, Level, Observations, ReadOutcome, RenditionKey, RenditionRead,
+    SampleOutcome, SegmentSample, Severity, Status, Thresholds,
 };
 use stonefly_infra_media::hls::{self, Playlist};
 use stonefly_infra_media::{Manifest, ManifestFormat, reader_for};
@@ -262,18 +262,21 @@ impl Probe {
                 Err(unreadable) => ReadOutcome::Failed(unreadable.into()),
             },
         };
-        // RFC 8216 section 6.3.4: reload after a target duration when the playlist changed,
-        // after half of one when it did not (or the read failed).
-        let changed = match &outcome {
+        // RFC 8216 section 6.3.4: reload after the target duration the playlist declares when
+        // it changed, after half of one when it did not (or the read failed).
+        let (changed, target) = match &outcome {
             ReadOutcome::Ok(snapshot) => {
                 let previous = self.renditions[index]
                     .newest
                     .replace(snapshot.newest_sequence);
-                previous != Some(snapshot.newest_sequence)
+                (
+                    previous != Some(snapshot.newest_sequence),
+                    snapshot.target_duration,
+                )
             }
-            ReadOutcome::Failed(_) => false,
+            ReadOutcome::Failed(_) => (false, TD),
         };
-        let wait = if changed { TD } else { TD / 2 };
+        let wait = if changed { target } else { target / 2 };
         self.renditions[index].next_reload = now.checked_add(wait).unwrap();
         let key = self.renditions[index].key.clone();
         self.observe(Observations {
@@ -347,7 +350,7 @@ impl Probe {
         observations.clock_offset = Some(SignedDuration::ZERO);
         let at = observations.latest_at().unwrap_or_else(|| self.now());
         self.state
-            .apply(&observations, &self.checks, &self.thresholds);
+            .apply(&observations, &Judging::new(&self.checks, &self.thresholds));
         for result in self.state.results() {
             let level = result.verdict.level;
             self.first_at
@@ -525,7 +528,8 @@ async fn a_clock_step_back_reads_as_falling_behind_until_the_growth_window_passe
     // A step back is a lag that jumps up and holds without a sequence restart. ADR 0012 judges
     // growth from the lowest lag of the last 150 TD (600 s at the built-in 4 s segments), so
     // the live edge stays down until the lag from before the step leaves that window, then
-    // settles to a steady-lag warning. The owner accepted that longer red on 2026-11-24.
+    // settles to a steady lag: up, with the latency_high advisory. The owner accepted that
+    // longer red on 2026-11-24.
     let mut probe = Probe::warmed_up().await;
     probe.fault(json!({"kind": "pdt_skew", "by": "-60s"}));
 
@@ -541,44 +545,58 @@ async fn a_clock_step_back_reads_as_falling_behind_until_the_growth_window_passe
     // 700 s after the step: the floor from before it has left the window.
     probe.run(secs(200)).await;
     let edge = probe.result(CheckKind::LiveEdge);
-    assert_eq!(edge.verdict.level, Level::Warn, "{edge:?}");
+    assert_eq!(edge.verdict.level, Level::Ok, "{edge:?}");
     assert!(edge.verdict.summary.contains("steady"), "{edge:?}");
+    let latency = probe.result(CheckKind::LatencyHigh);
+    assert_eq!(latency.verdict.level, Level::Warn, "{latency:?}");
+    assert!(latency.verdict.summary.contains("steady"), "{latency:?}");
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_signalled_clock_step_back_reads_measuring_then_a_steady_warning() {
+async fn a_signalled_clock_step_back_reads_measuring_then_a_steady_latency() {
     // The same step, signalled with EXT-X-DISCONTINUITY on the first segment stamped on the
     // new clock: the live edge is measured afresh, as after a sequence restart. The step lands
     // on the segment being produced (complete within 4 s) and is read within a target duration
     // more, so the live edge reads "measuring" within 10 s. The trend then needs 32 s of the
-    // new timeline (8 segments) and a reload, so the steady warning follows within 50 s of the
-    // step, and holds: never down, all the way past the growth window.
+    // new timeline (8 segments) and a reload, so the steady high latency (the latency_high
+    // advisory) follows within 50 s of the step, and holds: never down, all the way past the
+    // growth window.
     let mut probe = Probe::warmed_up().await;
     let applied = probe.now();
     probe.fault(json!({"kind": "pdt_skew", "by": "-60s", "discontinuity": true}));
 
     probe.run(secs(60)).await;
     let edge = CheckKind::LiveEdge;
+    let latency = CheckKind::LatencyHigh;
     let measuring = probe.reached_after(edge, Level::Unknown, applied).unwrap();
     assert!(measuring <= 10.0, "measuring {measuring} s after the step");
-    let steady = probe.reached_after(edge, Level::Warn, applied).unwrap();
+    let steady = probe.reached_after(latency, Level::Warn, applied).unwrap();
     assert!(
         measuring < steady && steady <= 50.0,
         "measuring {measuring} s, steady {steady} s after the step"
     );
     let result = probe.result(edge);
+    assert_eq!(result.verdict.level, Level::Ok, "{result:?}");
+    assert!(result.verdict.summary.contains("steady"), "{result:?}");
+    let result = probe.result(latency);
     assert_eq!(result.verdict.level, Level::Warn, "{result:?}");
     assert!(result.verdict.summary.contains("steady"), "{result:?}");
 
     probe.run(secs(640)).await;
     assert_eq!(
-        probe.worst(edge),
+        probe.worst(latency),
         Level::Warn,
+        "{:?}",
+        probe.worst_result(latency)
+    );
+    assert_eq!(probe.level(latency), Level::Warn);
+    assert_eq!(
+        probe.worst(edge),
+        Level::Ok,
         "{:?}",
         probe.worst_result(edge)
     );
-    assert_eq!(probe.level(edge), Level::Warn);
-    for kind in CheckKind::ALL.into_iter().filter(|kind| *kind != edge) {
+    for kind in CheckKind::ALL.into_iter().filter(|kind| *kind != latency) {
         assert!(
             probe.worst(kind).severity() <= Level::Ok.severity(),
             "{kind}: {:?}",
@@ -596,7 +614,8 @@ async fn a_starve_after_a_signalled_clock_step_still_fails_the_live_edge() {
     let mut probe = Probe::warmed_up().await;
     probe.fault(json!({"kind": "pdt_skew", "by": "-60s", "discontinuity": true}));
     probe.run(secs(60)).await;
-    assert_eq!(probe.worst(CheckKind::LiveEdge), Level::Warn);
+    assert_eq!(probe.worst(CheckKind::LiveEdge), Level::Ok);
+    assert_eq!(probe.worst(CheckKind::LatencyHigh), Level::Warn);
 
     let starved = probe.now();
     probe.fault(json!({"kind": "drift", "rate": 0.5}));
@@ -638,15 +657,17 @@ async fn the_wraps_of_looping_media_never_restart_the_live_edge_measurement() {
     // A wrap is a signalled break whose timestamps run on. With the lag held above three
     // segments by an unsignalled skew, a measurement started afresh at each wrap (every 12 s,
     // within the 32 s the trend needs) would read "measuring" for good; measured through, it
-    // settles on a steady warning and stays there.
+    // settles on a steady lag (the latency_high advisory) and stays there.
     let mut probe = Probe::reading(Arc::new(Looping));
     probe.fault(json!({"kind": "pdt_skew", "by": "-30s"}));
     probe.run(secs(60)).await;
     let edge = probe.result(CheckKind::LiveEdge);
-    assert_eq!(edge.verdict.level, Level::Warn, "{edge:?}");
+    assert_eq!(edge.verdict.level, Level::Ok, "{edge:?}");
+    assert_eq!(probe.level(CheckKind::LatencyHigh), Level::Warn);
     probe.forget();
     probe.run(secs(120)).await;
-    assert_eq!(probe.worst(CheckKind::LiveEdge), Level::Warn);
+    assert_eq!(probe.worst(CheckKind::LiveEdge), Level::Ok);
+    assert_eq!(probe.worst(CheckKind::LatencyHigh), Level::Warn);
     assert_eq!(
         probe.reached_after(CheckKind::LiveEdge, Level::Unknown, probe.now()),
         None,
@@ -656,11 +677,17 @@ async fn the_wraps_of_looping_media_never_restart_the_live_edge_measurement() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_clock_step_ahead_warns() {
+async fn a_clock_step_ahead_warns_timestamps_ahead() {
     let ahead = with_fault(json!({"kind": "pdt_skew", "by": "30s"}), secs(20)).await;
+    let timestamps = ahead.result(CheckKind::TimestampsAhead);
+    assert_eq!(timestamps.verdict.level, Level::Warn, "{timestamps:?}");
+    assert!(
+        timestamps.verdict.summary.contains("ahead"),
+        "{timestamps:?}"
+    );
+    // Not the live edge's to judge: ahead of the clock it is not behind.
     let edge = ahead.result(CheckKind::LiveEdge);
-    assert_eq!(edge.verdict.level, Level::Warn, "{edge:?}");
-    assert!(edge.verdict.summary.contains("ahead"), "{edge:?}");
+    assert_eq!(edge.verdict.level, Level::Ok, "{edge:?}");
 }
 
 // --- manifest_unreachable, rendition_missing -------------------------------------------------
@@ -775,16 +802,109 @@ async fn playlists_no_player_can_use_fail_manifest_invalid() {
     }
 }
 
+// --- segment_exceeds_target ----------------------------------------------------------------
+
 #[tokio::test(start_paused = true)]
-async fn a_breach_players_tolerate_warns_manifest_invalid() {
+async fn a_segment_over_the_target_is_an_advisory_not_an_invalid_playlist() {
     let probe = with_fault(
         json!({"kind": "malformed_playlist", "defect": "extinf_over_target"}),
         secs(30),
     )
     .await;
-    let result = probe.worst_result(CheckKind::ManifestInvalid);
+    let result = probe.worst_result(CheckKind::SegmentExceedsTarget);
     assert_eq!(result.verdict.level, Level::Warn, "{result:?}");
     assert!(result.verdict.summary.contains("rounds to 4"), "{result:?}");
+    assert_eq!(result.severity, Severity::Advisory);
+    // Judged once: neither manifest_invalid nor spec_breach reports it.
+    assert_eq!(probe.worst(CheckKind::ManifestInvalid), Level::Ok);
+    assert_eq!(probe.worst(CheckKind::SpecBreach), Level::Ok);
+    assert_eq!(probe.state.status(), Status::Up, "{}", probe.state.reason());
+}
+
+// --- target_duration_inflated, window_short ---------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn an_inflated_target_is_an_advisory_and_shortens_the_window_in_target_durations() {
+    // The built-in stream lists six segments of 4 s, 24 s. (declared target, inflated, short)
+    let cases = [
+        // 1.25 times the segments: not inflated.
+        (5, Level::Ok, Level::Ok),
+        // 1.5 times and 2 s more: inflated, at both bounds. 24 s is four targets.
+        (6, Level::Warn, Level::Ok),
+        // 24 s is exactly three targets: not short.
+        (8, Level::Warn, Level::Ok),
+        (9, Level::Warn, Level::Warn),
+        (12, Level::Warn, Level::Warn),
+    ];
+    for (target, inflated, short) in cases {
+        let mut probe = with_fault(
+            json!({"kind": "inflated_target", "target_duration": target}),
+            secs(60),
+        )
+        .await;
+        for (kind, level) in [
+            (CheckKind::TargetDurationInflated, inflated),
+            (CheckKind::WindowShort, short),
+        ] {
+            let result = probe.result(kind);
+            assert_eq!(result.verdict.level, level, "target {target}: {result:?}");
+            assert_eq!(result.severity, Severity::Advisory);
+        }
+        // Advisories only: the stream stays up, explained by nothing.
+        assert_eq!(
+            probe.state.status(),
+            Status::Up,
+            "target {target}: {}",
+            probe.state.reason()
+        );
+        let active: Vec<CheckKind> = probe.state.advisories().map(|result| result.kind).collect();
+        let expected: Vec<CheckKind> = [
+            (CheckKind::WindowShort, short),
+            (CheckKind::TargetDurationInflated, inflated),
+        ]
+        .into_iter()
+        .filter(|(_, level)| *level == Level::Warn)
+        .map(|(kind, _)| kind)
+        .collect();
+        assert_eq!(
+            sorted(active),
+            sorted(expected),
+            "target {target}: the only advisories"
+        );
+
+        probe.clear();
+        probe.run(secs(30)).await;
+        assert_eq!(probe.level(CheckKind::TargetDurationInflated), Level::Ok);
+        assert_eq!(probe.level(CheckKind::WindowShort), Level::Ok);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_inflated_target_names_the_ratio_and_the_window_it_leaves() {
+    let probe = with_fault(
+        json!({"kind": "inflated_target", "target_duration": 12}),
+        secs(60),
+    )
+    .await;
+    let inflated = &probe.result(CheckKind::TargetDurationInflated).verdict;
+    assert!(
+        inflated
+            .summary
+            .contains("target duration 12 s is 3.0 times the longest segment listed (4.0 s)"),
+        "{inflated:?}"
+    );
+    let short = &probe.result(CheckKind::WindowShort).verdict;
+    assert!(
+        short
+            .summary
+            .contains("lists 24 s (6 segments), under 3 target durations (36 s)"),
+        "{short:?}"
+    );
+}
+
+fn sorted(mut kinds: Vec<CheckKind>) -> Vec<CheckKind> {
+    kinds.sort_by_key(|kind| kind.as_str());
+    kinds
 }
 
 // --- segment_missing, segment_slow -----------------------------------------------------------

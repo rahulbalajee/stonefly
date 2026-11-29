@@ -69,7 +69,10 @@ fn snapshot(newest: u64) -> RenditionSnapshot {
         spec_warnings: vec![SpecWarning {
             line: Some(7),
             message: "EXTINF 6.6 rounds above the target duration 6".to_owned(),
+            code: Some("segment_exceeds_target".to_owned()),
         }],
+        longest_segment_duration: Some(ms(6_173)),
+        skipped_segments: Some(12),
     }
 }
 
@@ -236,7 +239,9 @@ pub(in crate::probe) fn history() -> EndpointHistory {
             last_ok_at: Some(at(56)),
             spec_warnings: vec![SpecWarning {
                 line: None,
-                message: "no EXT-X-VERSION".to_owned(),
+                message: "the ladder lists 80 renditions, more than the 64 an agent reads"
+                    .to_owned(),
+                code: Some(SpecWarning::LADDER_TRUNCATED.to_owned()),
             }],
         },
     }

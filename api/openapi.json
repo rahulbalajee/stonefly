@@ -3328,9 +3328,16 @@
           "status",
           "version",
           "reason",
+          "advisory_count",
           "endpoints"
         ],
         "properties": {
+          "advisory_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The active advisories of all its endpoints. They never change the status.",
+            "minimum": 0
+          },
           "endpoints": {
             "type": "array",
             "items": {
@@ -3459,6 +3466,7 @@
         "required": [
           "kind",
           "level",
+          "severity",
           "summary",
           "since"
         ],
@@ -3477,6 +3485,10 @@
             ],
             "description": "The rendition it is about, when it is about one."
           },
+          "severity": {
+            "$ref": "#/components/schemas/CheckSeverity",
+            "description": "What its `warn` or `fail` does to the endpoint, as it was judged."
+          },
           "since": {
             "type": "string",
             "format": "date-time",
@@ -3490,12 +3502,21 @@
       },
       "CheckLevel": {
         "type": "string",
-        "description": "A check's verdict: `fail` makes the endpoint down, `warn` degraded.",
+        "description": "A check's own measurement. What a `warn` or a `fail` does to the endpoint is the check's\n`severity`.",
         "enum": [
           "ok",
           "unknown",
           "warn",
           "fail"
+        ]
+      },
+      "CheckSeverity": {
+        "type": "string",
+        "description": "The worst status a check's findings may cause. `down`: a `fail` makes the endpoint down\n(viewers cannot watch), a `warn` degraded. `degraded`: a `fail` or a `warn` makes it degraded\n(viewers can watch, but some are affected now or soon). `advisory`: worth knowing, harmless\nto playback today; a `warn` or a `fail` is an advisory, which never changes the status, its\nreason or its version, and never notifies.",
+        "enum": [
+          "down",
+          "degraded",
+          "advisory"
         ]
       },
       "CreateAuthProfile": {
@@ -3922,9 +3943,16 @@
           "status",
           "reason",
           "version",
-          "strip"
+          "strip",
+          "advisory_count"
         ],
         "properties": {
+          "advisory_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Its active advisories: checks of `advisory` severity that warn or fail. They never\nchange the status; the stream page lists them.",
+            "minimum": 0
+          },
           "enabled": {
             "type": "boolean",
             "description": "A disabled endpoint is not probed; it stays `unknown`."
@@ -5220,7 +5248,7 @@
       },
       "Status": {
         "type": "string",
-        "description": "A judged status. `unknown`: nothing to judge by (no recent reads, or not yet).",
+        "description": "A judged status. `down`: viewers cannot watch. `degraded`: viewers can watch, but some are\naffected now or soon. `up`: no check that affects viewers finds anything (advisories may\nstand). `unknown`: nothing to judge by (no recent reads, or not yet).",
         "enum": [
           "up",
           "degraded",

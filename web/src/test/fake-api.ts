@@ -83,6 +83,16 @@ export const FAKE_EPOCH = "2027-01-15T08:00:00Z";
 const RANK: Readonly<Record<Status, number>> = { unknown: 0, up: 1, degraded: 2, down: 3 };
 export const STATUS_NAMES: readonly Status[] = ["up", "degraded", "down", "unknown"];
 
+/**
+ * How many of an endpoint's checks are active advisories, as the server counts them for the
+ * overview: of `advisory` severity, warning or failing.
+ */
+function activeAdvisories(checks: readonly Check[]): number {
+  return checks.filter(
+    (check) => check.severity === "advisory" && (check.level === "warn" || check.level === "fail"),
+  ).length;
+}
+
 export const ALL_PERMISSIONS: Permission[] = [
   "view_monitoring",
   "manage_monitoring",
@@ -694,6 +704,7 @@ export class FakeApi {
         strip: h.strip,
         live_edge_lag_ms: h.lagMs,
         speed_ratio: h.speedRatio,
+        advisory_count: activeAdvisories(h.checks),
       };
     });
     const worst = this.worst(channel.id);
@@ -706,6 +717,7 @@ export class FakeApi {
       version: health.version,
       reason:
         worst === undefined ? "no endpoints" : `${worst.name}: ${this.healthOf(worst.id).reason}`,
+      advisory_count: endpoints.reduce((sum, e) => sum + e.advisory_count, 0),
       endpoints,
     };
   }

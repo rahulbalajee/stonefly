@@ -681,3 +681,52 @@ describe("the overview", () => {
     expect(screen.queryByText(/minute history/)).not.toBeInTheDocument();
   });
 });
+
+describe("the overview's advisory marker", () => {
+  it("counts a stream's advisories on its row and moves neither the order, the counts nor the section", async () => {
+    const { fake, cdnB, newsPrimary } = seed();
+    const advisory = (kind: string, summary: string) => ({
+      kind,
+      level: "warn" as const,
+      severity: "advisory" as const,
+      summary,
+      rendition: null,
+      since: "2027-01-15T07:40:00Z",
+    });
+    // News is up with two advisories; on Sports 1 one beside a check that degrades it, and a
+    // warning judged degraded that is not an advisory.
+    fake.setHealth(newsPrimary.id, {
+      checks: [
+        advisory("timestamps_ahead", "the newest segment ends 8.1 s ahead of the clock"),
+        advisory("window_short", "the playlist lists 30 s, under 3 target durations (36 s)"),
+      ],
+    });
+    fake.setHealth(cdnB.id, {
+      checks: [
+        { ...advisory("segment_slow", "downloads take 1.4x their duration"), severity: "down" },
+        advisory("spec_breach", "EXT-X-VERSION appears twice"),
+      ],
+    });
+    render(fake);
+
+    await screen.findByRole("table", { name: "Streams" });
+    const streamCell = (name: string) => within(rowOf(name)).getAllByRole("cell")[1];
+    await waitFor(() => expect(streamCell("Example News")).toHaveTextContent("2 advisories"));
+    expect(streamCell("Example Sports 1")).toHaveTextContent(/1 advisory$/);
+    // A count only: the status, the order and the status counts are what they were.
+    expect(within(rowOf("Example News")).getAllByRole("cell")[0]).toHaveTextContent(/^Up$/);
+    const streams = screen.getByRole("table", { name: "Streams" });
+    expect(
+      within(streams)
+        .getAllByRole("link")
+        .map((link) => link.textContent),
+    ).toEqual(["Example Sports 1", "Example News"]);
+    const filter = screen.getByRole("group", { name: "Filter by status" });
+    expect(within(filter).getByRole("button", { name: "Up 1" })).toBeInTheDocument();
+    expect(within(filter).getByRole("button", { name: "Degraded 1" })).toBeInTheDocument();
+    expect(filter).not.toHaveTextContent(/advisor/i);
+    // Advisories never make a stream need attention.
+    await screen.findByRole("table", { name: "Streams that need attention" });
+    expect(needingAttention()).toEqual(["Example Sports 1"]);
+  });
+});
