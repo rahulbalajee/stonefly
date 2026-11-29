@@ -453,6 +453,16 @@ pub trait AlertStore: Send + Sync {
 
     /// Writes `decision` all or nothing if the stored version is still `expected_version`,
     /// storing the state at `expected_version + 1`.
+    ///
+    /// Refused with [`RepoError::Conflict`], writing nothing, when the decision's tenant ids
+    /// disagree (the state's, the opened incident's, each notification's and its snapshot's);
+    /// when an event, the recipients or a notification names an incident the tenant does not
+    /// have and the decision does not open; when a notification goes to a notification channel
+    /// that is not a live channel of the tenant (the adapter holds the channel rows it names
+    /// until it commits, so a concurrent delete waits and then sees them); or when an incident
+    /// opens under an id already used, or while one is open for its rule and channel. The
+    /// deliverer opens a secret by the notification's tenant and channel, so a decision that
+    /// mixed tenants would send one tenant's incident to another's receiver.
     async fn decide(&self, decision: &AlertDecision) -> Result<DecideOutcome, RepoError>;
 }
 

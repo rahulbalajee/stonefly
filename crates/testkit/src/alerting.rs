@@ -1,10 +1,11 @@
 //! In-memory alerting stores, a scripted notifier and fixed expectations (PR 2.1), behaving as
 //! the adapters of PRs 2.2 to 2.5 must: tenant scoping, case-insensitive unique names among live
-//! rows, references checked on every write, soft deletes, versions and audit entries written
-//! with the change; one decision per alert state version; and the outbox's claim of only the
-//! oldest undelivered notification of each incident and channel pair, with leases that fence
-//! a deliverer whose lease another took over, a resolve that supersedes a PagerDuty trigger
-//! that never arrived, and "Retry now" refusing a notification whose moment passed.
+//! rows, ids never reused, references checked on every write, soft deletes, versions and audit
+//! entries written with the change; one decision per alert state version, refused whole when
+//! its ids disagree on the tenant or name what the tenant does not have; and the outbox's claim
+//! of only the oldest undelivered notification of each incident and channel pair, with leases
+//! that fence a deliverer whose lease another took over, a resolve that supersedes a PagerDuty
+//! trigger that never arrived, and "Retry now" refusing a notification whose moment passed.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
@@ -177,9 +178,14 @@ impl<T: ConfigRow> Table<T> {
         })
     }
 
-    fn insert(&mut self, value: &T) -> AlertingWriteOutcome {
+    /// Stands in for the primary key: an id already used, by any tenant and even by a deleted
+    /// row, is refused rather than overwriting that row.
+    fn insert(&mut self, value: &T) -> Result<AlertingWriteOutcome, RepoError> {
+        if self.0.contains_key(&value.uuid()) {
+            return Err(RepoError::Conflict("a row with this id exists".to_owned()));
+        }
         if self.name_taken(value) {
-            return AlertingWriteOutcome::NameTaken;
+            return Ok(AlertingWriteOutcome::NameTaken);
         }
         self.0.insert(
             value.uuid(),
@@ -188,7 +194,7 @@ impl<T: ConfigRow> Table<T> {
                 deleted: false,
             },
         );
-        AlertingWriteOutcome::Written
+        Ok(AlertingWriteOutcome::Written)
     }
 
     /// The outcome of guarding a write of the live row `id` at `expected`, `None` to go ahead.
@@ -382,6 +388,61 @@ impl State {
         self.events.push(event.clone());
     }
 
+    /// Why `decision` cannot be written as it stands, if it cannot: ids that disagree on the
+    /// tenant, an incident the tenant does not have (unless the decision opens it), a
+    /// notification channel that is not a live one of the tenant, or an incident opening
+    /// under an id already used.
+    fn inconsistency(&self, decision: &AlertDecision) -> Option<&'static str> {
+        let tenant = decision.state.tenant_id;
+        let opened = decision.opened.as_ref().map(|opened| &opened.incident);
+        if let Some(incident) = opened {
+            if incident.tenant_id != tenant {
+                return Some("the incident opens in another tenant");
+            }
+            if self.incidents.contains_key(&incident.id.as_uuid()) {
+                return Some("an incident with this id exists");
+            }
+        }
+        let known = |id: IncidentId| {
+            opened.is_some_and(|incident| incident.id == id)
+                || self
+                    .incidents
+                    .get(&id.as_uuid())
+                    .is_some_and(|incident| incident.tenant_id == tenant)
+        };
+        if decision
+            .events
+            .iter()
+            .any(|event| !known(event.incident_id))
+        {
+            return Some("an event names an incident the tenant does not have");
+        }
+        if decision
+            .recipients
+            .as_ref()
+            .is_some_and(|(incident, _)| !known(*incident))
+        {
+            return Some("recipients of an incident the tenant does not have");
+        }
+        for entry in &decision.outbox {
+            let notification = &entry.notification;
+            let snapshot_elsewhere = notification
+                .incident
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.incident.tenant_id != tenant);
+            if notification.tenant_id != tenant || snapshot_elsewhere {
+                return Some("a notification belongs to another tenant");
+            }
+            if entry.incident.is_some_and(|incident| !known(incident)) {
+                return Some("a notification names an incident the tenant does not have");
+            }
+            if self.channels.get(tenant, entry.channel.as_uuid()).is_none() {
+                return Some("a notification goes to a channel the tenant does not have");
+            }
+        }
+        None
+    }
+
     /// Whether "Retry now" must refuse the outbox row at `index`: a failed trigger or update
     /// whose incident resolved, or that a later row of its pair has reached or is reaching.
     fn outdated(&self, index: usize) -> bool {
@@ -527,7 +588,7 @@ impl AlertRuleRepository for InMemoryAlertingStore {
     ) -> Result<AlertingWriteOutcome, RepoError> {
         self.check()?;
         let mut state = lock(&self.state);
-        let outcome = state.rules.insert(rule);
+        let outcome = state.rules.insert(rule)?;
         Ok(state.audited(outcome, audit))
     }
 
@@ -586,7 +647,7 @@ impl NotificationChannelRepository for InMemoryAlertingStore {
     ) -> Result<AlertingWriteOutcome, RepoError> {
         self.check()?;
         let mut state = lock(&self.state);
-        let outcome = state.channels.insert(channel);
+        let outcome = state.channels.insert(channel)?;
         if outcome == AlertingWriteOutcome::Written {
             state.secrets.insert(
                 channel.id().as_uuid(),
@@ -696,7 +757,7 @@ impl RouteRepository for InMemoryAlertingStore {
                 AlertingReference::NotificationChannel,
             ));
         }
-        let outcome = state.routes.insert(route);
+        let outcome = state.routes.insert(route)?;
         Ok(state.audited(outcome, audit))
     }
 
@@ -768,7 +829,7 @@ impl MuteRepository for InMemoryAlertingStore {
     ) -> Result<AlertingWriteOutcome, RepoError> {
         self.check()?;
         let mut state = lock(&self.state);
-        let outcome = state.mutes.insert(mute);
+        let outcome = state.mutes.insert(mute)?;
         Ok(state.audited(outcome, audit))
     }
 
@@ -818,7 +879,7 @@ impl ScheduleRepository for InMemoryAlertingStore {
     ) -> Result<AlertingWriteOutcome, RepoError> {
         self.check()?;
         let mut state = lock(&self.state);
-        let outcome = state.schedules.insert(schedule);
+        let outcome = state.schedules.insert(schedule)?;
         Ok(state.audited(outcome, audit))
     }
 
@@ -904,6 +965,9 @@ impl AlertStore for InMemoryAlertingStore {
         let current = state.states.get(&key).map_or(0, |state| state.version);
         if current != decision.expected_version {
             return Ok(DecideOutcome::VersionConflict { current });
+        }
+        if let Some(why) = state.inconsistency(decision) {
+            return Err(RepoError::Conflict(why.to_owned()));
         }
         // The store owns the version: a caller that forgot to move it must not let the next
         // decider through on the same one.

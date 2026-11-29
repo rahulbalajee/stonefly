@@ -15,7 +15,7 @@ use stonefly_application::ports::{
     AttemptOutcome, ChannelSecret, DecideOutcome, DeliveryAnchor, DeliveryError, DeliveryRow,
     Evidence, EvidenceTooLarge, ExpectationSource, IncidentEvent, IncidentFilter, IncidentStore,
     MuteRepository, Notification, NotificationChannelRepository, Notifier, NotifierRegistry,
-    OpenedChannel, OpenedIncident, Outbox, OutboxEntry, PageRequest, RecordOutcome,
+    OpenedChannel, OpenedIncident, Outbox, OutboxEntry, PageRequest, RecordOutcome, RepoError,
     RouteRepository, ScheduleRepository, SealedSecret, StoredAlertState,
 };
 use stonefly_domain::alerting::{
@@ -384,7 +384,11 @@ async fn two_deciders_on_one_state_write_one_decision() {
     let store = InMemoryAlertingStore::default();
     let a = tenant(1);
     let opened = incident(a, 50);
-    let channel = NotificationChannelId::from_uuid(Uuid::from_u128(20));
+    let chat = slack(a, 20, "Ops chat");
+    let channel = chat.id();
+    NotificationChannelRepository::insert(&store, &chat, &sealed(), &audit(a))
+        .await
+        .unwrap();
     let decision = AlertDecision {
         state: state(a, 1, Some(now() + SignedDuration::from_secs(60))),
         expected_version: 0,
@@ -481,12 +485,171 @@ async fn the_store_owns_the_state_version() {
     assert_eq!(stored().await, 2);
 }
 
+/// Whether `decision` was refused as a conflict with nothing written: no state stored, no
+/// incident opened, no notification queued.
+async fn refused_whole(store: &InMemoryAlertingStore, decision: &AlertDecision) -> bool {
+    let refused = matches!(store.decide(decision).await, Err(RepoError::Conflict(_)));
+    let tenant_id = decision.state.tenant_id;
+    let nothing = store
+        .state(tenant_id, decision.state.rule_id, decision.state.channel_id)
+        .await
+        .unwrap()
+        .is_none()
+        && IncidentStore::list(store, tenant_id, IncidentFilter::default(), page())
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .all(|incident| incident.id != IncidentId::from_uuid(Uuid::from_u128(51)))
+        && store.claim(now(), LEASE, 16).await.unwrap().is_empty();
+    refused && nothing
+}
+
+fn decision_with(outbox: Vec<OutboxEntry>) -> AlertDecision {
+    AlertDecision {
+        state: state(tenant(1), 1, None),
+        expected_version: 0,
+        opened: None,
+        events: Vec::new(),
+        recipients: None,
+        outbox,
+    }
+}
+
+#[tokio::test]
+async fn a_decision_whose_ids_disagree_on_the_tenant_is_refused() {
+    // An engine bug must not send tenant 1's incident to tenant 2's webhook.
+    let chat = slack(tenant(1), 20, "Ops chat");
+    let (store, opened) = store_with(std::slice::from_ref(&chat)).await;
+    let mut entry = row(&opened, chat.id(), 60, NotificationAction::Trigger);
+    entry.notification.tenant_id = tenant(2);
+    assert!(refused_whole(&store, &decision_with(vec![entry])).await);
+
+    let mut theirs = incident(tenant(2), 51);
+    theirs.channel_id = ChannelId::from_uuid(Uuid::from_u128(41));
+    let mut decision = decision_with(Vec::new());
+    decision.opened = Some(OpenedIncident {
+        incident: theirs,
+        evidence: Evidence::new(json!({})).unwrap(),
+        recipients: Recipients::default(),
+    });
+    assert!(refused_whole(&store, &decision).await, "opened elsewhere");
+}
+
+#[tokio::test]
+async fn a_notification_to_a_channel_the_tenant_does_not_have_is_refused() {
+    let ours = slack(tenant(1), 20, "Ops chat");
+    let theirs = slack(tenant(2), 21, "Their chat");
+    let (store, opened) = store_with(std::slice::from_ref(&ours)).await;
+    NotificationChannelRepository::insert(&store, &theirs, &sealed(), &audit(tenant(2)))
+        .await
+        .unwrap();
+    for channel in [
+        theirs.id(),
+        NotificationChannelId::from_uuid(Uuid::from_u128(22)),
+    ] {
+        let entry = row(&opened, channel, 60, NotificationAction::Trigger);
+        assert!(
+            refused_whole(&store, &decision_with(vec![entry])).await,
+            "{channel:?}"
+        );
+    }
+    NotificationChannelRepository::delete(
+        &store,
+        tenant(1),
+        ours.id(),
+        1,
+        now(),
+        &audit(tenant(1)),
+    )
+    .await
+    .unwrap();
+    let entry = row(&opened, ours.id(), 60, NotificationAction::Trigger);
+    assert!(
+        refused_whole(&store, &decision_with(vec![entry])).await,
+        "deleted"
+    );
+}
+
+#[tokio::test]
+async fn an_event_or_notification_for_a_missing_incident_is_refused() {
+    let chat = slack(tenant(1), 20, "Ops chat");
+    let (store, _) = store_with(std::slice::from_ref(&chat)).await;
+    let missing = incident(tenant(1), 52);
+    let mut decision = decision_with(Vec::new());
+    decision.events = vec![resolved(&missing, 70, now())];
+    assert!(refused_whole(&store, &decision).await, "event");
+    let entry = row(&missing, chat.id(), 60, NotificationAction::Trigger);
+    assert!(
+        refused_whole(&store, &decision_with(vec![entry])).await,
+        "notification"
+    );
+    let mut decision = decision_with(Vec::new());
+    decision.recipients = Some((missing.id, Recipients::default()));
+    assert!(refused_whole(&store, &decision).await, "recipients");
+    // Another tenant's incident is as missing as one that never was.
+    let theirs = incident(tenant(2), 53);
+    store.seed_incident(theirs.clone());
+    let mut decision = decision_with(Vec::new());
+    decision.events = vec![resolved(&theirs, 71, now())];
+    assert!(refused_whole(&store, &decision).await, "another tenant's");
+    assert_eq!(
+        IncidentStore::get(&store, tenant(2), theirs.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .resolved_at,
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_row_under_an_id_already_used_is_refused() {
+    let store = InMemoryAlertingStore::default();
+    let (a, b) = (tenant(1), tenant(2));
+    let id = AlertRuleId::from_uuid(Uuid::from_u128(10));
+    let ours = default_rules()[0].for_tenant(id, a, now());
+    let theirs = default_rules()[1].for_tenant(id, b, now());
+    AlertRuleRepository::insert(&store, &ours, &audit(a))
+        .await
+        .unwrap();
+    assert!(matches!(
+        AlertRuleRepository::insert(&store, &theirs, &audit(b)).await,
+        Err(RepoError::Conflict(_))
+    ));
+    assert_eq!(
+        AlertRuleRepository::get(&store, a, id).await.unwrap(),
+        Some(ours),
+        "left as it was"
+    );
+    assert_eq!(store.audit_entries().len(), 1);
+    // An incident opening under an id another tenant's incident has.
+    let seeded = incident(b, 50);
+    store.seed_incident(seeded.clone());
+    let mut decision = decision_with(Vec::new());
+    let mut clash = incident(a, 50);
+    clash.channel_id = ChannelId::from_uuid(Uuid::from_u128(41));
+    decision.opened = Some(OpenedIncident {
+        incident: clash,
+        evidence: Evidence::new(json!({})).unwrap(),
+        recipients: Recipients::default(),
+    });
+    assert!(matches!(
+        store.decide(&decision).await,
+        Err(RepoError::Conflict(_))
+    ));
+    assert_eq!(
+        IncidentStore::get(&store, b, seeded.id).await.unwrap(),
+        Some(seeded)
+    );
+}
+
 #[tokio::test]
 async fn the_outbox_hands_out_one_notification_per_pair_in_order_and_fences_lost_leases() {
-    let store = InMemoryAlertingStore::default();
+    let chat = slack(tenant(1), 20, "Ops chat");
+    let (store, opened) = store_with(std::slice::from_ref(&chat)).await;
     let a = tenant(1);
-    let opened = incident(a, 50);
-    let channel = NotificationChannelId::from_uuid(Uuid::from_u128(20));
+    let channel = chat.id();
     let entry = |id, action| OutboxEntry {
         incident: Some(opened.id),
         channel,
@@ -504,7 +667,6 @@ async fn the_outbox_hands_out_one_notification_per_pair_in_order_and_fences_lost
             entry(61, NotificationAction::Resolve),
         ],
     };
-    store.seed_incident(opened.clone());
     assert_eq!(
         store.decide(&decision).await.unwrap(),
         DecideOutcome::Written
@@ -547,10 +709,9 @@ async fn the_outbox_hands_out_one_notification_per_pair_in_order_and_fences_lost
 
 #[tokio::test]
 async fn a_suppressed_notification_is_never_claimed() {
-    let store = InMemoryAlertingStore::default();
+    let chat = slack(tenant(1), 20, "Ops chat");
+    let (store, opened) = store_with(std::slice::from_ref(&chat)).await;
     let a = tenant(1);
-    let opened = incident(a, 50);
-    store.seed_incident(opened.clone());
     let decision = AlertDecision {
         state: state(a, 1, None),
         expected_version: 0,
@@ -559,12 +720,15 @@ async fn a_suppressed_notification_is_never_claimed() {
         recipients: None,
         outbox: vec![OutboxEntry {
             incident: Some(opened.id),
-            channel: NotificationChannelId::from_uuid(Uuid::from_u128(20)),
+            channel: chat.id(),
             state: DeliveryState::Suppressed,
             notification: notification(&opened, 60, NotificationAction::Trigger),
         }],
     };
-    store.decide(&decision).await.unwrap();
+    assert_eq!(
+        store.decide(&decision).await.unwrap(),
+        DecideOutcome::Written
+    );
     assert!(
         store
             .claim(now(), SignedDuration::from_secs(30), 16)
