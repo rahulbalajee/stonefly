@@ -251,6 +251,11 @@ pub enum FillRefused {
     /// [`PlaybackUrl::MAX_LEN`] characters long, so it has no more parts than that.
     #[error("has more query parameters than an endpoint's URL can hold")]
     TooManyQueryParts,
+    /// It would fill to more than it and the endpoint's query hold together. A record puts each
+    /// hidden piece of the endpoint's query back once, so only a query that asks for the same
+    /// piece over and over grows past that.
+    #[error("would fill to more than it and the endpoint's query hold together")]
+    TooLong,
     /// What the pieces make would not redact back to the URL shown: it was changed after it
     /// was recorded, or a piece only a scrub hid sits in it.
     #[error("cannot be filled back exactly from the endpoint's URL")]
@@ -276,9 +281,10 @@ pub enum FillRefused {
 ///   that query as redacted, and otherwise the one part of the endpoint's query that redacts the
 ///   same way. A part whose name the credential sets is refused: the credential replaces it on
 ///   the wire (and an endpoint's URL may still hold an old value), and its values are
-///   write-only. The caller chooses the text, so the work stays linear in it: the endpoint's
-///   query is indexed once, each part shown is one lookup, and a query of more parts than an
-///   endpoint's URL can hold is refused before any is read.
+///   write-only. The caller chooses the text, so the work stays linear in it and the answer is
+///   bounded by it: the endpoint's query is indexed once, each part shown is one lookup, a query
+///   of more parts than an endpoint's URL can hold is refused before any is read, and one that
+///   would fill to more than it and the endpoint's query hold together is refused as it grows.
 /// - Last, `redaction`, the agent's own rules, must turn the result back into `shown`, exactly.
 ///   A result they would show otherwise is refused: a piece hidden by a scrub (a credential's
 ///   value found in a path), text that is not what a record holds, or a change to the rules
@@ -404,18 +410,25 @@ fn fill_query(
         return Ok(endpoint.to_owned());
     }
     let theirs = query_index(endpoint, redacted);
-    let mut filled = String::with_capacity(recorded.len() + endpoint.len());
+    // A record puts each hidden piece of the endpoint's query back once, so a fill never grows
+    // past the query shown and the endpoint's together. Only a query that asks for one long
+    // piece over and over would, answering with many times what it sent: refused as it grows.
+    let bound = recorded.len() + endpoint.len();
+    let mut filled = String::with_capacity(bound);
     for (at, (part, separator)) in parts.iter().enumerate() {
-        if part.contains(REDACTED) {
-            let value = theirs
+        let piece = if part.contains(REDACTED) {
+            theirs
                 .get(part)
                 .copied()
                 .flatten()
-                .ok_or(FillRefused::Query(at + 1))?;
-            filled.push_str(value);
+                .ok_or(FillRefused::Query(at + 1))?
         } else {
-            filled.push_str(part);
+            part
+        };
+        if filled.len() + piece.len() + separator.len() > bound {
+            return Err(FillRefused::TooLong);
         }
+        filled.push_str(piece);
         filled.push_str(separator);
     }
     Ok(filled)
@@ -929,5 +942,27 @@ mod tests {
         let filled = receive.recv_timeout(std::time::Duration::from_secs(10));
         assert!(filled.is_ok(), "filling {PARTS} query parts took over 10 s");
         assert!(filled.unwrap() == Ok(expected), "not filled part for part");
+    }
+
+    #[test]
+    fn a_query_never_fills_to_more_than_it_and_the_endpoints_query_hold() {
+        // One long endpoint value asked for over and over: each part shown is short, but each
+        // fills to the whole value, so the answer would be hundreds of times what was sent.
+        let token = "t".repeat(3_900);
+        let endpoint = format!("t={token}");
+        let redacted = format!("t={REDACTED}");
+        let no_names: &[String] = &[];
+        let repeated = vec![redacted.as_str(); 4_096].join("&");
+        // Compared by length, so a failure prints a size and not megabytes of filled text.
+        assert_eq!(
+            fill_query(&repeated, &endpoint, &redacted, Some(no_names)).map(|filled| filled.len()),
+            Err(FillRefused::TooLong)
+        );
+        // Asked for once, as a record holds it, the same long value fills.
+        let once = format!("a=1&{redacted}");
+        assert_eq!(
+            fill_query(&once, &endpoint, &redacted, Some(no_names)),
+            Ok(format!("a=1&t={token}"))
+        );
     }
 }

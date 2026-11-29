@@ -216,9 +216,11 @@ stored URL, at view time, and only from the place that holds it
   the one part of it that redacts the same way. A part whose name the auth profile's credential
   sets is refused: the credential replaces it on the wire, and its values are write-only. Names
   come from the profile's clear summary; the sealed values are never opened. The caller chooses
-  the text, so the work stays linear in it: the endpoint's query is indexed once, each part shown
-  is one lookup, and a query of more parts than an endpoint's URL can hold
-  (`PlaybackUrl::MAX_LEN`) is refused before any is read;
+  the text, so the work stays linear in it and the answer is bounded by it: the endpoint's query
+  is indexed once, each part shown is one lookup, a query of more parts than an endpoint's URL
+  can hold (`PlaybackUrl::MAX_LEN`) is refused before any is read, and a fill that would grow
+  past the query shown and the endpoint's query together (only a query asking for one long piece
+  over and over does) is refused as it grows;
 - last, these redaction rules, through the application's `UrlRedaction` port, must turn the
   result back into the URL shown, exactly. That proves the copy is a URL its record could show,
   not that it is the URL that was requested. A fill the rules would show otherwise is refused,
