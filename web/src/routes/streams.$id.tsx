@@ -37,6 +37,16 @@ import { EndpointHealth, StreamStatusCard } from "@/components/stream-status";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Table,
+  TableBody,
+  TableCaption,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+  TableRowHeader,
+} from "@/components/ui/table";
 import { formatDateTime } from "@/lib/format";
 
 interface DetailSearch {
@@ -135,7 +145,7 @@ function StreamDetail() {
         </>
       )}
       <Card aria-labelledby="endpoints-heading">
-        <CardHeader className="pb-3">
+        <CardHeader>
           <CardTitle id="endpoints-heading">Endpoints</CardTitle>
           <CardDescription>The URLs this stream is watched at.</CardDescription>
         </CardHeader>
@@ -154,7 +164,7 @@ function StreamDetail() {
         ) : (
           <>
             {endpoints.isRefetchError && (
-              <div className="px-5 pb-3">
+              <div className="border-b border-line px-5 py-3">
                 <ReadFailed
                   subject="The endpoints"
                   shown="The table is"
@@ -164,7 +174,7 @@ function StreamDetail() {
               </div>
             )}
             {endpoints.data.length === 0 ? (
-              <p className="px-5 pb-5 text-sm text-muted">This stream has no endpoints yet.</p>
+              <p className="px-5 py-4 text-sm text-muted">This stream has no endpoints yet.</p>
             ) : (
               <NotLive asOf={asOf}>
                 <EndpointTable endpoints={endpoints.data} status={status.data} />
@@ -315,71 +325,55 @@ function EndpointTable({
   const statusOf = (id: string) => status?.endpoints.find((e) => e.id === id)?.status;
 
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full border-collapse text-left text-sm">
-        <caption className="sr-only">Endpoints</caption>
-        <thead>
-          <tr className="border-y border-line text-xs text-muted">
-            <th scope="col" className="px-5 py-2.5 font-medium">
-              Name
-            </th>
-            <th scope="col" className="px-5 py-2.5 font-medium">
-              Status
-            </th>
-            <th scope="col" className="px-5 py-2.5 font-medium">
-              URL
-            </th>
-            <th scope="col" className="px-5 py-2.5 font-medium">
-              Auth profile
-            </th>
-            <th scope="col" className="px-5 py-2.5 font-medium">
-              Probe profile
-            </th>
-            <th scope="col" className="px-5 py-2.5 font-medium">
-              Probing
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {endpoints.map((endpoint) => {
-            const shown = statusOf(endpoint.id);
-            return (
-              <tr key={endpoint.id} className="border-b border-line last:border-b-0">
-                <th scope="row" className="px-5 py-3 align-top font-medium">
-                  {endpoint.name}
-                  {Object.keys(endpoint.labels).length > 0 && (
-                    <LabelChips labels={endpoint.labels} className="mt-1.5 font-normal" />
-                  )}
-                </th>
-                <td className="px-5 py-3 align-top">
-                  {shown === undefined ? (
-                    <span className="text-muted">Loading</span>
-                  ) : (
-                    <StatusBadge status={shown} />
-                  )}
-                </td>
-                <td className="max-w-md px-5 py-3 align-top font-mono text-xs break-all">
-                  {endpoint.source.url}
-                </td>
-                <td className="px-5 py-3 align-top">{profileName(endpoint.auth_profile_id)}</td>
-                <td className="px-5 py-3 align-top capitalize">
-                  {probeName(endpoint.probe_profile_id)}
-                </td>
-                <td className="px-5 py-3 align-top">
-                  {canWrite ? (
-                    <PauseToggle endpoint={endpoint} />
-                  ) : endpoint.enabled ? (
-                    "On"
-                  ) : (
-                    "Paused"
-                  )}
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-    </div>
+    <Table>
+      <TableCaption>Endpoints</TableCaption>
+      <TableHeader>
+        <TableRow>
+          <TableHead>Name</TableHead>
+          <TableHead>Status</TableHead>
+          <TableHead>URL</TableHead>
+          <TableHead>Auth profile</TableHead>
+          <TableHead>Probe profile</TableHead>
+          <TableHead>Probing</TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {endpoints.map((endpoint) => {
+          const shown = statusOf(endpoint.id);
+          return (
+            <TableRow key={endpoint.id}>
+              <TableRowHeader>
+                {endpoint.name}
+                {Object.keys(endpoint.labels).length > 0 && (
+                  <LabelChips labels={endpoint.labels} className="mt-1.5" />
+                )}
+              </TableRowHeader>
+              <TableCell>
+                {shown === undefined ? (
+                  <span className="text-muted">Loading</span>
+                ) : (
+                  <StatusBadge status={shown} />
+                )}
+              </TableCell>
+              <TableCell className="max-w-md font-mono text-xs leading-5 break-all">
+                {endpoint.source.url}
+              </TableCell>
+              <TableCell>{profileName(endpoint.auth_profile_id)}</TableCell>
+              <TableCell className="capitalize">{probeName(endpoint.probe_profile_id)}</TableCell>
+              <TableCell>
+                {canWrite ? (
+                  <PauseToggle endpoint={endpoint} />
+                ) : endpoint.enabled ? (
+                  "On"
+                ) : (
+                  "Paused"
+                )}
+              </TableCell>
+            </TableRow>
+          );
+        })}
+      </TableBody>
+    </Table>
   );
 }
 
@@ -415,7 +409,7 @@ function PauseToggle({ endpoint }: { endpoint: Endpoint }) {
   const refreshing = endpoints.isFetching;
   return (
     <div className="flex flex-col items-start gap-1.5">
-      <span>{endpoint.enabled ? "On" : "Paused"}</span>
+      <span className="font-semibold">{endpoint.enabled ? "On" : "Paused"}</span>
       <Button
         size="sm"
         disabled={toggle.isPending || refreshing}
