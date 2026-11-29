@@ -416,7 +416,7 @@ impl Uploader {
                     observations = unreadable,
                     "observations could not be read back from the upload buffer: dropped"
                 );
-                self.dropped(unreadable, "invalid");
+                self.dropped(unreadable, "unreadable");
             }
             state.pending = pending;
         }
