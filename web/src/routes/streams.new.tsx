@@ -31,7 +31,7 @@ function AddStream() {
   const canTest = useCan("probe_tests:run");
   const authProfiles = useAuthProfilesAll(canReadProfiles);
   // Without the permission (or when they fail to load) the only choice is no profile.
-  const profileOptions = !canReadProfiles || authProfiles.isError ? [] : authProfiles.data;
+  const profileOptions = canReadProfiles ? authProfiles.data : [];
   const defaultProbe = probeProfiles.data?.find((p) => p.kind === "standard")?.id ?? "";
 
   const [draft, setDraft] = useState(() => emptyStream(""));
@@ -102,6 +102,7 @@ function AddStream() {
           </Link>
         }
         authProfiles={profileOptions}
+        authProfilesRead={canReadProfiles ? authProfiles : undefined}
         probeProfiles={probeProfiles.data}
         defaultProbeProfileId={defaultProbe}
         {...(canTest
