@@ -29,7 +29,7 @@ function SettingsLayout() {
   return (
     <div className="flex flex-col gap-6">
       <PageHeader title="Settings" />
-      <nav aria-label="Settings" className="flex flex-wrap gap-1 border-b border-line">
+      <nav aria-label="Settings" className="-mt-2 flex flex-wrap gap-1 border-b border-line">
         {entries.map(({ to, label }) => {
           // Current on the list and on every page below it (add, edit).
           const current = pathname === to || pathname.startsWith(`${to}/`);
@@ -38,8 +38,8 @@ function SettingsLayout() {
               key={to}
               to={to}
               className={cn(
-                "-mb-px border-b-2 border-transparent px-3 py-2 text-sm text-muted hover:text-foreground",
-                current && "border-accent font-medium text-foreground",
+                "-mb-px border-b-2 border-transparent px-3 py-2 text-sm font-medium text-muted hover:text-foreground",
+                current && "border-accent font-semibold text-foreground",
               )}
               activeOptions={{ exact: true }}
               {...(current && pathname !== to ? { "aria-current": "true" as const } : {})}

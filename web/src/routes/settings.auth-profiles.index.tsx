@@ -8,8 +8,17 @@ import { ErrorPanel } from "@/components/error-panel";
 import { PageHeader } from "@/components/page-header";
 import { ReadFailed } from "@/components/read-failed";
 import { Button, buttonVariants } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
+import { Card, CardFooter } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Table,
+  TableBody,
+  TableCaption,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 import { formatDateTime } from "@/lib/format";
 
 export const Route = createFileRoute("/settings/auth-profiles/")({
@@ -73,55 +82,43 @@ function AuthProfiles() {
           </div>
         ) : (
           <>
-            <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-left text-sm">
-                <caption className="sr-only">Auth profiles</caption>
-                <thead>
-                  <tr className="border-b border-line text-xs text-muted">
-                    <th scope="col" className="px-5 py-2.5 font-medium">
-                      Name
-                    </th>
-                    <th scope="col" className="px-5 py-2.5 font-medium">
-                      Allowed hosts
-                    </th>
-                    <th scope="col" className="px-5 py-2.5 font-medium">
-                      Sends
-                    </th>
-                    <th scope="col" className="px-5 py-2.5 font-medium">
-                      Last changed
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {profiles.map((profile) => (
-                    <tr key={profile.id} className="border-b border-line last:border-b-0">
-                      <td className="px-5 py-3 align-top">
-                        <Link
-                          to="/settings/auth-profiles/$id"
-                          params={{ id: profile.id }}
-                          className="font-medium text-accent underline-offset-4 hover:underline"
-                        >
-                          {profile.name}
-                        </Link>
-                      </td>
-                      <td className="px-5 py-3 align-top font-mono text-xs break-all">
-                        {profile.allowed_hosts.join(", ")}
-                      </td>
-                      <td className="px-5 py-3 align-top">
-                        {credentialSummaryText(profile.credential)}
-                      </td>
-                      <td className="px-5 py-3 align-top whitespace-nowrap text-muted">
-                        <time dateTime={profile.updated_at}>
-                          {formatDateTime(profile.updated_at)}
-                        </time>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <Table>
+              <TableCaption>Auth profiles</TableCaption>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Name</TableHead>
+                  <TableHead>Allowed hosts</TableHead>
+                  <TableHead>Sends</TableHead>
+                  <TableHead>Last changed</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {profiles.map((profile) => (
+                  <TableRow key={profile.id}>
+                    <TableCell>
+                      <Link
+                        to="/settings/auth-profiles/$id"
+                        params={{ id: profile.id }}
+                        className="font-semibold text-accent underline-offset-4 hover:underline"
+                      >
+                        {profile.name}
+                      </Link>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs leading-6 break-all">
+                      {profile.allowed_hosts.join(", ")}
+                    </TableCell>
+                    <TableCell>{credentialSummaryText(profile.credential)}</TableCell>
+                    <TableCell className="whitespace-nowrap text-muted tabular-nums">
+                      <time dateTime={profile.updated_at}>
+                        {formatDateTime(profile.updated_at)}
+                      </time>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
             {list.hasNextPage && (
-              <div className="border-t border-line px-5 py-3">
+              <CardFooter>
                 <Button
                   size="sm"
                   disabled={list.isFetchingNextPage}
@@ -129,7 +126,7 @@ function AuthProfiles() {
                 >
                   {list.isFetchingNextPage ? "Loading" : "Show more"}
                 </Button>
-              </div>
+              </CardFooter>
             )}
             {list.isFetchNextPageError && (
               <div className="px-5 pb-5">

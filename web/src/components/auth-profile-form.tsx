@@ -108,7 +108,7 @@ export function AuthProfileForm({
       />
       {banner}
 
-      <section className="flex flex-col gap-4 rounded-lg border border-line bg-surface p-5">
+      <section className="flex flex-col gap-5 rounded-lg border border-line bg-surface p-5 shadow-card">
         <Field
           path="name"
           label="Name"
@@ -130,11 +130,14 @@ export function AuthProfileForm({
 
       <section
         aria-labelledby="credential-heading"
-        className="flex flex-col gap-4 rounded-lg border border-line bg-surface p-5"
+        className="flex flex-col gap-5 rounded-lg border border-line bg-surface p-5 shadow-card"
       >
         <div id={fieldId("credential")} tabIndex={-1} className="flex flex-col gap-1">
-          <h2 id="credential-heading" className="flex items-center gap-2 text-base font-semibold">
-            <KeyRound className="size-4" aria-hidden="true" />
+          <h2
+            id="credential-heading"
+            className="flex items-center gap-2 text-heading font-semibold"
+          >
+            <KeyRound className="size-4 text-muted" aria-hidden="true" />
             Credential
           </h2>
           <FieldErrors id={fieldId("credential")} errors={errorsFor(errors, "credential")} />
@@ -212,7 +215,7 @@ function BearerToken({
   const messages = errorsFor(errors, path);
   return (
     <div className="flex flex-col gap-1.5">
-      <label htmlFor={id} className="text-sm font-medium">
+      <label htmlFor={id} className="text-sm font-semibold">
         Bearer token
       </label>
       <SecretInput
@@ -257,7 +260,7 @@ function HostsEditor({
         .join(" ")}
       className="flex min-w-0 flex-col gap-2"
     >
-      <legend className="mb-1.5 text-sm font-medium">
+      <legend className="mb-1.5 text-sm font-semibold">
         Allowed hosts <span className="font-normal text-muted">(required)</span>
       </legend>
       <p id={`${id}-help`} className="-mt-1 text-sm text-muted">

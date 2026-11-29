@@ -224,7 +224,10 @@ function EditStreamForm({
           ) : notes !== null ? (
             <MergedNotice ref={notesRef} notes={notes} />
           ) : kept ? (
-            <p role="status" className="text-sm">
+            <p
+              role="status"
+              className="rounded-md border border-line border-l-4 border-l-accent bg-surface-raised px-4 py-3 text-sm font-medium"
+            >
               {EDITS_KEPT}
             </p>
           ) : undefined

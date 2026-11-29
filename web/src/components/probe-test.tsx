@@ -173,10 +173,10 @@ function ProbeTestOutcome({ test }: { test: ProbeTest }) {
   const findings = test.result?.findings;
   const failure = test.result?.failure;
   return (
-    <div className="flex flex-col gap-4 rounded-md border border-line bg-surface-raised/50 p-4">
+    <div className="flex flex-col gap-4 rounded-md border border-line bg-surface-raised p-4">
       {failure && (
         <p className="text-sm">
-          <span className="font-medium text-danger">The test could not read the URL.</span>{" "}
+          <span className="font-semibold text-danger">The test could not read the URL.</span>{" "}
           {failure.detail}
           {failure.status !== null && failure.status !== undefined
             ? ` (HTTP ${failure.status})`
@@ -226,9 +226,9 @@ function Findings({ findings }: { findings: ProbeTestFindings }) {
       {findings.renditions.length > 0 && (
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left text-sm">
-            <caption className="mb-1 text-left text-sm font-medium">Ladder</caption>
+            <caption className="mb-1.5 text-left text-sm font-semibold">Ladder</caption>
             <thead>
-              <tr className="border-b border-line text-xs text-muted">
+              <tr className="border-b border-line-strong/45 text-label text-muted">
                 <th scope="col" className="py-1.5 pr-4 font-medium">
                   Rendition
                 </th>
@@ -263,7 +263,7 @@ function Findings({ findings }: { findings: ProbeTestFindings }) {
         </div>
       )}
       <div className="flex flex-col gap-1 text-sm">
-        <p className="font-medium">Diagnostics</p>
+        <p className="font-semibold">Diagnostics</p>
         {findings.diagnostics.length === 0 ? (
           <p className="text-muted">None: the playlists follow the specification.</p>
         ) : (
@@ -294,9 +294,9 @@ function Requests({ requests }: { requests: readonly RequestRecord[] }) {
   return (
     <div className="overflow-x-auto">
       <table className="w-full border-collapse text-left text-sm">
-        <caption className="mb-1 text-left text-sm font-medium">Timings</caption>
+        <caption className="mb-1.5 text-left text-sm font-semibold">Timings</caption>
         <thead>
-          <tr className="border-b border-line text-xs text-muted">
+          <tr className="border-b border-line-strong/45 text-label text-muted">
             <th scope="col" className="py-1.5 pr-4 font-medium">
               Request
             </th>
@@ -345,8 +345,8 @@ function Requests({ requests }: { requests: readonly RequestRecord[] }) {
 function Fact({ term, children }: { term: string; children: ReactNode }) {
   return (
     <div className="flex flex-col gap-0.5">
-      <dt className="text-xs text-muted">{term}</dt>
-      <dd>{children}</dd>
+      <dt className="text-label text-muted">{term}</dt>
+      <dd className="font-semibold">{children}</dd>
     </div>
   );
 }
