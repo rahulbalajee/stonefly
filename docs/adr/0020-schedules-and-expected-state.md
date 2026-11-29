@@ -28,11 +28,13 @@ job state is a later variant.
 
 **Schedules are windows in an IANA zone** (D4 option 1, `crates/domain/src/alerting/
 schedule.rs`). A schedule has a name, a time zone named by the IANA database (never a fixed
-offset, so its windows follow the zone's rules), 1 to 64 windows, a start grace (default 60 s)
-and an end grace (default 0), each at most an hour, together shorter than every window. A
-window is one-off (a start and an end instant, at most 31 days) or weekly (days of the week, a
-local start time and a local duration of at most 7 days). The zone database is passed in (jiff's,
-ADR 0009); the domain reads none itself.
+offset, so its windows follow the zone's rules, and never a zoneinfo entry that names no place:
+`localtime` (the server's own zone), `posixrules` and `Factory`, which jiff lists as zones too,
+or the database again under `posix/` and `right/`), 1 to 64 windows, a start grace (default
+60 s) and an end grace (default 0), each at most an hour, together shorter than every window.
+A window is one-off (a start and an end instant, at most 31 days) or weekly (days of the week,
+a local start time and a local duration of at most 7 days). The zone database is passed in
+(jiff's, ADR 0009); the domain reads none itself.
 
 **Weekly windows follow the wall clock.**
 

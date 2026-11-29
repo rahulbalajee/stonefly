@@ -42,7 +42,8 @@ impl ScheduleName {
 }
 
 /// A schedule's time zone: an IANA zone (`Europe/London`), never a fixed offset, so its windows
-/// follow the zone's daylight saving rules as the database knows them.
+/// follow the zone's daylight saving rules as the database knows them, and never a zoneinfo
+/// entry that names no place (`localtime`, `posixrules`, `Factory`, `posix/...`, `right/...`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleZone {
     zone: TimeZone,
@@ -71,7 +72,7 @@ impl ScheduleZone {
         Self::of(db.get(name).map_err(|_| refused())?)
     }
 
-    /// `zone`, if it is an IANA zone.
+    /// `zone`, if it is an IANA zone that names a place.
     pub fn of(zone: TimeZone) -> Result<Self, ValidationError> {
         let Some(name) = zone.iana_name().map(str::to_owned) else {
             return Err(ValidationError::new(
@@ -79,6 +80,12 @@ impl ScheduleZone {
                 "must be an IANA time zone name, not a fixed offset",
             ));
         };
+        if !names_a_place(&name) {
+            return Err(ValidationError::new(
+                "time_zone",
+                "must be an IANA time zone name, for example Europe/London",
+            ));
+        }
         Ok(Self { zone, name })
     }
 
@@ -100,6 +107,29 @@ fn well_formed(name: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'+' | b'-' | b'/'))
         && name.split('/').all(|segment| !segment.is_empty())
+}
+
+/// Entries of a system zoneinfo directory that read as zones but name no place: `localtime`
+/// (the server's own zone, UTC in a container), `posixrules` (what POSIX `TZ` strings borrow
+/// their rules from) and `Factory` (a placeholder with no local time). jiff lists them among
+/// a database's zones too, so its list cannot tell them apart.
+const NOT_PLACES: [&str; 3] = ["Factory", "localtime", "posixrules"];
+
+/// Directories of a system zoneinfo directory that hold the database again: `posix/` as it
+/// is, `right/` with leap seconds counted, which Unix time does not count. jiff skips both in
+/// a directory it reads, but not under another case, and the lookup ignores case.
+const NOT_PLACE_DIRS: [&str; 2] = ["posix", "right"];
+
+/// Whether a zone's `name` names a place whose clock a broadcast follows. Lookups ignore
+/// ASCII case, so these comparisons do too.
+fn names_a_place(name: &str) -> bool {
+    let dir = name.split_once('/').map_or("", |(dir, _)| dir);
+    !NOT_PLACES
+        .iter()
+        .any(|entry| entry.eq_ignore_ascii_case(name))
+        && !NOT_PLACE_DIRS
+            .iter()
+            .any(|copy| copy.eq_ignore_ascii_case(dir))
 }
 
 /// A set of days of the week.

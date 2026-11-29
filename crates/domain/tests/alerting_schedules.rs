@@ -148,6 +148,60 @@ fn a_zone_name_out_of_shape_is_refused_even_where_the_database_has_it() {
 }
 
 #[test]
+fn a_zoneinfo_entry_that_is_no_time_zone_is_refused() {
+    // A system zoneinfo directory also holds `localtime` (the server's own zone, UTC in a
+    // container), `posixrules`, `Factory`, and the database again under `posix/` and `right/`;
+    // jiff answers `Etc/Unknown` from any database, with no IANA name. Each reads as a zone,
+    // and none is a place whose clock a broadcast follows. This database holds each of them,
+    // in either case.
+    let dir = std::env::temp_dir().join(format!("stonefly-not-zones-{}", std::process::id()));
+    let london = std::path::Path::new("/usr/share/zoneinfo/Europe/London");
+    let files = [
+        "Good_Zone",
+        "localtime",
+        "posixrules",
+        "FACTORY",
+        "POSIX/Europe/London",
+        "Right/Europe/London",
+    ];
+    for file in files {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::copy(london, path).unwrap();
+    }
+    let local = jiff::tz::TimeZoneDatabase::from_dir(&dir).unwrap();
+    let names = [
+        "Good_Zone",
+        "localtime",
+        "LOCALTIME",
+        "posixrules",
+        "Factory",
+        "factory",
+        "posix/Europe/London",
+        "right/Europe/London",
+        "Etc/Unknown",
+    ];
+    let known = names.map(|name| local.get(name).is_ok());
+    let parsed = names.map(|name| {
+        ScheduleZone::parse(name, &local)
+            .map(|zone| zone.name().to_owned())
+            .map_err(|error| error.field.into_owned())
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(known, [true; 9], "the database has each of them");
+    assert_eq!(parsed[0], Ok("Good_Zone".to_owned()));
+    for (name, parsed) in names.iter().zip(&parsed).skip(1) {
+        assert_eq!(parsed, &Err("time_zone".to_owned()), "{name}");
+    }
+    // The same names in the system database, where it has them, and jiff's unknown zone
+    // however it is made.
+    for name in &names[1..] {
+        assert!(ScheduleZone::parse(name, db()).is_err(), "{name}");
+    }
+    assert!(ScheduleZone::of(TimeZone::unknown()).is_err());
+}
+
+#[test]
 fn windows_are_checked() {
     let start = ts("2026-12-01T20:00:00Z");
     assert!(Window::once(start, start.checked_add(hours(2)).unwrap()).is_ok());
