@@ -362,10 +362,96 @@ impl Held {
     }
 }
 
+/// The threads the sessions' observations are made on.
+const SESSION_THREADS: u64 = 4;
+
+/// What one 2 s tick of one endpoint observes: its video round (the ladder every 30 s), its
+/// audio round, and a sample every 7.5 s; how many observations, and their JSON.
+fn observe(sink: &ObservationSink, endpoint: u64, tick: u64, at: Timestamp) -> (u64, u64) {
+    let newest = 1_000 + tick;
+    let video = round(endpoint, &VIDEO, tick.is_multiple_of(15), newest, at);
+    let audio = round(endpoint, &AUDIO, false, newest, at);
+    let mut made =
+        u64::try_from(video.item.observation_count() + audio.item.observation_count()).unwrap();
+    let mut json_made = json(&video) + json(&audio);
+    assert!(sink.emit(video));
+    assert!(sink.emit(audio));
+    // A sample every 7.5 s: in the ticks where a multiple of 7.5 s falls.
+    if (tick * 2 * 2) / 15 != ((tick + 1) * 2 * 2) / 15 {
+        let sample = sample(endpoint, newest, at);
+        json_made += json(&sample);
+        assert!(sink.emit(sample));
+        made += 1;
+    }
+    (made, json_made)
+}
+
+/// The sessions, on threads of their own as on the runtime's workers: the uploader frees on
+/// its thread what was allocated on theirs, the pattern an allocator's per-thread arenas may
+/// keep resident. The paused clock needs a runtime of one thread, so these stand in for the
+/// others.
+#[derive(Debug)]
+struct Sessions(Vec<SessionThread>);
+
+#[derive(Debug)]
+struct SessionThread {
+    ticks: std::sync::mpsc::Sender<(u64, Timestamp)>,
+    made: std::sync::mpsc::Receiver<(u64, u64)>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Sessions {
+    /// Each thread observes every `SESSION_THREADS`-th endpoint.
+    fn start(sink: &ObservationSink) -> Self {
+        let threads = (0..SESSION_THREADS)
+            .map(|first| {
+                let (ticks, tick_rx) = std::sync::mpsc::channel::<(u64, Timestamp)>();
+                let (made_tx, made) = std::sync::mpsc::channel();
+                let sink = sink.clone();
+                let thread = std::thread::spawn(move || {
+                    while let Ok((tick, at)) = tick_rx.recv() {
+                        let step = usize::try_from(SESSION_THREADS).unwrap();
+                        let observed = (first..ENDPOINTS)
+                            .step_by(step)
+                            .map(|endpoint| observe(&sink, endpoint, tick, at))
+                            .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+                        made_tx.send(observed).unwrap();
+                    }
+                });
+                SessionThread {
+                    ticks,
+                    made,
+                    thread,
+                }
+            })
+            .collect();
+        Self(threads)
+    }
+
+    /// One tick of every endpoint, made on the session threads; how many observations, and
+    /// their JSON.
+    fn tick(&self, tick: u64, at: Timestamp) -> (u64, u64) {
+        for thread in &self.0 {
+            thread.ticks.send((tick, at)).unwrap();
+        }
+        self.0
+            .iter()
+            .map(|thread| thread.made.recv().unwrap())
+            .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1))
+    }
+
+    fn stop(self) {
+        for SessionThread { ticks, thread, .. } in self.0 {
+            drop(ticks);
+            thread.join().unwrap();
+        }
+    }
+}
+
 /// Every 2 s of an outage of `outage`, each endpoint's video round (the ladder every 30 s) and
-/// audio round, and a sample every 7.5 s: 8.33 observations an endpoint every 2 s, 1,250 a
-/// second for 300. The plane is down throughout; the buffer is read at the end, when the
-/// oldest it holds are just under the 5-minute age limit.
+/// audio round, and a sample every 7.5 s, made on the session threads: 8.33 observations an
+/// endpoint every 2 s, 1,250 a second for 300. The plane is down throughout; the buffer is
+/// read at the end, when the oldest it holds are just under the 5-minute age limit.
 async fn fill(settings: UploaderSettings, outage: Duration) -> Held {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
@@ -391,6 +477,7 @@ async fn fill(settings: UploaderSettings, outage: Duration) -> Held {
     let uploader = Uploader::new(link, events, settings);
     let stop = CancellationToken::new();
     let task = tokio::spawn(uploader.clone().run(receiver, stop.clone()));
+    let sessions = Sessions::start(&sink);
     tokio::time::sleep(Duration::from_millis(10)).await;
     let resident_before = resident();
 
@@ -398,30 +485,15 @@ async fn fill(settings: UploaderSettings, outage: Duration) -> Held {
     let mut json_made = 0_u64;
     let ticks = outage.as_secs() / 2;
     for tick in 0..ticks {
-        let at = clock.now();
-        let newest = 1_000 + tick;
-        for endpoint in 0..ENDPOINTS {
-            let video = round(endpoint, &VIDEO, tick.is_multiple_of(15), newest, at);
-            let audio = round(endpoint, &AUDIO, false, newest, at);
-            emitted +=
-                u64::try_from(video.item.observation_count() + audio.item.observation_count())
-                    .unwrap();
-            json_made += json(&video) + json(&audio);
-            assert!(sink.emit(video));
-            assert!(sink.emit(audio));
-            // A sample every 7.5 s: in the ticks where a multiple of 7.5 s falls.
-            if (tick * 2 * 2) / 15 != ((tick + 1) * 2 * 2) / 15 {
-                let sample = sample(endpoint, newest, at);
-                json_made += json(&sample);
-                assert!(sink.emit(sample));
-                emitted += 1;
-            }
-        }
+        let (made, json) = sessions.tick(tick, clock.now());
+        emitted += made;
+        json_made += json;
         // Lets the uploader take what the queue holds before the next tick.
         tokio::time::sleep(Duration::from_secs(1)).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     let resident_after = resident();
+    sessions.stop();
     let rendered = handle.render();
     let gauge = |name: &str| -> u64 {
         let value = rendered
