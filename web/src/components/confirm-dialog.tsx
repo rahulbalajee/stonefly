@@ -1,6 +1,13 @@
-import { AlertDialog } from "@base-ui/react/alert-dialog";
 import type { ReactNode } from "react";
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+} from "./ui/alert-dialog";
 import { Button, buttonVariants } from "./ui/button";
+import { DialogFooter, DialogHeader } from "./ui/dialog";
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -29,27 +36,22 @@ export function ConfirmDialog({
   error,
 }: ConfirmDialogProps) {
   return (
-    <AlertDialog.Root open={open} onOpenChange={onOpenChange}>
-      <AlertDialog.Portal>
-        <AlertDialog.Backdrop className="fixed inset-0 bg-black/40" />
-        <AlertDialog.Popup className="fixed top-1/2 left-1/2 flex w-[32rem] max-w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 flex-col gap-4 rounded-lg border border-line bg-surface p-5 text-foreground shadow-lg">
-          <div className="flex flex-col gap-1.5">
-            <AlertDialog.Title className="text-base font-semibold">{title}</AlertDialog.Title>
-            <AlertDialog.Description className="text-sm text-muted">
-              {description}
-            </AlertDialog.Description>
-          </div>
-          {error}
-          <div className="flex flex-wrap justify-end gap-2">
-            <AlertDialog.Close className={buttonVariants({ variant: "outline" })}>
-              Cancel
-            </AlertDialog.Close>
-            <Button variant="danger" disabled={busy} onClick={onConfirm}>
-              {busy ? busyLabel : confirmLabel}
-            </Button>
-          </div>
-        </AlertDialog.Popup>
-      </AlertDialog.Portal>
-    </AlertDialog.Root>
+    <AlertDialog open={open} onOpenChange={onOpenChange}>
+      <AlertDialogContent>
+        <DialogHeader>
+          <AlertDialogTitle>{title}</AlertDialogTitle>
+          <AlertDialogDescription>{description}</AlertDialogDescription>
+        </DialogHeader>
+        {error}
+        <DialogFooter>
+          <AlertDialogClose className={buttonVariants({ variant: "outline" })}>
+            Cancel
+          </AlertDialogClose>
+          <Button variant="danger" disabled={busy} onClick={onConfirm}>
+            {busy ? busyLabel : confirmLabel}
+          </Button>
+        </DialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }
