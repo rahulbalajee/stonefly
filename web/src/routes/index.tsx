@@ -355,7 +355,7 @@ function StreamList({ live }: { live: LiveSnapshot }) {
   const filtered = labels !== "" || statuses.length > 0;
 
   return (
-    <Card aria-labelledby="streams-heading">
+    <Card id="streams" aria-labelledby="streams-heading" className="scroll-mt-20">
       <div className="flex flex-col gap-4 border-b border-line px-5 py-4">
         <h2 id="streams-heading" className="text-base font-semibold">
           Streams

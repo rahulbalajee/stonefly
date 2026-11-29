@@ -63,6 +63,42 @@ describe("app shell", () => {
     );
   });
 
+  it("lists the sections that exist today, in order", async () => {
+    renderApp(shellApi);
+    const nav = await screen.findByRole("navigation", { name: "Main" });
+    expect(
+      within(nav)
+        .getAllByRole("link")
+        .map((link) => link.textContent),
+    ).toEqual(["Overview", "Streams", "Settings"]);
+    // There is no list page of streams yet: the section opens the overview's list of them.
+    expect(within(nav).getByRole("link", { name: "Streams" })).toHaveAttribute("href", "/#streams");
+    expect(within(nav).getByRole("link", { name: "Streams" })).not.toHaveAttribute("aria-current");
+  });
+
+  it("marks the Streams section as current on a stream's pages, and the overview not", async () => {
+    renderApp(shellApi, "/streams/new");
+    await screen.findByRole("heading", { name: "Add stream", level: 1 });
+    const nav = screen.getByRole("navigation", { name: "Main" });
+    expect(within(nav).getByRole("link", { name: "Streams" })).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+    expect(within(nav).getByRole("link", { name: "Overview" })).not.toHaveAttribute("aria-current");
+  });
+
+  it("keeps the navigation and the live state in one header, and the page in main", async () => {
+    renderApp(shellApi);
+    const nav = await screen.findByRole("navigation", { name: "Main" });
+    const header = screen.getByRole("banner");
+    expect(header).toContainElement(nav);
+    expect(header).toContainElement(screen.getByRole("button", { name: "Display settings" }));
+    expect(screen.getByRole("main")).toContainElement(
+      screen.getByRole("heading", { name: "Overview", level: 1 }),
+    );
+    expect(screen.getByRole("link", { name: "Skip to content" })).toHaveAttribute("href", "#main");
+  });
+
   it("explains a server outage with the detail and the request id", async () => {
     renderApp(() => problem(503, "unavailable", "a dependency is unavailable", "req-42"));
 

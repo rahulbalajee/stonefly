@@ -26,15 +26,15 @@ export function UserBadge() {
   }
   const { display_name: name, email, role } = me.data;
   return (
-    <div className="flex items-center gap-2.5" title={email}>
+    <div className="flex min-w-0 items-center gap-2.5" title={email}>
       <span
         aria-hidden="true"
-        className="flex size-8 items-center justify-center rounded-full bg-accent text-xs font-semibold text-accent-foreground"
+        className="flex size-8 shrink-0 items-center justify-center rounded-full bg-accent text-xs font-bold text-accent-foreground"
       >
         {initials(name)}
       </span>
-      <span className="hidden flex-col leading-tight sm:flex">
-        <span className="text-sm font-medium" data-testid="user-name">
+      <span className="hidden min-w-0 flex-col leading-tight sm:flex">
+        <span className="truncate text-sm font-semibold" data-testid="user-name">
           {name}
         </span>
         <span className="text-xs text-muted">{ROLE_LABELS[role]}</span>
