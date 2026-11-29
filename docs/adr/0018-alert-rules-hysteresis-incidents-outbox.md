@@ -140,7 +140,9 @@ resolved with its secret. ADR 0019 (PR 2.5) records the delivery side.
   sessions: 370 healthy sessions and the pinned out-of-step alias open no incident (42 of the
   healthy sessions go degraded for less than its hold), and 180 broken ones (a stall, an
   unreachable origin, a 0.85x starve ended by an encoder restart) open exactly one "Stream
-  down" incident each and resolve it, and no "Stream degraded" one.
+  down" incident each and resolve it, and no "Stream degraded" one; 12 degraded spells of five
+  minutes open exactly one "Stream degraded" incident each, at least 120 s in, and resolve it
+  at least 120 s after.
 - "Stream down" pages 10 s after the probe calls a stream down, on top of the probe's own
   timing; a stream down for less than 10 s never pages. An operator who wants faster pages
   shortens the hold and accepts the alias.
