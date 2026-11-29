@@ -195,6 +195,15 @@ pub struct LiveSpan {
     pub end: Timestamp,
 }
 
+/// A live span with the graces at its edges: the schedule's, or less on an occurrence a
+/// spring-forward change shortened (see [`ScheduleSpec::new`]).
+#[derive(Debug, Clone, Copy)]
+struct Graced {
+    span: LiveSpan,
+    start_grace: SignedDuration,
+    end_grace: SignedDuration,
+}
+
 /// The part of a schedule that decides the expectation: zone, windows and graces, validated
 /// together.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,7 +223,11 @@ impl ScheduleSpec {
 
     /// At least one window and at most [`Self::MAX_WINDOWS`]; each grace from zero to
     /// [`Self::MAX_GRACE`], and both together shorter than every window, so each window
-    /// judges the stream for some time.
+    /// judges the stream for some time. A weekly occurrence that a spring-forward change makes
+    /// shorter in real time than its local duration has both graces shrunk in the same
+    /// proportion, so it is judged for the same share of itself as on paper and never for
+    /// none of it: refusing such windows instead would need the zone's largest shift (two
+    /// hours in Antarctica/Troll) added to the graces, refusing every weekly window of an hour.
     pub fn new(
         zone: ScheduleZone,
         windows: Vec<Window>,
@@ -304,6 +317,7 @@ impl ScheduleSpec {
     pub fn spans(&self, from: Timestamp, to: Timestamp) -> Vec<LiveSpan> {
         self.merged(after(from, -LOOKBACK), after(to, LOOKAHEAD))
             .into_iter()
+            .map(|graced| graced.span)
             .filter(|span| span.end > from && span.start < to)
             .collect()
     }
@@ -313,9 +327,16 @@ impl ScheduleSpec {
         let horizon = after(at, LOOKAHEAD);
         let spans = self.merged(after(at, -LOOKBACK), horizon);
         let within = |instant: Timestamp| (instant < horizon).then_some(instant);
-        if let Some(span) = spans.iter().find(|span| span.start <= at && at < span.end) {
-            let judged_from = after(span.start, self.start_grace);
-            let judged_until = after(span.end, -self.end_grace);
+        if let Some(Graced {
+            span,
+            start_grace,
+            end_grace,
+        }) = spans
+            .iter()
+            .find(|graced| graced.span.start <= at && at < graced.span.end)
+        {
+            let judged_from = after(span.start, *start_grace);
+            let judged_until = after(span.end, -*end_grace);
             let judged = judged_from <= at && at < judged_until;
             let next = [judged_from, judged_until, span.end]
                 .into_iter()
@@ -330,41 +351,56 @@ impl ScheduleSpec {
         let since = spans
             .iter()
             .rev()
-            .find(|span| span.end <= at)
-            .map(|span| span.end);
+            .find(|graced| graced.span.end <= at)
+            .map(|graced| graced.span.end);
         let until = spans
             .iter()
-            .find(|span| span.start > at)
-            .and_then(|span| within(span.start));
+            .find(|graced| graced.span.start > at)
+            .and_then(|graced| within(graced.span.start));
         Expectation::off(since, until)
     }
 
     /// Every occurrence of a window that reaches into `[from, to)`, merged where they overlap
-    /// or touch, in time order.
-    fn merged(&self, from: Timestamp, to: Timestamp) -> Vec<LiveSpan> {
-        let mut occurrences: Vec<LiveSpan> = self
+    /// or touch, in time order. A merged span takes the start grace of the occurrence that
+    /// starts it and the end grace of the one that ends it, the smaller on a tie.
+    fn merged(&self, from: Timestamp, to: Timestamp) -> Vec<Graced> {
+        let mut occurrences: Vec<Graced> = self
             .windows
             .iter()
             .flat_map(|window| self.occurrences(window, from, to))
-            .filter(|span| span.end > from && span.start < to)
+            .filter(|graced| graced.span.end > from && graced.span.start < to)
             .collect();
-        occurrences.sort_by_key(|span| (span.start, span.end));
-        let mut merged: Vec<LiveSpan> = Vec::with_capacity(occurrences.len());
-        for span in occurrences {
+        occurrences.sort_by_key(|graced| (graced.span.start, graced.span.end));
+        let mut merged: Vec<Graced> = Vec::with_capacity(occurrences.len());
+        for next in occurrences {
             match merged.last_mut() {
-                Some(last) if span.start <= last.end => last.end = last.end.max(span.end),
-                Some(_) | None => merged.push(span),
+                Some(last) if next.span.start <= last.span.end => {
+                    if next.span.start == last.span.start {
+                        last.start_grace = last.start_grace.min(next.start_grace);
+                    }
+                    if next.span.end > last.span.end {
+                        last.span.end = next.span.end;
+                        last.end_grace = next.end_grace;
+                    } else if next.span.end == last.span.end {
+                        last.end_grace = last.end_grace.min(next.end_grace);
+                    }
+                }
+                Some(_) | None => merged.push(next),
             }
         }
         merged
     }
 
-    /// The occurrences of `window` that may reach into `[from, to)`.
-    fn occurrences(&self, window: &Window, from: Timestamp, to: Timestamp) -> Vec<LiveSpan> {
+    /// The occurrences of `window` that may reach into `[from, to)`, each with its graces.
+    fn occurrences(&self, window: &Window, from: Timestamp, to: Timestamp) -> Vec<Graced> {
         match window {
-            Window::Once { start, end } => vec![LiveSpan {
-                start: *start,
-                end: *end,
+            Window::Once { start, end } => vec![Graced {
+                span: LiveSpan {
+                    start: *start,
+                    end: *end,
+                },
+                start_grace: self.start_grace,
+                end_grace: self.end_grace,
             }],
             Window::Weekly {
                 days,
@@ -381,7 +417,16 @@ impl ScheduleSpec {
                 let mut date = first;
                 while date <= last {
                     if days.contains(date.weekday()) {
-                        out.extend(occurrence(zone, date.to_datetime(*start), *duration));
+                        out.extend(occurrence(zone, date.to_datetime(*start), *duration).map(
+                            |span| {
+                                let real = span.end.duration_since(span.start);
+                                Graced {
+                                    span,
+                                    start_grace: shrunk(self.start_grace, real, *duration),
+                                    end_grace: shrunk(self.end_grace, real, *duration),
+                                }
+                            },
+                        ));
                     }
                     let Ok(next) = date.tomorrow() else { break };
                     date = next;
@@ -390,6 +435,21 @@ impl ScheduleSpec {
             }
         }
     }
+}
+
+/// `grace` scaled by the share of its local `duration` an occurrence lasts in `real` time, when
+/// a spring-forward change shortened it; whole otherwise. Since the graces together are shorter
+/// than the duration, they stay shorter than the occurrence, which is judged for some time.
+fn shrunk(grace: SignedDuration, real: SignedDuration, duration: SignedDuration) -> SignedDuration {
+    if real >= duration {
+        return grace;
+    }
+    grace
+        .as_nanos()
+        .checked_mul(real.as_nanos())
+        .and_then(|scaled| scaled.checked_div(duration.as_nanos()))
+        .and_then(|nanos| i64::try_from(nanos).ok())
+        .map_or(grace, SignedDuration::from_nanos)
 }
 
 /// The occurrence of a weekly window starting at local `start` for `duration` of local time.

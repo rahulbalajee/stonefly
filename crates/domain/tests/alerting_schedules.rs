@@ -752,3 +752,96 @@ fn an_incident_open_at_the_end_of_its_window_resolves_as_the_schedule_ends() {
         ]
     );
 }
+
+// --- a window a spring-forward change shortens ------------------------------------------------
+
+/// Sunday 00:00 in London for two hours, an hour's start grace and half an hour's end grace:
+/// valid on paper (two hours against an hour and a half), but on 2026-03-29 the clocks skip
+/// from 01:00 to 02:00, so the window lasts one real hour, no longer than both graces.
+fn short_sunday() -> ScheduleSpec {
+    spec(
+        "Europe/London",
+        vec![weekly(&[Weekday::Sunday], time(0, 0, 0, 0), hours(2))],
+        3600,
+        1800,
+    )
+}
+
+#[test]
+fn a_window_a_spring_forward_change_shortens_is_still_judged() {
+    // The occurrence lasts half its local duration, so each grace is halved: judged from
+    // 00:30 to 00:45 UTC instead of never.
+    let london = short_sunday();
+    assert_eq!(
+        span_at(&london, ts("2026-03-29T00:30:00Z")),
+        LiveSpan {
+            start: ts("2026-03-29T00:00:00Z"),
+            end: ts("2026-03-29T01:00:00Z")
+        }
+    );
+    let start = london.expectation_at(ts("2026-03-29T00:00:00Z"));
+    assert!(!start.judged());
+    assert_eq!(start.next_boundary(), Some(ts("2026-03-29T00:30:00Z")));
+    let judged = london.expectation_at(ts("2026-03-29T00:40:00Z"));
+    assert!(judged.judged(), "a stream that dies at 00:40 must page");
+    assert_eq!(judged.next_boundary(), Some(ts("2026-03-29T00:45:00Z")));
+    assert!(!london.expectation_at(ts("2026-03-29T00:45:00Z")).judged());
+    // A week earlier, on GMT, the window keeps its two hours and its whole graces.
+    assert!(!london.expectation_at(ts("2026-03-22T00:59:59Z")).judged());
+    assert!(london.expectation_at(ts("2026-03-22T01:00:00Z")).judged());
+    assert!(!london.expectation_at(ts("2026-03-22T01:30:00Z")).judged());
+    // And in autumn the window lasts three real hours with its graces whole.
+    assert!(!london.expectation_at(ts("2026-10-24T23:59:59Z")).judged());
+    assert!(london.expectation_at(ts("2026-10-25T00:00:00Z")).judged());
+    assert!(!london.expectation_at(ts("2026-10-25T01:30:00Z")).judged());
+}
+
+#[test]
+fn a_stream_that_never_starts_on_the_spring_forward_day_pages() {
+    let changes = [(ts("2026-03-28T23:00:00Z"), Status::Down)];
+    assert_eq!(
+        judge(
+            &short_sunday(),
+            &changes,
+            ts("2026-03-28T23:30:00Z"),
+            ts("2026-03-29T01:30:00Z")
+        ),
+        [
+            opened("2026-03-29T00:30:10Z"),
+            Transition::Resolved {
+                incident: IncidentId::from_uuid(Uuid::from_u128(1)),
+                at: ts("2026-03-29T00:45:00Z"),
+                resolution: Resolution::ScheduleEnded
+            }
+        ]
+    );
+}
+
+#[test]
+fn a_shortened_occurrence_merged_with_another_window_keeps_the_graces_at_its_edges() {
+    // Sunday 00:00 for four hours lasts three real hours on 2026-03-29, so its graces are three
+    // quarters of the schedule's: 45 and 22.5 minutes. A one-off window from the same start,
+    // ended sooner, merges into it: the smaller start grace of the two applies, and the end
+    // grace is the one of the occurrence that ends the span.
+    let overrun = Window::once(ts("2026-03-29T00:00:00Z"), ts("2026-03-29T01:40:00Z")).unwrap();
+    let london = spec(
+        "Europe/London",
+        vec![
+            weekly(&[Weekday::Sunday], time(0, 0, 0, 0), hours(4)),
+            overrun,
+        ],
+        3600,
+        1800,
+    );
+    assert_eq!(
+        span_at(&london, ts("2026-03-29T01:00:00Z")),
+        LiveSpan {
+            start: ts("2026-03-29T00:00:00Z"),
+            end: ts("2026-03-29T03:00:00Z")
+        }
+    );
+    assert!(!london.expectation_at(ts("2026-03-29T00:44:59Z")).judged());
+    assert!(london.expectation_at(ts("2026-03-29T00:45:00Z")).judged());
+    assert!(london.expectation_at(ts("2026-03-29T02:37:29Z")).judged());
+    assert!(!london.expectation_at(ts("2026-03-29T02:37:30Z")).judged());
+}
