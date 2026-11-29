@@ -5,6 +5,7 @@ use super::{
     StreamFormat,
 };
 use crate::identity::TenantId;
+use crate::probe::ProfileKind;
 
 /// Everything needed to create an endpoint.
 #[derive(Debug, Clone)]
@@ -205,16 +206,47 @@ impl Endpoint {
         self.version
     }
 
-    /// Whether `next` probes another stream than this endpoint, or judges it by other rules:
-    /// its source (the URL and how it is resolved), its format or its probe profile differ.
-    /// The endpoint's stored measurements describe what this configuration read, so an update
-    /// to `next` starts them afresh and fences the sessions still running this one (ADR 0015).
-    /// The name, the labels and `enabled` change neither what is read nor how, and neither
-    /// does the auth profile: a credential decides whether the origin answers, not what the
-    /// stream is, and its measurements stay true under another one.
-    pub fn probes_differently(&self, next: &Self) -> bool {
-        self.source != next.source
-            || self.format != next.format
-            || self.probe_profile_id != next.probe_profile_id
+    /// What an update to `next` changes of how this endpoint is probed, if anything (ADR 0015):
+    /// its source (the URL and how it is resolved) or its format, which decide what is read,
+    /// or only its probe profile, which probes differently when it is of another kind
+    /// ([`ProbingChange::probes_differently`]). The endpoint's stored measurements describe
+    /// what this configuration read, so an update that probes differently starts them afresh
+    /// and fences the sessions still running this one. The name, the labels and `enabled`
+    /// change neither what is read nor how, and neither does the auth profile: a credential
+    /// decides whether the origin answers, not what the stream is, and its measurements stay
+    /// true under another one.
+    pub fn probing_change(&self, next: &Self) -> Option<ProbingChange> {
+        if self.source != next.source || self.format != next.format {
+            Some(ProbingChange::Reads)
+        } else if self.probe_profile_id != next.probe_profile_id {
+            Some(ProbingChange::Profile)
+        } else {
+            None
+        }
+    }
+}
+
+/// What an endpoint update changes of how the endpoint is probed
+/// ([`Endpoint::probing_change`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbingChange {
+    /// Another source or format: another stream, or another reader, whatever the profiles.
+    Reads,
+    /// Another probe profile, and nothing else that probing depends on.
+    Profile,
+}
+
+impl ProbingChange {
+    /// Whether the endpoint is probed differently after the change, leaving a probe profile of
+    /// kind `from` for one of kind `to`. Profiles of one kind use that kind's probing (what an
+    /// agent fetches and the thresholds the checks use) and differ in check severities only,
+    /// so a move between them changes how findings are judged, as editing a profile's
+    /// severities does, and every measurement stays true. Another kind fetches other
+    /// renditions or segments.
+    pub fn probes_differently(self, from: ProfileKind, to: ProfileKind) -> bool {
+        match self {
+            Self::Reads => true,
+            Self::Profile => from != to,
+        }
     }
 }

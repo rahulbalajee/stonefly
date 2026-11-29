@@ -8,8 +8,8 @@ use stonefly_application::ports::{
 };
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{
-    AuthProfileId, ChannelId, Endpoint, EndpointId, EndpointName, ProbeProfileId, StoredEndpoint,
-    StreamFormat,
+    AuthProfileId, ChannelId, Endpoint, EndpointId, EndpointName, ProbeProfileId, ProbingChange,
+    StoredEndpoint, StreamFormat,
 };
 use uuid::Uuid;
 
@@ -20,7 +20,7 @@ use crate::rows::{
     fetch_limit, labels_from_json, labels_to_json, page, refusal, selector_to_json,
     source_from_columns, source_to_columns, violates,
 };
-use crate::state;
+use crate::state::{self, profile_from};
 
 const LIVE_NAME: &str = "endpoints_live_name";
 
@@ -179,6 +179,36 @@ async fn restart_probing(
     state::reconfigure(conn, endpoint.tenant_id(), endpoint.id(), at, restart.ids).await
 }
 
+/// Whether `change` probes `endpoint` differently from its stored configuration (ADR 0015),
+/// by the kinds of the probe profile the stored row names and of the one `endpoint` takes.
+/// Read under the endpoint's row lock and before the row is written, so the first is the
+/// profile the update leaves. A profile's kind never changes once it exists (0010), so
+/// neither profile needs a lock of its own for this; the new one is held by [`refusal`] all
+/// the same.
+async fn probes_differently(
+    conn: &mut PgConnection,
+    endpoint: &Endpoint,
+    change: ProbingChange,
+) -> Result<bool, RepoError> {
+    let kinds = sqlx::query!(
+        "select stored.kind as stored_kind, taken.kind as taken_kind
+           from endpoints e
+           join probe_profiles stored on stored.id = e.probe_profile_id
+           join probe_profiles taken on taken.id = $3
+          where e.tenant_id = $1 and e.id = $2",
+        endpoint.tenant_id().as_uuid(),
+        endpoint.id().as_uuid(),
+        endpoint.probe_profile_id().as_uuid(),
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(change.probes_differently(
+        profile_from(&kinds.stored_kind)?,
+        profile_from(&kinds.taken_kind)?,
+    ))
+}
+
 #[async_trait]
 impl EndpointRepository for PgEndpointRepository {
     async fn get(&self, tenant: TenantId, id: EndpointId) -> Result<Option<Endpoint>, RepoError> {
@@ -279,6 +309,13 @@ impl EndpointRepository for PgEndpointRepository {
         if let Some(refusal) = refusal(&mut tx, endpoint, false).await? {
             return Ok(EndpointUpdate::plain(refusal));
         }
+        // Before the row is written, so the stored profile is the one the endpoint leaves.
+        let restart = match restart {
+            Some(restart) if probes_differently(&mut tx, endpoint, restart.change).await? => {
+                Some(restart)
+            }
+            _ => None,
+        };
         let (source_kind, source_config) = source_to_columns(endpoint.source());
         // Scoped by tenant again, after the lock that already was.
         let updated = sqlx::query!(

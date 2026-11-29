@@ -115,15 +115,16 @@ impl EndpointState {
         )
     }
 
-    /// A fresh state for an endpoint whose probe configuration changed (another source, format
-    /// or probe profile, [`Endpoint::probes_differently`]): what was measured describes the old
-    /// configuration, so nothing of it is kept, and the endpoint reads unknown until the checks
-    /// have measured the new one, never down, or up, on the old one's measurements.
+    /// A fresh state for an endpoint whose probe configuration changed (another source or
+    /// format, or a probe profile of another kind, [`Endpoint::probing_change`]): what was
+    /// measured describes the old configuration, so nothing of it is kept, and the endpoint
+    /// reads unknown until the checks have measured the new one, never down, or up, on the old
+    /// one's measurements.
     ///
     /// As [`Self::resume`], with the change to unknown stamped `changed_at`, when the new
     /// configuration was stored (never before the status it leaves began).
     ///
-    /// [`Endpoint::probes_differently`]: crate::monitoring::Endpoint::probes_differently
+    /// [`Endpoint::probing_change`]: crate::monitoring::Endpoint::probing_change
     pub fn reconfigured(
         status: Status,
         status_since: Option<Timestamp>,

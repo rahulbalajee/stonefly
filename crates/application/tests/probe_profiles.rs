@@ -530,6 +530,97 @@ async fn changing_a_profile_restarts_no_endpoints_probing() {
     assert!(h.store.restarted().is_empty());
 }
 
+/// A move between probe profiles of one kind changes how the endpoint is judged and nothing
+/// the agent fetches, so its probing goes on, in every direction. A move to another kind
+/// starts it afresh, and so does a new URL in the same update as a move of one kind.
+#[tokio::test]
+async fn only_a_move_to_another_kind_of_profile_restarts_the_probing() {
+    let h = harness();
+    let wall = h
+        .profiles
+        .create(
+            &operator(),
+            create(
+                "Wall clock",
+                &[(CheckKind::TimestampsAhead, Severity::Degraded)],
+            ),
+        )
+        .await
+        .unwrap();
+    let cadence = h
+        .profiles
+        .create(
+            &operator(),
+            create(
+                "Cadence",
+                &[(CheckKind::CadenceIrregular, Severity::Degraded)],
+            ),
+        )
+        .await
+        .unwrap();
+    let premium = h
+        .profiles
+        .create(
+            &operator(),
+            CreateProbeProfile {
+                kind: ProfileKind::Full,
+                ..create("Premium", &[])
+            },
+        )
+        .await
+        .unwrap();
+    endpoint_on(&h, ProbeProfileId::STANDARD).await.unwrap();
+    let endpoint = h
+        .endpoints
+        .list(
+            &operator(),
+            &Default::default(),
+            stonefly_application::ports::PageRequest {
+                after: None,
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap()
+        .items
+        .remove(0);
+    let mut version = endpoint.version();
+    let mut update = async |changes: EndpointChanges| {
+        let updated = h
+            .endpoints
+            .update(
+                &operator(),
+                endpoint.id(),
+                UpdateEndpoint { version, changes },
+            )
+            .await
+            .unwrap();
+        version = updated.endpoint.version();
+        h.store.restarted().len()
+    };
+    let to = |profile: ProbeProfileId| EndpointChanges {
+        probe_profile_id: Some(profile),
+        ..EndpointChanges::default()
+    };
+
+    // Built-in to profile, profile to profile, profile to built-in: all Standard.
+    for profile in [wall.id(), cadence.id(), ProbeProfileId::STANDARD] {
+        assert_eq!(update(to(profile)).await, 0, "{profile}");
+    }
+    // Standard to Full, then the Full built-in: one restart, for the first.
+    assert_eq!(update(to(premium.id())).await, 1);
+    assert_eq!(update(to(ProbeProfileId::FULL)).await, 1);
+    // Back to a profile of the Full kind, with a new URL.
+    let moved_and_new_url = EndpointChanges {
+        source: Some(EndpointSource::Static {
+            url: PlaybackUrl::parse("https://cdn.example.com/b.m3u8").unwrap(),
+        }),
+        ..to(premium.id())
+    };
+    assert_eq!(update(moved_and_new_url).await, 2);
+    assert_eq!(h.store.restarted(), [endpoint.id(), endpoint.id()]);
+}
+
 #[test]
 fn a_viewer_lists_every_check_kind_in_the_order_reasons_are_chosen() {
     let h = harness();

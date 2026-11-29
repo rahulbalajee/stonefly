@@ -27,8 +27,8 @@ use stonefly_domain::monitoring::{
     AllowedHosts, AuthProfile, AuthProfileId, AuthProfileName, Channel, ChannelChanges, ChannelId,
     ChannelName, Credential, CredentialSummary, Endpoint, EndpointChanges, EndpointId,
     EndpointName, EndpointSource, LabelSelector, Labels, NamedProbeProfile, NewAuthProfile,
-    NewChannel, NewEndpoint, PlaybackUrl, ProbeProfileId, StaticCredential, StoredAuthProfile,
-    StreamFormat,
+    NewChannel, NewEndpoint, PlaybackUrl, ProbeProfileId, ProbingChange, StaticCredential,
+    StoredAuthProfile, StreamFormat,
 };
 use stonefly_infra_crypto::{AesGcmCipher, LocalKey};
 use stonefly_infra_postgres::{
@@ -806,6 +806,7 @@ async fn another_tenant_can_neither_change_nor_delete_a_row(pool: PgPool) {
                 1,
                 &audit(201, tenant(OTHER), "x"),
                 Some(ProbeRestart {
+                    change: ProbingChange::Reads,
                     ids: &SequentialIds::default(),
                 }),
             )

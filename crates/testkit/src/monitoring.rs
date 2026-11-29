@@ -451,6 +451,18 @@ impl EndpointRepository for InMemoryMonitoringStore {
         if state.endpoint_name_taken(endpoint) {
             return Ok(EndpointUpdate::plain(WriteOutcome::NameTaken));
         }
+        // As the database does, by the kinds of the profile left and the one taken.
+        let tenant = endpoint.tenant_id();
+        let kind = |id: ProbeProfileId| {
+            state
+                .visible_probe_profile(tenant, id.as_uuid())
+                .map(|profile| profile.kind())
+        };
+        let restart = restart.filter(|restart| {
+            kind(current.probe_profile_id())
+                .zip(kind(endpoint.probe_profile_id()))
+                .is_none_or(|(from, to)| restart.change.probes_differently(from, to))
+        });
         state.endpoints.insert(
             endpoint.id().as_uuid(),
             Row {
