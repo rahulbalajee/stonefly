@@ -857,6 +857,70 @@ fn a_window_a_spring_forward_change_shortens_is_still_judged() {
     assert!(!london.expectation_at(ts("2026-10-24T23:59:59Z")).judged());
     assert!(london.expectation_at(ts("2026-10-25T00:00:00Z")).judged());
     assert!(!london.expectation_at(ts("2026-10-25T01:30:00Z")).judged());
+    // Graces exactly as long as the occurrence would leave none of it judged: they shrink too.
+    let exact = spec(
+        "Europe/London",
+        vec![weekly(&[Weekday::Sunday], time(0, 0, 0, 0), hours(2))],
+        1800,
+        1800,
+    );
+    assert!(!exact.expectation_at(ts("2026-03-29T00:14:59Z")).judged());
+    assert!(exact.expectation_at(ts("2026-03-29T00:15:00Z")).judged());
+    assert!(!exact.expectation_at(ts("2026-03-29T00:45:00Z")).judged());
+}
+
+#[test]
+fn an_overnight_window_the_change_shortens_keeps_graces_that_still_fit() {
+    // Saturday 22:00 to Sunday 06:00 in London with ten minutes of grace at each end lasts
+    // seven real hours on the spring-forward night, far longer than both graces. The change at
+    // 01:00 has nothing to do with how late the stream starts, so a stream up nine minutes
+    // late is inside the grace the operator chose, as on any other night.
+    let overnight = spec(
+        "Europe/London",
+        vec![weekly(&[Weekday::Saturday], time(22, 0, 0, 0), hours(8))],
+        600,
+        600,
+    );
+    assert_eq!(
+        span_at(&overnight, ts("2026-03-29T01:00:00Z")),
+        LiveSpan {
+            start: ts("2026-03-28T22:00:00Z"),
+            end: ts("2026-03-29T05:00:00Z")
+        }
+    );
+    assert!(
+        !overnight
+            .expectation_at(ts("2026-03-28T22:09:59Z"))
+            .judged()
+    );
+    assert!(
+        overnight
+            .expectation_at(ts("2026-03-28T22:10:00Z"))
+            .judged()
+    );
+    assert!(
+        overnight
+            .expectation_at(ts("2026-03-29T04:49:59Z"))
+            .judged()
+    );
+    assert!(
+        !overnight
+            .expectation_at(ts("2026-03-29T04:50:00Z"))
+            .judged()
+    );
+    let nine_minutes_late = [
+        (ts("2026-03-28T21:00:00Z"), Status::Down),
+        (ts("2026-03-28T22:09:00Z"), Status::Up),
+    ];
+    assert_eq!(
+        judge(
+            &overnight,
+            &nine_minutes_late,
+            ts("2026-03-28T21:30:00Z"),
+            ts("2026-03-28T23:00:00Z")
+        ),
+        []
+    );
 }
 
 #[test]
@@ -882,29 +946,23 @@ fn a_stream_that_never_starts_on_the_spring_forward_day_pages() {
 
 #[test]
 fn a_shortened_occurrence_merged_with_another_window_keeps_the_graces_at_its_edges() {
-    // Sunday 00:00 for four hours lasts three real hours on 2026-03-29, so its graces are three
-    // quarters of the schedule's: 45 and 22.5 minutes. A one-off window from the same start,
-    // ended sooner, merges into it: the smaller start grace of the two applies, and the end
-    // grace is the one of the occurrence that ends the span.
+    // The short Sunday lasts one real hour on 2026-03-29, less than its hour and a half of
+    // graces, so they shrink to 30 and 15 minutes. A one-off window from the same start, ended
+    // later, merges into it: the smaller start grace of the two applies, and the end grace is
+    // the one of the occurrence that ends the span, the one-off's whole 30 minutes.
     let overrun = Window::once(ts("2026-03-29T00:00:00Z"), ts("2026-03-29T01:40:00Z")).unwrap();
-    let london = spec(
-        "Europe/London",
-        vec![
-            weekly(&[Weekday::Sunday], time(0, 0, 0, 0), hours(4)),
-            overrun,
-        ],
-        3600,
-        1800,
-    );
+    let mut windows = short_sunday().windows().to_vec();
+    windows.push(overrun);
+    let london = spec("Europe/London", windows, 3600, 1800);
     assert_eq!(
-        span_at(&london, ts("2026-03-29T01:00:00Z")),
+        span_at(&london, ts("2026-03-29T00:30:00Z")),
         LiveSpan {
             start: ts("2026-03-29T00:00:00Z"),
-            end: ts("2026-03-29T03:00:00Z")
+            end: ts("2026-03-29T01:40:00Z")
         }
     );
-    assert!(!london.expectation_at(ts("2026-03-29T00:44:59Z")).judged());
-    assert!(london.expectation_at(ts("2026-03-29T00:45:00Z")).judged());
-    assert!(london.expectation_at(ts("2026-03-29T02:37:29Z")).judged());
-    assert!(!london.expectation_at(ts("2026-03-29T02:37:30Z")).judged());
+    assert!(!london.expectation_at(ts("2026-03-29T00:29:59Z")).judged());
+    assert!(london.expectation_at(ts("2026-03-29T00:30:00Z")).judged());
+    assert!(london.expectation_at(ts("2026-03-29T01:09:59Z")).judged());
+    assert!(!london.expectation_at(ts("2026-03-29T01:10:00Z")).judged());
 }

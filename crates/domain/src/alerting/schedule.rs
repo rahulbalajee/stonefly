@@ -244,9 +244,9 @@ impl ScheduleSpec {
     /// At least one window and at most [`Self::MAX_WINDOWS`]; each grace from zero to
     /// [`Self::MAX_GRACE`], and both together shorter than every window, so each window
     /// judges the stream for some time. A weekly occurrence that a spring-forward change makes
-    /// shorter in real time than its local duration has both graces shrunk in the same
-    /// proportion, so it is judged for the same share of itself as on paper and never for
-    /// none of it: refusing such windows instead would need the zone's largest shift (two
+    /// no longer than both graces has them shrunk in the proportion it lost, so it is judged
+    /// for the same share of itself as on paper and never for none of it; one they still fit
+    /// keeps them whole. Refusing such windows instead would need the zone's largest shift (two
     /// hours in Antarctica/Troll) added to the graces, refusing every weekly window of an hour.
     pub fn new(
         zone: ScheduleZone,
@@ -440,10 +440,11 @@ impl ScheduleSpec {
                         out.extend(occurrence(zone, date.to_datetime(*start), *duration).map(
                             |span| {
                                 let real = span.end.duration_since(span.start);
+                                let (start_grace, end_grace) = self.graces_within(real, *duration);
                                 Graced {
                                     span,
-                                    start_grace: shrunk(self.start_grace, real, *duration),
-                                    end_grace: shrunk(self.end_grace, real, *duration),
+                                    start_grace,
+                                    end_grace,
                                 }
                             },
                         ));
@@ -455,15 +456,30 @@ impl ScheduleSpec {
             }
         }
     }
+
+    /// The graces of a weekly occurrence that lasts `real` of its local `duration`: as
+    /// configured while they fit in it, so a late start inside the configured grace is no
+    /// outage on the night of a clock change either. A spring-forward change can make an
+    /// occurrence no longer than both together; then both shrink by the share of `duration` it
+    /// lasts, so it is judged for the same share of itself as on paper and never for none of
+    /// it (the graces together are shorter than `duration`).
+    fn graces_within(
+        &self,
+        real: SignedDuration,
+        duration: SignedDuration,
+    ) -> (SignedDuration, SignedDuration) {
+        if self.start_grace.saturating_add(self.end_grace) < real {
+            return (self.start_grace, self.end_grace);
+        }
+        (
+            scaled(self.start_grace, real, duration),
+            scaled(self.end_grace, real, duration),
+        )
+    }
 }
 
-/// `grace` scaled by the share of its local `duration` an occurrence lasts in `real` time, when
-/// a spring-forward change shortened it; whole otherwise. Since the graces together are shorter
-/// than the duration, they stay shorter than the occurrence, which is judged for some time.
-fn shrunk(grace: SignedDuration, real: SignedDuration, duration: SignedDuration) -> SignedDuration {
-    if real >= duration {
-        return grace;
-    }
+/// `grace` times `real / duration`, whole if that does not fit in nanoseconds.
+fn scaled(grace: SignedDuration, real: SignedDuration, duration: SignedDuration) -> SignedDuration {
     grace
         .as_nanos()
         .checked_mul(real.as_nanos())

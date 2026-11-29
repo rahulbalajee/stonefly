@@ -44,15 +44,19 @@ ADR 0009); the domain reads none itself.
   broadcast it describes does.
 - A short window starting in a gap whose local end would land at or before its start keeps
   its duration in real time instead, so no occurrence vanishes.
-- On an occurrence a spring-forward change makes shorter in real time than its local
-  duration, both graces shrink in the same proportion: Sunday 00:00 in London for two hours,
-  with an hour's start grace and half an hour's end grace, lasts one real hour on the day the
-  clocks skip 01:00 to 02:00, and is judged from 00:30 to 00:45 UTC instead of never. Each
-  occurrence is judged for the same share of itself as on paper, so a stream that never starts
-  that day still pages. Refusing such schedules instead would need the zone's largest forward
-  shift added to the graces of every weekly window: an hour in most zones, which refuses every
-  weekly window of an hour or less, and two hours in Antarctica/Troll; a database update can
-  also change a zone's shifts after a schedule is saved, which a check at save time cannot see.
+- On an occurrence a spring-forward change makes no longer than its start and end graces
+  together, both graces shrink in the proportion it lost: Sunday 00:00 in London for two
+  hours, with an hour's start grace and half an hour's end grace, lasts one real hour on the
+  day the clocks skip 01:00 to 02:00, and is judged from 00:30 to 00:45 UTC instead of never.
+  Such an occurrence is judged for the same share of itself as on paper, so a stream that
+  never starts that day still pages. An occurrence the graces still fit keeps them whole:
+  Saturday 22:00 to Sunday 06:00 with ten minutes at each end lasts seven real hours that
+  night, and a stream up nine minutes late is inside the grace the operator chose, as on any
+  other night, since the change at 01:00 has nothing to do with a late start. Refusing such
+  schedules instead would need the zone's largest forward shift added to the graces of every
+  weekly window: an hour in most zones, which refuses every weekly window of an hour or less,
+  and two hours in Antarctica/Troll; a database update can also change a zone's shifts after a
+  schedule is saved, which a check at save time cannot see.
   A merged span takes the start grace of the occurrence that starts it and the end grace of
   the one that ends it, the smaller on a tie.
 - Tested in Europe/London and America/New_York, around both changes of each.
