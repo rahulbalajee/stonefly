@@ -1,5 +1,5 @@
 use super::live_edge::{Lag, lag_of};
-use super::per_rendition;
+use super::per_current_read;
 use crate::probe::{Check, CheckKind, EndpointHistory, Thresholds, Verdict};
 
 /// The playlist's timestamps run ahead of the clock: its newest segment ends more than
@@ -19,7 +19,7 @@ impl Check for TimestampsAhead {
     }
 
     fn evaluate(&self, history: &EndpointHistory, thresholds: &Thresholds) -> Verdict {
-        per_rendition(history, "no successful read yet", |rendition| {
+        per_current_read(history, "no successful read yet", |rendition| {
             Some(match lag_of(rendition)? {
                 Err(unknown) => unknown,
                 Ok(Lag { snapshot, lag, .. }) => {

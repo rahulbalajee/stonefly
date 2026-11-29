@@ -128,7 +128,10 @@ can promote a kind (a customer who relies on wall-clock time makes `timestamps_a
 degraded) or demote one without the check changing; the overrides arrive with PR 2.0c. A
 property test (`an_advisory_never_changes_a_simulated_streams_transitions` in
 `crates/domain/tests/properties.rs`) feeds the same streams with and without the advisory kinds
-and requires the same status, reason and sequence of changes.
+and requires the same status, reason and sequence of changes. The advisories report what each
+playlist's latest successful read showed, so none speaks for a playlist whose reads now fail:
+it reads unknown there until the playlist reads again, and the failures are the availability
+checks' to judge.
 
 Advisories are the reason the live edge was split. Its two warnings are checks of their own:
 `timestamps_ahead` (the newest segment ends more than 1 segdur ahead of the clock) and

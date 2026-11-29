@@ -101,6 +101,27 @@ fn per_rendition(
     .unwrap_or_else(|| Verdict::unknown(nothing_yet))
 }
 
+/// [`per_rendition`] for a check that reports what a rendition's latest successful read showed,
+/// which holds only while its reads succeed: once they fail, that read is no longer a current
+/// fact (an advisory from it would present an old read as now), and the failures are the
+/// availability checks' to judge. Such a rendition reads unknown, which never hides a verdict
+/// on another one.
+fn per_current_read(
+    history: &EndpointHistory,
+    nothing_yet: &str,
+    judge: impl Fn(&RenditionHistory) -> Option<Verdict>,
+) -> Verdict {
+    per_rendition(history, nothing_yet, |rendition| {
+        if rendition.latest().is_some() && rendition.failures().is_some() {
+            return Some(Verdict::unknown(
+                "the latest reads of the playlist fail, so its last successful read is not \
+                 judged",
+            ));
+        }
+        judge(rendition)
+    })
+}
+
 fn secs(duration: SignedDuration) -> f64 {
     duration.as_secs_f64()
 }

@@ -1976,6 +1976,83 @@ mod spec {
         assert_eq!(probe.verdict(CheckKind::SpecBreach).level, Level::Ok);
     }
 
+    /// The advisories that read a rendition's latest successful read report nothing of it once
+    /// its reads fail: that read is no longer a current fact, and the failures are judged by
+    /// the checks of availability. They read it again once the playlist does.
+    #[test]
+    fn a_failing_rendition_reports_no_advisory_from_an_older_read() {
+        let read_from = [
+            CheckKind::WindowShort,
+            CheckKind::TargetDurationInflated,
+            CheckKind::TimestampsAhead,
+            CheckKind::CadenceIrregular,
+        ];
+        // VBL-193's shape: five 6 s segments under a target of 12, timestamps 13 s ahead of
+        // the clock, segment durations 2 s apart.
+        let findings = |sequence: u64, offset: f64| {
+            let mut read = snapshot(sequence);
+            read.target_duration = secs(12.0);
+            read.cadence_spread = Some(secs(2.0));
+            with_lag(read, at(offset + READ_TIME), -13.0)
+        };
+        let mut probe = Probe::default();
+        // Before any read succeeded there is no older read to speak of.
+        probe.read(failed_read(KEY, at(-6.0), FailureKind::HttpStatus(404)));
+        for kind in read_from {
+            assert_verdict(
+                probe.verdict(kind),
+                Level::Unknown,
+                "no successful read yet",
+            );
+        }
+        probe.read(ok_read(KEY, at(0.0), findings(1, 0.0)));
+        for kind in read_from {
+            assert_eq!(probe.verdict(kind).level, Level::Warn, "{kind}");
+        }
+        probe.read(failed_read(KEY, at(6.0), FailureKind::HttpStatus(404)));
+        for kind in read_from {
+            assert_verdict(
+                probe.verdict(kind),
+                Level::Unknown,
+                "the latest reads of the playlist fail",
+            );
+        }
+        assert_eq!(probe.state.advisories().count(), 0);
+        probe.read(ok_read(KEY, at(12.0), findings(2, 12.0)));
+        for kind in read_from {
+            assert_eq!(probe.verdict(kind).level, Level::Warn, "{kind}");
+        }
+        // A failing rendition never hides another one's finding.
+        let other = "360p.m3u8";
+        probe.read(failed_read(KEY, at(18.0), FailureKind::HttpStatus(404)));
+        probe.read(ok_read(other, at(18.0), findings(3, 18.0)));
+        for kind in read_from {
+            let verdict = probe.verdict(kind);
+            let on = verdict.rendition.as_ref().map(|key| key.as_str());
+            assert_eq!((verdict.level, on), (Level::Warn, Some(other)), "{kind}");
+        }
+
+        // A lag held steady at 40 s over 20 reads, then a failed read.
+        let mut probe = Probe::default();
+        for index in 0..20_u32 {
+            let offset = 6.0 * f64::from(index);
+            let steady = with_lag(
+                snapshot(100 + u64::from(index)),
+                at(offset + READ_TIME),
+                40.0,
+            );
+            probe.read(ok_read(KEY, at(offset), steady));
+        }
+        assert_eq!(probe.verdict(CheckKind::LatencyHigh).level, Level::Warn);
+        probe.read(failed_read(KEY, at(120.0), FailureKind::Timeout));
+        assert_verdict(
+            probe.verdict(CheckKind::LatencyHigh),
+            Level::Unknown,
+            "the latest reads of the playlist fail",
+        );
+        assert_eq!(probe.state.advisories().count(), 0);
+    }
+
     /// Every code the parser gives a warning, the agent's own, an unknown one and none: each
     /// warning is judged by exactly one check, on a rendition as on the ladder. A warning
     /// without a code is a breach on a rendition and, from an agent older than the codes, its
