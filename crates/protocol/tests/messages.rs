@@ -325,7 +325,8 @@ fn frozen_version_one_payloads_still_decode() {
     let domain = snapshot.to_domain();
     assert_eq!(domain.longest_segment_duration, None);
     assert_eq!(domain.skipped_segments, None);
-    // Nor a code on its warnings: they are judged as plain specification breaches.
+    // Nor a code on its warnings: they are judged by spec_breach on a rendition and by
+    // manifest_invalid on the ladder.
     let warning: SpecWarning =
         serde_json::from_str(r#"{"line": 7, "message": "EXT-X-VERSION twice"}"#).unwrap();
     assert_eq!(warning.code, None);
@@ -669,7 +670,8 @@ fn a_batch_reporting_one_endpoint_twice_is_refused_naming_both_places() {
 
 /// A warning's code names which check judges it, and reaches storage: only a plain lowercase
 /// name is kept. Anything else (a typo, a token a broken agent put there) is dropped, and the
-/// warning is judged as a plain specification breach.
+/// warning is judged as one without a code: by spec_breach on a rendition, by manifest_invalid
+/// on the ladder.
 #[test]
 fn only_a_plain_warning_code_is_kept() {
     let with_code = |code: &str| SpecWarning {
