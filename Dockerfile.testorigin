@@ -16,7 +16,7 @@
 #
 # The stage runs on the build machine's own platform: its output is MPEG-TS files, the same for
 # every target architecture, so a cross-platform build never emulates ffmpeg.
-FROM --platform=$BUILDPLATFORM jrottenberg/ffmpeg:9.0.2-ubuntu2404@sha256:8b5df7b02e7b4e2ac2d8a2afd70b7e7e1d53461809e867ff3da91c5dfbb9d8a0 AS media
+FROM --platform=$BUILDPLATFORM jrottenberg/ffmpeg:9.1.0-ubuntu2404@sha256:f215daca449172bd36abeb3e270ba665507cfadc0c8c6fda6c071fc3c34a2dc7 AS media
 
 # One 64 s source, a moving test pattern and a 1 kHz tone, encoded into three renditions cut
 # into 4 s MPEG-TS segments by the segment muxer:
