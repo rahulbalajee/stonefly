@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select count(*) as \"count!\"\n               from notification_route_channels link\n               join notification_routes route\n                 on route.tenant_id = link.tenant_id and route.id = link.route_id\n              where link.tenant_id = $1 and link.channel_id = $2 and route.deleted_at is null",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "bf2863b8fffd3b54a671f511615b7b45a303bf3e9c91bf653bf9e5eec09dfa9e"
+}

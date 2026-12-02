@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "insert into notification_routes\n                (id, tenant_id, name, severities, selector, created_at, updated_at, version)\n             values ($1, $2, $3, $4, $5, $6, $7, $8)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "TextArray",
+        "Jsonb",
+        "Timestamptz",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d5ff87743c5a6b964328ce13ba95ffc09c98523fbf50c8b28d0d489a4f69c91a"
+}

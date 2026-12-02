@@ -1,0 +1,120 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select route.id, route.tenant_id, route.name, route.severities, route.selector,\n                    array(select link.channel_id from notification_route_channels link\n                           where link.tenant_id = route.tenant_id and link.route_id = route.id\n                           order by link.channel_id) as \"channel_ids!\",\n                    route.created_at as \"created_at: Timestamp\",\n                    route.updated_at as \"updated_at: Timestamp\", route.version\n               from notification_routes route\n              where route.tenant_id = $1 and route.id = $2 and route.deleted_at is null",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "notification_routes",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "notification_routes",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "notification_routes",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "severities",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "notification_routes",
+            "name": "severities"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "selector",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "notification_routes",
+            "name": "selector"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "channel_ids!",
+        "type_info": "UuidArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "created_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "notification_routes",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "updated_at: Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "notification_routes",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "notification_routes",
+            "name": "version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "4f010d5262e158db43a28fe7e973f6aa5e5d324c3d3614367787c1b7151664bd"
+}

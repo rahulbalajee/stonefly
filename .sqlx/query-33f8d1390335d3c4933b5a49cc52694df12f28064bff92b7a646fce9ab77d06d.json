@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update notification_channels\n                set deleted_at = $3, updated_at = $3, version = version + 1,\n                    secret_key_id = null, secret_ciphertext = null, secret_generation = null\n              where tenant_id = $1 and id = $2 and deleted_at is null",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "33f8d1390335d3c4933b5a49cc52694df12f28064bff92b7a646fce9ab77d06d"
+}
