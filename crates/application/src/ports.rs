@@ -19,9 +19,11 @@ use uuid::Uuid;
 use crate::audit::AuditEntry;
 
 mod agents;
+mod alerting;
 mod status;
 
 pub use agents::*;
+pub use alerting::*;
 pub use status::*;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;

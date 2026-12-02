@@ -1,0 +1,560 @@
+//! The alerting ports (PR 2.1) against the testkit fakes: every port is object safe and has a
+//! fake that behaves as its contract says, the notifier registry picks one adapter per kind,
+//! evidence stays under its cap, and no public type prints a secret.
+
+#![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
+
+use std::sync::Arc;
+
+use jiff::{SignedDuration, Timestamp};
+use secrecy::SecretString;
+use serde_json::json;
+use stonefly_application::audit::{AuditActor, AuditEntry};
+use stonefly_application::ports::{
+    AlertDecision, AlertRuleRepository, AlertStore, AlertingReference, AlertingWriteOutcome,
+    AttemptOutcome, ChannelSecret, DecideOutcome, DeliveryAnchor, DeliveryError, Evidence,
+    EvidenceTooLarge, ExpectationSource, IncidentFilter, IncidentStore, MuteRepository,
+    Notification, NotificationChannelRepository, Notifier, NotifierRegistry, OpenedChannel,
+    OpenedIncident, Outbox, OutboxEntry, PageRequest, RecordOutcome, RouteRepository,
+    ScheduleRepository, SealedSecret, StoredAlertState,
+};
+use stonefly_domain::alerting::{
+    AlertRuleId, AlertState, DeliveryState, EVIDENCE_MAX_BYTES, Expectation, ExpectationKind,
+    Incident, IncidentId, IncidentSeverity, NewNotificationChannel, NewRoute, NotificationAction,
+    NotificationChannel, NotificationChannelConfig, NotificationChannelId, NotificationChannelKind,
+    NotificationChannelName, Recipients, RouteId, RouteName, RouteTarget, SlackConversation,
+    default_rules,
+};
+use stonefly_domain::identity::TenantId;
+use stonefly_domain::monitoring::{ChannelId, LabelSelector};
+use stonefly_testkit::{FakeNotifier, FixedExpectations, InMemoryAlertingStore};
+use uuid::Uuid;
+
+fn now() -> Timestamp {
+    "2026-11-28T20:00:00Z".parse().unwrap()
+}
+
+fn tenant(n: u128) -> TenantId {
+    TenantId::from_uuid(Uuid::from_u128(n))
+}
+
+fn audit(tenant_id: TenantId) -> AuditEntry {
+    AuditEntry {
+        id: Uuid::from_u128(999),
+        tenant_id,
+        occurred_at: now(),
+        actor: AuditActor::System("test"),
+        action: "test",
+        target_kind: "test",
+        target_id: None,
+        details: json!({}),
+    }
+}
+
+fn sealed() -> SealedSecret {
+    SealedSecret {
+        key_id: "k1".to_owned(),
+        ciphertext: vec![1, 2, 3],
+    }
+}
+
+fn slack(tenant_id: TenantId, id: u128, name: &str) -> NotificationChannel {
+    NotificationChannel::new(NewNotificationChannel {
+        id: NotificationChannelId::from_uuid(Uuid::from_u128(id)),
+        tenant_id,
+        name: NotificationChannelName::parse(name).unwrap(),
+        config: NotificationChannelConfig::Slack {
+            slack_channel: SlackConversation::parse("C0123456").unwrap(),
+        },
+        secret_summary: concat!("xoxb", "-…abcd").to_owned(),
+        now: now(),
+    })
+}
+
+fn route_to(
+    tenant_id: TenantId,
+    id: u128,
+    channels: &[NotificationChannelId],
+) -> stonefly_domain::alerting::Route {
+    stonefly_domain::alerting::Route::new(NewRoute {
+        id: RouteId::from_uuid(Uuid::from_u128(id)),
+        tenant_id,
+        name: RouteName::parse(&format!("route {id}")).unwrap(),
+        target: RouteTarget::new(
+            [IncidentSeverity::Critical],
+            LabelSelector::default(),
+            channels.iter().copied(),
+        )
+        .unwrap(),
+        now: now(),
+    })
+}
+
+fn page() -> PageRequest {
+    PageRequest {
+        after: None,
+        limit: 50,
+    }
+}
+
+// --- every port has a fake --------------------------------------------------------------------
+
+#[test]
+fn every_alerting_port_is_object_safe_and_faked() {
+    let store = Arc::new(InMemoryAlertingStore::default());
+    let _: Arc<dyn AlertRuleRepository> = store.clone();
+    let _: Arc<dyn NotificationChannelRepository> = store.clone();
+    let _: Arc<dyn RouteRepository> = store.clone();
+    let _: Arc<dyn MuteRepository> = store.clone();
+    let _: Arc<dyn ScheduleRepository> = store.clone();
+    let _: Arc<dyn AlertStore> = store.clone();
+    let _: Arc<dyn IncidentStore> = store.clone();
+    let _: Arc<dyn Outbox> = store;
+    let _: Arc<dyn Notifier> = Arc::new(FakeNotifier::new(NotificationChannelKind::Webhook));
+    let _: Arc<dyn ExpectationSource> = Arc::new(FixedExpectations::default());
+}
+
+// --- configuration stores ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn rules_are_tenant_scoped_and_versioned() {
+    let store = InMemoryAlertingStore::default();
+    let (a, b) = (tenant(1), tenant(2));
+    let rule = default_rules()[0].for_tenant(AlertRuleId::from_uuid(Uuid::from_u128(10)), a, now());
+    assert_eq!(
+        AlertRuleRepository::insert(&store, &rule, &audit(a))
+            .await
+            .unwrap(),
+        AlertingWriteOutcome::Written
+    );
+    let same_name =
+        default_rules()[0].for_tenant(AlertRuleId::from_uuid(Uuid::from_u128(11)), a, now());
+    assert_eq!(
+        AlertRuleRepository::insert(&store, &same_name, &audit(a))
+            .await
+            .unwrap(),
+        AlertingWriteOutcome::NameTaken,
+        "a second rule of the same name in the tenant"
+    );
+    let other_tenant =
+        default_rules()[0].for_tenant(AlertRuleId::from_uuid(Uuid::from_u128(12)), b, now());
+    assert_eq!(
+        AlertRuleRepository::insert(&store, &other_tenant, &audit(b))
+            .await
+            .unwrap(),
+        AlertingWriteOutcome::Written,
+        "names are unique within a tenant only"
+    );
+    assert!(
+        AlertRuleRepository::get(&store, b, rule.id())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.enabled(a).await.unwrap(), vec![rule.clone()]);
+    assert_eq!(store.enabled(b).await.unwrap(), vec![other_tenant]);
+
+    let changed = rule
+        .apply(
+            stonefly_domain::alerting::AlertRuleChanges {
+                enabled: Some(false),
+                ..Default::default()
+            },
+            now(),
+        )
+        .unwrap();
+    assert_eq!(
+        AlertRuleRepository::update(&store, &changed, 7, &audit(a))
+            .await
+            .unwrap(),
+        AlertingWriteOutcome::VersionConflict { current: 1 }
+    );
+    assert_eq!(
+        AlertRuleRepository::update(&store, &changed, 1, &audit(a))
+            .await
+            .unwrap(),
+        AlertingWriteOutcome::Written
+    );
+    assert!(store.enabled(a).await.unwrap().is_empty(), "disabled");
+    assert_eq!(
+        store.audit_entries().len(),
+        3,
+        "one per write, none for a refusal"
+    );
+}
+
+#[tokio::test]
+async fn a_notification_channel_named_by_a_route_cannot_be_deleted() {
+    let store = InMemoryAlertingStore::default();
+    let a = tenant(1);
+    let channel = slack(a, 20, "Ops chat");
+    let missing = NotificationChannelId::from_uuid(Uuid::from_u128(21));
+    assert_eq!(
+        NotificationChannelRepository::insert(&store, &channel, &sealed(), &audit(a))
+            .await
+            .unwrap(),
+        AlertingWriteOutcome::Written
+    );
+    assert_eq!(
+        RouteRepository::insert(&store, &route_to(a, 30, &[missing]), &audit(a))
+            .await
+            .unwrap(),
+        AlertingWriteOutcome::MissingReference(AlertingReference::NotificationChannel)
+    );
+    assert_eq!(
+        RouteRepository::insert(
+            &store,
+            &route_to(tenant(2), 31, &[channel.id()]),
+            &audit(tenant(2))
+        )
+        .await
+        .unwrap(),
+        AlertingWriteOutcome::MissingReference(AlertingReference::NotificationChannel),
+        "another tenant's channel"
+    );
+    let route = route_to(a, 32, &[channel.id()]);
+    assert_eq!(
+        RouteRepository::insert(&store, &route, &audit(a))
+            .await
+            .unwrap(),
+        AlertingWriteOutcome::Written
+    );
+    assert_eq!(
+        NotificationChannelRepository::delete(&store, a, channel.id(), 1, now(), &audit(a))
+            .await
+            .unwrap(),
+        AlertingWriteOutcome::InUse {
+            by: AlertingReference::Route,
+            count: 1
+        }
+    );
+    assert_eq!(
+        RouteRepository::delete(&store, a, route.id(), 1, now(), &audit(a))
+            .await
+            .unwrap(),
+        AlertingWriteOutcome::Written
+    );
+    assert_eq!(
+        NotificationChannelRepository::delete(&store, a, channel.id(), 1, now(), &audit(a))
+            .await
+            .unwrap(),
+        AlertingWriteOutcome::Written
+    );
+    assert!(
+        store
+            .sealed_secret(a, channel.id())
+            .await
+            .unwrap()
+            .is_none(),
+        "erased"
+    );
+}
+
+// --- alert states, incidents, outbox ----------------------------------------------------------
+
+fn incident(tenant_id: TenantId, id: u128) -> Incident {
+    Incident {
+        id: IncidentId::from_uuid(Uuid::from_u128(id)),
+        tenant_id,
+        rule_id: AlertRuleId::from_uuid(Uuid::from_u128(10)),
+        channel_id: ChannelId::from_uuid(Uuid::from_u128(40)),
+        severity: IncidentSeverity::Critical,
+        summary: "Stream down".to_owned(),
+        opened_at: now(),
+        resolved_at: None,
+        resolution: None,
+        muted: false,
+    }
+}
+
+fn notification(incident: &Incident, id: u128, action: NotificationAction) -> Notification {
+    Notification {
+        id: Uuid::from_u128(id),
+        tenant_id: incident.tenant_id,
+        action,
+        incident: None,
+        decided_at: now(),
+    }
+}
+
+fn state(tenant_id: TenantId, version: i64, due_at: Option<Timestamp>) -> StoredAlertState {
+    StoredAlertState {
+        tenant_id,
+        rule_id: AlertRuleId::from_uuid(Uuid::from_u128(10)),
+        channel_id: ChannelId::from_uuid(Uuid::from_u128(40)),
+        state: AlertState::new(),
+        due_at,
+        version,
+    }
+}
+
+#[tokio::test]
+async fn two_deciders_on_one_state_write_one_decision() {
+    let store = InMemoryAlertingStore::default();
+    let a = tenant(1);
+    let opened = incident(a, 50);
+    let channel = NotificationChannelId::from_uuid(Uuid::from_u128(20));
+    let decision = AlertDecision {
+        state: state(a, 1, Some(now() + SignedDuration::from_secs(60))),
+        expected_version: 0,
+        opened: Some(OpenedIncident {
+            incident: opened.clone(),
+            evidence: Evidence::new(json!({"status": "down"})).unwrap(),
+            recipients: Recipients::open([(channel, NotificationChannelKind::Slack)], false).0,
+        }),
+        events: Vec::new(),
+        recipients: None,
+        outbox: vec![OutboxEntry {
+            incident: Some(opened.id),
+            channel,
+            state: DeliveryState::Pending,
+            notification: notification(&opened, 60, NotificationAction::Trigger),
+        }],
+    };
+    assert_eq!(
+        store.decide(&decision).await.unwrap(),
+        DecideOutcome::Written
+    );
+    assert_eq!(
+        store.decide(&decision).await.unwrap(),
+        DecideOutcome::VersionConflict { current: 1 }
+    );
+    assert_eq!(
+        IncidentStore::list(&store, a, IncidentFilter::default(), page())
+            .await
+            .unwrap()
+            .items,
+        vec![opened.clone()]
+    );
+    assert!(
+        IncidentStore::get(&store, tenant(2), opened.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.deliveries(a, opened.id).await.unwrap().len(), 1);
+    assert!(
+        store.due(now(), 10).await.unwrap().is_empty(),
+        "not due yet"
+    );
+    assert_eq!(
+        store
+            .due(now() + SignedDuration::from_secs(60), 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn the_outbox_hands_out_one_notification_per_pair_in_order_and_fences_lost_leases() {
+    let store = InMemoryAlertingStore::default();
+    let a = tenant(1);
+    let opened = incident(a, 50);
+    let channel = NotificationChannelId::from_uuid(Uuid::from_u128(20));
+    let entry = |id, action| OutboxEntry {
+        incident: Some(opened.id),
+        channel,
+        state: DeliveryState::Pending,
+        notification: notification(&opened, id, action),
+    };
+    let decision = AlertDecision {
+        state: state(a, 1, None),
+        expected_version: 0,
+        opened: None,
+        events: Vec::new(),
+        recipients: None,
+        outbox: vec![
+            entry(60, NotificationAction::Trigger),
+            entry(61, NotificationAction::Resolve),
+        ],
+    };
+    store.seed_incident(opened.clone());
+    assert_eq!(
+        store.decide(&decision).await.unwrap(),
+        DecideOutcome::Written
+    );
+
+    let lease = SignedDuration::from_secs(30);
+    let first = store.claim(now(), lease, 16).await.unwrap();
+    assert_eq!(first.len(), 1, "the resolve waits for its trigger");
+    assert_eq!(first[0].notification.action, NotificationAction::Trigger);
+    assert!(
+        store.claim(now(), lease, 16).await.unwrap().is_empty(),
+        "leased"
+    );
+
+    // The lease runs out and another deliverer takes the trigger.
+    let later = now() + SignedDuration::from_secs(31);
+    let second = store.claim(later, lease, 16).await.unwrap();
+    assert_eq!(second.len(), 1);
+    let delivered = AttemptOutcome::Delivered {
+        at: later,
+        anchor: Some(DeliveryAnchor("1700000000.000100".to_owned())),
+    };
+    assert_eq!(
+        store.record(first[0].lease, &delivered).await.unwrap(),
+        RecordOutcome::LeaseLost
+    );
+    assert_eq!(
+        store.record(second[0].lease, &delivered).await.unwrap(),
+        RecordOutcome::Recorded
+    );
+    let resolve = store.claim(later, lease, 16).await.unwrap();
+    assert_eq!(resolve.len(), 1);
+    assert_eq!(resolve[0].notification.action, NotificationAction::Resolve);
+    assert_eq!(
+        resolve[0].anchor,
+        Some(DeliveryAnchor("1700000000.000100".to_owned())),
+        "the resolve finds what the trigger left"
+    );
+}
+
+#[tokio::test]
+async fn a_suppressed_notification_is_never_claimed() {
+    let store = InMemoryAlertingStore::default();
+    let a = tenant(1);
+    let opened = incident(a, 50);
+    store.seed_incident(opened.clone());
+    let decision = AlertDecision {
+        state: state(a, 1, None),
+        expected_version: 0,
+        opened: None,
+        events: Vec::new(),
+        recipients: None,
+        outbox: vec![OutboxEntry {
+            incident: Some(opened.id),
+            channel: NotificationChannelId::from_uuid(Uuid::from_u128(20)),
+            state: DeliveryState::Suppressed,
+            notification: notification(&opened, 60, NotificationAction::Trigger),
+        }],
+    };
+    store.decide(&decision).await.unwrap();
+    assert!(
+        store
+            .claim(now(), SignedDuration::from_secs(30), 16)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+// --- expected state ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_expectation_source_answers_only_for_the_channels_it_governs() {
+    let governed = ChannelId::from_uuid(Uuid::from_u128(40));
+    let other = ChannelId::from_uuid(Uuid::from_u128(41));
+    let source = FixedExpectations::default();
+    let off = Expectation::off(None, Some(now() + SignedDuration::from_hours(1)));
+    source.set(governed, off);
+    assert_eq!(source.kind(), ExpectationKind::Schedule);
+    assert_eq!(
+        source
+            .expectations(tenant(1), &[governed, other], now())
+            .await
+            .unwrap(),
+        vec![(governed, off)]
+    );
+}
+
+// --- notifiers --------------------------------------------------------------------------------
+
+fn opened_webhook() -> OpenedChannel {
+    OpenedChannel {
+        id: NotificationChannelId::from_uuid(Uuid::from_u128(20)),
+        tenant_id: tenant(1),
+        config: NotificationChannelConfig::Webhook,
+        secret: ChannelSecret::Webhook {
+            url: SecretString::from("https://hooks.example.com/T0/very-secret-path"),
+            signing_secret: SecretString::from("whsec_signing-secret-value"),
+        },
+    }
+}
+
+#[test]
+fn the_registry_picks_the_notifier_of_each_kind_and_refuses_two_of_one() {
+    let slack: Arc<dyn Notifier> = Arc::new(FakeNotifier::new(NotificationChannelKind::Slack));
+    let webhook: Arc<dyn Notifier> = Arc::new(FakeNotifier::new(NotificationChannelKind::Webhook));
+    let registry = NotifierRegistry::new([slack.clone(), webhook.clone()]).unwrap();
+    assert_eq!(
+        registry
+            .get(NotificationChannelKind::Slack)
+            .map(|n| n.kind()),
+        Some(NotificationChannelKind::Slack)
+    );
+    assert!(registry.get(NotificationChannelKind::PagerDuty).is_none());
+    assert_eq!(registry.missing(), vec![NotificationChannelKind::PagerDuty]);
+    assert_eq!(format!("{registry:?}"), "[Slack, Webhook]");
+
+    let twice = NotifierRegistry::new([slack.clone(), webhook, slack]).unwrap_err();
+    assert_eq!(twice.0, NotificationChannelKind::Slack);
+}
+
+#[tokio::test]
+async fn a_fake_notifier_answers_as_scripted_and_records_what_it_was_sent() {
+    let notifier = FakeNotifier::new(NotificationChannelKind::Webhook);
+    notifier.answer(Err(DeliveryError::Retryable {
+        after: Some(SignedDuration::from_secs(5)),
+        detail: "HTTP 503".to_owned(),
+    }));
+    let channel = opened_webhook();
+    let sent = notification(&incident(tenant(1), 50), 60, NotificationAction::Trigger);
+    assert!(matches!(
+        notifier.deliver(&channel, &sent, None).await,
+        Err(DeliveryError::Retryable { .. })
+    ));
+    // With nothing scripted it delivers and keeps no anchor.
+    assert_eq!(notifier.deliver(&channel, &sent, None).await, Ok(None));
+    assert_eq!(
+        notifier.attempts(),
+        vec![(channel.id, sent.id), (channel.id, sent.id)]
+    );
+}
+
+#[test]
+fn no_public_delivery_type_prints_a_secret() {
+    let channel = opened_webhook();
+    let shown = format!(
+        "{channel:?} {:?} {:?} {:?}",
+        channel.secret,
+        ChannelSecret::PagerDuty {
+            routing_key: SecretString::from("R0UTINGKEY0123456789abcdef012345")
+        },
+        ChannelSecret::Slack {
+            bot_token: SecretString::from(concat!("xoxb", "-1-2-bot-token-value"))
+        },
+    );
+    for secret in [
+        "very-secret-path",
+        "hooks.example.com",
+        "whsec_signing-secret-value",
+        "R0UTINGKEY0123456789abcdef012345",
+        concat!("xoxb", "-1-2-bot-token-value"),
+    ] {
+        assert!(!shown.contains(secret), "{secret} in {shown}");
+    }
+    assert!(shown.contains("Webhook"), "the kind is shown: {shown}");
+}
+
+// --- evidence ---------------------------------------------------------------------------------
+
+#[test]
+fn evidence_over_its_cap_is_refused() {
+    // Compared without printing the value: a failure must not dump 64 KiB into the log.
+    let fits = "x".repeat(EVIDENCE_MAX_BYTES - 2);
+    assert!(
+        Evidence::new(json!(fits)).is_ok(),
+        "exactly the cap, quotes included"
+    );
+    let over = "x".repeat(EVIDENCE_MAX_BYTES - 1);
+    let refused = Evidence::new(json!(over)).err();
+    assert!(
+        refused
+            == Some(EvidenceTooLarge {
+                bytes: EVIDENCE_MAX_BYTES + 1
+            }),
+        "{refused:?}"
+    );
+}
