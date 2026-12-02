@@ -8374,8 +8374,9 @@
               },
               "start": {
                 "type": "string",
-                "description": "Local time of day, `HH:MM` or `HH:MM:SS`.",
-                "example": "20:00:00"
+                "description": "Local time of day, 24-hour `HH:MM`, to the minute.",
+                "example": "20:00",
+                "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
               }
             }
           }

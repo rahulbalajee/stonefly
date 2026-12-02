@@ -87,9 +87,9 @@ pub(crate) enum WindowDto {
         /// At least one.
         #[schema(inline)]
         days: Vec<WeekdayDto>,
-        /// Local time of day, `HH:MM` or `HH:MM:SS`.
-        #[schema(value_type = String, example = "20:00:00")]
-        start: Time,
+        /// Local time of day, 24-hour `HH:MM`, to the minute.
+        #[schema(value_type = String, example = "20:00", pattern = "^([01][0-9]|2[0-3]):[0-5][0-9]$")]
+        start: TimeOfDay,
         /// ISO 8601 duration, more than zero and at most 7 days (`PT2H`).
         #[schema(value_type = String, format = "duration", example = "PT2H")]
         duration: SignedDuration,
@@ -107,7 +107,7 @@ impl WindowDto {
                 duration,
             } => Window::weekly(
                 Weekdays::new(days.into_iter().map(jiff::civil::Weekday::from)),
-                start,
+                start.0,
                 duration,
             ),
         };
@@ -130,10 +130,44 @@ impl From<&Window> for WindowDto {
                 duration,
             } => Self::Weekly {
                 days: days.iter().map(WeekdayDto::from).collect(),
-                start: *start,
+                start: TimeOfDay(*start),
                 duration: *duration,
             },
         }
+    }
+}
+
+/// A local time of day to the minute, `HH:MM` on the wire both ways: two digits each, 24-hour,
+/// nothing else. Seconds are never sent or accepted, so what a client reads back is what it
+/// wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TimeOfDay(Time);
+
+impl TimeOfDay {
+    fn parse(text: &str) -> Option<Self> {
+        let [h1, h2, b':', m1, m2] = *text.as_bytes() else {
+            return None;
+        };
+        let pair = |tens: u8, ones: u8| -> Option<i8> {
+            (tens.is_ascii_digit() && ones.is_ascii_digit())
+                .then(|| (tens - b'0') * 10 + (ones - b'0'))
+                .and_then(|value| i8::try_from(value).ok())
+        };
+        Time::new(pair(h1, h2)?, pair(m1, m2)?, 0, 0).ok().map(Self)
+    }
+}
+
+impl Serialize for TimeOfDay {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("{:02}:{:02}", self.0.hour(), self.0.minute()))
+    }
+}
+
+impl<'de> Deserialize<'de> for TimeOfDay {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text)
+            .ok_or_else(|| serde::de::Error::custom("expected a time of day as HH:MM"))
     }
 }
 

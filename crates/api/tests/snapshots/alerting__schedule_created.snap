@@ -24,7 +24,7 @@ expression: created
       ],
       "duration": "PT2H30M",
       "kind": "weekly",
-      "start": "20:00:00"
+      "start": "20:00"
     }
   ]
 }
