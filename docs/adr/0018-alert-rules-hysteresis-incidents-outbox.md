@@ -139,8 +139,9 @@ resolved with its secret. ADR 0019 (PR 2.5) records the delivery side.
 
 - Each property of the machine is a test, and the E9 replay (`crates/domain/tests/
   alerting_replay.rs`) drives the probe's state machine and the default rules over simulated
-  sessions: 370 healthy sessions and the pinned out-of-step alias open no incident (42 of the
-  healthy sessions go degraded for less than its hold), and 180 broken ones (a stall, an
+  sessions: 370 healthy sessions and the pinned out-of-step alias open no incident (2 of the
+  healthy sessions go degraded for less than its hold; 42 did before the severity model made
+  cadence and timestamp findings advisories), and 180 broken ones (a stall, an
   unreachable origin, a 0.85x starve ended by an encoder restart) open exactly one "Stream
   down" incident each and resolve it, and no "Stream degraded" one; 12 degraded spells of five
   minutes open exactly one "Stream degraded" incident each, at least 120 s in, and resolve it
