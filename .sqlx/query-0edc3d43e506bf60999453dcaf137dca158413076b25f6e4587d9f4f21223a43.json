@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "delete from notification_route_channels where tenant_id = $1 and route_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0edc3d43e506bf60999453dcaf137dca158413076b25f6e4587d9f4f21223a43"
+}

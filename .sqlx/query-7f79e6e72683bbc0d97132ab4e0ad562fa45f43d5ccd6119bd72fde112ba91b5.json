@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select version from notification_channels\n              where tenant_id = $1 and id = $2 and deleted_at is null\n              for no key update",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "notification_channels",
+            "name": "version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7f79e6e72683bbc0d97132ab4e0ad562fa45f43d5ccd6119bd72fde112ba91b5"
+}

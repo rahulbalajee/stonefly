@@ -14,7 +14,9 @@ use stonefly_api::{
 use stonefly_application::agents::{
     AgentDirectory, AgentService, AgentSettings, AgentTokenService, ProbeTestService,
 };
-use stonefly_application::alerting::{AlertRuleService, MuteService, ScheduleService};
+use stonefly_application::alerting::{
+    AlertRuleService, MuteService, NotificationChannelService, RouteService, ScheduleService,
+};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::ingest::{IngestService, IngestWindow};
 use stonefly_application::monitoring::{
@@ -24,14 +26,14 @@ use stonefly_application::monitoring::{
 use stonefly_application::ports::{Cipher, Clock, IdGenerator};
 use stonefly_application::status::{EventSettings, StatusEvents, StatusService, StatusSettings};
 use stonefly_application::system::{SystemClock, UuidV7Generator};
-use stonefly_infra_crypto::RandomTokenMinter;
+use stonefly_infra_crypto::{RandomSigningSecrets, RandomTokenMinter};
 use stonefly_infra_http::Redaction;
 use stonefly_infra_postgres::{
     FeedPools, PgAgentRepository, PgAgentTokenRepository, PgAlertRuleRepository,
     PgAuthProfileRepository, PgChannelRepository, PgEndpointRepository, PgIngestStore,
-    PgMuteRepository, PgPool, PgProbeProfileRepository, PgProbeTestRepository,
-    PgScheduleRepository, PgStatusFeed, PgStatusStore, PgTenantRepository, PgUserRepository,
-    PostgresCheck, connect_feed_lazy, connect_lazy,
+    PgMuteRepository, PgNotificationChannelRepository, PgPool, PgProbeProfileRepository,
+    PgProbeTestRepository, PgRouteRepository, PgScheduleRepository, PgStatusFeed, PgStatusStore,
+    PgTenantRepository, PgUserRepository, PostgresCheck, connect_feed_lazy, connect_lazy,
 };
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -291,7 +293,7 @@ fn state(
         )),
         auth_profiles: Arc::new(AuthProfileService::new(
             Arc::new(PgAuthProfileRepository::new(pool.clone())),
-            cipher,
+            cipher.clone(),
             clock.clone(),
             ids.clone(),
         )),
@@ -322,6 +324,18 @@ fn state(
         )),
         schedules: Arc::new(ScheduleService::new(
             Arc::new(PgScheduleRepository::new(pool.clone())),
+            clock.clone(),
+            ids.clone(),
+        )),
+        notification_channels: Arc::new(NotificationChannelService::new(
+            Arc::new(PgNotificationChannelRepository::new(pool.clone())),
+            cipher,
+            Arc::new(RandomSigningSecrets),
+            clock.clone(),
+            ids.clone(),
+        )),
+        notification_routes: Arc::new(RouteService::new(
+            Arc::new(PgRouteRepository::new(pool.clone())),
             clock.clone(),
             ids.clone(),
         )),

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update notification_channels\n                set name = $3, kind = $4, config = $5, secret_summary = $6,\n                    secret_key_id = coalesce($7, secret_key_id),\n                    secret_ciphertext = coalesce($8, secret_ciphertext),\n                    secret_generation = coalesce($9, secret_generation),\n                    updated_at = $10, version = $11\n              where tenant_id = $1 and id = $2 and deleted_at is null",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Text",
+        "Text",
+        "Bytea",
+        "Int8",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1acaeacbc580f4f819778d8d5c69c33130ffdc3a46090fff751e43a78eb02b97"
+}

@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use stonefly_application::agents::{AgentDirectory, ProbeTestService};
-use stonefly_application::alerting::{AlertRuleService, MuteService, ScheduleService};
+use stonefly_application::alerting::{
+    AlertRuleService, MuteService, NotificationChannelService, RouteService, ScheduleService,
+};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::monitoring::{
     AuthProfileService, ChannelService, EndpointService, EndpointUrlService, ProbeProfileService,
@@ -28,6 +30,9 @@ pub struct AppState {
     pub agents: Arc<AgentDirectory>,
     pub probe_tests: Arc<ProbeTestService>,
     pub alert_rules: Arc<AlertRuleService>,
+    /// Seals notification channel secrets and never opens one: secrets are write-only here.
+    pub notification_channels: Arc<NotificationChannelService>,
+    pub notification_routes: Arc<RouteService>,
     pub mutes: Arc<MuteService>,
     pub schedules: Arc<ScheduleService>,
 }

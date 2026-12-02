@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update notification_routes\n                set name = $3, severities = $4, selector = $5, updated_at = $6, version = $7\n              where tenant_id = $1 and id = $2 and deleted_at is null",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "TextArray",
+        "Jsonb",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "97d59a81ebe6250c640f864873b72bb012416b27d6214d5eae716edb02ce6703"
+}

@@ -17,6 +17,8 @@ mod error;
 mod feed;
 mod ingest;
 mod mutes;
+mod notification_channels;
+mod notification_routes;
 mod pool;
 mod probe_profiles;
 mod probe_tests;
@@ -36,6 +38,8 @@ pub use engine::{MAX_PASS_ADVANCE, PARTITION_LOCK_TIMEOUT, PgEngineStore};
 pub use feed::{FeedPools, PgStatusFeed};
 pub use ingest::PgIngestStore;
 pub use mutes::PgMuteRepository;
+pub use notification_channels::PgNotificationChannelRepository;
+pub use notification_routes::PgRouteRepository;
 pub use pool::{
     DbConfig, POOL_IDLE_CHECK_AFTER, PostgresCheck, connect_feed_lazy, connect_lazy, feed_pools,
     needs_check, statement_timeout_millis,

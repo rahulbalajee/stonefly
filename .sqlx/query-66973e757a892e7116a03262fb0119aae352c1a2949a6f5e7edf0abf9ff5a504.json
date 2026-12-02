@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select version from notification_routes\n              where tenant_id = $1 and id = $2 and deleted_at is null\n              for update",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "notification_routes",
+            "name": "version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "66973e757a892e7116a03262fb0119aae352c1a2949a6f5e7edf0abf9ff5a504"
+}

@@ -8,6 +8,7 @@ use std::fmt;
 use async_trait::async_trait;
 use jiff::Timestamp;
 use secrecy::SecretSlice;
+use stonefly_domain::alerting::NotificationChannelId;
 use stonefly_domain::identity::{Email, Tenant, TenantId, TenantSlug, User, UserId};
 use stonefly_domain::monitoring::{
     AuthProfile, AuthProfileId, Channel, ChannelId, Endpoint, EndpointId, LabelSelector,
@@ -401,12 +402,16 @@ pub trait ProbeProfileRepository: Send + Sync {
 pub enum SecretPurpose {
     /// The credential of an auth profile.
     AuthProfileCredential,
+    /// The secret of a notification channel: a routing key, a bot token, or a webhook's URL
+    /// and signing secret.
+    NotificationChannel,
 }
 
 impl SecretPurpose {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::AuthProfileCredential => "auth_profile_credential",
+            Self::NotificationChannel => "notification_channel",
         }
     }
 }
@@ -435,6 +440,21 @@ impl SecretContext {
             purpose: SecretPurpose::AuthProfileCredential,
             tenant,
             owner: profile.as_uuid(),
+            generation,
+        }
+    }
+
+    /// A notification channel's secret: the channel is the owner, and the generation moves
+    /// each time the secret is replaced (ADR 0014, plan 4.6).
+    pub fn notification_channel(
+        tenant: TenantId,
+        channel: NotificationChannelId,
+        generation: i64,
+    ) -> Self {
+        Self {
+            purpose: SecretPurpose::NotificationChannel,
+            tenant,
+            owner: channel.as_uuid(),
             generation,
         }
     }

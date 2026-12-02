@@ -624,6 +624,24 @@ pub trait Outbox: Send + Sync {
 
 // --- delivery ---------------------------------------------------------------------------------
 
+/// How a webhook's signing secret is written: this prefix and [`SIGNING_SECRET_HEX_DIGITS`]
+/// lowercase hexadecimal characters, 256 random bits. The prefix is there for secret scanners,
+/// as the agent token's `sfa_` is (ADR 0013): a leaked signing secret matches
+/// `sfws_[0-9a-f]{64}`.
+pub const SIGNING_SECRET_PREFIX: &str = "sfws_";
+
+/// Hexadecimal characters after [`SIGNING_SECRET_PREFIX`]: 32 bytes.
+pub const SIGNING_SECRET_HEX_DIGITS: usize = 64;
+
+/// Makes the signing secrets of webhook channels: an adapter, because it needs the operating
+/// system's random number generator. Stonefly generates them, so every one is strong, and shows
+/// each once, when it is made.
+pub trait SigningSecretGenerator: Send + Sync {
+    /// [`SIGNING_SECRET_PREFIX`] and 256 random bits as [`SIGNING_SECRET_HEX_DIGITS`] lowercase
+    /// hexadecimal characters.
+    fn generate(&self) -> Result<SecretString, super::EntropyUnavailable>;
+}
+
 /// A notification channel's secret, opened for one delivery. Never printed: `Debug` shows the
 /// kind only.
 pub enum ChannelSecret {

@@ -1,5 +1,5 @@
-//! Alerting configuration use cases (PR 2.2; ADR 0018, ADR 0020): alert rules, mutes and
-//! schedules.
+//! Alerting configuration use cases (PR 2.2; ADR 0018, ADR 0020): alert rules, notification
+//! channels and routes, mutes and schedules.
 //!
 //! As the monitoring services: every one checks the actor's permission first, works inside the
 //! actor's tenant only, and writes each change with its audit entry through one repository
@@ -7,14 +7,26 @@
 //! caller read; a stale one is an [`AppError::VersionConflict`], never a silent overwrite.
 //! Rules, mutes and notification configuration need `alerting:read` and `alerting:write`;
 //! schedules, which say when streams are live rather than who hears of them,
-//! `schedules:read` and `schedules:write`.
+//! `schedules:read` and `schedules:write`. Notification channel secrets are sealed as auth
+//! profile credentials are (ADR 0014, purpose `notification_channel`) and opened only by
+//! [`NotificationSecrets`], which no handler holds.
 
+mod channel_codec;
+mod channels;
 mod details;
 mod mutes;
+mod notification_secrets;
+mod routes;
 mod rules;
 mod schedules;
 
+pub use channels::{
+    ChannelSettings, CreateNotificationChannel, NotificationChannelService,
+    SavedNotificationChannel, UpdateNotificationChannel, not_a_setting_of, required_by,
+};
 pub use mutes::{CreateMute, MuteService, UpdateMute};
+pub use notification_secrets::NotificationSecrets;
+pub use routes::{CreateRoute, RouteService, UpdateRoute};
 pub use rules::{AlertRuleService, CreateAlertRule, UpdateAlertRule};
 pub use schedules::{CreateSchedule, ScheduleService, UpdateSchedule};
 

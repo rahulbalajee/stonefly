@@ -23,6 +23,8 @@ mod fields;
 mod me;
 mod middleware;
 mod mutes;
+mod notification_channels;
+mod notification_routes;
 mod openapi;
 mod ops;
 mod probe_profiles;

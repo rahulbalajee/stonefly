@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "insert into notification_route_channels (tenant_id, route_id, channel_id)\n         select $1, $2, channel from unnest($3::uuid[]) as channel",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "995332136205d398efd9e11f6740deb6956276586535992a109b9ba715304668"
+}

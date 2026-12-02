@@ -4,19 +4,21 @@
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
 use jiff::{SignedDuration, Timestamp};
+use secrecy::SecretString;
 use stonefly_domain::alerting::{
-    AlertRule, AlertRuleChanges, AlertRuleId, ChannelFacts, Condition, ConditionKind, DedupKey,
-    DeliveryState, ExpectedState, Hold, Incident, IncidentEventKind, IncidentId, IncidentSeverity,
-    IncidentStatus, Mute, MuteChanges, MuteId, MuteReason, MuteSpan, NewAlertRule, NewMute,
-    NewNotificationChannel, NewRoute, NotificationAction, NotificationChannel,
-    NotificationChannelChanges, NotificationChannelConfig, NotificationChannelId,
-    NotificationChannelKind, NotificationChannelName, NotificationIntent, Recipient, Recipients,
-    Resolution, Route, RouteChanges, RouteId, RouteName, RouteTarget, RuleName, SlackConversation,
-    StatusCondition, StoredAlertRule, StoredMute, StoredNotificationChannel, StoredRoute,
-    TriggerState, Truth, default_routes, default_rules, muted, next_mute_change, recipients,
+    AlertRule, AlertRuleChanges, AlertRuleId, ChannelFacts, ChannelToken, Condition, ConditionKind,
+    DedupKey, DeliveryState, ExpectedState, Hold, Incident, IncidentEventKind, IncidentId,
+    IncidentSeverity, IncidentStatus, Mute, MuteChanges, MuteId, MuteReason, MuteSpan,
+    NewAlertRule, NewMute, NewNotificationChannel, NewRoute, NotificationAction,
+    NotificationChannel, NotificationChannelChanges, NotificationChannelConfig,
+    NotificationChannelId, NotificationChannelKind, NotificationChannelName, NotificationIntent,
+    Recipient, Recipients, Resolution, Route, RouteChanges, RouteId, RouteName, RouteTarget,
+    RuleName, SlackConversation, StatusCondition, StoredAlertRule, StoredMute,
+    StoredNotificationChannel, StoredRoute, TriggerState, Truth, WebhookUrl, default_routes,
+    default_rules, muted, next_mute_change, recipients,
 };
 use stonefly_domain::identity::{TenantId, UserId};
-use stonefly_domain::monitoring::{ChannelId, LabelSelector, Labels};
+use stonefly_domain::monitoring::{ChannelId, LabelSelector, Labels, PlaybackUrl};
 use stonefly_domain::probe::Status;
 use uuid::Uuid;
 
@@ -536,6 +538,79 @@ fn notification_channel_kinds_have_stable_names_and_pagerduty_takes_no_updates()
 }
 
 #[test]
+fn a_channel_token_is_checked_by_rule_and_never_shown_whole() {
+    let key = "0123456789abcdef0123456789abcdef";
+    let token = ChannelToken::parse("routing_key", SecretString::from(key)).unwrap();
+    assert_eq!(token.expose(), key);
+    assert_eq!(token.summary("routing key"), "routing key ending in cdef");
+    assert!(!format!("{token:?}").contains("cdef"));
+    // A short token shows nothing of itself: four characters would be a quarter of it or more.
+    let short = ChannelToken::parse("bot_token", SecretString::from("0123456789abcde")).unwrap();
+    assert_eq!(short.summary("bot token"), "bot token set");
+    let longest = "k".repeat(ChannelToken::MAX_LEN);
+    assert!(ChannelToken::parse("bot_token", SecretString::from(longest.as_str())).is_ok());
+    let too_long = format!("{longest}k");
+    for bad in ["", "two words", "tab\tkey", " leading", too_long.as_str()] {
+        let error = ChannelToken::parse("bot_token", SecretString::from(bad)).unwrap_err();
+        assert_eq!(error.field, "bot_token");
+        if !bad.trim().is_empty() {
+            assert!(!error.reason.contains(bad.trim()), "{error}");
+        }
+    }
+}
+
+#[test]
+fn a_webhook_url_follows_the_stream_url_rules_under_its_own_field() {
+    let url = WebhookUrl::parse(&SecretString::from(
+        "https://Hooks.Example.com:443/services/T000/B000/abcdef?sig=xyz",
+    ))
+    .unwrap();
+    assert_eq!(
+        url.expose(),
+        "https://hooks.example.com/services/T000/B000/abcdef?sig=xyz"
+    );
+    assert_eq!(url.summary(), "https://hooks.example.com");
+    assert!(!format!("{url:?}").contains("services"));
+    for bad in [
+        "",
+        "ftp://hooks.example.com/x",
+        "https://user:hunter2secret@hooks.example.com/x",
+        "https://hooks.example.com/x#frag",
+        "/relative/only",
+        "https://hooks.example.com/with space",
+    ] {
+        let error = WebhookUrl::parse(&SecretString::from(bad)).unwrap_err();
+        assert_eq!(error.field, "url", "{bad:?}");
+        assert!(!error.reason.contains("hooks.example.com"), "{error}");
+        assert!(!error.reason.contains("hunter2"), "{error}");
+    }
+}
+
+#[test]
+fn a_webhook_url_with_a_user_name_or_password_is_refused_in_its_own_words() {
+    for bad in [
+        "https://user:hunter2secret@hooks.example.com/x",
+        "https://user@hooks.example.com/x",
+        "https://:hunter2secret@hooks.example.com/x",
+    ] {
+        let error = WebhookUrl::parse(&SecretString::from(bad)).unwrap_err();
+        assert_eq!(error.field, "url", "{bad:?}");
+        assert_eq!(
+            error.reason, "a webhook URL cannot hold a user name or password",
+            "{bad:?}"
+        );
+    }
+    // A stream URL keeps its own advice, which points at auth profiles.
+    let error =
+        PlaybackUrl::parse("https://user:hunter2secret@cdn.example.com/x.m3u8").unwrap_err();
+    assert_eq!(error.field, "source.url");
+    assert_eq!(
+        error.reason,
+        "must not carry a user name or password; put credentials in an auth profile"
+    );
+}
+
+#[test]
 fn a_slack_conversation_is_an_id_or_a_name_without_spaces() {
     assert_eq!(
         SlackConversation::parse(" #noc-alerts ").unwrap().as_str(),
@@ -544,7 +619,7 @@ fn a_slack_conversation_is_an_id_or_a_name_without_spaces() {
     assert!(SlackConversation::parse("C0123ABCD").is_ok());
     for bad in ["", "two words", "tab\there", &"c".repeat(81)] {
         let error = SlackConversation::parse(bad).unwrap_err();
-        assert_eq!(error.field, "config.slack_channel", "{bad:?}");
+        assert_eq!(error.field, "slack_channel", "{bad:?}");
     }
 }
 
