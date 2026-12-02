@@ -10,6 +10,7 @@ use stonefly_domain::alerting::{
 use stonefly_domain::identity::{Actor, Permission};
 use stonefly_domain::{ValidationError, Validator};
 
+use super::notification_secrets::open_stored;
 use super::{channel_codec, details, written};
 use crate::AppError;
 use crate::ports::{
@@ -47,7 +48,8 @@ pub struct CreateNotificationChannel {
 
 /// The fields to change; `None` leaves a field as it is. The kind is fixed, so each setting
 /// belongs to one kind and is refused on a channel of another. A secret part sent replaces the
-/// whole secret: a webhook's `url` comes with a new signing secret.
+/// whole secret: a webhook's `url` comes with a new signing secret, and
+/// `rotate_signing_secret` makes one under the stored URL.
 #[derive(Debug, Clone)]
 pub struct UpdateNotificationChannel {
     /// The version the caller read.
@@ -57,6 +59,8 @@ pub struct UpdateNotificationChannel {
     pub routing_key: Option<ChannelToken>,
     pub bot_token: Option<ChannelToken>,
     pub url: Option<WebhookUrl>,
+    /// A webhook's new signing secret under its stored URL. A new `url` makes one anyway.
+    pub rotate_signing_secret: bool,
 }
 
 /// A channel as stored, and the signing secret made for it when this write made one: shown
@@ -67,8 +71,9 @@ pub struct SavedNotificationChannel {
     pub signing_secret: Option<SecretString>,
 }
 
-/// Notification channels for the public API. It seals secrets and never opens one: they are
-/// write-only there, and opening is [`super::NotificationSecrets`]'s job, for delivery only.
+/// Notification channels for the public API. It seals secrets and opens one only to rotate a
+/// webhook's signing secret, whose URL it seals again without letting it out: secrets are
+/// write-only there, and opening for delivery is [`super::NotificationSecrets`]'s job.
 pub struct NotificationChannelService {
     channels: Arc<dyn NotificationChannelRepository>,
     cipher: Arc<dyn Cipher>,
@@ -141,7 +146,7 @@ impl NotificationChannelService {
             ),
             ChannelSettings::Webhook { url } => (
                 NotificationChannelConfig::Webhook,
-                self.webhook(&url)?,
+                self.webhook(SecretString::from(url.expose()))?,
                 url.summary().to_owned(),
             ),
         };
@@ -188,6 +193,7 @@ impl NotificationChannelService {
         }
         let kind = current.kind();
         refuse_other_kinds(kind, &cmd)?;
+        let url_replaced = cmd.url.is_some();
         let (secret, summary) = match (cmd.routing_key, cmd.bot_token, cmd.url) {
             (Some(routing_key), _, _) => (
                 Some(self.pagerduty(&routing_key)),
@@ -197,7 +203,15 @@ impl NotificationChannelService {
                 Some(self.slack(&bot_token)),
                 Some(bot_token.summary(BOT_TOKEN)),
             ),
-            (_, _, Some(url)) => (Some(self.webhook(&url)?), Some(url.summary().to_owned())),
+            (_, _, Some(url)) => (
+                Some(self.webhook(SecretString::from(url.expose()))?),
+                Some(url.summary().to_owned()),
+            ),
+            // The same summary, given again, still moves the secret's generation.
+            (None, None, None) if cmd.rotate_signing_secret => (
+                Some(self.rotated(&current).await?),
+                Some(current.secret_summary().to_owned()),
+            ),
             (None, None, None) => (None, None),
         };
         let config = cmd
@@ -228,7 +242,7 @@ impl NotificationChannelService {
         if let Value::Object(fields) = &mut change {
             fields.insert(
                 "secret_replaced".to_owned(),
-                details::secret_replaced(kind, sealed.is_some()),
+                details::secret_replaced(kind, sealed.is_some(), url_replaced),
             );
         }
         let audit = details::entry(
@@ -296,16 +310,42 @@ impl NotificationChannelService {
         }
     }
 
-    /// A webhook's secret: its URL and a signing secret made now.
-    fn webhook(&self, url: &WebhookUrl) -> Result<ChannelSecret, AppError> {
+    /// A webhook's secret: `url` and a signing secret made now.
+    fn webhook(&self, url: SecretString) -> Result<ChannelSecret, AppError> {
         let signing_secret = self
             .signing_secrets
             .generate()
             .map_err(|err| AppError::Internal(RepoError::Other(Box::new(err))))?;
         Ok(ChannelSecret::Webhook {
-            url: SecretString::from(url.expose()),
+            url,
             signing_secret,
         })
+    }
+
+    /// The webhook `channel`'s secret with a new signing secret: its stored URL, opened here
+    /// only to be sealed again. A change made since `channel` was read is refused by the
+    /// version the write expects, so a URL read from a newer secret is never stored.
+    async fn rotated(&self, channel: &NotificationChannel) -> Result<ChannelSecret, AppError> {
+        let stored = self
+            .channels
+            .sealed_secret(channel.tenant_id(), channel.id())
+            .await?
+            .ok_or(AppError::NotFound { entity: ENTITY })?;
+        let opened = open_stored(
+            self.cipher.as_ref(),
+            channel.tenant_id(),
+            channel.id(),
+            &stored,
+        )
+        .await?;
+        match opened {
+            ChannelSecret::Webhook { url, .. } => self.webhook(url),
+            ChannelSecret::PagerDuty { .. } | ChannelSecret::Slack { .. } => {
+                Err(AppError::Internal(RepoError::Corrupt(
+                    "a webhook channel's secret is of another kind".into(),
+                )))
+            }
+        }
     }
 
     /// Seals `secret` for `channel`: its tenant, its id and its secret generation.
@@ -365,6 +405,11 @@ fn refuse_other_kinds(
             NotificationChannelKind::Slack,
         ),
         ("url", cmd.url.is_some(), NotificationChannelKind::Webhook),
+        (
+            "rotate_signing_secret",
+            cmd.rotate_signing_secret,
+            NotificationChannelKind::Webhook,
+        ),
     ];
     let mut v = Validator::default();
     for (field, sent, owner) in sent {

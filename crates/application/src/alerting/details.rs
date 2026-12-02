@@ -132,17 +132,18 @@ pub(super) fn notification_channel(channel: &NotificationChannel) -> Value {
 }
 
 /// Which parts of a channel's secret an update replaced, by the request's field names, one
-/// boolean each: a webhook's signing secret is replaced with its URL.
-pub(super) fn secret_replaced(kind: NotificationChannelKind, replaced: bool) -> Value {
-    let parts: &[&str] = match kind {
-        NotificationChannelKind::PagerDuty => &["routing_key"],
-        NotificationChannelKind::Slack => &["bot_token"],
-        NotificationChannelKind::Webhook => &["url", "signing_secret"],
+/// boolean each. `replaced` says the secret was; `url` says a webhook's URL was among it, since
+/// a webhook's signing secret is replaced with its URL or alone, on rotation.
+pub(super) fn secret_replaced(kind: NotificationChannelKind, replaced: bool, url: bool) -> Value {
+    let parts = match kind {
+        NotificationChannelKind::PagerDuty => vec![("routing_key", replaced)],
+        NotificationChannelKind::Slack => vec![("bot_token", replaced)],
+        NotificationChannelKind::Webhook => vec![("url", url), ("signing_secret", replaced)],
     };
     Value::Object(
         parts
-            .iter()
-            .map(|part| ((*part).to_owned(), Value::Bool(replaced)))
+            .into_iter()
+            .map(|(part, replaced)| (part.to_owned(), Value::Bool(replaced)))
             .collect(),
     )
 }

@@ -927,6 +927,109 @@ async fn notification_channels_of_each_kind_keep_their_secrets_out_of_every_resp
 }
 
 #[tokio::test]
+async fn a_webhook_signing_secret_rotates_on_request_and_is_shown_once() {
+    let api = Api::new();
+    let (_, hook, _) = api
+        .send_checked(
+            "POST",
+            "/api/v1/notification-channels",
+            Some(json!({ "name": "Hook", "kind": "webhook", "url": WEBHOOK_URL })),
+        )
+        .await;
+    let first = hook["signing_secret"].as_str().unwrap().to_owned();
+    let path = format!(
+        "/api/v1/notification-channels/{}",
+        hook["id"].as_str().unwrap()
+    );
+    let (status, rotated, _) = api
+        .send_checked(
+            "PATCH",
+            &path,
+            Some(json!({ "version": 1, "rotate_signing_secret": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    let second = rotated["signing_secret"].as_str().unwrap().to_owned();
+    assert_ne!(second, first);
+    assert_eq!(second, FakeSigningSecrets::nth(2));
+    assert_eq!(rotated["version"], 2);
+    assert_eq!(rotated["secret_summary"], "https://hooks.example.com");
+
+    // Never again: not in a read, a list, nor a change that replaces nothing.
+    let mut texts = Vec::new();
+    let (_, read, text) = api.send_checked("GET", &path, None).await;
+    assert!(read.get("signing_secret").is_none(), "{read}");
+    texts.push(text);
+    let (_, _, text) = api
+        .send_checked("GET", "/api/v1/notification-channels", None)
+        .await;
+    texts.push(text);
+    let (status, renamed, text) = api
+        .send_checked(
+            "PATCH",
+            &path,
+            Some(json!({ "version": 2, "name": "Hook 2", "rotate_signing_secret": false })),
+        )
+        .await;
+    assert_eq!((status, &renamed["version"]), (StatusCode::OK, &json!(3)));
+    texts.push(text);
+    for text in &texts {
+        assert!(!text.contains(&first) && !text.contains(&second), "{text}");
+    }
+    let entries = api.alerting.audit_entries();
+    let audit =
+        serde_json::to_string(&entries.iter().map(|e| &e.details).collect::<Vec<_>>()).unwrap();
+    assert_no_secret(&audit);
+    assert!(!audit.contains(&first) && !audit.contains(&second));
+    let rotation = entries
+        .iter()
+        .find(|e| e.action == "notification_channel.updated")
+        .unwrap();
+    assert_eq!(
+        rotation.details["secret_replaced"],
+        json!({ "url": false, "signing_secret": true })
+    );
+
+    // The other kinds have no signing secret to rotate.
+    for (body, kind) in [
+        (
+            json!({ "name": "Pager", "kind": "pagerduty", "routing_key": ROUTING_KEY }),
+            "pagerduty",
+        ),
+        (
+            json!({ "name": "Chat", "kind": "slack", "bot_token": BOT_TOKEN,
+                    "slack_channel": "#noc-alerts" }),
+            "slack",
+        ),
+    ] {
+        let (_, channel, _) = api
+            .send_checked("POST", "/api/v1/notification-channels", Some(body))
+            .await;
+        let path = format!(
+            "/api/v1/notification-channels/{}",
+            channel["id"].as_str().unwrap()
+        );
+        let (status, problem, _) = api
+            .send_checked(
+                "PATCH",
+                &path,
+                Some(json!({ "version": 1, "rotate_signing_secret": true })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+        assert_eq!(
+            field_errors(&problem),
+            [(
+                "rotate_signing_secret".to_owned(),
+                format!("is not a setting of a {kind} channel")
+            )]
+        );
+        let (_, still, _) = api.send_checked("GET", &path, None).await;
+        assert_eq!(still["version"], 1, "{kind}");
+    }
+}
+
+#[tokio::test]
 async fn each_kind_requires_its_own_fields_and_refuses_the_others_without_quoting_them() {
     let api = Api::new();
     let cases = [
@@ -1044,6 +1147,42 @@ async fn a_viewer_reads_notification_config_and_is_refused_writes_before_the_bod
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
         assert_no_secret(&text);
     }
+    // An update too, rotation included, is refused before its body is read.
+    let (_, hook, _) = api
+        .send_checked(
+            "POST",
+            "/api/v1/notification-channels",
+            Some(json!({ "name": "Hook", "kind": "webhook", "url": WEBHOOK_URL })),
+        )
+        .await;
+    let path = format!(
+        "/api/v1/notification-channels/{}",
+        hook["id"].as_str().unwrap()
+    );
+    let (response, _, _) = api
+        .call_as(
+            viewer.clone(),
+            request(
+                "PATCH",
+                &path,
+                Some(json!({ "rotate_signing_secret": "yes" })),
+            ),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let (response, _, _) = api
+        .call_as(
+            viewer.clone(),
+            request(
+                "PATCH",
+                &path,
+                Some(json!({ "version": 1, "rotate_signing_secret": true })),
+            ),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let (_, still, _) = api.send_checked("GET", &path, None).await;
+    assert_eq!(still["version"], 1);
     for path in [
         "/api/v1/notification-channels",
         "/api/v1/notification-routes",
@@ -1320,4 +1459,12 @@ fn the_openapi_document_describes_the_notification_routes() {
             );
         }
     }
+    // Rotation is an update's choice, a boolean that defaults to false.
+    let update = &schemas["UpdateNotificationChannel"];
+    assert_eq!(
+        update["properties"]["rotate_signing_secret"]["type"],
+        json!("boolean")
+    );
+    assert_eq!(update["required"], json!(["version"]));
+    assert!(schemas["CreateNotificationChannel"]["properties"]["rotate_signing_secret"].is_null());
 }

@@ -807,6 +807,7 @@ async fn a_ciphertext_moved_to_another_channel_tenant_or_generation_does_not_ope
                 ),
                 bot_token: None,
                 url: None,
+                rotate_signing_secret: false,
             },
         )
         .await
@@ -863,6 +864,77 @@ async fn a_webhook_keeps_its_url_and_signing_secret_sealed_and_its_host_shown(po
         }
         other => panic!("{other:?}"),
     }
+
+    // A rotation opens the stored URL and seals it again with a new signing secret under the
+    // next generation, so the old ciphertext put back does not open.
+    let old: Vec<u8> =
+        sqlx::query_scalar("select secret_ciphertext from notification_channels where id = $1")
+            .bind(stored.id().as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let rotated = s
+        .channels
+        .update(
+            &operator(HOME),
+            stored.id(),
+            UpdateNotificationChannel {
+                version: 1,
+                name: None,
+                slack_channel: None,
+                routing_key: None,
+                bot_token: None,
+                url: None,
+                rotate_signing_secret: true,
+            },
+        )
+        .await
+        .unwrap();
+    let new = rotated.signing_secret.unwrap();
+    assert_ne!(new.expose_secret(), shown.expose_secret());
+    assert_eq!(
+        (
+            rotated.channel.version(),
+            rotated.channel.secret_generation()
+        ),
+        (2, 2)
+    );
+    match s
+        .secrets
+        .open(tenant(HOME), stored.id())
+        .await
+        .unwrap()
+        .unwrap()
+        .secret
+    {
+        ChannelSecret::Webhook {
+            url,
+            signing_secret,
+        } => {
+            assert_eq!(url.expose_secret(), WEBHOOK_URL);
+            assert_eq!(signing_secret.expose_secret(), new.expose_secret());
+        }
+        other => panic!("{other:?}"),
+    }
+    let audited: serde_json::Value = sqlx::query_scalar(
+        "select details from audit_log where action = 'notification_channel.updated'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audited["secret_replaced"],
+        serde_json::json!({ "url": false, "signing_secret": true })
+    );
+    let raw = audited.to_string();
+    assert!(!raw.contains(new.expose_secret()) && !raw.contains("hooks.example.com"));
+    sqlx::query("update notification_channels set secret_ciphertext = $2 where id = $1")
+        .bind(stored.id().as_uuid())
+        .bind(old)
+        .execute(&pool)
+        .await
+        .unwrap();
+    refused(&s.secrets.open(tenant(HOME), stored.id()).await);
 }
 
 // --- the seeded routes ---------------------------------------------------------------------------

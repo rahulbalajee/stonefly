@@ -19,7 +19,10 @@ use stonefly_application::alerting::{
     ChannelSettings, CreateNotificationChannel, CreateRoute, NotificationChannelService,
     NotificationSecrets, RouteService, UpdateNotificationChannel, UpdateRoute,
 };
-use stonefly_application::ports::{ChannelSecret, PageRequest, SecretContext, SecretPurpose};
+use stonefly_application::ports::{
+    ChannelSecret, Cipher, CipherError, NotificationChannelRepository, PageRequest, SecretContext,
+    SecretPurpose,
+};
 use stonefly_domain::alerting::{
     ChannelToken, IncidentSeverity, NotificationChannel, NotificationChannelConfig,
     NotificationChannelId, NotificationChannelName, RouteName, RouteTarget, SlackConversation,
@@ -128,6 +131,7 @@ fn no_channel_changes(version: i64) -> UpdateNotificationChannel {
         routing_key: None,
         bot_token: None,
         url: None,
+        rotate_signing_secret: false,
     }
 }
 
@@ -339,6 +343,182 @@ async fn a_webhook_signing_secret_is_shown_on_create_and_on_rotation_only() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_webhook_signing_secret_rotates_on_request_under_its_url_and_shows_once() {
+    let s = services();
+    let saved = s
+        .channels
+        .create(&operator(), webhook("Hook"))
+        .await
+        .unwrap();
+    let first = saved.signing_secret.unwrap();
+    let channel = saved.channel;
+    let old = s
+        .store
+        .sealed_secret(channel.tenant_id(), channel.id())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let saved = s
+        .channels
+        .update(
+            &operator(),
+            channel.id(),
+            UpdateNotificationChannel {
+                rotate_signing_secret: true,
+                ..no_channel_changes(1)
+            },
+        )
+        .await
+        .unwrap();
+    let second = saved.signing_secret.unwrap();
+    assert_ne!(second.expose_secret(), first.expose_secret());
+    assert_eq!(second.expose_secret(), FakeSigningSecrets::nth(2));
+    let rotated = saved.channel;
+    assert_eq!((rotated.version(), rotated.secret_generation()), (2, 2));
+    assert_eq!(rotated.secret_summary(), "https://hooks.example.com");
+    match opened(&s, &rotated).await {
+        ChannelSecret::Webhook {
+            url,
+            signing_secret,
+        } => {
+            assert_eq!(url.expose_secret(), WEBHOOK_URL);
+            assert_eq!(signing_secret.expose_secret(), FakeSigningSecrets::nth(2));
+        }
+        other => panic!("{other:?}"),
+    }
+    // The old ciphertext no longer opens in the channel's place.
+    let context = SecretContext::notification_channel(
+        rotated.tenant_id(),
+        rotated.id(),
+        rotated.secret_generation(),
+    );
+    assert!(matches!(
+        s.cipher.open(&old.sealed, &context).await,
+        Err(CipherError::Open)
+    ));
+
+    // Shown once: a later change that replaces nothing shows none.
+    let renamed = s
+        .channels
+        .update(
+            &operator(),
+            channel.id(),
+            UpdateNotificationChannel {
+                name: Some(name("Hook 2")),
+                ..no_channel_changes(2)
+            },
+        )
+        .await
+        .unwrap();
+    assert!(renamed.signing_secret.is_none());
+    assert_eq!(renamed.channel.secret_generation(), 2);
+    // A new URL with it makes one new secret, not two.
+    let both = s
+        .channels
+        .update(
+            &operator(),
+            channel.id(),
+            UpdateNotificationChannel {
+                url: Some(url(OTHER_WEBHOOK_URL)),
+                rotate_signing_secret: true,
+                ..no_channel_changes(3)
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        both.signing_secret.unwrap().expose_secret(),
+        FakeSigningSecrets::nth(3)
+    );
+    assert_eq!(both.channel.secret_generation(), 3);
+
+    let entries = s.store.audit_entries();
+    let replaced: Vec<_> = entries[1..]
+        .iter()
+        .map(|e| e.details["secret_replaced"].clone())
+        .collect();
+    assert_eq!(
+        replaced,
+        [
+            serde_json::json!({ "url": false, "signing_secret": true }),
+            serde_json::json!({ "url": false, "signing_secret": false }),
+            serde_json::json!({ "url": true, "signing_secret": true }),
+        ]
+    );
+    let raw =
+        serde_json::to_string(&entries.iter().map(|e| &e.details).collect::<Vec<_>>()).unwrap();
+    for secret in [
+        WEBHOOK_URL,
+        OTHER_WEBHOOK_URL,
+        "secret-path",
+        &FakeSigningSecrets::nth(1),
+        &FakeSigningSecrets::nth(2),
+        &FakeSigningSecrets::nth(3),
+    ] {
+        assert!(!raw.contains(secret), "an audit entry holds a secret");
+    }
+}
+
+#[tokio::test]
+async fn rotating_a_signing_secret_is_refused_on_the_kinds_without_one() {
+    let s = services();
+    let pager = s
+        .channels
+        .create(&operator(), pagerduty("Pager"))
+        .await
+        .unwrap()
+        .channel;
+    let chat = s
+        .channels
+        .create(&operator(), slack("Chat"))
+        .await
+        .unwrap()
+        .channel;
+    let audited = s.store.audit_entries().len();
+    for (channel, kind) in [(&pager, "pagerduty"), (&chat, "slack")] {
+        let error = s
+            .channels
+            .update(
+                &operator(),
+                channel.id(),
+                UpdateNotificationChannel {
+                    rotate_signing_secret: true,
+                    ..no_channel_changes(1)
+                },
+            )
+            .await
+            .unwrap_err();
+        match error {
+            AppError::Validation(errors) => {
+                let got: Vec<_> = errors
+                    .as_slice()
+                    .iter()
+                    .map(|e| (e.field.to_string(), e.reason.to_string()))
+                    .collect();
+                assert_eq!(
+                    got,
+                    [(
+                        "rotate_signing_secret".to_owned(),
+                        format!("is not a setting of a {kind} channel")
+                    )]
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(s.store.audit_entries().len(), audited);
+    // False asks for nothing, on any kind.
+    let same = s
+        .channels
+        .update(&operator(), pager.id(), no_channel_changes(1))
+        .await
+        .unwrap();
+    assert_eq!(same.channel, pager);
+    assert!(same.signing_secret.is_none());
 }
 
 #[tokio::test]
