@@ -544,6 +544,39 @@ async fn schedule_field_errors_name_the_window_and_never_quote_the_zone() {
     assert!(!problem.to_string().contains("SENTINEL"), "{problem}");
 }
 
+#[tokio::test]
+async fn a_weekly_start_is_a_time_of_day_to_the_minute_both_ways() {
+    let api = Api::new();
+    let (status, created) = api
+        .send("POST", "/api/v1/schedules", Some(schedule_body("Weekends")))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["windows"][1]["start"], "20:00");
+
+    for start in [
+        "20:00:00", "20:00:30", "7:00", "24:00", "20:60", "20:00Z", " 20:00", "2000", "20.00",
+        "0/:00",
+    ] {
+        let mut body = schedule_body("Weekends");
+        body["windows"][1]["start"] = json!(start);
+        let (status, problem) = api.send("POST", "/api/v1/schedules", Some(body)).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{start}: {problem}"
+        );
+        let fields: Vec<String> = field_errors(&problem).into_iter().map(|(f, _)| f).collect();
+        assert!(
+            fields.iter().any(|field| field.starts_with("windows")),
+            "{start}: {problem}"
+        );
+        assert!(
+            !problem.to_string().contains(start.trim()),
+            "{start}: {problem}"
+        );
+    }
+}
+
 // --- mutes ---------------------------------------------------------------------------------
 
 #[tokio::test]

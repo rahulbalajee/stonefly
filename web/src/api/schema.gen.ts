@@ -1688,8 +1688,8 @@ export interface components {
             /** @enum {string} */
             kind: "weekly";
             /**
-             * @description Local time of day, `HH:MM` or `HH:MM:SS`.
-             * @example 20:00:00
+             * @description Local time of day, 24-hour `HH:MM`, to the minute.
+             * @example 20:00
              */
             start: string;
         };
