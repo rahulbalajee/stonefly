@@ -393,9 +393,9 @@ pub trait UrlRedaction: Send + Sync {
 #[async_trait]
 pub trait ProbeProfileRepository: Send + Sync {
     /// The built-ins first, lightest first, then the tenant's live profiles in id order, a
-    /// page at a time. The order is not the ids' alone (a tenant's id may sort below a
-    /// built-in's), so a cursor on a built-in continues with the built-ins after it and then
-    /// the tenant's own, and any other cursor with the tenant's own after it.
+    /// page at a time. Nothing makes a tenant's id sort after the built-ins' fixed ones, so
+    /// the order is not the ids' alone: a cursor on a built-in continues with the built-ins
+    /// after it and then the tenant's own, and any other cursor with the tenant's own after it.
     async fn list(
         &self,
         tenant: TenantId,

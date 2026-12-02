@@ -229,6 +229,8 @@ export class FakeApi {
   readonly channels = new Map<string, Channel>();
   readonly endpoints = new Map<string, Endpoint>();
   readonly authProfiles = new Map<string, AuthProfile>();
+  /** The built-ins first, then the tenant's own in the order they were added, as listed. */
+  readonly probeProfiles: ProbeProfile[] = [...PROBE_PROFILES];
   /** What the fake was sent, secrets included, as a real server would receive them. */
   readonly storedSecrets = new Map<string, CredentialInput>();
   readonly requests: FakeRequest[] = [];
@@ -438,6 +440,21 @@ export class FakeApi {
     return profile;
   }
 
+  /** A probe profile of the tenant's own: a built-in kind's probing, judged by the defaults. */
+  addProbeProfile(name: string, kind: ProbeProfile["kind"] = "standard"): ProbeProfile {
+    const builtin = PROBE_PROFILES.find((profile) => profile.kind === kind);
+    if (builtin === undefined) throw new Error(`no built-in probe profile of kind ${kind}`);
+    const profile: ProbeProfile = {
+      ...builtin,
+      id: this.id("0000000b"),
+      name,
+      description: "",
+      builtin: false,
+    };
+    this.probeProfiles.push(profile);
+    return profile;
+  }
+
   addChannel(
     name: string,
     labels: Record<string, string> = {},
@@ -539,7 +556,7 @@ export class FakeApi {
   ): FakeResponse | undefined {
     if (method === "GET" && path === `${API}/me`) return { status: 200, body: this.me };
     if (method === "GET" && path === `${API}/probe-profiles`) {
-      return { status: 200, body: PROBE_PROFILES };
+      return this.page(this.probeProfiles, query);
     }
     if (method === "GET" && path === `${API}/status`) return this.statusOverview(query);
     const channelStatus = new RegExp(`^${API}/channels/([^/]+)/status$`).exec(path)?.[1];

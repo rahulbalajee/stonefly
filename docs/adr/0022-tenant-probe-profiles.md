@@ -113,6 +113,16 @@ description leaves it as stored; when they change, every stored entry of a kind 
 not know is kept as written beside the new overrides, so a newer build's overrides survive an
 edit by an older one, and the reverse after a rollback.
 
+### Listed a page at a time, built-ins first
+
+`listProbeProfiles` pages like every other tenant-owned list (`limit` 1 to 200, default 50, and
+`cursor`), with no cap on how many a tenant may create, also like the others. The order is the
+built-ins, lightest first, then the tenant's own by id. Nothing makes a tenant's id sort after
+the built-ins' fixed ones (ids come from the id port; the tests' sequential ids sort below), so
+the keyset is the pair (not a built-in, id); the cursor stays an id, and the store reads which
+side of the pair it is on. The console reads
+every page and refetches the list as often as the auth profiles, since tenants now write it.
+
 ## Consequences
 
 - Tenants tune what pages them without blinding their streams: an edit takes effect at the

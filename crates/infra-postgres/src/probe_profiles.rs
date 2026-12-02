@@ -84,11 +84,12 @@ fn version_check(current: Option<i64>, expected: i64) -> Option<WriteOutcome> {
 #[async_trait]
 impl ProbeProfileRepository for PgProbeProfileRepository {
     /// The built-ins first, lightest first (their fixed ids sort that way), then the tenant's
-    /// in id order: the order of the pair (not a built-in, id). A tenant's id can sort below a
-    /// built-in's, so the cursor's side of that pair is read from the table: on a built-in, the
-    /// page goes on with the built-ins after it and then the tenant's own; on any other id
-    /// (one of the tenant's, deleted since or not), with the tenant's own after it. Only the
-    /// built-ins are looked up, so another tenant's id reads like any id that is no built-in.
+    /// in id order: the order of the pair (not a built-in, id). Nothing makes a tenant's id sort
+    /// after a built-in's, so the cursor's side of that pair is read from the table: on a
+    /// built-in, the page goes on with the built-ins after it and then the tenant's own; on any
+    /// other id (one of the tenant's, deleted since or not), with the tenant's own after it.
+    /// Only the built-ins are looked up, so another tenant's id reads like any id that is no
+    /// built-in.
     async fn list(
         &self,
         tenant: TenantId,
