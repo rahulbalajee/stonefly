@@ -315,6 +315,126 @@ mod stall {
         );
     }
 
+    /// A rendition declaring `target` seconds over segments of which the longest listed is
+    /// `longest` (`None` from an agent that does not report it): read first at 0, listing
+    /// segment 1, and then at each of `offsets` still listing it. The stall check's level after
+    /// each read.
+    fn stall_levels(target: f64, longest: Option<f64>, offsets: &[f64]) -> Vec<(f64, Level)> {
+        let read = |offset: f64| {
+            let mut listed = snapshot(1);
+            listed.target_duration = secs(target);
+            listed.longest_segment_duration = longest.map(secs);
+            ok_read(KEY, at(offset), listed)
+        };
+        let mut probe = Probe::default();
+        probe.read(read(0.0));
+        offsets
+            .iter()
+            .map(|&offset| {
+                probe.read(read(offset));
+                (offset, probe.verdict(CheckKind::PlaylistStalled).level)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_inflated_target_is_timed_by_its_longest_segment() {
+        // TD 12 on 6 s segments (the VBL-193 shape): the stall unit is 6 s. It warns past
+        // 18 s, the 1.5 target durations a compliant server may take between playlist versions
+        // (RFC 8216 6.2.1), above 2.5 units (15 s), and fails past 4 units, 24 s (48 s before).
+        assert_eq!(
+            stall_levels(12.0, Some(6.0), &[15.5, 18.0, 18.5, 24.0, 24.5]),
+            [
+                (15.5, Level::Ok),
+                (18.0, Level::Ok),
+                (18.5, Level::Warn),
+                (24.0, Level::Warn),
+                (24.5, Level::Fail),
+            ]
+        );
+    }
+
+    #[test]
+    fn segments_under_half_the_target_count_half_the_target() {
+        // TD 6 on 2 s segments: a packager may publish three at once every target duration,
+        // which reads cannot tell from one at a time, so the unit is held at half the target,
+        // 3 s: warns past 9 s (1.5 target durations), fails past 12 s.
+        assert_eq!(
+            stall_levels(6.0, Some(2.0), &[8.5, 9.0, 9.5, 12.0, 12.5]),
+            [
+                (8.5, Level::Ok),
+                (9.0, Level::Ok),
+                (9.5, Level::Warn),
+                (12.0, Level::Warn),
+                (12.5, Level::Fail),
+            ]
+        );
+    }
+
+    #[test]
+    fn without_the_longest_segment_the_target_is_the_unit() {
+        // An agent older than the longest segment: TD 12 times as before, 30 s and 48 s.
+        assert_eq!(
+            stall_levels(12.0, None, &[30.0, 30.5, 48.0, 48.5]),
+            [
+                (30.0, Level::Ok),
+                (30.5, Level::Warn),
+                (48.0, Level::Warn),
+                (48.5, Level::Fail),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_segment_longer_than_the_target_never_stretches_the_unit() {
+        // A 6.173 s segment at an ad cue under TD 6: the unit stays the target, 6 s.
+        assert_eq!(
+            stall_levels(6.0, Some(6.173), &[15.0, 15.5, 24.0, 24.5]),
+            [
+                (15.0, Level::Ok),
+                (15.5, Level::Warn),
+                (24.0, Level::Warn),
+                (24.5, Level::Fail),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_verdict_names_the_unit_it_counts_in() {
+        let mut probe = Probe::default();
+        let read = |offset: f64, target: f64, longest: f64| {
+            let mut listed = snapshot(7);
+            listed.target_duration = secs(target);
+            listed.longest_segment_duration = Some(secs(longest));
+            ok_read(KEY, at(offset), listed)
+        };
+        probe.read(read(0.0, 12.0, 6.0));
+        probe.read(read(26.0, 12.0, 6.0));
+        assert_verdict(
+            probe.verdict(CheckKind::PlaylistStalled),
+            Level::Fail,
+            "no new segment for 26 s (4.3 x 6 s, the longest segment listed under the 12 s \
+             target duration), stuck at segment 7",
+        );
+        let mut probe = Probe::default();
+        probe.read(read(0.0, 6.0, 2.0));
+        probe.read(read(10.0, 6.0, 2.0));
+        assert_verdict(
+            probe.verdict(CheckKind::PlaylistStalled),
+            Level::Warn,
+            "playlist not advancing for 10 s (3.3 x 3 s, half the 6 s target duration, as \
+             segments of up to 2.0 s may be published together) at segment 7",
+        );
+        let mut probe = Probe::default();
+        probe.read(read(0.0, 6.0, 6.0));
+        probe.read(read(26.0, 6.0, 6.0));
+        assert_verdict(
+            probe.verdict(CheckKind::PlaylistStalled),
+            Level::Fail,
+            "no new segment for 26 s (4.3 x the 6 s target duration), stuck at segment 7",
+        );
+    }
+
     #[test]
     fn failed_reads_do_not_extend_a_stall() {
         let mut probe = Probe::default();
@@ -876,6 +996,44 @@ mod live_edge {
              for 51 s (judged by playlist_stalled)",
         );
         assert_eq!(probe.verdict(CheckKind::PlaylistStalled).level, Level::Fail);
+    }
+
+    #[test]
+    fn an_inflated_target_stands_still_on_the_stall_unit() {
+        // TD 12 on 6 s segments: the playlist stands still past the stall warning after 18 s
+        // without a new segment, when playlist_stalled warns, not after 30 s, so the two
+        // checks agree on when a stall has begun.
+        use stonefly_domain::probe::{ReadOutcome, RenditionRead};
+        let inflated = |mut read: RenditionRead| {
+            if let ReadOutcome::Ok(listed) = &mut read.outcome {
+                listed.target_duration = secs(12.0);
+            }
+            read
+        };
+        let mut probe = Probe::default();
+        for index in 0..20_u32 {
+            let offset = 6.0 * f64::from(index);
+            probe.read(inflated(lagging(offset, 100 + u64::from(index), 25.0)));
+        }
+        for step in 1..=7_u32 {
+            let offset = 114.0 + 3.0 * f64::from(step);
+            probe.read(inflated(lagging(offset, 119, 25.0 + 3.0 * f64::from(step))));
+            let edge = probe.verdict(CheckKind::LiveEdge);
+            let stalled = probe.verdict(CheckKind::PlaylistStalled);
+            let still = 3.0 * f64::from(step);
+            let named = edge.summary.contains("(judged by playlist_stalled)");
+            assert_eq!(named, still > 18.0, "{still} s: {edge:?}");
+            assert_eq!(
+                stalled.level == Level::Warn,
+                still > 18.0,
+                "{still} s: {stalled:?}"
+            );
+        }
+        assert_verdict(
+            probe.verdict(CheckKind::LatencyHigh),
+            Level::Unknown,
+            "the playlist has listed no new segment for 21 s (judged by playlist_stalled)",
+        );
     }
 }
 
