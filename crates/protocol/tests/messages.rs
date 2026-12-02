@@ -744,3 +744,81 @@ fn only_a_plain_warning_code_is_kept() {
         assert_eq!(kept(odd), None, "{odd:?}");
     }
 }
+
+/// The ladder's half of [`only_a_plain_warning_code_is_kept`]: a ladder read's warning whose
+/// code is dropped is judged as a ladder warning without one, by manifest_invalid (degraded),
+/// as an agent older than the codes sends its truncation warning, never by spec_breach. A
+/// rendition's warning with the same code goes to spec_breach. Driven through a ladder read,
+/// since a test of renditions alone leaves the ladder's routing unpinned.
+#[test]
+fn a_dropped_code_on_the_ladder_is_judged_by_manifest_invalid() {
+    let warning = |code: &str| SpecWarning {
+        line: Some(3),
+        message: "m".to_owned(),
+        code: Some(code.to_owned()),
+    };
+    let judged = |code: &str| {
+        let mut report = batch().reports[0].clone();
+        let Some(LadderOutcome::Ok { spec_warnings, .. }) = report.polls[0]
+            .ladder
+            .as_mut()
+            .map(|read| &mut read.outcome)
+        else {
+            panic!("the batch's first poll has no good ladder read");
+        };
+        *spec_warnings = vec![warning(code)];
+        let ReadOutcome::Ok(snapshot) = &mut report.polls[0].renditions[0].outcome else {
+            panic!("the first read failed");
+        };
+        snapshot.spec_warnings = vec![warning(code)];
+        let observations = report.observations().unwrap();
+        let domain::LadderOutcome::Ok(ladder) = &observations.ladder_reads[0].outcome else {
+            panic!("not a good ladder read");
+        };
+        let domain::ReadOutcome::Ok(read) = &observations.rendition_reads[0].outcome else {
+            panic!("the first read failed");
+        };
+        let on_ladder = &ladder.spec_warnings[0];
+        let on_rendition = &read.spec_warnings[0];
+        (
+            on_ladder.code.clone(),
+            on_ladder.judged_by(domain::PlaylistKind::Ladder),
+            on_rendition.judged_by(domain::PlaylistKind::Rendition),
+        )
+    };
+    let jwt = concat!("eyJ", "hbGciOiJIUzI1NiJ9.e30.c2ln");
+    for odd in [
+        "",
+        "Ladder",
+        "Ladder_Truncated",
+        "ladder-truncated",
+        "two words",
+        "_lead",
+        "1st",
+        jwt,
+        &"a".repeat(65),
+    ] {
+        assert_eq!(
+            judged(odd),
+            (
+                None,
+                domain::CheckKind::ManifestInvalid,
+                domain::CheckKind::SpecBreach
+            ),
+            "{odd:?}"
+        );
+    }
+    // A plain code is kept and routes by itself on either playlist.
+    assert_eq!(
+        judged("duplicate_tag"),
+        (
+            Some("duplicate_tag".to_owned()),
+            domain::CheckKind::SpecBreach,
+            domain::CheckKind::SpecBreach
+        )
+    );
+    assert_eq!(
+        judged("ladder_truncated").1,
+        domain::CheckKind::ManifestInvalid
+    );
+}
