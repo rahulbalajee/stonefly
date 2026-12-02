@@ -632,19 +632,45 @@ async fn stored_severities_read_by_structure_and_skip_names_this_build_does_not_
         read.check_severities(),
         &severities(&[(CheckKind::TimestampsAhead, Severity::Degraded)])
     );
-    // A value of the wrong shape is damage, not a newer build.
+}
+
+/// A stored value that is not a string, or names no severity this build knows, is skipped on
+/// read like an unknown kind: that kind keeps its default, and neither a read nor the list of
+/// the tenant's profiles fails on it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn stored_values_of_another_shape_are_skipped_never_a_hard_error(pool: PgPool) {
+    seed(&pool).await;
+    let repo = PgProbeProfileRepository::new(pool.clone());
+    insert_profile_raw(&pool, 30, HOME, "Damaged")
+        .await
+        .unwrap();
     sqlx::query(
-        "update probe_profiles set check_severities = '{\"timestamps_ahead\": 3}' where id = $1",
+        "update probe_profiles
+            set check_severities = '{\"timestamps_ahead\": 3,
+                                     \"latency_high\": null,
+                                     \"window_short\": [\"degraded\"],
+                                     \"spec_breach\": {\"severity\": \"down\"},
+                                     \"cadence_irregular\": true,
+                                     \"segment_slow\": \"advisory\"}'
+          where id = $1",
     )
     .bind(Uuid::from_u128(30))
     .execute(&pool)
     .await
     .unwrap();
-    assert!(
-        repo.get(tenant(HOME), ProbeProfileId::from_uuid(Uuid::from_u128(30)))
-            .await
-            .is_err()
-    );
+
+    let read = repo
+        .get(tenant(HOME), ProbeProfileId::from_uuid(Uuid::from_u128(30)))
+        .await
+        .unwrap()
+        .unwrap();
+    let listed = repo.list(tenant(HOME)).await.unwrap();
+
+    let expected = severities(&[(CheckKind::SegmentSlow, Severity::Advisory)]);
+    assert_eq!(read.check_severities(), &expected);
+    let mine: Vec<_> = listed.iter().filter(|p| !p.is_builtin()).collect();
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].check_severities(), &expected);
 }
 
 // --- endpoints that use a tenant's profile -----------------------------------------------------

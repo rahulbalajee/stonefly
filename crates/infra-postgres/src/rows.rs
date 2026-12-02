@@ -145,10 +145,11 @@ pub(crate) fn severities_to_json(severities: &CheckSeverities) -> Value {
     )
 }
 
-/// Check severities from their stored object, by structure: an object of strings, or the row
-/// is damaged. A kind or a severity this build does not know (a newer build wrote it, during a
-/// rollout) is skipped, so that kind keeps its default here instead of every read and every
-/// report of the profile's endpoints failing.
+/// Check severities from their stored object, by structure: an object, or the row is damaged
+/// (the table's own check refuses anything else). An entry this build cannot read (a kind or a
+/// severity it does not know, as a newer build may write during a rollout, or a value that is
+/// not a string) is skipped, so that kind keeps its default here instead of every read of the
+/// tenant's profiles and every report of the profile's endpoints failing on one entry.
 pub(crate) fn severities_from_json(value: &Value) -> Result<CheckSeverities, RepoError> {
     let Value::Object(map) = value else {
         return Err(corrupt(ValidationError::new(
@@ -156,18 +157,15 @@ pub(crate) fn severities_from_json(value: &Value) -> Result<CheckSeverities, Rep
             "is not an object",
         )));
     };
-    let mut overrides = BTreeMap::new();
-    for (kind, severity) in map {
-        let Value::String(severity) = severity else {
-            return Err(corrupt(ValidationError::new(
-                "check_severities",
-                "a value is not a string",
-            )));
-        };
-        if let (Some(kind), Some(severity)) = (CheckKind::parse(kind), Severity::parse(severity)) {
-            overrides.insert(kind, severity);
-        }
-    }
+    let overrides = map
+        .iter()
+        .filter_map(|(kind, severity)| {
+            Some((
+                CheckKind::parse(kind)?,
+                Severity::parse(severity.as_str()?)?,
+            ))
+        })
+        .collect::<BTreeMap<_, _>>();
     Ok(CheckSeverities::new(overrides))
 }
 

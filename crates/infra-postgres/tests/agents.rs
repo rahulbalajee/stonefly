@@ -3489,6 +3489,40 @@ async fn a_profiles_severities_judge_the_next_report_and_move_nothing(pool: PgPo
     );
 }
 
+/// A stored severity of another shape (a number where a severity's name belongs) is skipped
+/// when ingestion reads the profile, as on every read: that kind keeps its default, the rest of
+/// the profile judges, and the report is stored instead of failing for every endpoint on it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stored_severity_of_another_shape_never_fails_a_report(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let wall = tenant_profile(&pool, 61, ProfileKind::Standard, Severity::Degraded).await;
+    sqlx::query(
+        "update probe_profiles
+            set check_severities = '{\"timestamps_ahead\": \"degraded\", \"segment_slow\": 3}'
+          where id = $1",
+    )
+    .bind(wall.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("update endpoints set probe_profile_id = $2 where id = $1")
+        .bind(Uuid::from_u128(ENDPOINT))
+        .bind(wall.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ids = SequentialIds::default();
+
+    assert_eq!(
+        judged_ahead(&pool, &ids, 1, 1, 0.0, 10).await,
+        judged("degraded", "degraded")
+    );
+    assert_eq!(
+        stored_severity(&pool, ENDPOINT, "segment_slow").await,
+        "down"
+    );
+}
+
 /// A stored profile of the home tenant, of `kind`, judging `timestamps_ahead` at `ahead` and
 /// every other check kind at its default.
 async fn tenant_profile(
