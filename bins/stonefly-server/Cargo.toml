@@ -17,6 +17,8 @@ stonefly-api.workspace = true
 stonefly-application.workspace = true
 stonefly-domain.workspace = true
 stonefly-infra-crypto.workspace = true
+# The probe agents' record redaction, which "Copy full URL" fills back against.
+stonefly-infra-http.workspace = true
 stonefly-infra-postgres.workspace = true
 stonefly-telemetry.workspace = true
 anyhow.workspace = true

@@ -17,7 +17,7 @@ use stonefly_application::ports::{
 };
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{ChannelId, EndpointId};
-use stonefly_domain::probe::Status;
+use stonefly_domain::probe::{Level, Status};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -151,7 +151,8 @@ fn endpoints_of(
         .map(|(_, row)| {
             let mut row = row.clone();
             if !with_checks {
-                row.checks.clear();
+                row.checks
+                    .retain(|check| matches!(check.verdict.level, Level::Warn | Level::Fail));
             }
             row
         })

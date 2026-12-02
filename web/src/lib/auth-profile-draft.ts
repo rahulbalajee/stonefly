@@ -279,3 +279,37 @@ export function mergeAuthProfileAfterConflict(
       : credentialFromSummary(latest.credential),
   };
 }
+
+function same(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * When a save comes back: what the operator changed while it was on its way, on top of what
+ * the server stored, or null when they changed nothing (the form then shows what is stored).
+ * `sent` is the draft the save was made from, `current` the form's draft now. A field changed
+ * since keeps its new value; the others take what is stored. A credential that went with the
+ * save is not kept, so its typed values are dropped as after any save; one changed since stays
+ * as typed, to be sent with the next save.
+ */
+export function authProfileEditsMadeWhileSaving(
+  sent: AuthProfileDraft,
+  current: AuthProfileDraft,
+  stored: AuthProfile,
+): AuthProfileDraft | null {
+  if (same(sent, current)) return null;
+  const fresh = draftFromProfile(stored);
+  const credentialChanged =
+    current.replaceCredential !== sent.replaceCredential ||
+    !same(current.credential, sent.credential);
+  const replacing = credentialChanged && current.replaceCredential;
+  return {
+    name: current.name !== sent.name ? current.name : fresh.name,
+    allowedHosts: same(current.allowedHosts, sent.allowedHosts)
+      ? fresh.allowedHosts
+      : current.allowedHosts,
+    replaceCredential: replacing,
+    bearerTokenSet: fresh.bearerTokenSet,
+    credential: replacing ? current.credential : fresh.credential,
+  };
+}

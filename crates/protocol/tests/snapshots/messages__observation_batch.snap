@@ -69,9 +69,12 @@ expression: batch()
                   "spec_warnings": [
                     {
                       "line": 7,
-                      "message": "EXTINF 6.6 rounds above the target duration 6"
+                      "message": "EXTINF 6.6 rounds above the target duration 6",
+                      "code": "segment_exceeds_target"
                     }
-                  ]
+                  ],
+                  "longest_segment_duration": "PT6.173S",
+                  "skipped_segments": 0
                 }
               },
               "request": {

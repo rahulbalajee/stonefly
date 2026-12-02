@@ -50,8 +50,14 @@ nanoseconds from the read's start. Format 4 keeps format 3's shape and changes w
 key means: no longer the URI as the ladder lists it, but its last two path segments with any
 that may carry a credential replaced (ADR 0016, "Rendition keys"), so a format 3 memory would
 name renditions by keys this build never makes, and may hold a path token in them; setting it
-aside also drops those tokens from the row at the endpoint's next report. The rule binds every
-change from here on.
+aside also drops those tokens from the row at the endpoint's next report. Format 5 adds what
+the severity model stores (ADR 0012, "Severity"): each check result keeps the severity it was
+judged with, under the six check kinds that came with it (`timestamps_ahead`, `latency_high`,
+`window_short`, `target_duration_inflated`, `segment_exceeds_target`, `spec_breach`), each
+specification warning keeps its code, and each read the longest segment it lists and the
+segments a delta update skipped; a format 4 memory holds none of these, so its endpoints
+measure afresh once, as the consequences below describe. The rule binds every change from
+here on.
 
 A test enforces it (`crates/domain/src/probe/state/memory_format.rs`). It builds a
 representative state with struct literals, so a stored field added, removed or renamed stops it

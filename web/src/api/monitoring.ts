@@ -10,7 +10,7 @@ import { infiniteQueryOptions, type QueryKey, queryOptions, useQuery } from "@ta
 import type { ApiClient, AuthProfile, Endpoint, Permission } from "./client";
 import { unwrap } from "./client";
 import { useApiClient } from "./context";
-import { useMe } from "./queries";
+import { STATUS_READ, useMe } from "./queries";
 
 /** Page size of the lists an operator scrolls. */
 export const LIST_PAGE_SIZE = 50;
@@ -229,6 +229,7 @@ export const agentListQuery = (api: ApiClient, live: "" | "true" | "false") =>
     getNextPageParam: (page) => page.next_cursor ?? undefined,
     // Liveness and last-seen move with every agent poll.
     refetchInterval: 15_000,
+    ...STATUS_READ,
   });
 
 export function useAuthProfilesAll(enabled = true) {

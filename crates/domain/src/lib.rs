@@ -5,6 +5,7 @@
 //! construct an invalid value.
 
 pub mod agents;
+pub mod alerting;
 mod error;
 pub mod identity;
 pub mod monitoring;

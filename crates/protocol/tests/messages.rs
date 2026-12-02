@@ -71,7 +71,10 @@ fn snapshot() -> Snapshot {
         spec_warnings: vec![SpecWarning {
             line: Some(7),
             message: "EXTINF 6.6 rounds above the target duration 6".to_owned(),
+            code: Some("segment_exceeds_target".to_owned()),
         }],
+        longest_segment_duration: Some(SignedDuration::from_millis(6173)),
+        skipped_segments: Some(0),
     }
 }
 
@@ -316,6 +319,17 @@ fn frozen_version_one_payloads_still_decode() {
     };
     assert_eq!(snapshot.timeline_breaks[0].sequence, 1040);
     assert_eq!(snapshot.timeline_breaks_known_from, 1039);
+    // A version 1 agent reports neither fact: the checks that need them read unknown.
+    assert_eq!(snapshot.longest_segment_duration, None);
+    assert_eq!(snapshot.skipped_segments, None);
+    let domain = snapshot.to_domain();
+    assert_eq!(domain.longest_segment_duration, None);
+    assert_eq!(domain.skipped_segments, None);
+    // Nor a code on its warnings: they are judged by spec_breach on a rendition and by
+    // manifest_invalid on the ladder.
+    let warning: SpecWarning =
+        serde_json::from_str(r#"{"line": 7, "message": "EXT-X-VERSION twice"}"#).unwrap();
+    assert_eq!(warning.code, None);
     let result: ProbeTestResult =
         serde_json::from_str(include_str!("fixtures/v1/probe_test_result.json")).unwrap();
     assert!(matches!(result.outcome, ProbeTestOutcome::Ok(_)));
@@ -370,6 +384,15 @@ fn a_report_converts_to_the_domain_observations_the_checks_read() {
     };
     assert_eq!(read.newest_sequence, 1042);
     assert_eq!(read.spec_warnings[0].line, Some(7));
+    assert_eq!(
+        read.spec_warnings[0].code.as_deref(),
+        Some("segment_exceeds_target")
+    );
+    assert_eq!(
+        read.longest_segment_duration,
+        Some(SignedDuration::from_millis(6173))
+    );
+    assert_eq!(read.skipped_segments, Some(0));
     assert_eq!(
         read.timeline_breaks,
         [domain::TimelineBreak {
@@ -557,6 +580,10 @@ fn numbers_out_of_their_bounds_are_refused_with_the_place_named() {
             "poll 1, rendition read 1: cadence_spread ",
         ),
         (
+            Box::new(move |r| snapshot_of(r).longest_segment_duration = Some(over)),
+            "poll 1, rendition read 1: longest_segment_duration ",
+        ),
+        (
             Box::new(move |r| {
                 r.polls[0]
                     .ladder
@@ -675,4 +702,45 @@ fn a_request_records_server_ip_reads_only_as_an_address() {
     record["server_ip"] = serde_json::Value::Null;
     let read: RequestRecord = serde_json::from_value(record).unwrap();
     assert_eq!(read.server_ip, None);
+}
+
+/// A warning's code names which check judges it, and reaches storage: only a plain lowercase
+/// name is kept. Anything else (a typo, a token a broken agent put there) is dropped, and the
+/// warning is judged as one without a code: by spec_breach on a rendition, by manifest_invalid
+/// on the ladder.
+#[test]
+fn only_a_plain_warning_code_is_kept() {
+    let with_code = |code: &str| SpecWarning {
+        line: None,
+        message: "m".to_owned(),
+        code: Some(code.to_owned()),
+    };
+    let kept = |code: &str| {
+        let mut report = batch().reports[0].clone();
+        let ReadOutcome::Ok(snapshot) = &mut report.polls[0].renditions[0].outcome else {
+            panic!("the first read failed");
+        };
+        snapshot.spec_warnings = vec![with_code(code)];
+        let observations = report.observations().unwrap();
+        let domain::ReadOutcome::Ok(read) = &observations.rendition_reads[0].outcome else {
+            panic!("the first read failed");
+        };
+        read.spec_warnings[0].code.clone()
+    };
+    for plain in ["ladder_truncated", "segment_exceeds_target", "x", "a1_b2"] {
+        assert_eq!(kept(plain).as_deref(), Some(plain));
+    }
+    let jwt = concat!("eyJ", "hbGciOiJIUzI1NiJ9.e30.c2ln");
+    for odd in [
+        "",
+        "Ladder",
+        "two words",
+        "a-b",
+        "_lead",
+        "1st",
+        jwt,
+        &"a".repeat(65),
+    ] {
+        assert_eq!(kept(odd), None, "{odd:?}");
+    }
 }

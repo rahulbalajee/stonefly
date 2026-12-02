@@ -35,8 +35,9 @@ use stonefly_domain::monitoring::{
     StreamFormat,
 };
 use stonefly_domain::probe::{
-    CheckKind, EndpointState, FailureKind, FetchFailure, ProfileKind, ReadOutcome, RenditionKey,
-    RenditionRead, RenditionSnapshot, SampleOutcome, SegmentSample, Status,
+    CheckKind, CheckResult, EndpointState, FailureKind, FetchFailure, ProfileKind, ReadOutcome,
+    RenditionKey, RenditionRead, RenditionSnapshot, SampleOutcome, SegmentSample, Severity,
+    SpecWarning, Status,
 };
 use stonefly_infra_postgres::{
     DbConfig, PgAgentRepository, PgAgentTokenRepository, PgChannelRepository, PgEndpointRepository,
@@ -261,6 +262,8 @@ fn healthy(sequence: u64) -> RenditionSnapshot {
         timeline_breaks: Vec::new(),
         timeline_breaks_known_from: sequence.saturating_sub(4),
         spec_warnings: Vec::new(),
+        longest_segment_duration: None,
+        skipped_segments: None,
     }
 }
 
@@ -373,6 +376,114 @@ fn up_then_down(endpoint: u128) -> ReportInput {
 
 // --- current status ---------------------------------------------------------------------------
 
+/// The results of one endpoint of the overview's page.
+fn listed_checks(rows: &stonefly_application::ports::OverviewRows, n: u128) -> Vec<CheckResult> {
+    rows.endpoints
+        .iter()
+        .find(|endpoint| endpoint.status.id == endpoint_id(n))
+        .unwrap()
+        .checks
+        .clone()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn checks_are_stored_with_their_severity_and_an_older_row_reads_with_the_defaults(
+    pool: PgPool,
+) {
+    seed(&pool).await;
+    // A breach players tolerate: a spec_breach advisory beside checks that pass.
+    let mut breached = healthy(100);
+    breached.spec_warnings.push(SpecWarning {
+        line: Some(4),
+        message: "EXT-X-VERSION appears again; the first one counts".to_owned(),
+        code: Some("duplicate_tag".to_owned()),
+    });
+    ingest(
+        &pool,
+        HOME,
+        AGENT,
+        1,
+        &report(
+            ENDPOINT,
+            vec![read(0.0, ReadOutcome::Ok(breached))],
+            Vec::new(),
+        ),
+    )
+    .await;
+    let stored: Value =
+        sqlx::query_scalar("select checks from endpoint_state where endpoint_id = $1")
+            .bind(Uuid::from_u128(ENDPOINT))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let severities: Vec<(&str, &str)> = stored
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|check| {
+            (
+                check["kind"].as_str().unwrap(),
+                check["severity"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let defaults: Vec<(&str, &str)> = CheckKind::ALL
+        .iter()
+        .map(|kind| (kind.as_str(), kind.default_severity().as_str()))
+        .collect();
+    assert_eq!(
+        severities, defaults,
+        "every result keeps the severity it was judged at"
+    );
+
+    let store = PgStatusStore::new(pool.clone());
+    let all = OverviewFilter::default();
+    let advisories = |checks: &[CheckResult]| -> Vec<CheckKind> {
+        checks
+            .iter()
+            .filter(|check| check.is_advisory())
+            .map(|check| check.kind)
+            .collect()
+    };
+    let listed = store.overview(tenant(HOME), &all, page(10)).await.unwrap();
+    let active = listed_checks(&listed, ENDPOINT);
+    assert_eq!(advisories(&active), [CheckKind::SpecBreach]);
+    assert_eq!(active.len(), 1, "only what warns or fails: {active:?}");
+
+    // A row written before severities existed: no result carries one. Reads decode its
+    // structure and give each result its kind's default.
+    sqlx::query(
+        "update endpoint_state
+            set checks = (select jsonb_agg(c - 'severity' order by n)
+                            from jsonb_array_elements(checks) with ordinality as e (c, n))
+          where endpoint_id = $1",
+    )
+    .bind(Uuid::from_u128(ENDPOINT))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let detail = store
+        .endpoint(tenant(HOME), endpoint_id(ENDPOINT))
+        .await
+        .unwrap()
+        .unwrap();
+    let read: Vec<(CheckKind, Severity)> = detail
+        .checks
+        .iter()
+        .map(|check| (check.kind, check.severity))
+        .collect();
+    let expected: Vec<(CheckKind, Severity)> = CheckKind::ALL
+        .into_iter()
+        .map(|kind| (kind, kind.default_severity()))
+        .collect();
+    assert_eq!(read, expected);
+    let listed = store.overview(tenant(HOME), &all, page(10)).await.unwrap();
+    assert_eq!(
+        advisories(&listed_checks(&listed, ENDPOINT)),
+        [CheckKind::SpecBreach]
+    );
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_overview_reads_channels_with_their_status_and_counts_across_pages(pool: PgPool) {
     seed(&pool).await;
@@ -448,7 +559,7 @@ async fn the_overview_reads_channels_with_their_status_and_counts_across_pages(p
     assert_eq!(premium_counts.unknown, 1);
     assert_eq!(premium_counts.down, 0);
 
-    // The endpoints of a page, without checks; then one with them.
+    // The endpoints of a page with only their results that warn or fail; then one with all.
     let endpoints = store
         .overview(tenant(HOME), &all, page(10))
         .await
@@ -462,7 +573,7 @@ async fn the_overview_reads_channels_with_their_status_and_counts_across_pages(p
         seen,
         [
             (endpoint_id(ENDPOINT), Status::Up, 0),
-            (endpoint_id(ENDPOINT + 1), Status::Down, 0),
+            (endpoint_id(ENDPOINT + 1), Status::Down, 1),
             (endpoint_id(ENDPOINT + 2), Status::Unknown, 0),
         ]
     );

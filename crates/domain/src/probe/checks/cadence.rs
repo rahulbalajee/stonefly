@@ -1,10 +1,12 @@
-use super::{per_rendition, secs};
+use super::{per_current_read, secs};
 use crate::probe::{Check, CheckKind, EndpointHistory, Thresholds, Verdict};
 
 /// Segment durations vary more than an encoder's steady cadence allows.
 ///
 /// Segments next to a discontinuity are left out: ad breaks and restarts legitimately shorten
-/// those. From the NOC console's egress rule, which flags a spread of a second or more.
+/// those. From the NOC console's egress rule, which flags a spread of a second or more. An
+/// advisory by default: at an ad cue a packager cuts a short segment and lengthens the next
+/// without a discontinuity, on healthy streams viewers watch without a hitch.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CadenceIrregular;
 
@@ -14,7 +16,7 @@ impl Check for CadenceIrregular {
     }
 
     fn evaluate(&self, history: &EndpointHistory, thresholds: &Thresholds) -> Verdict {
-        per_rendition(history, "no successful read yet", |rendition| {
+        per_current_read(history, thresholds, "no successful read yet", |rendition| {
             let snapshot = rendition.latest()?;
             let verdict = match snapshot.cadence_spread {
                 None => Verdict::unknown("fewer than two comparable segments"),

@@ -193,6 +193,9 @@ fn playback_urls_keep_their_host_and_path() {
         "https://cdn.example.com:8443/job/us-east-1/acct/eyJhbGciOiJIUzI1NiJ9.e30.sig/playlist.m3u8?x=1"
     );
     assert_eq!(url.host(), "cdn.example.com");
+    // The parsed form is what the fetcher sends: the same text, pieces and all.
+    assert_eq!(url.as_url().as_str(), url.as_str());
+    assert_eq!(url.as_url().port(), Some(8443));
     assert!(PlaybackUrl::parse("http://203.0.113.7/live.m3u8").is_ok());
     assert!(PlaybackUrl::parse("http://[2001:db8::1]/live.m3u8").is_ok());
 }

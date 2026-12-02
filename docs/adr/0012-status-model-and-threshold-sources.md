@@ -7,7 +7,11 @@
   read that cannot show whether the timestamps jump before segments it lists first);
   2026-11-26 (an endpoint URL first read as a media playlist is read as its ladder once it
   serves one; a URL that reads as one rendition ends the failures it had while unknown; an
-  agent that cannot probe an endpoint for now reports nothing for it)
+  agent that cannot probe an endpoint for now reports nothing for it); 2026-11-29 (the four
+  statuses say what viewers can do; each check kind has a severity, the worst status its
+  findings may cause; advisories, findings that never change the status; timestamps ahead and
+  a steady high lag split out of the live edge; new checks for a short window, an inflated
+  target duration and the breaches of the specification players tolerate)
 
 ## Context
 
@@ -23,10 +27,17 @@ every stream.
 
 ### Status model
 
-- An endpoint is `up`, `degraded`, `down` or `unknown`. Each check gives a verdict (ok, warn,
-  fail, unknown); a fail makes the endpoint down, a warn degraded, and the reason is that of
-  the first such check in a fixed priority order (unreachable, invalid, ended, stalled, rate,
-  live edge, segments missing, segments slow, renditions missing, cadence).
+- An endpoint is `up`, `degraded`, `down` or `unknown`, and each says what viewers can do:
+  `down`, viewers cannot watch; `degraded`, viewers can watch, but some are affected now or
+  soon; `up`, no check that affects viewers finds anything; `unknown`, the monitor cannot see.
+- Each check gives a verdict (ok, warn, fail, unknown), its own measurement, and each check
+  kind has a severity (next section) that decides what a warn or a fail does to the endpoint.
+  The reason is that of the first check, in a fixed priority order, whose result causes the
+  status (unreachable, invalid, ended, stalled, rate, live edge, segments missing, segments
+  slow, renditions missing, then the kinds that are advisories by default, which explain a
+  status only when a probe profile promotes them: cadence, timestamps ahead, latency, window,
+  target duration, segment over the target, spec breach). A new kind goes at the end, so no
+  existing reason changes order.
 - `unknown` is never `down`. An endpoint is unknown until its first successful read, and it
   becomes unknown again when reports stop for longer than the larger of 15 s and three target
   durations. What was measured before the gap is forgotten, successes included, so nothing is
@@ -87,8 +98,62 @@ every stream.
   changes the transitions: a property test feeds one stream in reports of 0.5 to 3 s and of 10
   to 60 s and requires the same sequence of changes.
 - Checks are pure functions of the observation history and the thresholds, with "now" passed
-  in. A new check is a new `Check` implementation and a `CheckKind`; the state machine does
-  not change.
+  in. A new check is a new `Check` implementation and a `CheckKind` with its default
+  severity; the state machine does not change.
+
+### Severity
+
+Every check kind has a default severity, the worst status its findings may cause:
+
+- **down**: a fail makes the endpoint down, a warn degraded (the rule before severities).
+- **degraded**: a fail or a warn makes it degraded.
+- **advisory**: a warn or a fail is an advisory. Advisories are facts worth knowing that do
+  not hurt playback today (an offset of the wall clock, an inflated target duration, a breach
+  of the specification players tolerate). An advisory never changes the status, its reason
+  or its version, so the event stream and the status history behave as without it, and it
+  never notifies. The stream page lists the active advisories apart from the checks, in a hue
+  that is not a status colour, and each overview row counts them, a count only that nothing
+  sorts or filters by.
+
+| Default severity | Kinds |
+|---|---|
+| down | `manifest_unreachable`, `manifest_invalid`, `stream_ended`, `playlist_stalled`, `live_edge`, `segment_missing`, `segment_slow` |
+| degraded | `production_rate`, `rendition_missing` (both only warn) |
+| advisory | `cadence_irregular`, `timestamps_ahead`, `latency_high`, `window_short`, `target_duration_inflated`, `segment_exceeds_target`, `spec_breach` |
+
+A check never knows its severity: it measures, and the state machine maps each result through
+the severity it was judged with, which is stored with the result (state format 5, ADR 0015).
+A result stored before severities existed reads with its kind's default. So a probe profile
+can promote a kind (a customer who relies on wall-clock time makes `timestamps_ahead`
+degraded) or demote one without the check changing; the overrides arrive with PR 2.0c. A
+property test (`an_advisory_never_changes_a_simulated_streams_transitions` in
+`crates/domain/tests/properties.rs`) feeds the same streams with and without the advisory kinds
+and requires the same status, reason and sequence of changes. The advisories report what each
+playlist's latest successful read showed, so none speaks for a playlist whose failed reads are
+a warning themselves (two in a row, or a span over 15 s, as for failed reads below): the
+failures are then the availability checks' to judge, and no advisory reports the older read
+(those measuring a rendition's read show it unknown) until the playlist reads again. One
+dropped request is no warning, so through it an advisory stands with its `since`. A ladder's
+warnings follow the same rule, so a ladder over the agent's limit stays degraded through one
+failed ladder read.
+
+Advisories are the reason the live edge was split. Its two warnings are checks of their own:
+`timestamps_ahead` (the newest segment ends more than 1 segdur ahead of the clock) and
+`latency_high` (the lag held steady above 6 segdur; unknown while it grows, which is the live
+edge's to judge, or while the playlist stands still, which is the stall's). They share the live
+edge's lag reading and trend, so the three agree on when the lag can be judged and what
+"steady" means, and a profile can promote either without promoting "falling behind". `live_edge` keeps only falling behind (fail) and
+"measuring" (unknown).
+
+The parser's warnings reach the server with their stable codes (ADR 0011), and each is judged
+by exactly one check: `segment_exceeds_target` by the check of that name, the agent's
+`ladder_truncated` (a ladder longer than the agent reads) by `manifest_invalid`, which warns
+of it as before (degraded), and every other code, or a rendition's warning without one, by
+`spec_breach`. `manifest_invalid` keeps the fatal failures and that one warning, so no breach
+is reported twice. A ladder's warning without a code stays `manifest_invalid`'s (degraded), as
+every ladder warning was before the codes, for compatibility with agents that send no codes:
+they send the truncation warning that way, and a server upgraded before them must not read a
+ladder they only partly watch as up.
 
 ### Thresholds and their sources
 
@@ -101,16 +166,21 @@ duration.
 | Playlist not advancing | warn past 2.5 TD, fail past 4 TD, between successful reads | playback monitor page |
 | Failed reads | warn after 2 in a row, fail when they span more than 15 s (first to latest failure); while the ladder lists renditions nobody read, every probed one failing is at most a warning | playback monitor page |
 | Production rate | warn outside 0.4x to 2x of real time, over the last 2 min (4 TD when longer), counted between the reads that first listed each segment once they span 2 TD, and slow only if short over the shortest time in which the segments can have reached the copy read. A sequence going back warns for 2 min; a stale copy does not | egress.go, ours (below) |
-| Live edge behind | fail above 3 segdur when it has grown more than staleness explains (next row); warn when steady above 6 segdur | egress.go, live-stream-health.py |
+| Live edge behind | fail above 3 segdur when it has grown more than staleness explains (next row) | egress.go, live-stream-health.py |
 | Live edge growth | at two reads in a row that each list a new segment, the lag less the time since the latest read that listed the newest segment then known (once a stale copy has been read: since 2.5 TD before the read, the oldest a copy may be, whichever edge served it) exceeds the lowest lag of the last 150 TD (never less than the 2 min trend window) by more than 1 segdur plus 0.25 TD. Reads that list no new segment never count as growth, and a sequence restart starts the measurement afresh | ours (below) |
 | Stale copy | a read whose newest segment trails the newest seen by at most 2.5 TD of segments, rounded up (3 at 4 s segments, at least 1), signals the same timeline breaks among the segments both describe, and places its newest segment where the reads did (within 0.25 TD, signalled jumps taken out) is a stale CDN copy, not a restart: it neither clears nor feeds the live edge, the production rate or the stall. Anything else that goes back is a restart. No copy is taken to be older than 2.5 TD | ours (below) |
 | Live edge timeline break | a break the playlist signals (HLS `EXT-X-DISCONTINUITY`) across which the timestamps jump by more than 0.25 TD either way starts the measurement afresh, as a restart does, at the read that first lists the segment after it. A smaller or unknown jump, a break already listed, and a jump the playlist does not signal change nothing: the last is still growth. A read that lists new segments without showing whether the timestamps jump before them (missed reads moved the window past them, or an HLS delta update skipped them) starts it afresh too | ours, owner decision 2026-11-24 (below) |
 | Live edge trend | judged at all (rather than "measuring") once the 2 min window holds 3 earlier samples spanning the larger of 30 s and 8 segdur. Past the stall warning (2.5 TD with no new segment) the verdict names the stall and leaves it to `playlist_stalled`, never calling the lag steady | ours |
-| Timestamps ahead | warn more than 1 segdur ahead of the clock | egress.go |
-| Agent clock | the live edge is not judged while the agent's clock is more than 1 s off the server's | ours |
+| Latency high | `latency_high` (advisory) warns when the lag is steady above 6 segdur; unknown while it grows or while the playlist stands still past the stall warning | egress.go, live-stream-health.py |
+| Timestamps ahead | `timestamps_ahead` (advisory) warns when the newest segment ends more than 1 segdur ahead of the clock | egress.go |
+| Agent clock | the live edge, latency high and timestamps ahead are not judged while the agent's clock is more than 1 s off the server's | ours |
 | Segments | missing: warn on one, fail on two in a row; slow: a download taking 0.8 of the segment's duration or more warns, 1.0 or more fails, two samples in a row. A sample of the other kind ends either run | the NOC's Speed % (download time over segment duration) |
 | Declared gaps | a segment the playlist declares as having no media (`EXT-X-GAP`) within 2 min of the newest warns | RFC 8216bis 4.4.4.7 |
-| Cadence | segment durations spreading by 1 s or more warn, discontinuities excluded | egress.go |
+| Cadence | `cadence_irregular` (advisory): segment durations spreading by 1 s or more warn, discontinuities excluded | egress.go |
+| Window | `window_short` (advisory) warns when a live playlist lists less than `window_min_targets`, 3, target durations: the mean segment duration times the segments listed plus those a delta update skipped (`EXT-X-SKIP`). Unknown when the agent does not report skipped segments; an ended playlist may be of any length | RFC 8216 6.2.2 |
+| Target duration inflated | `target_duration_inflated` (advisory) warns when the declared TD is at least `target_inflation_factor`, 1.5, times the longest segment listed and at least `target_inflation_min`, 2 s, more. Unknown when the agent does not report the longest segment | ours (below) |
+| Segment over the target | `segment_exceeds_target` (advisory) warns on an `EXTINF` that rounds above the TD, the parser's warning of that code | RFC 8216 4.3.3.1 |
+| Spec breaches | `spec_breach` (advisory) warns on every other breach the parser tolerates, and on a rendition's warning without a code | ADR 0011 |
 | Ladder change | a rendition gone from the ladder for 5 min, timed per rendition, is accepted as removed | ours |
 
 ### Deliberate differences from the rules we port
@@ -132,6 +202,18 @@ duration.
    segments, reloads every 4 s). The bound below cannot fail a healthy stream behind one
    cache, whatever the TTL and the reload cadence. It still fails every growth case of
    `TestAssessEgress`.
+4. **Timestamps ahead.** The console calls timestamps more than a segment ahead of the clock
+   amber. Stonefly calls it an advisory (`timestamps_ahead`): players time by the media
+   timestamps, so viewers are not affected, while anything keyed to wall-clock time (clips,
+   DVR by time, ad timing, latency metrics) shifts by the offset. A stream measured 7 to 8 s
+   ahead, our clocks checked, played normally.
+5. **Steady high lag.** The console calls a lag held steady above 6 segdur amber. Stonefly
+   calls it an advisory (`latency_high`): viewers watch a constant delay, not a fault. The
+   conformance "steady" case reads up with that advisory instead of degraded.
+6. **Cadence.** The console calls a spread of segment durations of 1 s or more amber. Stonefly
+   calls it an advisory (`cadence_irregular`), rule unchanged: ad cue splits cut segments on
+   healthy streams (a 3.837 s segment then a 6.173 s one around a cue on a 6 s stream).
+   Leaving cue-split segments out of the spread is left for later.
 
 #### Why the lag aliases
 
@@ -447,14 +529,30 @@ before any stale copy is accepted until the agent reports the HTTP `Age` header,
 the copy-age bound per read in `copy_refreshed_after` (history.rs). Paging (Phase 2) is
 planned to wait a hold time before firing, which would absorb a down this short.
 
+#### Why "far" for an inflated target duration
+
+A declared TD far above the segments makes players and the probe time reloads and stall
+tolerance by the TD, so a stall is seen later, and a player starting three TD from the end
+sits further back. Seen: TD 12 on 6.000 s segments (ratio 2.0) on a stream whose playlist also
+listed under 3 TD. Healthy streams seen: TD 6 on 6.006 s segments (0.97 against its 6.173 s cue
+split), the fake origin's TD 4 on 4 s, and encoders that declare the segment duration plus one
+(TD 7 on 6 s, 1.17). A factor of 1.5 sits between them, and the 2 s minimum keeps TD 3 on 2 s
+segments quiet. Both are thresholds, validated like the rest (the factor above 1, the minimum
+positive). The fake origin's `inflated_target` fault drives this check and `window_short`
+through the real parser (`crates/testkit/tests/origin_rules.rs`).
+
 Not ported: the MediaPackage active-input switch, which needs platform signals (Phase 8).
 
 ## Consequences
 
 The rules are deterministic and replayable: a recorded session gives the same transitions
-every time, which is what the conformance and property tests rely on. A stalled stream behind
-a cache goes down after 4 TD (24 s at 6 s segments) rather than the console's 16 s; a single
-failed read no longer pages. A frozen playlist is judged by the stall rule alone: the live
+every time, which is what the conformance and property tests rely on. Advisories make the
+statuses mean what they say: a stream whose only findings are advisories is up, with the
+advisories listed beside it, where before an irregular cadence, timestamps ahead or a steady
+high lag made it degraded while viewers watched normally. The price is that an operator who
+relied on those amber states must read the advisories, or promote the kind in a probe profile
+(PR 2.0c). A stalled stream behind a cache goes down after 4 TD (24 s at 6 s segments) rather
+than the console's 16 s; a single failed read no longer pages. A frozen playlist is judged by the stall rule alone: the live
 edge only counts growth that new segments show, so a freeze shorter than 4 TD no longer turns
 red through the live edge either. A stream that fell behind stays down for up to the growth
 window after its lag stops rising. A clock step or failover the playlist signals reads

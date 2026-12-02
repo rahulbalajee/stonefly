@@ -47,6 +47,8 @@ pub struct StreamStatus {
     pub stream: String,
     /// The origin's clock when the status was taken.
     pub now: Timestamp,
+    /// The stream's own target duration, its segment duration rounded up. An
+    /// `inflated_target` in `faults` declares another in the media playlists.
     pub target_duration: u64,
     /// The newest media sequence number the origin has produced (what a playlist lists without
     /// a stale cache in between); `None` before the first segment completes.
@@ -237,6 +239,7 @@ impl StreamRuntime {
             gaps_from: effects.gaps_from,
             cadence: effects.cadence,
             defect: effects.defect,
+            target_duration: effects.target_duration,
         });
         Answer::Serve(PlaylistBody {
             text,

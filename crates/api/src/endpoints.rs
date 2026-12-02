@@ -18,14 +18,16 @@ use stonefly_domain::{ValidationError, ValidationErrors, Validator};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::auth::{Authenticated, Authorized, ChannelsWrite};
+use crate::auth::{Authenticated, Authorized, ChannelsRead, ChannelsWrite};
 use crate::channels::created;
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiPath, ApiQuery};
 use crate::fields::{
     VersionParam, labels_from, labels_to, next_cursor, present, selector_and_page,
 };
-use crate::problems::{CreateProblems, DeleteProblems, GetProblems, ListProblems, UpdateProblems};
+use crate::problems::{
+    CreateProblems, DeleteProblems, FullUrlProblems, GetProblems, ListProblems, UpdateProblems,
+};
 use crate::state::AppState;
 
 /// The streaming format an endpoint serves.
@@ -440,4 +442,47 @@ pub(crate) async fn delete_endpoint(
         .delete(&actor, EndpointId::from_uuid(id), params.version)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// A URL of an endpoint's request log, as the log shows it.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = FullUrlRequest)]
+pub(crate) struct FullUrlRequest {
+    /// The URL as recorded, with `REDACTED` where redaction hid a piece.
+    url: String,
+}
+
+/// The URL with every redacted piece put back.
+#[derive(Debug, Serialize, ToSchema)]
+#[schema(as = FullUrl)]
+pub(crate) struct FullUrlResponse {
+    url: String,
+}
+
+/// The full URL of a request in this endpoint's request log: each piece redaction hid is put
+/// back from the endpoint's own URL, at the same place, at view time. Records keep only the
+/// redacted URL. A URL of another host, a redacted piece the endpoint's URL does not hold at
+/// that place, or a query value the auth profile sets (its credential is write-only) is
+/// refused with 422 on `url`, naming the part by position; nothing is guessed.
+#[utoipa::path(
+    post,
+    path = "/endpoints/{id}/full-url",
+    tag = "endpoints",
+    operation_id = "fillEndpointUrl",
+    params(("id" = Uuid, Path, description = "Endpoint id")),
+    request_body = FullUrlRequest,
+    responses((status = 200, description = "The URL filled back", body = FullUrlResponse), FullUrlProblems)
+)]
+pub(crate) async fn full_url(
+    State(state): State<AppState>,
+    Authorized(actor, _): Authorized<ChannelsRead>,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(body): ApiJson<FullUrlRequest>,
+) -> Result<Json<FullUrlResponse>, ApiError> {
+    let url = state
+        .endpoint_urls
+        .full_url(&actor, EndpointId::from_uuid(id), &body.url)
+        .await?;
+    Ok(Json(FullUrlResponse { url: url.into() }))
 }

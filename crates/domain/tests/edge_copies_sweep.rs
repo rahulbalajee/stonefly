@@ -26,8 +26,8 @@ use std::collections::BTreeMap;
 
 use jiff::{SignedDuration, Timestamp};
 use stonefly_domain::probe::{
-    CheckKind, CheckSet, EndpointState, Level, Observations, RenditionRead, Status, StatusChange,
-    Thresholds,
+    CheckKind, CheckSet, EndpointState, Judging, Level, Observations, RenditionRead, Status,
+    StatusChange, Thresholds,
 };
 use support::sim::{Origin, Pacing, Slow, Spread, agent_reads_through};
 use support::{plus, ts};
@@ -103,7 +103,7 @@ fn run_each(reads: Vec<RenditionRead>, thresholds: &Thresholds) -> Outcome {
             ..Observations::default()
         };
         let at = read_started(&report);
-        changes.extend(state.apply(&report, &checks, thresholds));
+        changes.extend(state.apply(&report, &Judging::new(&checks, thresholds)));
         if let Some(rate) = state.result(CheckKind::ProductionRate)
             && rate.verdict.level == Level::Warn
             && rate.verdict.summary != last

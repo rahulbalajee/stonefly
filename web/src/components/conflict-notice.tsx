@@ -2,6 +2,12 @@ import { RefreshCw } from "lucide-react";
 import type { Ref } from "react";
 import { Button } from "./ui/button";
 
+/**
+ * Said when a save comes back after the operator typed more: the save went through, and what
+ * they typed while it was on its way is kept as unsaved changes, for the next save.
+ */
+export const EDITS_KEPT = "Saved. What you changed while it was saving is not saved yet.";
+
 interface ConflictNoticeProps {
   /** Reloads the latest version and lays the operator's edits on top. */
   onKeepEdits: () => void;

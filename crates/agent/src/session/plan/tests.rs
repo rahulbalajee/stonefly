@@ -68,6 +68,8 @@ fn view(target: i64, newest: u64) -> RenditionView {
             timeline_breaks: Vec::new(),
             timeline_breaks_known_from: newest,
             spec_warnings: Vec::new(),
+            longest_segment_duration: None,
+            skipped_segments: None,
         },
         segments: segments(newest, 6),
         encryption: None,

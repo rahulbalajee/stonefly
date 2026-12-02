@@ -85,10 +85,13 @@ function StreamDetail() {
       </div>
     );
   }
-  if (channel.isError) {
-    return channel.error instanceof ApiError && channel.error.status === 404 ? (
-      <StreamGone />
-    ) : (
+  // Gone is gone, whenever it is read. Any other failure takes the page only when nothing was
+  // read yet: after a good read, one failed re-read (a focus, a failover) keeps what is shown.
+  if (channel.isError && channel.error instanceof ApiError && channel.error.status === 404) {
+    return <StreamGone />;
+  }
+  if (channel.data === undefined) {
+    return (
       <ErrorPanel
         title="Could not load this stream"
         error={channel.error}
@@ -99,6 +102,14 @@ function StreamDetail() {
   return (
     <div className="flex flex-col gap-6">
       <StreamHeader channel={channel.data} />
+      {channel.isRefetchError && (
+        <ReadFailed
+          subject="This stream"
+          shown="Its name and labels are"
+          error={channel.error}
+          readAt={channel.dataUpdatedAt}
+        />
+      )}
       <LiveBanner live={live} />
       <StatusAnnouncer channels={status.data === undefined ? undefined : [status.data]} />
       {status.isPending ? (
@@ -132,7 +143,7 @@ function StreamDetail() {
           <div className="p-5">
             <Skeleton className="h-16 w-full" />
           </div>
-        ) : endpoints.isError ? (
+        ) : endpoints.data === undefined ? (
           <div className="p-5">
             <ErrorPanel
               title="Could not load the endpoints"
@@ -140,12 +151,26 @@ function StreamDetail() {
               onRetry={() => void endpoints.refetch()}
             />
           </div>
-        ) : endpoints.data.length === 0 ? (
-          <p className="px-5 pb-5 text-sm text-muted">This stream has no endpoints yet.</p>
         ) : (
-          <NotLive asOf={asOf}>
-            <EndpointTable endpoints={endpoints.data} status={status.data} />
-          </NotLive>
+          <>
+            {endpoints.isRefetchError && (
+              <div className="px-5 pb-3">
+                <ReadFailed
+                  subject="The endpoints"
+                  shown="The table is"
+                  error={endpoints.error}
+                  readAt={endpoints.dataUpdatedAt}
+                />
+              </div>
+            )}
+            {endpoints.data.length === 0 ? (
+              <p className="px-5 pb-5 text-sm text-muted">This stream has no endpoints yet.</p>
+            ) : (
+              <NotLive asOf={asOf}>
+                <EndpointTable endpoints={endpoints.data} status={status.data} />
+              </NotLive>
+            )}
+          </>
         )}
       </Card>
       <p className="text-sm text-muted">

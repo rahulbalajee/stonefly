@@ -68,6 +68,7 @@ pub(crate) fn api_router() -> (axum::Router<AppState>, utoipa::openapi::OpenApi)
             endpoints::update_endpoint,
             endpoints::delete_endpoint
         ))
+        .routes(routes!(endpoints::full_url))
         .routes(routes!(
             auth_profiles::list_auth_profiles,
             auth_profiles::create_auth_profile

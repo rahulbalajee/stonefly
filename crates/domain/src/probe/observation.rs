@@ -6,7 +6,7 @@ use std::fmt;
 
 use jiff::{SignedDuration, Timestamp};
 
-use super::RenditionKey;
+use super::{CheckKind, RenditionKey};
 
 /// Everything an agent observed for one endpoint since its previous report.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -120,6 +120,15 @@ pub struct RenditionSnapshot {
     pub timeline_breaks_known_from: u64,
     /// Breaches of the format's specification that players tolerate.
     pub spec_warnings: Vec<SpecWarning>,
+    /// The longest duration among the segments the read lists (HLS `EXTINF`). `None` when the
+    /// agent did not report it (an older agent) or the read listed none: the checks that need
+    /// it read unknown then, never a finding the read cannot back.
+    pub longest_segment_duration: Option<SignedDuration>,
+    /// How many segments an HLS delta update left out before the first one it lists
+    /// (`EXT-X-SKIP` `SKIPPED-SEGMENTS`), 0 for a whole playlist. `None` when the agent did not
+    /// report it: the playlist's window is then unknown, since a delta update lists only part
+    /// of it.
+    pub skipped_segments: Option<u64>,
 }
 
 /// A point where a playlist says its presentation timeline breaks (HLS `EXT-X-DISCONTINUITY`,
@@ -172,6 +181,44 @@ impl RenditionSnapshot {
 pub struct SpecWarning {
     pub line: Option<u32>,
     pub message: String,
+    /// What kind of breach it is, a stable name: the parser's code for its findings
+    /// (`segment_exceeds_target`, `duplicate_tag` and so on), or the agent's
+    /// [`Self::LADDER_TRUNCATED`]. It decides which check judges the warning. `None` from an
+    /// agent that sends none (see [`Self::judged_by`]).
+    pub code: Option<String>,
+}
+
+/// Which playlist a warning was read on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistKind {
+    /// The ladder: the HLS multivariant playlist.
+    Ladder,
+    /// A rendition's segment list.
+    Rendition,
+}
+
+impl SpecWarning {
+    /// The agent's code for a ladder listing more renditions than it reads: not a breach of
+    /// the specification but a limit of the probe, which keeps the endpoint degraded while it
+    /// holds (`manifest_invalid`).
+    pub const LADDER_TRUNCATED: &'static str = "ladder_truncated";
+
+    /// The one check that judges this warning, read on a playlist of kind `on`, so no warning
+    /// is reported twice: `segment_exceeds_target` by the check of that name, the agent's
+    /// [`Self::LADDER_TRUNCATED`] by `manifest_invalid`, and anything else by `spec_breach`,
+    /// a rendition's warning without a code included. A ladder's warning without a code is
+    /// `manifest_invalid`'s, as every ladder warning was before the codes: an agent older than
+    /// them sends its truncation warning that way, and read as a harmless breach a ladder it
+    /// only partly reads would no longer keep the endpoint degraded.
+    pub fn judged_by(&self, on: PlaylistKind) -> CheckKind {
+        match (self.code.as_deref(), on) {
+            (Some("segment_exceeds_target"), _) => CheckKind::SegmentExceedsTarget,
+            (Some(Self::LADDER_TRUNCATED), _) | (None, PlaylistKind::Ladder) => {
+                CheckKind::ManifestInvalid
+            }
+            (Some(_), _) | (None, PlaylistKind::Rendition) => CheckKind::SpecBreach,
+        }
+    }
 }
 
 impl fmt::Display for SpecWarning {
@@ -358,6 +405,7 @@ mod tests {
         let warning = SpecWarning {
             line: Some(4),
             message: "EXTINF 6.6 rounds above the target duration 6".to_owned(),
+            code: Some("segment_exceeds_target".to_owned()),
         };
         assert_eq!(
             warning.to_string(),
@@ -366,6 +414,7 @@ mod tests {
         let whole = SpecWarning {
             line: None,
             message: "no EXT-X-VERSION".to_owned(),
+            code: None,
         };
         assert_eq!(whole.to_string(), "no EXT-X-VERSION");
     }
@@ -385,6 +434,8 @@ mod tests {
             timeline_breaks: Vec::new(),
             timeline_breaks_known_from: 6,
             spec_warnings: Vec::new(),
+            longest_segment_duration: Some(SignedDuration::from_secs(6)),
+            skipped_segments: Some(0),
         };
         assert_eq!(snapshot.live_edge(), Some(at("2026-11-23T10:00:06Z")));
         snapshot.newest_segment_start = None;

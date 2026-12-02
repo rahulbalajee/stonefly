@@ -140,6 +140,28 @@ impl IntoResponses for HistoryProblems {
     }
 }
 
+/// Filling a request log's URL back from its endpoint's URL.
+pub(crate) struct FullUrlProblems;
+
+impl IntoResponses for FullUrlProblems {
+    fn responses() -> BTreeMap<String, RefOr<Response>> {
+        problems(&[
+            MALFORMED,
+            UNAUTHENTICATED,
+            FORBIDDEN,
+            NOT_FOUND,
+            NOT_JSON,
+            (
+                422,
+                "The URL cannot be filled exactly from the endpoint's URL (`validation_failed` \
+                 on `url`, naming the part by position): another host, a redacted piece the \
+                 endpoint's URL does not hold at that place, or a value the auth profile sets",
+            ),
+            UNAVAILABLE,
+        ])
+    }
+}
+
 /// Starting a probe test.
 pub(crate) struct ProbeTestProblems;
 

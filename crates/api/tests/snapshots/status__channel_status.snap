@@ -17,6 +17,7 @@ expression: channel
           "kind": "manifest_unreachable",
           "level": "ok",
           "rendition": null,
+          "severity": "down",
           "since": "2027-01-15T07:00:00Z",
           "summary": "every playlist answered"
         },
@@ -24,6 +25,7 @@ expression: channel
           "kind": "playlist_stalled",
           "level": "ok",
           "rendition": "video/720p.m3u8",
+          "severity": "down",
           "since": "2027-01-15T07:58:30Z",
           "summary": "newest segment 4 s old, target duration 6 s"
         }
@@ -53,6 +55,7 @@ expression: channel
           "kind": "manifest_unreachable",
           "level": "ok",
           "rendition": null,
+          "severity": "down",
           "since": "2027-01-15T07:00:00Z",
           "summary": "every playlist answered"
         },
@@ -60,8 +63,17 @@ expression: channel
           "kind": "playlist_stalled",
           "level": "fail",
           "rendition": "video/720p.m3u8",
+          "severity": "down",
           "since": "2027-01-15T07:58:30Z",
           "summary": "newest segment 31 s old, target duration 6 s"
+        },
+        {
+          "kind": "timestamps_ahead",
+          "level": "warn",
+          "rendition": null,
+          "severity": "advisory",
+          "since": "2027-01-15T07:30:00Z",
+          "summary": "playlist timestamps run 8 s ahead of the clock: playback is unaffected"
         }
       ],
       "enabled": true,

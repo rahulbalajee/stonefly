@@ -374,6 +374,14 @@ pub struct Snapshot {
     pub timeline_breaks_known_from: u64,
     #[serde(default)]
     pub spec_warnings: Vec<SpecWarning>,
+    /// The longest `EXTINF` the read lists. Absent from older agents: the checks that need it
+    /// read unknown.
+    #[serde(default)]
+    pub longest_segment_duration: Option<SignedDuration>,
+    /// Segments a delta update left out before the first one it lists (`EXT-X-SKIP`), 0 for
+    /// a whole playlist. Absent from older agents: the playlist's window is then unknown.
+    #[serde(default)]
+    pub skipped_segments: Option<u64>,
 }
 
 /// The segments a playlist declares as having no media (HLS `EXT-X-GAP`).
@@ -438,6 +446,8 @@ impl From<&domain::RenditionSnapshot> for Snapshot {
                 .iter()
                 .map(SpecWarning::from)
                 .collect(),
+            longest_segment_duration: snapshot.longest_segment_duration,
+            skipped_segments: snapshot.skipped_segments,
         }
     }
 }
@@ -452,6 +462,9 @@ impl Snapshot {
         bounded("mean_segment_duration", self.mean_segment_duration)?;
         if let Some(spread) = self.cadence_spread {
             bounded("cadence_spread", spread)?;
+        }
+        if let Some(longest) = self.longest_segment_duration {
+            bounded("longest_segment_duration", longest)?;
         }
         Ok(())
     }
@@ -482,6 +495,8 @@ impl Snapshot {
                 .iter()
                 .map(SpecWarning::to_domain)
                 .collect(),
+            longest_segment_duration: self.longest_segment_duration,
+            skipped_segments: self.skipped_segments,
         }
     }
 }
@@ -492,6 +507,13 @@ pub struct SpecWarning {
     #[serde(default)]
     pub line: Option<u32>,
     pub message: String,
+    /// What kind of breach: the parser's code, or the agent's `ladder_truncated`. It decides
+    /// which check judges the warning. Absent from older agents: a rendition's warning without
+    /// one is judged by `spec_breach` (an advisory), a ladder's by `manifest_invalid`
+    /// (degraded), because an older agent sends its truncation warning that way. An agent that
+    /// leaves the code off a ladder breach players tolerate keeps the stream degraded.
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
 impl From<&domain::SpecWarning> for SpecWarning {
@@ -499,6 +521,7 @@ impl From<&domain::SpecWarning> for SpecWarning {
         Self {
             line: warning.line,
             message: warning.message.clone(),
+            code: warning.code.clone(),
         }
     }
 }
@@ -508,8 +531,25 @@ impl SpecWarning {
         domain::SpecWarning {
             line: self.line,
             message: self.message.clone(),
+            code: self.code.as_deref().and_then(plain_code),
         }
     }
+}
+
+/// The longest warning code kept.
+const MAX_CODE_LENGTH: usize = 64;
+
+/// A warning's code as the server keeps it: a plain lowercase name (`[a-z][a-z0-9_]*`, at most
+/// [`MAX_CODE_LENGTH`] characters), or none. The code decides which check judges the warning
+/// and is stored with it, so anything else an agent puts there (a typo, a token from a broken
+/// agent) is dropped, and the warning is judged as one without a code: by `spec_breach` on a
+/// rendition, by `manifest_invalid` (degraded) on the ladder.
+fn plain_code(code: &str) -> Option<String> {
+    let mut chars = code.chars();
+    let plain = code.len() <= MAX_CODE_LENGTH
+        && chars.next().is_some_and(|first| first.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    plain.then(|| code.to_owned())
 }
 
 /// One timed download of a segment.

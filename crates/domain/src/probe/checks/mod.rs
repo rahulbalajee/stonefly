@@ -3,10 +3,14 @@
 mod availability;
 mod cadence;
 mod ended;
+mod latency;
 mod live_edge;
 mod rate;
 mod segments;
+mod spec;
 mod stall;
+mod timestamps;
+mod window;
 
 use std::collections::BTreeSet;
 
@@ -15,12 +19,18 @@ use jiff::SignedDuration;
 pub use availability::{ManifestInvalid, ManifestUnreachable, RenditionMissing};
 pub use cadence::CadenceIrregular;
 pub use ended::StreamEnded;
+pub use latency::LatencyHigh;
 pub use live_edge::LiveEdge;
 pub use rate::ProductionRate;
 pub use segments::{SegmentMissing, SegmentSlow};
+pub use spec::{SegmentExceedsTarget, SpecBreach};
 pub use stall::PlaylistStalled;
+pub use timestamps::TimestampsAhead;
+pub use window::{TargetDurationInflated, WindowShort};
 
-use super::{Check, CheckKind, EndpointHistory, RenditionHistory, RenditionKey, Verdict};
+use super::{
+    Check, CheckKind, EndpointHistory, RenditionHistory, RenditionKey, Thresholds, Verdict,
+};
 use crate::ValidationError;
 
 /// The checks an endpoint is judged by. Each kind appears at most once.
@@ -43,7 +53,8 @@ impl CheckSet {
         Ok(Self { checks })
     }
 
-    /// The ten transport checks: they need no keys and work on every stream, encrypted or not.
+    /// The transport checks, in reason order: they need no keys and work on every stream,
+    /// encrypted or not.
     pub fn transport() -> Self {
         Self {
             checks: vec![
@@ -57,6 +68,12 @@ impl CheckSet {
                 Box::new(SegmentSlow),
                 Box::new(RenditionMissing),
                 Box::new(CadenceIrregular),
+                Box::new(TimestampsAhead),
+                Box::new(LatencyHigh),
+                Box::new(WindowShort),
+                Box::new(TargetDurationInflated),
+                Box::new(SegmentExceedsTarget),
+                Box::new(SpecBreach),
             ],
         }
     }
@@ -84,6 +101,32 @@ fn per_rendition(
             .filter_map(|(key, rendition)| judge(rendition).map(|verdict| verdict.on(key))),
     )
     .unwrap_or_else(|| Verdict::unknown(nothing_yet))
+}
+
+/// [`per_rendition`] for a check that reports what a rendition's latest successful read showed,
+/// which holds only while its reads succeed: once its failures are a warning themselves
+/// ([`availability::run_warns`]), that read is no longer a current fact (an advisory from it
+/// would present an old read as now), and the failures are the availability checks' to judge.
+/// Such a rendition reads unknown, which never hides a verdict on another one. One dropped
+/// request is no warning, so through it the verdict stands, and with it the result's `since`.
+fn per_current_read(
+    history: &EndpointHistory,
+    thresholds: &Thresholds,
+    nothing_yet: &str,
+    judge: impl Fn(&RenditionHistory) -> Option<Verdict>,
+) -> Verdict {
+    per_rendition(history, nothing_yet, |rendition| {
+        let failing = rendition
+            .failures()
+            .is_some_and(|run| availability::run_warns(run, thresholds));
+        if rendition.latest().is_some() && failing {
+            return Some(Verdict::unknown(
+                "the latest reads of the playlist fail, so its last successful read is not \
+                 judged",
+            ));
+        }
+        judge(rendition)
+    })
 }
 
 fn secs(duration: SignedDuration) -> f64 {

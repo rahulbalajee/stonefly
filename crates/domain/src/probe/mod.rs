@@ -22,10 +22,11 @@ mod rendition;
 mod state;
 mod status;
 
-pub use check::{Check, CheckKind, CheckResult, Level, Verdict};
+pub use check::{Check, CheckKind, CheckResult, CheckSeverities, Level, Severity, Verdict};
 pub use checks::{
-    CadenceIrregular, CheckSet, LiveEdge, ManifestInvalid, ManifestUnreachable, PlaylistStalled,
-    ProductionRate, RenditionMissing, SegmentMissing, SegmentSlow, StreamEnded,
+    CadenceIrregular, CheckSet, LatencyHigh, LiveEdge, ManifestInvalid, ManifestUnreachable,
+    PlaylistStalled, ProductionRate, RenditionMissing, SegmentExceedsTarget, SegmentMissing,
+    SegmentSlow, SpecBreach, StreamEnded, TargetDurationInflated, TimestampsAhead, WindowShort,
 };
 pub use history::{
     EndpointHistory, FailureRun, LadderGap, LadderHistory, LagReading, LagSample, MissingSegment,
@@ -34,10 +35,10 @@ pub use history::{
 };
 pub use observation::{
     FailureKind, FetchFailure, LadderOutcome, LadderRead, LadderSnapshot, Observations,
-    ReadOutcome, RenditionRead, RenditionSnapshot, SampleOutcome, SegmentGaps, SegmentSample,
-    SpecWarning, TimelineBreak,
+    PlaylistKind, ReadOutcome, RenditionRead, RenditionSnapshot, SampleOutcome, SegmentGaps,
+    SegmentSample, SpecWarning, TimelineBreak,
 };
 pub use profile::{ProbeProfile, ProfileKind, RenditionSelection, SegmentSampling, Thresholds};
 pub use rendition::RenditionKey;
-pub use state::EndpointState;
+pub use state::{EndpointState, Judging};
 pub use status::{Status, StatusChange, channel_status};

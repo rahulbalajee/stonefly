@@ -11,21 +11,22 @@ mod support;
 
 use std::ops::Range;
 
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Timestamp};
 use stonefly_domain::probe::{
-    CheckKind, CheckSet, EndpointState, FailureKind, LadderOutcome, Level, Observations,
-    PlaylistStalled, SegmentGaps, SpecWarning, Status, StreamEnded, Thresholds,
+    CheckKind, CheckResult, CheckSet, EndpointState, FailureKind, LadderOutcome, LadderRead, Level,
+    Observations, PlaylistStalled, RenditionSnapshot, SegmentGaps, Severity, SpecWarning, Status,
+    StreamEnded, Thresholds,
 };
 use support::{
     KEY, Probe, READ_TIME, assert_verdict, failed_read, known_from, ladder, ladder_failed, ok_read,
     plus, sample, sample_failed, secs, snapshot, ts, with_break, with_lag,
 };
 
-fn t0() -> jiff::Timestamp {
+fn t0() -> Timestamp {
     ts("2026-11-23T10:00:00Z")
 }
 
-fn at(offset: f64) -> jiff::Timestamp {
+fn at(offset: f64) -> Timestamp {
     plus(t0(), offset)
 }
 
@@ -391,20 +392,17 @@ mod live_edge {
     }
 
     #[test]
-    fn timestamps_ahead_of_the_clock_warn_beyond_one_segment() {
+    fn timestamps_ahead_of_the_clock_are_not_the_live_edges_to_judge() {
+        // Ahead of the clock the live edge is not behind: timestamps_ahead says how far.
         let mut probe = Probe::default();
-        probe.read(ok_read(KEY, at(0.0), with_lag(snapshot(1), at(0.1), -3.0)));
+        probe.read(ok_read(KEY, at(0.0), with_lag(snapshot(1), at(0.1), -9.0)));
         assert_verdict(
             probe.verdict(CheckKind::LiveEdge),
             Level::Ok,
-            "within one segment",
+            "9 s ahead of the clock (judged by timestamps_ahead)",
         );
-        probe.read(ok_read(KEY, at(6.0), with_lag(snapshot(2), at(6.1), -9.0)));
-        assert_verdict(
-            probe.verdict(CheckKind::LiveEdge),
-            Level::Warn,
-            "9 s ahead of the clock",
-        );
+        assert_eq!(probe.verdict(CheckKind::TimestampsAhead).level, Level::Warn);
+        assert_eq!(probe.status(), Status::Up);
     }
 
     #[test]
@@ -445,14 +443,21 @@ mod live_edge {
         steady_lag(&mut probe, 0.0, 100, 30.0);
         probe.read(lagging(120.0, 120, 43.5));
         probe.read(lagging(126.0, 121, 43.5));
-        assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Warn, "steady");
+        assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Ok, "steady");
+        assert_verdict(probe.verdict(CheckKind::LatencyHigh), Level::Warn, "steady");
         probe.read(lagging(132.0, 122, 43.7));
-        assert_eq!(probe.verdict(CheckKind::LiveEdge).level, Level::Warn);
+        assert_eq!(probe.verdict(CheckKind::LiveEdge).level, Level::Ok);
         probe.read(lagging(138.0, 123, 43.7));
         assert_verdict(
             probe.verdict(CheckKind::LiveEdge),
             Level::Fail,
             "falling behind real time: 44 s now, up from 30 s 138 s ago",
+        );
+        // Not a steady latency once it grows: the live edge judges it.
+        assert_verdict(
+            probe.verdict(CheckKind::LatencyHigh),
+            Level::Unknown,
+            "growing (judged by live_edge)",
         );
         assert_eq!(probe.status(), Status::Down);
     }
@@ -542,8 +547,9 @@ mod live_edge {
         );
         // Once the new timeline spans the trend's minimum (48 s), its lag is a steady latency.
         after_break(&mut probe, 144.0, 124, 8, 85.0, 120, -60.0);
+        assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Ok, "steady");
         assert_verdict(
-            probe.verdict(CheckKind::LiveEdge),
+            probe.verdict(CheckKind::LatencyHigh),
             Level::Warn,
             "steady (85 to 85 s over the last 66 s)",
         );
@@ -556,7 +562,7 @@ mod live_edge {
         // timeline say nothing about the new one, so the trend no longer spans both.
         let mut probe = Probe::default();
         steady_lag(&mut probe, 0.0, 100, 60.0);
-        assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Warn, "steady");
+        assert_verdict(probe.verdict(CheckKind::LatencyHigh), Level::Warn, "steady");
         after_break(&mut probe, 120.0, 120, 4, 40.0, 120, 20.0);
         assert_verdict(
             probe.verdict(CheckKind::LiveEdge),
@@ -566,7 +572,7 @@ mod live_edge {
         );
         after_break(&mut probe, 144.0, 124, 8, 40.0, 120, 20.0);
         assert_verdict(
-            probe.verdict(CheckKind::LiveEdge),
+            probe.verdict(CheckKind::LatencyHigh),
             Level::Warn,
             "steady (40 to 40 s",
         );
@@ -649,7 +655,7 @@ mod live_edge {
             probe.read(ok_read(KEY, at(offset), long));
         }
         assert_verdict(
-            probe.verdict(CheckKind::LiveEdge),
+            probe.verdict(CheckKind::LatencyHigh),
             Level::Warn,
             "steady (85 to 85 s over the last 66 s)",
         );
@@ -688,7 +694,8 @@ mod live_edge {
         let mut probe = Probe::default();
         steady_lag(&mut probe, 0.0, 100, 25.0);
         after_break(&mut probe, 120.0, 120, 12, 85.0, 120, -60.0);
-        assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Warn, "steady");
+        assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Ok, "steady");
+        assert_verdict(probe.verdict(CheckKind::LatencyHigh), Level::Warn, "steady");
         assert!(probe.changes.iter().all(|change| change.to != Status::Down));
         // The lag now grows 2 s with every 6 s segment. A sighting is the lag less the 6.1 s
         // since the previous read; above 85 s plus a segment and the margin (92.5 s) at two
@@ -759,7 +766,7 @@ mod live_edge {
         );
         reads_after_refusal(&mut probe, 4..12, 85.0, 3);
         assert_verdict(
-            probe.verdict(CheckKind::LiveEdge),
+            probe.verdict(CheckKind::LatencyHigh),
             Level::Warn,
             "steady (85 to 85 s over the last 66 s)",
         );
@@ -849,17 +856,161 @@ mod live_edge {
                 assert!(!verdict.summary.contains(claim), "{offset}: {verdict:?}");
             }
             // Past the stall warning (2.5 target durations) nothing calls the lag steady.
+            let latency = probe.verdict(CheckKind::LatencyHigh);
             if offset - 114.0 > 15.0 {
                 assert!(!verdict.summary.contains("steady"), "{offset}: {verdict:?}");
+                assert!(!latency.summary.contains("steady"), "{offset}: {latency:?}");
+                assert_eq!(latency.level, Level::Unknown, "{offset}: {latency:?}");
             }
         }
         assert_verdict(
             probe.verdict(CheckKind::LiveEdge),
-            Level::Warn,
+            Level::Ok,
+            "live edge 76 s behind real time while the playlist has listed no new segment for \
+             51 s (judged by playlist_stalled)",
+        );
+        assert_verdict(
+            probe.verdict(CheckKind::LatencyHigh),
+            Level::Unknown,
             "live edge 76 s behind real time and rising: the playlist has listed no new segment \
              for 51 s (judged by playlist_stalled)",
         );
         assert_eq!(probe.verdict(CheckKind::PlaylistStalled).level, Level::Fail);
+    }
+}
+
+/// Timestamps that run ahead of the clock: split from the live edge, an advisory by default.
+mod timestamps_ahead {
+    use super::*;
+
+    #[test]
+    fn warns_only_beyond_one_segment_ahead() {
+        // 6 s segments: exactly one segment ahead is still within it.
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), with_lag(snapshot(1), at(0.1), -6.0)));
+        assert_verdict(
+            probe.verdict(CheckKind::TimestampsAhead),
+            Level::Ok,
+            "6 s ahead of the clock, within one segment",
+        );
+        probe.read(ok_read(KEY, at(6.0), with_lag(snapshot(2), at(6.1), -6.1)));
+        assert_verdict(
+            probe.verdict(CheckKind::TimestampsAhead),
+            Level::Warn,
+            "playlist timestamps run 6 s ahead of the clock",
+        );
+        probe.read(ok_read(KEY, at(12.0), with_lag(snapshot(3), at(12.1), 4.0)));
+        assert_verdict(
+            probe.verdict(CheckKind::TimestampsAhead),
+            Level::Ok,
+            "not ahead of the clock",
+        );
+    }
+
+    #[test]
+    fn an_advisory_by_default_that_leaves_the_stream_up() {
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), with_lag(snapshot(1), at(0.1), -9.0)));
+        let result = probe.state.result(CheckKind::TimestampsAhead).unwrap();
+        assert_eq!(result.severity, Severity::Advisory);
+        assert_eq!(probe.status(), Status::Up);
+        assert_eq!(probe.state.reason(), "all checks pass");
+        let advisories: Vec<_> = probe.state.advisories().map(|r| r.kind).collect();
+        assert_eq!(advisories, [CheckKind::TimestampsAhead]);
+    }
+
+    #[test]
+    fn without_a_measured_lag_it_cannot_judge() {
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        assert_verdict(
+            probe.verdict(CheckKind::TimestampsAhead),
+            Level::Unknown,
+            "no EXT-X-PROGRAM-DATE-TIME",
+        );
+        let mut probe = Probe {
+            clock_offset: Some(secs(-1.5)),
+            ..Probe::default()
+        };
+        probe.read(ok_read(KEY, at(0.0), with_lag(snapshot(1), at(0.1), -9.0)));
+        assert_verdict(
+            probe.verdict(CheckKind::TimestampsAhead),
+            Level::Unknown,
+            "-1.5 s off the server",
+        );
+        let mut ended = with_lag(snapshot(2), at(6.1), -9.0);
+        ended.ended = true;
+        probe.read(ok_read(KEY, at(6.0), ended));
+        assert_verdict(
+            probe.verdict(CheckKind::TimestampsAhead),
+            Level::Unknown,
+            "stream ended",
+        );
+    }
+}
+
+/// A steady lag above six segment durations: split from the live edge, an advisory by default.
+mod latency_high {
+    use super::*;
+
+    /// Twenty reads 6 s apart from 0 s, each listing a new segment, the lag steady at `lag`.
+    fn steady_at(lag: f64) -> Probe {
+        let mut probe = Probe::default();
+        for index in 0..20_u32 {
+            let offset = 6.0 * f64::from(index);
+            let completed = at(offset + READ_TIME);
+            probe.read(ok_read(
+                KEY,
+                at(offset),
+                with_lag(snapshot(100 + u64::from(index)), completed, lag),
+            ));
+        }
+        probe
+    }
+
+    #[test]
+    fn warns_only_above_six_segments_held_steady() {
+        // 6 s segments: 36 s is exactly six, 36.1 s just above.
+        let probe = steady_at(36.0);
+        assert_verdict(
+            probe.verdict(CheckKind::LatencyHigh),
+            Level::Ok,
+            "36 s behind real time, within 6 segments",
+        );
+        let probe = steady_at(36.1);
+        assert_verdict(
+            probe.verdict(CheckKind::LatencyHigh),
+            Level::Warn,
+            "live edge 36 s behind real time and steady (36 to 36 s over the last 114 s): \
+             unusually high latency",
+        );
+        assert_verdict(probe.verdict(CheckKind::LiveEdge), Level::Ok, "steady");
+        assert_eq!(probe.status(), Status::Up);
+        let result = probe.state.result(CheckKind::LatencyHigh).unwrap();
+        assert_eq!(result.severity, Severity::Advisory);
+        assert!(result.is_advisory());
+    }
+
+    #[test]
+    fn a_high_lag_is_measured_before_it_is_called_steady() {
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), with_lag(snapshot(1), at(0.1), 40.0)));
+        assert_verdict(
+            probe.verdict(CheckKind::LatencyHigh),
+            Level::Unknown,
+            "measuring whether it is steady",
+        );
+    }
+
+    #[test]
+    fn without_a_measured_lag_it_cannot_judge() {
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        assert_verdict(
+            probe.verdict(CheckKind::LatencyHigh),
+            Level::Unknown,
+            "no EXT-X-PROGRAM-DATE-TIME",
+        );
     }
 }
 
@@ -1358,6 +1509,20 @@ mod cadence {
             Level::Unknown
         );
     }
+
+    #[test]
+    fn an_irregular_cadence_is_an_advisory_and_leaves_the_stream_up() {
+        // An ad cue split cuts a short segment and the next one long: viewers see nothing.
+        let mut probe = Probe::default();
+        let mut irregular = snapshot(1);
+        irregular.cadence_spread = Some(secs(2.336));
+        probe.read(ok_read(KEY, at(0.0), irregular));
+        let result = probe.state.result(CheckKind::CadenceIrregular).unwrap();
+        assert_eq!(result.verdict.level, Level::Warn);
+        assert_eq!(result.severity, Severity::Advisory);
+        assert_eq!(probe.status(), Status::Up);
+        assert_eq!(probe.state.reason(), "all checks pass");
+    }
 }
 
 mod renditions {
@@ -1664,59 +1829,579 @@ mod validity {
     }
 
     #[test]
-    fn specification_breaches_warn_with_their_line() {
+    fn a_ladder_over_the_agents_limit_keeps_the_stream_degraded() {
+        // Not a breach of the specification but a limit of the probe (decision 16): the
+        // renditions past it are not read, so the stream is degraded while it holds.
         let mut probe = Probe::default();
-        let mut breached = snapshot(1);
-        breached.spec_warnings.push(SpecWarning {
-            line: Some(14),
-            message: "EXTINF 6.6 rounds above the target duration 6".to_owned(),
-        });
-        probe.read(ok_read(KEY, at(0.0), breached));
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        probe.ladder(warned_ladder(
+            at(1.0),
+            warning(
+                None,
+                "the ladder lists 100 renditions, more than the 64 an agent reads",
+                Some(SpecWarning::LADDER_TRUNCATED),
+            ),
+        ));
         assert_verdict(
             probe.verdict(CheckKind::ManifestInvalid),
             Level::Warn,
-            "first at line 14: EXTINF 6.6",
+            "multivariant playlist: the ladder lists 100 renditions, more than the 64",
         );
         assert_eq!(probe.status(), Status::Degraded);
-        probe.read(ok_read(KEY, at(6.0), snapshot(2)));
+        assert_eq!(probe.verdict(CheckKind::SpecBreach).level, Level::Ok);
+        probe.ladder(ladder(at(2.0), &[KEY]));
+        assert_eq!(probe.verdict(CheckKind::ManifestInvalid).level, Level::Ok);
+        assert_eq!(probe.status(), Status::Up);
+    }
+
+    #[test]
+    fn an_older_agents_ladder_warning_without_a_code_keeps_the_stream_degraded() {
+        // An agent older than the warning codes sends its truncation warning, like every
+        // ladder warning, without one. Read as a harmless breach, a ladder only partly watched
+        // would read up while the renditions past the limit are never probed.
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        probe.ladder(warned_ladder(
+            at(1.0),
+            warning(
+                None,
+                "the ladder lists 80 renditions, more than the 64 an agent reads",
+                None,
+            ),
+        ));
+        assert_verdict(
+            probe.verdict(CheckKind::ManifestInvalid),
+            Level::Warn,
+            "multivariant playlist: the ladder lists 80 renditions, more than the 64",
+        );
+        assert_eq!(probe.status(), Status::Degraded);
+        assert_eq!(probe.verdict(CheckKind::SpecBreach).level, Level::Ok);
+    }
+
+    /// A ladder read listing [`KEY`] that warns it lists more renditions than an agent reads.
+    fn truncated_ladder(offset: f64) -> LadderRead {
+        warned_ladder(
+            at(offset),
+            warning(
+                None,
+                "the ladder lists 100 renditions, more than the 64 an agent reads",
+                Some(SpecWarning::LADDER_TRUNCATED),
+            ),
+        )
+    }
+
+    #[test]
+    fn one_failed_ladder_read_keeps_a_truncated_ladder_degraded() {
+        // One timed-out multivariant request is no warning (two in a row are). Judged by it,
+        // the ladder would read up for one reload and degraded again after it: two status
+        // changes, and up shown for a ladder only partly watched.
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        probe.ladder(truncated_ladder(1.0));
+        assert_eq!(probe.status(), Status::Degraded);
+        let since = probe.result(CheckKind::ManifestInvalid).since;
+        let changes = probe.changes.len();
+        probe.ladder(ladder_failed(at(7.0), FailureKind::Timeout));
+        assert_verdict(
+            probe.verdict(CheckKind::ManifestInvalid),
+            Level::Warn,
+            "multivariant playlist: the ladder lists 100 renditions",
+        );
+        assert_eq!(probe.result(CheckKind::ManifestInvalid).since, since);
+        assert_eq!(
+            probe.verdict(CheckKind::ManifestUnreachable).level,
+            Level::Ok
+        );
+        assert_eq!(probe.status(), Status::Degraded);
+        probe.ladder(truncated_ladder(13.0));
+        assert_eq!(probe.changes.len(), changes, "{:?}", probe.changes);
+
+        // Failures that are a warning themselves are what the ladder is judged by from then
+        // on: degraded still, then down once they span more than 15 s.
+        for offset in [19.0, 25.0] {
+            probe.ladder(ladder_failed(at(offset), FailureKind::Timeout));
+        }
+        assert_verdict(
+            probe.verdict(CheckKind::ManifestUnreachable),
+            Level::Warn,
+            "multivariant playlist: 2 reads in a row failed",
+        );
         assert_verdict(
             probe.verdict(CheckKind::ManifestInvalid),
             Level::Ok,
-            "valid",
+            "playlists valid",
+        );
+        assert_eq!(probe.status(), Status::Degraded);
+        assert_eq!(probe.changes.len(), changes, "{:?}", probe.changes);
+        for offset in [31.0, 37.0] {
+            probe.ladder(ladder_failed(at(offset), FailureKind::Timeout));
+        }
+        assert_eq!(
+            probe.verdict(CheckKind::ManifestUnreachable).level,
+            Level::Fail
+        );
+        assert_eq!(probe.status(), Status::Down);
+    }
+
+    #[test]
+    fn a_ladder_failing_past_the_fail_span_is_judged_by_its_failures_before_the_count_warns() {
+        // A profile may warn only after more reads in a row. Failures spanning more than the
+        // fail span fail all the same, and the ladder's older warnings then no longer speak.
+        let mut probe = Probe {
+            thresholds: Thresholds {
+                unreachable_warn_after: 10,
+                ..Thresholds::default()
+            },
+            ..Probe::default()
+        };
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        probe.ladder(truncated_ladder(1.0));
+        probe.ladder(ladder_failed(at(2.0), FailureKind::Timeout));
+        probe.ladder(ladder_failed(at(10.0), FailureKind::Timeout));
+        assert_eq!(probe.verdict(CheckKind::ManifestInvalid).level, Level::Warn);
+        probe.ladder(ladder_failed(at(18.0), FailureKind::Timeout));
+        assert_verdict(
+            probe.verdict(CheckKind::ManifestUnreachable),
+            Level::Fail,
+            "multivariant playlist failing for 16 s (3 reads in a row)",
+        );
+        assert_verdict(
+            probe.verdict(CheckKind::ManifestInvalid),
+            Level::Ok,
+            "playlists valid",
+        );
+    }
+}
+
+/// Breaches of the specification that players tolerate: advisories, each judged by exactly one
+/// check chosen by its code (ADR 0012, "Severity").
+mod spec {
+    use super::*;
+
+    #[test]
+    fn specification_breaches_are_advisories_with_their_line() {
+        let mut probe = Probe::default();
+        let mut breached = snapshot(1);
+        breached.spec_warnings.push(warning(
+            Some(14),
+            "EXT-X-MEDIA-SEQUENCE after the first segment",
+            Some("misplaced_tag"),
+        ));
+        probe.read(ok_read(KEY, at(0.0), breached));
+        let result = probe.result(CheckKind::SpecBreach);
+        assert_verdict(
+            &result.verdict,
+            Level::Warn,
+            "1 specification breach(es) players tolerate, first at line 14: EXT-X-MEDIA-SEQUENCE",
+        );
+        assert_eq!(result.severity, Severity::Advisory);
+        assert_eq!(probe.status(), Status::Up);
+        assert_eq!(probe.reason(), "all checks pass");
+        assert_eq!(probe.verdict(CheckKind::ManifestInvalid).level, Level::Ok);
+        probe.read(ok_read(KEY, at(6.0), snapshot(2)));
+        assert_verdict(probe.verdict(CheckKind::SpecBreach), Level::Ok, "no breach");
+    }
+
+    #[test]
+    fn a_segment_longer_than_the_target_is_its_own_advisory() {
+        let mut probe = Probe::default();
+        let mut breached = snapshot(1);
+        breached.spec_warnings.push(warning(
+            Some(9),
+            "EXTINF 6.6 rounds to 7, above the target duration 6",
+            Some("segment_exceeds_target"),
+        ));
+        probe.read(ok_read(KEY, at(0.0), breached));
+        let result = probe.result(CheckKind::SegmentExceedsTarget);
+        assert_verdict(
+            &result.verdict,
+            Level::Warn,
+            "line 9: EXTINF 6.6 rounds to 7",
+        );
+        assert_eq!(result.severity, Severity::Advisory);
+        assert_eq!(probe.status(), Status::Up);
+        assert_eq!(probe.verdict(CheckKind::SpecBreach).level, Level::Ok);
+        assert_eq!(probe.verdict(CheckKind::ManifestInvalid).level, Level::Ok);
+    }
+
+    #[test]
+    fn ladder_breaches_are_judged_until_a_clean_ladder_read() {
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        probe.ladder(warned_ladder(
+            at(1.0),
+            warning(
+                Some(3),
+                "EXT-X-STREAM-INF has no BANDWIDTH",
+                Some("missing_attribute"),
+            ),
+        ));
+        assert_verdict(
+            probe.verdict(CheckKind::SpecBreach),
+            Level::Warn,
+            "multivariant playlist: 1 specification breach(es) players tolerate, first at line 3",
+        );
+        assert_eq!(probe.status(), Status::Up);
+        // One dropped request is no warning: the breaches of the last good read stand, with
+        // their since. A failing ladder is judged by its failures once they are a warning.
+        let since = probe.result(CheckKind::SpecBreach).since;
+        probe.ladder(ladder_failed(at(2.0), FailureKind::Network));
+        assert_eq!(probe.verdict(CheckKind::SpecBreach).level, Level::Warn);
+        assert_eq!(probe.result(CheckKind::SpecBreach).since, since);
+        probe.ladder(ladder_failed(at(3.0), FailureKind::Network));
+        assert_eq!(probe.verdict(CheckKind::SpecBreach).level, Level::Ok);
+        probe.ladder(ladder(at(4.0), &[KEY]));
+        assert_eq!(probe.verdict(CheckKind::SpecBreach).level, Level::Ok);
+    }
+
+    #[test]
+    fn a_failing_rendition_is_judged_by_its_failures_not_an_older_reads_breaches() {
+        let judged = [CheckKind::SegmentExceedsTarget, CheckKind::SpecBreach];
+        let mut probe = Probe::default();
+        let mut breached = snapshot(1);
+        breached.spec_warnings.push(warning(
+            Some(9),
+            "EXTINF 6.6 rounds to 7",
+            Some("segment_exceeds_target"),
+        ));
+        breached
+            .spec_warnings
+            .push(warning(Some(2), "no EXT-X-VERSION", None));
+        probe.read(ok_read(KEY, at(0.0), breached));
+        let since = judged.map(|kind| probe.result(kind).since);
+        // One dropped request is no warning: the last good read's breaches stand through it.
+        probe.read(failed_read(KEY, at(6.0), FailureKind::Network));
+        for (kind, since) in judged.into_iter().zip(since) {
+            assert_eq!(probe.verdict(kind).level, Level::Warn, "{kind}");
+            assert_eq!(probe.result(kind).since, since, "{kind}");
+        }
+        probe.read(failed_read(KEY, at(12.0), FailureKind::Network));
+        for kind in judged {
+            assert_eq!(probe.verdict(kind).level, Level::Ok, "{kind}");
+        }
+    }
+
+    /// The advisories that read a rendition's latest successful read stand through one dropped
+    /// request, with their since: it is no warning. Once its failures are one, that read is no
+    /// longer a current fact, so they report nothing of it, and the failures are judged by the
+    /// checks of availability. They read it again once the playlist does.
+    #[test]
+    fn a_failing_rendition_reports_no_advisory_from_an_older_read() {
+        let read_from = [
+            CheckKind::WindowShort,
+            CheckKind::TargetDurationInflated,
+            CheckKind::TimestampsAhead,
+            CheckKind::CadenceIrregular,
+        ];
+        // VBL-193's shape: five 6 s segments under a target of 12, timestamps 13 s ahead of
+        // the clock, segment durations 2 s apart.
+        let findings = |sequence: u64, offset: f64| {
+            let mut read = snapshot(sequence);
+            read.target_duration = secs(12.0);
+            read.cadence_spread = Some(secs(2.0));
+            with_lag(read, at(offset + READ_TIME), -13.0)
+        };
+        let mut probe = Probe::default();
+        // Before any read succeeded there is no older read to speak of, however long the
+        // failures run.
+        probe.read(failed_read(KEY, at(-12.0), FailureKind::HttpStatus(404)));
+        probe.read(failed_read(KEY, at(-6.0), FailureKind::HttpStatus(404)));
+        for kind in read_from {
+            assert_verdict(
+                probe.verdict(kind),
+                Level::Unknown,
+                "no successful read yet",
+            );
+        }
+        probe.read(ok_read(KEY, at(0.0), findings(1, 0.0)));
+        for kind in read_from {
+            assert_eq!(probe.verdict(kind).level, Level::Warn, "{kind}");
+        }
+        let since = read_from.map(|kind| probe.result(kind).since);
+        let advisories = probe.state.advisories().count();
+        probe.read(failed_read(KEY, at(6.0), FailureKind::HttpStatus(404)));
+        for (kind, since) in read_from.into_iter().zip(since) {
+            assert_eq!(probe.verdict(kind).level, Level::Warn, "{kind}");
+            assert_eq!(probe.result(kind).since, since, "{kind}");
+        }
+        assert_eq!(probe.state.advisories().count(), advisories);
+        probe.read(failed_read(KEY, at(12.0), FailureKind::HttpStatus(404)));
+        for kind in read_from {
+            assert_verdict(
+                probe.verdict(kind),
+                Level::Unknown,
+                "the latest reads of the playlist fail",
+            );
+        }
+        assert_eq!(probe.state.advisories().count(), 0);
+        probe.read(ok_read(KEY, at(18.0), findings(2, 18.0)));
+        for kind in read_from {
+            assert_eq!(probe.verdict(kind).level, Level::Warn, "{kind}");
+        }
+        // A failing rendition never hides another one's finding.
+        let other = "360p.m3u8";
+        for (sequence, offset) in [(3, 24.0), (4, 30.0)] {
+            probe.read(failed_read(KEY, at(offset), FailureKind::HttpStatus(404)));
+            probe.read(ok_read(other, at(offset), findings(sequence, offset)));
+        }
+        for kind in read_from {
+            let verdict = probe.verdict(kind);
+            let on = verdict.rendition.as_ref().map(|key| key.as_str());
+            assert_eq!((verdict.level, on), (Level::Warn, Some(other)), "{kind}");
+        }
+
+        // A lag held steady at 40 s over 20 reads, then failed reads.
+        let mut probe = Probe::default();
+        for index in 0..20_u32 {
+            let offset = 6.0 * f64::from(index);
+            let steady = with_lag(
+                snapshot(100 + u64::from(index)),
+                at(offset + READ_TIME),
+                40.0,
+            );
+            probe.read(ok_read(KEY, at(offset), steady));
+        }
+        assert_eq!(probe.verdict(CheckKind::LatencyHigh).level, Level::Warn);
+        let since = probe.result(CheckKind::LatencyHigh).since;
+        probe.read(failed_read(KEY, at(120.0), FailureKind::Timeout));
+        assert_eq!(probe.verdict(CheckKind::LatencyHigh).level, Level::Warn);
+        assert_eq!(probe.result(CheckKind::LatencyHigh).since, since);
+        probe.read(failed_read(KEY, at(126.0), FailureKind::Timeout));
+        assert_verdict(
+            probe.verdict(CheckKind::LatencyHigh),
+            Level::Unknown,
+            "the latest reads of the playlist fail",
+        );
+        assert_eq!(probe.state.advisories().count(), 0);
+    }
+
+    /// Every code the parser gives a warning, the agent's own, an unknown one and none: each
+    /// warning is judged by exactly one check, on a rendition as on the ladder. A warning
+    /// without a code is a breach on a rendition and, from an agent older than the codes, its
+    /// truncation warning on the ladder.
+    #[test]
+    fn no_warning_is_judged_twice() {
+        let parser = [
+            "not_utf8",
+            "byte_order_mark",
+            "missing_header",
+            "mixed_playlist_types",
+            "not_a_playlist",
+            "missing_target_duration",
+            "no_segments",
+            "no_variant_streams",
+            "invalid_tag_value",
+            "duplicate_tag",
+            "misplaced_tag",
+            "segment_exceeds_target",
+            "uri_without_tag",
+            "tag_without_uri",
+            "missing_attribute",
+            "too_many_findings",
+        ];
+        let codes = parser.into_iter().map(Some).chain([
+            Some(SpecWarning::LADDER_TRUNCATED),
+            Some("unheard_of"),
+            None,
+        ]);
+        let judges = [
+            CheckKind::ManifestInvalid,
+            CheckKind::SegmentExceedsTarget,
+            CheckKind::SpecBreach,
+        ];
+        for code in codes {
+            let expected = |ladder_warned: bool| match code {
+                Some("segment_exceeds_target") => CheckKind::SegmentExceedsTarget,
+                Some(SpecWarning::LADDER_TRUNCATED) => CheckKind::ManifestInvalid,
+                None if ladder_warned => CheckKind::ManifestInvalid,
+                _ => CheckKind::SpecBreach,
+            };
+            let mut on_rendition = Probe::default();
+            let mut breached = snapshot(1);
+            breached
+                .spec_warnings
+                .push(warning(Some(5), "breach", code));
+            on_rendition.read(ok_read(KEY, at(0.0), breached));
+            let mut on_ladder = Probe::default();
+            on_ladder.read(ok_read(KEY, at(0.0), snapshot(1)));
+            on_ladder.ladder(warned_ladder(at(1.0), warning(Some(5), "breach", code)));
+            for (probe, ladder_warned) in [(&on_rendition, false), (&on_ladder, true)] {
+                let warned: Vec<CheckKind> = judges
+                    .into_iter()
+                    .filter(|kind| probe.verdict(*kind).level == Level::Warn)
+                    .collect();
+                assert_eq!(
+                    warned,
+                    [expected(ladder_warned)],
+                    "{code:?} on the ladder: {ladder_warned}"
+                );
+            }
+        }
+    }
+}
+
+/// The playlist's window and target duration against what it lists: advisories.
+mod window {
+    use super::*;
+
+    fn listing(target: f64, mean: f64, count: u32, skipped: Option<u64>) -> RenditionSnapshot {
+        let mut listed = snapshot(20);
+        listed.target_duration = secs(target);
+        listed.mean_segment_duration = secs(mean);
+        listed.newest_segment_duration = secs(mean);
+        listed.segment_count = count;
+        listed.skipped_segments = skipped;
+        listed
+    }
+
+    fn window_short(listed: RenditionSnapshot) -> CheckResult {
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), listed));
+        let result = probe.result(CheckKind::WindowShort).clone();
+        assert_eq!(probe.status(), Status::Up, "{result:?}");
+        result
+    }
+
+    #[test]
+    fn a_window_under_three_target_durations_is_short() {
+        // (target, mean, count, skipped, level)
+        let cases = [
+            // Exactly 3 target durations: not short.
+            (6.0, 6.0, 3, Some(0), Level::Ok),
+            (6.0, 6.0, 2, Some(0), Level::Warn),
+            // VBL-193: 5 segments of 6 s listed under a target of 12, 30 s under 36.
+            (12.0, 6.0, 5, Some(0), Level::Warn),
+            (12.0, 6.0, 6, Some(0), Level::Ok),
+            // A delta update lists only part of its window: the skipped segments count.
+            (6.0, 6.0, 2, Some(10), Level::Ok),
+            (6.0, 6.0, 1, Some(1), Level::Warn),
+            // An agent that does not report skipped segments: whether it read a delta update
+            // is unknown, so the window is too.
+            (6.0, 6.0, 2, None, Level::Unknown),
+        ];
+        for (target, mean, count, skipped, level) in cases {
+            let result = window_short(listing(target, mean, count, skipped));
+            assert_eq!(
+                result.verdict.level, level,
+                "target {target}, {count} x {mean} s, skipped {skipped:?}: {result:?}"
+            );
+            assert_eq!(result.severity, Severity::Advisory);
+        }
+        let short = window_short(listing(12.0, 6.0, 5, Some(0)));
+        assert_verdict(
+            &short.verdict,
+            Level::Warn,
+            "the playlist lists 30 s (5 segments), under 3 target durations (36 s)",
         );
     }
 
     #[test]
-    fn ladder_breaches_warn_until_a_clean_ladder_read() {
+    fn an_ended_playlist_is_never_short() {
+        let mut ended = listing(6.0, 6.0, 1, Some(0));
+        ended.ended = true;
         let mut probe = Probe::default();
-        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
-        let mut breached = ladder(at(1.0), &[KEY]);
-        if let LadderOutcome::Ok(ladder) = &mut breached.outcome {
-            ladder.spec_warnings.push(SpecWarning {
-                line: Some(3),
-                message: "EXT-X-STREAM-INF has no BANDWIDTH".to_owned(),
-            });
-        }
-        probe.ladder(breached);
+        probe.read(ok_read(KEY, at(0.0), ended));
         assert_verdict(
-            probe.verdict(CheckKind::ManifestInvalid),
-            Level::Warn,
-            "multivariant playlist: 1 specification breach(es) players tolerate, first at line 3",
-        );
-        // A failing ladder is judged by its failures, not by the breaches of an older read.
-        probe.ladder(ladder_failed(at(2.0), FailureKind::Network));
-        assert_verdict(
-            probe.verdict(CheckKind::ManifestInvalid),
+            probe.verdict(CheckKind::WindowShort),
             Level::Ok,
-            "valid",
-        );
-        probe.ladder(ladder(at(3.0), &[KEY]));
-        assert_verdict(
-            probe.verdict(CheckKind::ManifestInvalid),
-            Level::Ok,
-            "valid",
+            "the playlist has ended",
         );
     }
+
+    #[test]
+    fn a_tuned_window_minimum_applies() {
+        let mut probe = Probe {
+            thresholds: Thresholds {
+                window_min_targets: 2.0,
+                ..Thresholds::default()
+            },
+            ..Probe::default()
+        };
+        probe.read(ok_read(KEY, at(0.0), listing(6.0, 6.0, 2, Some(0))));
+        assert_eq!(probe.verdict(CheckKind::WindowShort).level, Level::Ok);
+    }
+
+    fn inflated(target: f64, longest: Option<f64>) -> CheckResult {
+        let mut listed = listing(target, 6.0, 10, Some(0));
+        listed.longest_segment_duration = longest.map(secs);
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), listed));
+        let result = probe.result(CheckKind::TargetDurationInflated).clone();
+        assert_eq!(probe.status(), Status::Up, "{result:?}");
+        result
+    }
+
+    #[test]
+    fn a_target_far_above_the_longest_segment_is_inflated() {
+        // (target, longest, level)
+        let cases = [
+            // VBL-193: a target of 12 on 6.000 s segments.
+            (12.0, Some(6.0), Level::Warn),
+            // At the factor, 1.5 times the longest and 3 s more.
+            (9.0, Some(6.0), Level::Warn),
+            (9.0, Some(6.01), Level::Ok),
+            // At the 2 s minimum: twice the longest, 2 s more.
+            (4.0, Some(2.0), Level::Warn),
+            // Below it: 1.5 times the longest but 1 s more.
+            (3.0, Some(2.0), Level::Ok),
+            (4.0, Some(2.01), Level::Ok),
+            // Healthy streams: segment duration plus one, and a target the segments round to.
+            (7.0, Some(6.0), Level::Ok),
+            (6.0, Some(6.006), Level::Ok),
+            (6.0, Some(6.173), Level::Ok),
+            // An agent that does not report the longest segment.
+            (12.0, None, Level::Unknown),
+        ];
+        for (target, longest, level) in cases {
+            let result = inflated(target, longest);
+            assert_eq!(
+                result.verdict.level, level,
+                "target {target} on {longest:?}: {result:?}"
+            );
+            assert_eq!(result.severity, Severity::Advisory);
+        }
+        assert_verdict(
+            &inflated(12.0, Some(6.0)).verdict,
+            Level::Warn,
+            "target duration 12 s is 2.0 times the longest segment listed (6.0 s)",
+        );
+    }
+
+    #[test]
+    fn tuned_inflation_thresholds_apply() {
+        let mut probe = Probe {
+            thresholds: Thresholds {
+                target_inflation_factor: 2.5,
+                target_inflation_min: SignedDuration::from_secs(1),
+                ..Thresholds::default()
+            },
+            ..Probe::default()
+        };
+        let mut listed = listing(12.0, 6.0, 10, Some(0));
+        listed.longest_segment_duration = Some(secs(6.0));
+        probe.read(ok_read(KEY, at(0.0), listed));
+        assert_eq!(
+            probe.verdict(CheckKind::TargetDurationInflated).level,
+            Level::Ok
+        );
+    }
+}
+
+fn warning(line: Option<u32>, message: &str, code: Option<&str>) -> SpecWarning {
+    SpecWarning {
+        line,
+        message: message.to_owned(),
+        code: code.map(str::to_owned),
+    }
+}
+
+/// A ladder read listing [`KEY`] with one specification warning.
+fn warned_ladder(at: Timestamp, warning: SpecWarning) -> LadderRead {
+    let mut read = ladder(at, &[KEY]);
+    if let LadderOutcome::Ok(ladder) = &mut read.outcome {
+        ladder.spec_warnings.push(warning);
+    }
+    read
 }
 
 mod state_machine {
@@ -1725,14 +2410,15 @@ mod state_machine {
     #[test]
     fn after_a_gap_only_a_fresh_successful_read_brings_the_endpoint_back() {
         let mut probe = Probe::default();
-        let mut breached = ladder(at(0.0), &[KEY]);
-        if let LadderOutcome::Ok(ladder) = &mut breached.outcome {
-            ladder.spec_warnings.push(SpecWarning {
-                line: Some(2),
-                message: "EXT-X-STREAM-INF has no BANDWIDTH".to_owned(),
-            });
-        }
-        probe.ladder(breached);
+        // Renditions left unread past the agent's limit keep the endpoint degraded.
+        probe.ladder(warned_ladder(
+            at(0.0),
+            warning(
+                None,
+                "the ladder lists 100 renditions, more than the 64 an agent reads",
+                Some(SpecWarning::LADDER_TRUNCATED),
+            ),
+        ));
         probe.read(ok_read(KEY, at(0.5), snapshot(1)));
         assert_eq!(probe.status(), Status::Degraded);
         let thresholds = probe.thresholds.clone();

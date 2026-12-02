@@ -254,6 +254,8 @@ fn ok_read(at: Timestamp, sequence: u64) -> ReadInput {
                 timeline_breaks: Vec::new(),
                 timeline_breaks_known_from: sequence.saturating_sub(4),
                 spec_warnings: Vec::new(),
+                longest_segment_duration: None,
+                skipped_segments: None,
             }),
         },
         stored: json!({}),
@@ -1036,6 +1038,7 @@ async fn ingestion_stores_records_scrubbed_of_the_endpoints_credential() {
                 spec_warnings: vec![SpecWarning {
                     line: Some(3),
                     message: format!("URI=\"k.key?token={QUERY_SECRET}\" is not quoted"),
+                    code: None,
                 }],
             }),
         },

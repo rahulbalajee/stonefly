@@ -628,8 +628,11 @@ async fn channel_row(
     .transpose()
 }
 
-/// The live endpoints of these channels, by channel and then id, with their checks when
-/// `with_checks` (left empty otherwise, to keep the overview's read small).
+/// The live endpoints of these channels, by channel and then id, with every check when
+/// `with_checks`. Otherwise only the results that warn or fail, which is all the overview needs
+/// (it counts the advisories among them) and keeps its read small: the filter reads the
+/// stored structure only, so a result's severity is still decided by the domain, defaults for
+/// older rows included.
 async fn endpoint_rows(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -645,7 +648,10 @@ async fn endpoint_rows(
                 coalesce(s.version, 0) as \"version!\",
                 s.last_observation_at as \"last_observation_at?: Timestamp\",
                 s.stale_after as \"stale_after?: Timestamp\",
-                case when $3 then s.checks end as \"checks?\",
+                case when $3 then s.checks
+                     else jsonb_path_query_array(s.checks,
+                              '$[*] ? (@.verdict.level == \"warn\" || @.verdict.level == \"fail\")')
+                end as \"checks?\",
                 a.agent_id as \"agent_id?\", a.unassigned_reason as \"unassigned_reason?\",
                 a.generation as \"generation?\",
                 a.changed_at as \"assigned_at?: Timestamp\", e.auth_profile_id
