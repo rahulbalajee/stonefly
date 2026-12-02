@@ -313,16 +313,18 @@ ingestion accepts; past a cap the oldest are dropped and counted. Held as they a
 minutes of the worst case above did not fit an agent: 375,000 observations, measured with the
 agent's `buffer_memory` test (release build, the worst-case load as a session reports it, a
 request record with every read and sample) at 986 B of JSON and 1,186 B of heap each, 424 MiB
-of heap and 555 to 565 MiB more resident memory once the oldest age out, over the chart's 512Mi
-limit before the 150 MiB the sessions of 300 streams take (E5). So an observation that has
-waited 10 s, and so missed the batch it was made for, is compressed with others of its age in a
-block of about 1,000; what batching, fencing, ageing and the caps read of it (when it arrived,
-its endpoint, generation, clock offset, count and size) stays beside the block, so only taking
-a batch opens one, once for the batch. A block is freed with the last observation it holds;
-the caps and the age limit drop the oldest observation first, between sends, so the oldest
-block empties first. A healthy agent sends everything within a few seconds and compresses
-nothing. The batch id, the fences, the batch caps and the halving of refused batches are as
-before; a batch taken from blocks is sent again as it was.
+of heap and, on macOS, 555 to 565 MiB more resident memory once the oldest age out: over the
+chart's 512Mi limit before the 150 MiB that E5's 300 streams (three renditions at 4 s) take.
+So an observation that has waited 10 s, and so missed the batch it was made for, is
+compressed with others of its age in a block of about 1,000; what batching, fencing, ageing
+and the caps read of it (when it arrived, its endpoint, generation, clock offset, count and
+size) stays beside the block, so only taking a batch opens one, once for the batch. A block is
+freed with the last observation it holds; the caps and the age limit drop the oldest
+observation first, between sends, so the oldest block empties first. A healthy agent sends
+everything within a few seconds and compresses nothing. The batch id, the fences, the batch
+caps and the halving of refused batches are as before, and what a halving puts back stays
+plain until it goes again (it is never more than a batch); a batch taken from blocks is sent
+again as it was.
 
 The codec was measured on 300 s of the worst case (374,700 observations, 367 MiB of JSON,
 blocks of about 1,000, numbers jittered as reads vary): LZ4 (`lz4_flex` 0.14, pure Rust, built
@@ -336,14 +338,38 @@ reads on the send path, so the agent uses it; zstd's better ratio is not needed.
 
 The defaults, 400,000 observations and 128 MiB, hold the whole 5 minutes of the worst case,
 the age limit binding first. Measured with the `buffer_memory` test (its observations
-jittered, 1,022 B of JSON each): the buffer holds 375,000 observations in 13 MiB of plain JSON
-(the newest 10 s) and 37 MiB of blocks, about 107 B an observation compressed (9.6 times); 73
-MiB of heap with the observations' metadata (a counting allocator); and 100 to 124 MiB more
-resident memory as it fills, 124 to 162 MiB once the oldest age out while new ones arrive,
-over four runs on macOS's allocator. With the sessions' 150 MiB that is at most about 312 MiB
-of the 512Mi limit. The bytes cap binds only when observations are several times larger than
-these: 5 minutes of the worst case take 50 MiB of it at the test's ratio and about 75 MiB at
-the codec measurement's. An agent run with larger caps needs a memory limit above them.
+jittered, 1,022 B of JSON each, made on session threads and freed on the uploader's): the
+buffer holds 375,000 observations in 13 MiB of plain JSON (the newest 10 s) and 37 MiB of
+blocks, about 107 B an observation compressed (9.6 times), and 73 MiB of heap with the
+observations' metadata (a counting allocator). The resident memory that adds, over four runs
+each, on Linux with glibc 2.41 as the agent image runs (`rust:1.100.0-trixie`, arm64, 11
+CPUs), as it fills and then once the oldest age out while new ones arrive:
+
+| Session threads | 5 minutes | 10 minute outage |
+|---|---|---|
+| 1 (every observation made on the uploader's thread) | 77 to 78 MiB | 83 to 84 MiB |
+| 4 | 83 to 84 MiB | 89 to 91 MiB |
+| 8 | 85 MiB | 91 MiB |
+| 16 | 87 to 88 MiB | 92 to 94 MiB |
+| 32 | 90 to 91 MiB | 96 to 99 MiB |
+
+The agent's runtime has a worker per CPU it sees and the chart sets no CPU limit, so the
+sessions of an agent on a larger node run on more threads, and glibc gives threads arenas of
+their own (up to eight per CPU): resident memory grew by about 0.3 MiB a thread in these runs.
+On macOS's allocator, 99 to 102 and 139 to 144 MiB on four threads (100 to 124 and 124 to 162
+MiB on the uploader's thread). The sessions are not measured with it: E5's 150 MiB is the
+working set of an agent of 300 streams of three renditions at 4 s, and the worst case's are
+eight renditions at 2 s, which likely take more. With E5's figure an agent holding a full
+buffer is at about 244 MiB on glibc with its sessions on 16 threads: within its 512Mi limit and
+its 256Mi request (raised from 192Mi for this, by the owner's choice), so an outage does not
+make it a Burstable pod over its request, which the kubelet evicts first on a node under memory
+pressure, losing what it holds.
+An agent of 300 worst-case streams needs that plus whatever its heavier sessions take beyond
+E5's, which only an outage of that load on kind would measure (the container working set
+`deploy/kind/load.sh` reads). The bytes cap binds only when observations are several
+times larger than these: 5 minutes of the worst case take 50 MiB of it at the test's ratio
+and about 75 MiB at the codec measurement's. An agent run with larger caps needs a memory
+limit above them.
 
 **Partitions.** The engine creates partitions from two days behind to three days ahead, and
 drops a partition once its whole range is past retention: retention is a `DROP TABLE`, never a

@@ -1,21 +1,41 @@
 //! What the upload buffer costs in memory, measured rather than estimated: the agent's
-//! worst-case load (300 busy endpoints, about 1,250 observations a second, ADR 0015) against a
-//! control plane that is down, with observations shaped as a session reports them (good reads
-//! with their snapshot and request record, a CloudFront-like URL and the response headers the
-//! fetcher keeps, every number jittered as real reads are). Each test reads the process's
-//! resident memory before and after and prints what the buffer holds, plain and compressed;
-//! under the default caps the buffer must hold 5 minutes of the load and, with the 150 MiB
-//! the sessions of 300 streams take (E5), stay inside the chart's 512Mi memory limit with room
-//! to spare. Ignored: run in release, one test a process, as nextest does:
+//! worst-case load (300 busy endpoints of eight renditions at a 2 s target, about 1,250
+//! observations a second, ADR 0015) against a control plane that is down, with observations
+//! shaped as a session reports them (good reads with their snapshot and request record, a
+//! CloudFront-like URL and the response headers the fetcher keeps, every number jittered as
+//! real reads are), made on session threads and freed on the uploader's. Each test reads the
+//! process's resident memory before and after and prints what the buffer holds, plain and
+//! compressed; under the default caps the buffer must hold 5 minutes of the load and fit the
+//! chart's 512Mi memory limit beside `SESSIONS` and `HEADROOM`. Ignored, so CI never runs it:
+//! run it in release, one test a process, as nextest does:
 //!
 //! ```text
 //! cargo nextest run --release -p stonefly-agent-core --test buffer_memory --run-ignored only --no-capture
 //! ```
 //!
+//! and on Linux with glibc, as the agent image runs, one test at a time from a checkout:
+//!
+//! ```text
+//! docker run --rm -v "$PWD":/src:ro -w /src -e CARGO_TARGET_DIR=/tmp/target \
+//!     -e RUSTUP_TOOLCHAIN=1.100.0 rust:1.100.0-trixie cargo test --release --locked \
+//!     -p stonefly-agent-core --test buffer_memory -- --ignored --exact <test> --nocapture
+//! ```
+//!
+//! The observations are made on 4 session threads, or on as many as
+//! `BUFFER_MEMORY_SESSION_THREADS` says (`-e BUFFER_MEMORY_SESSION_THREADS=16`): the agent's
+//! runtime has a worker per CPU it sees and the chart sets no CPU limit, so on a large node its
+//! sessions run on more threads, and glibc may give each its own arena. Measured on glibc at 1,
+//! 4, 8, 16 and 32 threads, resident memory grew about 0.3 MiB a thread.
+//!
 //! Resident memory is what `ps` reports. On macOS it leaves out pages the system has
 //! compressed, so on a loaded machine it can read well under the heap; the heap itself was
 //! measured with a counting global allocator in a copy of this test outside the workspace,
-//! which forbids unsafe code. The figures are in ADR 0015 ("The agent's upload buffer").
+//! which forbids unsafe code. The figures, on glibc and on macOS, are in ADR 0015 ("The
+//! agent's upload buffer").
+//!
+//! What it does not measure is the sessions: `SESSIONS` is what E5 measured for streams of
+//! three renditions at 4 s, lighter than this load's, so passing `fits` says the buffer leaves
+//! the sessions at least that much, not that an agent of this load fits.
 
 #![allow(
     clippy::unwrap_used,
@@ -49,8 +69,9 @@ use uuid::Uuid;
 /// The worst case ADR 0015 prices: 300 endpoints of eight renditions at a 2 s target duration.
 const ENDPOINTS: u64 = 300;
 
-/// The sessions' own working set at 300 streams, as E5 measured it on kind (the chart's
-/// `agent.resources` comment).
+/// The agent's working set at 300 streams as E5 measured it on kind, on glibc (the chart's
+/// `agent.resources` comment): streams of three renditions at a 4 s target. The sessions of
+/// this file's load, eight renditions at 2 s, have not been measured, and likely hold more.
 const SESSIONS: u64 = 150 * 1024 * 1024;
 
 /// The chart's memory limit for an agent.
@@ -329,6 +350,8 @@ fn resident() -> u64 {
 #[derive(Debug)]
 struct Held {
     outage: Duration,
+    /// The session threads the observations were made on.
+    threads: u64,
     emitted: u64,
     held: u64,
     /// The JSON of everything made during the outage, as the uploader counts it.
@@ -347,7 +370,7 @@ impl Held {
     }
 
     /// Whether the agent fits its memory limit holding this: the sessions' working set, the
-    /// buffer as resident memory grew with it, and headroom.
+    /// buffer as resident memory grew with it, and headroom. A floor: see `SESSIONS`.
     fn fits(&self) {
         assert!(
             SESSIONS + self.resident_growth() + HEADROOM <= LIMIT,
@@ -364,11 +387,109 @@ impl Held {
     }
 }
 
+/// The threads the sessions' observations are made on: 4, or `BUFFER_MEMORY_SESSION_THREADS`.
+/// The agent's runtime has a worker per CPU it sees, and each worker that allocates may get
+/// an arena of glibc's own, so an agent on a larger node makes them on more threads than this.
+fn session_threads() -> u64 {
+    match std::env::var("BUFFER_MEMORY_SESSION_THREADS") {
+        Err(_) => 4,
+        Ok(threads) => threads
+            .parse()
+            .ok()
+            .filter(|&count| count > 0)
+            .unwrap_or_else(|| panic!("BUFFER_MEMORY_SESSION_THREADS={threads} is no count")),
+    }
+}
+
+/// What one 2 s tick of one endpoint observes: its video round (the ladder every 30 s), its
+/// audio round, and a sample every 7.5 s; how many observations, and their JSON.
+fn observe(sink: &ObservationSink, endpoint: u64, tick: u64, at: Timestamp) -> (u64, u64) {
+    let newest = 1_000 + tick;
+    let video = round(endpoint, &VIDEO, tick.is_multiple_of(15), newest, at);
+    let audio = round(endpoint, &AUDIO, false, newest, at);
+    let mut made =
+        u64::try_from(video.item.observation_count() + audio.item.observation_count()).unwrap();
+    let mut json_made = json(&video) + json(&audio);
+    assert!(sink.emit(video));
+    assert!(sink.emit(audio));
+    // A sample every 7.5 s: in the ticks where a multiple of 7.5 s falls.
+    if (tick * 2 * 2) / 15 != ((tick + 1) * 2 * 2) / 15 {
+        let sample = sample(endpoint, newest, at);
+        json_made += json(&sample);
+        assert!(sink.emit(sample));
+        made += 1;
+    }
+    (made, json_made)
+}
+
+/// The sessions, on threads of their own as on the runtime's workers: the uploader frees on
+/// its thread what was allocated on theirs, the pattern an allocator's per-thread arenas may
+/// keep resident. The paused clock needs a runtime of one thread, so these stand in for the
+/// others.
+#[derive(Debug)]
+struct Sessions(Vec<SessionThread>);
+
+#[derive(Debug)]
+struct SessionThread {
+    ticks: std::sync::mpsc::Sender<(u64, Timestamp)>,
+    made: std::sync::mpsc::Receiver<(u64, u64)>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Sessions {
+    /// Each of `threads` threads observes every `threads`-th endpoint.
+    fn start(sink: &ObservationSink, threads: u64) -> Self {
+        let step = usize::try_from(threads).unwrap();
+        let threads = (0..threads)
+            .map(|first| {
+                let (ticks, tick_rx) = std::sync::mpsc::channel::<(u64, Timestamp)>();
+                let (made_tx, made) = std::sync::mpsc::channel();
+                let sink = sink.clone();
+                let thread = std::thread::spawn(move || {
+                    while let Ok((tick, at)) = tick_rx.recv() {
+                        let observed = (first..ENDPOINTS)
+                            .step_by(step)
+                            .map(|endpoint| observe(&sink, endpoint, tick, at))
+                            .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+                        made_tx.send(observed).unwrap();
+                    }
+                });
+                SessionThread {
+                    ticks,
+                    made,
+                    thread,
+                }
+            })
+            .collect();
+        Self(threads)
+    }
+
+    /// One tick of every endpoint, made on the session threads; how many observations, and
+    /// their JSON.
+    fn tick(&self, tick: u64, at: Timestamp) -> (u64, u64) {
+        for thread in &self.0 {
+            thread.ticks.send((tick, at)).unwrap();
+        }
+        self.0
+            .iter()
+            .map(|thread| thread.made.recv().unwrap())
+            .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1))
+    }
+
+    fn stop(self) {
+        for SessionThread { ticks, thread, .. } in self.0 {
+            drop(ticks);
+            thread.join().unwrap();
+        }
+    }
+}
+
 /// Every 2 s of an outage of `outage`, each endpoint's video round (the ladder every 30 s) and
-/// audio round, and a sample every 7.5 s: 8.33 observations an endpoint every 2 s, 1,250 a
-/// second for 300. The plane is down throughout; the buffer is read at the end, when the
-/// oldest it holds are just under the 5-minute age limit.
+/// audio round, and a sample every 7.5 s, made on the session threads: 8.33 observations an
+/// endpoint every 2 s, 1,250 a second for 300. The plane is down throughout; the buffer is
+/// read at the end, when the oldest it holds are just under the 5-minute age limit.
 async fn fill(settings: UploaderSettings, outage: Duration) -> Held {
+    let threads = session_threads();
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     let _local = metrics::set_default_local_recorder(&recorder);
@@ -393,6 +514,7 @@ async fn fill(settings: UploaderSettings, outage: Duration) -> Held {
     let uploader = Uploader::new(link, events, settings);
     let stop = CancellationToken::new();
     let task = tokio::spawn(uploader.clone().run(receiver, stop.clone()));
+    let sessions = Sessions::start(&sink, threads);
     tokio::time::sleep(Duration::from_millis(10)).await;
     let resident_before = resident();
 
@@ -400,30 +522,15 @@ async fn fill(settings: UploaderSettings, outage: Duration) -> Held {
     let mut json_made = 0_u64;
     let ticks = outage.as_secs() / 2;
     for tick in 0..ticks {
-        let at = clock.now();
-        let newest = 1_000 + tick;
-        for endpoint in 0..ENDPOINTS {
-            let video = round(endpoint, &VIDEO, tick.is_multiple_of(15), newest, at);
-            let audio = round(endpoint, &AUDIO, false, newest, at);
-            emitted +=
-                u64::try_from(video.item.observation_count() + audio.item.observation_count())
-                    .unwrap();
-            json_made += json(&video) + json(&audio);
-            assert!(sink.emit(video));
-            assert!(sink.emit(audio));
-            // A sample every 7.5 s: in the ticks where a multiple of 7.5 s falls.
-            if (tick * 2 * 2) / 15 != ((tick + 1) * 2 * 2) / 15 {
-                let sample = sample(endpoint, newest, at);
-                json_made += json(&sample);
-                assert!(sink.emit(sample));
-                emitted += 1;
-            }
-        }
+        let (made, json) = sessions.tick(tick, clock.now());
+        emitted += made;
+        json_made += json;
         // Lets the uploader take what the queue holds before the next tick.
         tokio::time::sleep(Duration::from_secs(1)).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     let resident_after = resident();
+    sessions.stop();
     let rendered = handle.render();
     let gauge = |name: &str| -> u64 {
         let value = rendered
@@ -444,6 +551,7 @@ async fn fill(settings: UploaderSettings, outage: Duration) -> Held {
     let _ = task.await;
     Held {
         outage,
+        threads,
         emitted,
         held: emitted - stats.dropped - stats.delivered,
         json_made,
@@ -465,9 +573,11 @@ fn report(what: &str, held: &Held) {
     #[expect(clippy::cast_precision_loss, reason = "a printed measurement")]
     let json_each = held.json_made as f64 / held.emitted.max(1) as f64;
     eprintln!(
-        "{what}: {} observations made in {} s ({json_each:.0} B of JSON each), {} held \
-         ({seconds:.0} s of the load) in {:.1} MiB plain and {:.1} MiB compressed ({:.0} B \
-         each held); resident {:.1} MiB before, {:.1} MiB after, +{:.1} MiB ({:.0} B each held)",
+        "{what}, {} session threads: {} observations made in {} s ({json_each:.0} B of JSON \
+         each), {} held ({seconds:.0} s of the load) in {:.1} MiB plain and {:.1} MiB \
+         compressed ({:.0} B each held); resident {:.1} MiB before, {:.1} MiB after, +{:.1} MiB \
+         ({:.0} B each held)",
+        held.threads,
         held.emitted,
         held.outage.as_secs(),
         held.held,
