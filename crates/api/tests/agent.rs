@@ -1,9 +1,11 @@
 //! Router tests for the agent listener (`/agent/v1`): tokens, registration, the long poll with
-//! credentials, observation batches (413 when too large, 409 when fenced, 422 when invalid)
-//! and probe-test results. In-memory fakes, fixed clock, sequential ids.
+//! credentials, observation batches (413 when too large, 415 when not sent as JSON, 400 when
+//! not JSON, 409 when fenced, 422 when invalid) and probe-test results. In-memory fakes, fixed
+//! clock, sequential ids.
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1214,6 +1216,111 @@ async fn a_batch_over_the_limit_is_413() {
     .await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(body["code"], "payload_too_large");
+}
+
+/// A request with the agent's token and these bytes as its body, of `content_type`, with no
+/// declared length unless `declared`.
+fn raw(l: &Listener, content_type: &str, body: Vec<u8>, declared: bool) -> Request<Body> {
+    let mut request = Request::post("/agent/v1/observations")
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::AUTHORIZATION, format!("Bearer {}", l.token));
+    if declared {
+        request = request.header(header::CONTENT_LENGTH, body.len());
+    }
+    request.body(Body::from(body)).unwrap()
+}
+
+/// The body is read only as `application/json`: a batch sent as text is 415 and nothing of it
+/// is stored; the same bytes sent as JSON are taken.
+#[tokio::test]
+async fn a_batch_not_sent_as_json_is_415() {
+    let l = registered(quick()).await;
+    l.store.assign(endpoint(20, None), Some(agent()), 1, None);
+    let body = batch(1, vec![report(20, 1, vec![read(now(&l), 1)])]).to_string();
+    let (status, _, problem) = send(
+        &l.app,
+        raw(&l, "text/plain", body.clone().into_bytes(), true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{problem}");
+    assert_eq!(problem["code"], "unsupported_media_type");
+    let endpoint_20 = EndpointId::from_uuid(Uuid::from_u128(20));
+    assert!(l.store.stored(endpoint_20).is_none());
+    let (status, _, receipt) =
+        send(&l.app, raw(&l, "application/json", body.into_bytes(), true)).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert!(l.store.stored(endpoint_20).is_some());
+}
+
+/// A body that is not JSON at all is a malformed request (400), not a batch of the wrong shape
+/// (422), and nothing of it is echoed.
+#[tokio::test]
+async fn a_batch_that_is_not_json_is_400() {
+    let l = registered(quick()).await;
+    let body = br#"{"agent_id": "echo-me"#.to_vec();
+    let (status, _, problem) = send(&l.app, raw(&l, "application/json", body, true)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert_eq!(problem["code"], "bad_request");
+    assert!(!problem.to_string().contains("echo-me"), "{problem}");
+}
+
+/// A body past the listener's limit is 413 whether its length is declared (refused by the
+/// declared length) or not (refused as it is read, never buffered whole), and a body of exactly
+/// the limit is taken either way: the agent's client always declares the length, so that is
+/// the boundary production meets. The padding is a field the protocol ignores, so only the
+/// size is refused.
+#[tokio::test]
+async fn a_body_over_the_limit_is_413_before_it_is_parsed() {
+    let l = registered(quick()).await;
+    l.store.assign(endpoint(20, None), Some(agent()), 1, None);
+    let padded = |id: u64, total: usize| {
+        let mut body = batch(id.into(), vec![report(20, 1, vec![read(now(&l), id)])]);
+        let room = total - body.to_string().len() - r#","padding":"""#.len();
+        body["padding"] = Value::String("x".repeat(room));
+        let bytes = body.to_string().into_bytes();
+        assert_eq!(bytes.len(), total);
+        bytes
+    };
+    for declared in [true, false] {
+        let over = padded(1, LIMITS.body_limit_bytes + 1);
+        let (status, _, problem) = send(&l.app, raw(&l, "application/json", over, declared)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "declared {declared}");
+        assert_eq!(problem["code"], "payload_too_large", "declared {declared}");
+        let detail = problem["detail"].as_str().unwrap();
+        assert!(!detail.contains("observations"), "{detail}");
+    }
+    for (id, declared) in [(2, true), (3, false)] {
+        let at_the_limit = padded(id, LIMITS.body_limit_bytes);
+        let (status, _, receipt) =
+            send(&l.app, raw(&l, "application/json", at_the_limit, declared)).await;
+        assert_eq!(status, StatusCode::OK, "declared {declared}: {receipt}");
+    }
+}
+
+/// A declared length past the limit is refused before any of the body is read, so a client
+/// that declares too much is turned away without the listener taking its bytes; the extractor's
+/// own limit would answer 413 too, but only after reading up to the limit.
+#[tokio::test]
+async fn a_declared_length_over_the_limit_is_refused_unread() {
+    let l = registered(quick()).await;
+    let over = vec![b' '; LIMITS.body_limit_bytes + 1];
+    let length = over.len();
+    let read = Arc::new(AtomicBool::new(false));
+    let reading = read.clone();
+    let body = Body::from_stream(futures_util::stream::once(async move {
+        reading.store(true, Ordering::SeqCst);
+        Ok::<_, std::io::Error>(over)
+    }));
+    let request = Request::post("/agent/v1/observations")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {}", l.token))
+        .header(header::CONTENT_LENGTH, length)
+        .body(body)
+        .unwrap();
+    let (status, _, problem) = send(&l.app, request).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{problem}");
+    assert_eq!(problem["code"], "payload_too_large");
+    assert!(!read.load(Ordering::SeqCst), "the body was read");
 }
 
 #[tokio::test]
