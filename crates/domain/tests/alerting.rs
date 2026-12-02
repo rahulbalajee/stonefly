@@ -18,7 +18,7 @@ use stonefly_domain::alerting::{
     default_rules, muted, next_mute_change, recipients,
 };
 use stonefly_domain::identity::{TenantId, UserId};
-use stonefly_domain::monitoring::{ChannelId, LabelSelector, Labels};
+use stonefly_domain::monitoring::{ChannelId, LabelSelector, Labels, PlaybackUrl};
 use stonefly_domain::probe::Status;
 use uuid::Uuid;
 
@@ -584,6 +584,30 @@ fn a_webhook_url_follows_the_stream_url_rules_under_its_own_field() {
         assert!(!error.reason.contains("hooks.example.com"), "{error}");
         assert!(!error.reason.contains("hunter2"), "{error}");
     }
+}
+
+#[test]
+fn a_webhook_url_with_a_user_name_or_password_is_refused_in_its_own_words() {
+    for bad in [
+        "https://user:hunter2secret@hooks.example.com/x",
+        "https://user@hooks.example.com/x",
+        "https://:hunter2secret@hooks.example.com/x",
+    ] {
+        let error = WebhookUrl::parse(&SecretString::from(bad)).unwrap_err();
+        assert_eq!(error.field, "url", "{bad:?}");
+        assert_eq!(
+            error.reason, "a webhook URL cannot hold a user name or password",
+            "{bad:?}"
+        );
+    }
+    // A stream URL keeps its own advice, which points at auth profiles.
+    let error =
+        PlaybackUrl::parse("https://user:hunter2secret@cdn.example.com/x.m3u8").unwrap_err();
+    assert_eq!(error.field, "source.url");
+    assert_eq!(
+        error.reason,
+        "must not carry a user name or password; put credentials in an auth profile"
+    );
 }
 
 #[test]

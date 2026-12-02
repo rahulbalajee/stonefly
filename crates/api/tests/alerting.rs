@@ -1084,6 +1084,25 @@ async fn each_kind_requires_its_own_fields_and_refuses_the_others_without_quotin
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(!problem.to_string().contains("987654321"), "{problem}");
 
+    // A webhook URL with a user name or password is refused in a webhook's words.
+    let (status, problem, _) = api
+        .send_checked(
+            "POST",
+            "/api/v1/notification-channels",
+            Some(json!({ "name": "I", "kind": "webhook",
+                         "url": "https://user:hunter2@hooks.example.com/secret-path" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        field_errors(&problem),
+        [(
+            "url".to_owned(),
+            "a webhook URL cannot hold a user name or password".to_owned()
+        )]
+    );
+    assert!(!problem.to_string().contains("hunter2"), "{problem}");
+
     // On update the kind is fixed and another kind's field is refused by name.
     let (_, pager, _) = api
         .send_checked(

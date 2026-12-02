@@ -26,7 +26,21 @@ impl PlaybackUrl {
 
     /// Errors describe the rule, never the URL: a rejected URL may still carry a token.
     pub fn parse(raw: &str) -> Result<Self, ValidationError> {
-        let invalid = |reason: &str| Err(ValidationError::new(FIELD, reason));
+        Self::parse_as(
+            raw,
+            FIELD,
+            "must not carry a user name or password; put credentials in an auth profile",
+        )
+    }
+
+    /// As [`Self::parse`], for a URL given in `field` and refused with `userinfo` when it holds
+    /// a user name or password: the advice depends on where the URL is used.
+    pub(crate) fn parse_as(
+        raw: &str,
+        field: &'static str,
+        userinfo: &'static str,
+    ) -> Result<Self, ValidationError> {
+        let invalid = |reason: &str| Err(ValidationError::new(field, reason));
         let raw = raw.trim();
         if raw.is_empty() {
             return invalid("must not be empty");
@@ -43,7 +57,7 @@ impl PlaybackUrl {
             Ok(url) => url,
             Err(err) => {
                 return Err(ValidationError::new(
-                    FIELD,
+                    field,
                     format!("is not a valid URL ({err})"),
                 ));
             }
@@ -52,9 +66,7 @@ impl PlaybackUrl {
             return invalid("must use http or https");
         }
         if !url.username().is_empty() || url.password().is_some() {
-            return invalid(
-                "must not carry a user name or password; put credentials in an auth profile",
-            );
+            return invalid(userinfo);
         }
         if url.host_str().is_none_or(str::is_empty) {
             return invalid("must name a host");

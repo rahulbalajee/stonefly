@@ -143,9 +143,11 @@ impl fmt::Debug for WebhookUrl {
 }
 
 impl WebhookUrl {
+    /// A stream URL's refusal points at auth profiles, which webhooks do not have.
+    const USERINFO: &'static str = "a webhook URL cannot hold a user name or password";
+
     pub fn parse(raw: &SecretString) -> Result<Self, ValidationError> {
-        let parsed = PlaybackUrl::parse(raw.expose_secret())
-            .map_err(|error| ValidationError::new("url", error.reason))?;
+        let parsed = PlaybackUrl::parse_as(raw.expose_secret(), "url", Self::USERINFO)?;
         let url = parsed.as_url();
         Ok(Self {
             summary: format!("{}://{}", url.scheme(), parsed.host()),
