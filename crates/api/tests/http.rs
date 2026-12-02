@@ -19,6 +19,7 @@ use stonefly_api::{
     apply_layers, ops_router, router,
 };
 use stonefly_application::agents::{AgentDirectory, ProbeTestService};
+use stonefly_application::alerting::{AlertRuleService, MuteService, ScheduleService};
 use stonefly_application::identity::{IdentityService, ProvisionUser};
 use stonefly_application::monitoring::{
     AuthProfileService, ChannelService, EndpointService, EndpointUrlService, ProbeProfileService,
@@ -28,8 +29,9 @@ use stonefly_application::status::{EventSettings, StatusEvents, StatusService, S
 use stonefly_domain::identity::{DisplayName, Email, Role, TenantName, TenantSlug};
 use stonefly_infra_http::Redaction;
 use stonefly_testkit::{
-    FakeCipher, FakeStatusFeed, FixedClock, InMemoryAgentStore, InMemoryIdentityStore,
-    InMemoryMonitoringStore, InMemoryStatusStore, SequentialIds, SwitchableCheck,
+    FakeCipher, FakeStatusFeed, FixedClock, InMemoryAgentStore, InMemoryAlertingStore,
+    InMemoryIdentityStore, InMemoryMonitoringStore, InMemoryStatusStore, SequentialIds,
+    SwitchableCheck,
 };
 use tower::ServiceExt;
 
@@ -113,6 +115,21 @@ fn api() -> (Router, Arc<InMemoryIdentityStore>) {
             clock.clone(),
             SignedDuration::from_secs(15),
         )),
+        alert_rules: Arc::new(AlertRuleService::new(
+            Arc::new(InMemoryAlertingStore::default()),
+            clock.clone(),
+            ids.clone(),
+        )),
+        mutes: Arc::new(MuteService::new(
+            Arc::new(InMemoryAlertingStore::default()),
+            clock.clone(),
+            ids.clone(),
+        )),
+        schedules: Arc::new(ScheduleService::new(
+            Arc::new(InMemoryAlertingStore::default()),
+            clock.clone(),
+            ids.clone(),
+        )),
         probe_tests: Arc::new(ProbeTestService::new(
             agents,
             scrubber,
@@ -162,7 +179,11 @@ async fn me_returns_the_dev_user_with_role_and_permissions() {
             "auth_profiles:read",
             "auth_profiles:write",
             "probe_tests:run",
-            "agents:read"
+            "agents:read",
+            "alerting:read",
+            "alerting:write",
+            "schedules:read",
+            "schedules:write"
         ])
     );
     assert!(response.headers().contains_key("x-request-id"));

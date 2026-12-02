@@ -126,6 +126,7 @@ async fn seed_endpoints(pool: &PgPool, url: &str, count: u128) {
         tenant_id: tenant(),
         name: ChannelName::parse("Synthetic 1").unwrap(),
         labels: Labels::default(),
+        schedule_id: None,
         now,
     });
     let endpoints: Vec<Endpoint> = (0..count)

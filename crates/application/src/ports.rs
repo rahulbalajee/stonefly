@@ -123,6 +123,8 @@ pub enum Reference {
     Channel,
     AuthProfile,
     ProbeProfile,
+    /// The schedule a stream channel follows.
+    Schedule,
 }
 
 /// What a guarded write did. Refusals the caller expects are values, not errors, so the service
@@ -194,7 +196,9 @@ pub trait ChannelRepository: Send + Sync {
     ) -> Result<Page<Channel>, RepoError>;
 
     /// Stores a new channel with its first endpoints, all or nothing. `NameTaken` or
-    /// `MissingReference` (an endpoint's auth or probe profile) refuse the whole write.
+    /// `MissingReference` (the channel's schedule, an endpoint's auth or probe profile) refuse
+    /// the whole write. A write naming a schedule holds it for the length of its transaction,
+    /// so a concurrent delete of the schedule waits and then sees the channel.
     async fn insert(
         &self,
         channel: &Channel,

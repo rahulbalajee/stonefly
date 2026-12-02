@@ -11,6 +11,7 @@
 
 mod agent;
 mod agents;
+mod alert_rules;
 mod auth;
 mod auth_profiles;
 mod channels;
@@ -21,12 +22,14 @@ mod extract;
 mod fields;
 mod me;
 mod middleware;
+mod mutes;
 mod openapi;
 mod ops;
 mod probe_profiles;
 mod probe_tests;
 mod problems;
 mod records;
+mod schedules;
 mod state;
 mod status;
 

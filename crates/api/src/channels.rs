@@ -10,6 +10,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use stonefly_application::monitoring::{CreateChannel, UpdateChannel};
 use stonefly_application::ports::Page;
+use stonefly_domain::alerting::ScheduleId;
 use stonefly_domain::monitoring::{Channel, ChannelChanges, ChannelId, ChannelName};
 use stonefly_domain::{ValidationError, ValidationErrors, Validator};
 use utoipa::ToSchema;
@@ -19,7 +20,9 @@ use crate::auth::{Authenticated, Authorized, ChannelsWrite};
 use crate::endpoints::EndpointInput;
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiPath, ApiQuery};
-use crate::fields::{VersionParam, labels_from, labels_to, next_cursor, selector_and_page};
+use crate::fields::{
+    VersionParam, labels_from, labels_to, next_cursor, present, selector_and_page,
+};
 use crate::problems::{CreateProblems, DeleteProblems, GetProblems, ListProblems, UpdateProblems};
 use crate::state::AppState;
 
@@ -34,6 +37,8 @@ pub(crate) struct ChannelResponse {
     id: Uuid,
     name: String,
     labels: BTreeMap<String, String>,
+    /// The schedule saying when the channel is expected live; null: always.
+    schedule_id: Option<Uuid>,
     /// Send it back with an update or delete; it moves on every change.
     version: i64,
     /// RFC 3339, UTC.
@@ -50,6 +55,7 @@ impl From<Channel> for ChannelResponse {
             id: channel.id().as_uuid(),
             name: channel.name().as_str().to_owned(),
             labels: labels_to(channel.labels()),
+            schedule_id: channel.schedule_id().map(|id| id.as_uuid()),
             version: channel.version(),
             created_at: channel.created_at(),
             updated_at: channel.updated_at(),
@@ -98,6 +104,10 @@ pub(crate) struct CreateChannelRequest {
     /// no `,` or `=`. At most 32.
     #[serde(default)]
     labels: BTreeMap<String, String>,
+    /// The schedule saying when the channel is expected live. Default: none, always expected
+    /// live.
+    #[serde(default)]
+    schedule_id: Option<Uuid>,
     /// Up to 20 endpoints to create with the channel.
     #[serde(default)]
     endpoints: Vec<EndpointInput>,
@@ -143,6 +153,7 @@ impl CreateChannelRequest {
             Some(CreateChannel {
                 name: name?,
                 labels: labels?,
+                schedule_id: self.schedule_id.map(ScheduleId::from_uuid),
                 endpoints,
             })
         })
@@ -159,6 +170,10 @@ pub(crate) struct UpdateChannelRequest {
     name: Option<String>,
     /// Replaces every label.
     labels: Option<BTreeMap<String, String>>,
+    /// Left out: unchanged. `null`: no schedule, always expected live.
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<Uuid>, nullable)]
+    schedule_id: Option<Option<Uuid>>,
 }
 
 impl UpdateChannelRequest {
@@ -179,6 +194,9 @@ impl UpdateChannelRequest {
                         Some(labels) => Some(labels?),
                         None => None,
                     },
+                    schedule_id: self
+                        .schedule_id
+                        .map(|schedule| schedule.map(ScheduleId::from_uuid)),
                 },
             })
         })
@@ -257,7 +275,7 @@ pub(crate) async fn get_channel(
     Ok(Json(channel.into()))
 }
 
-/// Change a channel's name or labels. Send the version you read.
+/// Change a channel's name, labels or schedule. Send the version you read.
 #[utoipa::path(
     patch,
     path = "/channels/{id}",

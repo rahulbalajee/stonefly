@@ -34,7 +34,11 @@ or the database again under `posix/` and `right/`), 1 to 64 windows, a start gra
 60 s) and an end grace (default 0), each at most an hour, together shorter than every window.
 A window is one-off (a start and an end instant, at most 31 days) or weekly (days of the week,
 a local start time and a local duration of at most 7 days). The zone database is passed in
-(jiff's, ADR 0009); the domain reads none itself.
+(jiff's, ADR 0009); the domain reads none itself. A stored schedule keeps its zone's name and
+is looked up again at each read (`ScheduleZone::restore`), without the checks a new one
+passes: a later release may tighten them, or ship a database that names a zone differently,
+and a stored schedule must still read. Only a name the database lacks altogether cannot be
+read, which IANA's rule of never removing a name leaves to an image without the database.
 
 **Weekly windows follow the wall clock.**
 

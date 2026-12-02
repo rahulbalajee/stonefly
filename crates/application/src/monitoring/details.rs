@@ -53,7 +53,11 @@ fn labels(labels: &Labels) -> Value {
 }
 
 pub(super) fn channel(channel: &Channel) -> Value {
-    json!({ "name": channel.name().as_str(), "labels": labels(channel.labels()) })
+    json!({
+        "name": channel.name().as_str(),
+        "labels": labels(channel.labels()),
+        "schedule_id": channel.schedule_id().map(|id| id.as_uuid()),
+    })
 }
 
 fn source(source: &EndpointSource) -> Value {

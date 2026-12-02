@@ -9,7 +9,8 @@ use crate::events::{
 };
 use crate::state::AppState;
 use crate::{
-    agents, auth_profiles, channels, endpoints, events, me, probe_profiles, probe_tests, status,
+    agents, alert_rules, auth_profiles, channels, endpoints, events, me, mutes, probe_profiles,
+    probe_tests, schedules, status,
 };
 
 #[derive(OpenApi)]
@@ -44,7 +45,9 @@ use crate::{
         (name = "status", description = "What the probes found: status, history and the request log"),
         (name = "events", description = "Status changes as they happen, as Server-Sent Events"),
         (name = "agents", description = "The probe agents"),
-        (name = "probe_tests", description = "Test a stream before saving it")
+        (name = "probe_tests", description = "Test a stream before saving it"),
+        (name = "alerting", description = "Alert rules and mutes: when an incident opens, and when it notifies nobody"),
+        (name = "schedules", description = "When streams are expected live")
     )
 )]
 struct ApiDoc;
@@ -90,7 +93,31 @@ pub(crate) fn api_router() -> (axum::Router<AppState>, utoipa::openapi::OpenApi)
         .routes(routes!(events::stream_events))
         .routes(routes!(agents::list_agents))
         .routes(routes!(probe_tests::create_probe_test))
-        .routes(routes!(probe_tests::get_probe_test));
+        .routes(routes!(probe_tests::get_probe_test))
+        .routes(routes!(
+            alert_rules::list_alert_rules,
+            alert_rules::create_alert_rule
+        ))
+        .routes(routes!(
+            alert_rules::get_alert_rule,
+            alert_rules::update_alert_rule,
+            alert_rules::delete_alert_rule
+        ))
+        .routes(routes!(mutes::list_mutes, mutes::create_mute))
+        .routes(routes!(
+            mutes::get_mute,
+            mutes::update_mute,
+            mutes::delete_mute
+        ))
+        .routes(routes!(
+            schedules::list_schedules,
+            schedules::create_schedule
+        ))
+        .routes(routes!(
+            schedules::get_schedule,
+            schedules::update_schedule,
+            schedules::delete_schedule
+        ));
     OpenApiRouter::with_openapi(ApiDoc::openapi())
         .nest("/api/v1", v1)
         .split_for_parts()

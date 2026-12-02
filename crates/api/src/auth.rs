@@ -111,6 +111,22 @@ impl RoutePermission for AuthProfilesWrite {
     const PERMISSION: Permission = Permission::AuthProfilesWrite;
 }
 
+/// `alerting:write`: create, change and delete alert rules and mutes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AlertingWrite;
+
+impl RoutePermission for AlertingWrite {
+    const PERMISSION: Permission = Permission::AlertingWrite;
+}
+
+/// `schedules:write`: create, change and delete schedules.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SchedulesWrite;
+
+impl RoutePermission for SchedulesWrite {
+    const PERMISSION: Permission = Permission::SchedulesWrite;
+}
+
 /// Extractor for handlers that need a permission: a signed-in caller who holds `P`.
 ///
 /// Placed before the path, query and body extractors, it refuses a caller without the

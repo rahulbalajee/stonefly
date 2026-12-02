@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update alert_rules\n                set deleted_at = $3, updated_at = $3, version = version + 1\n              where tenant_id = $1 and id = $2 and deleted_at is null",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bc8e668f1ab230eec1384a4c15215dee751d9965a805df27f2f9e9d2dde87ae3"
+}

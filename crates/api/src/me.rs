@@ -51,6 +51,14 @@ pub(crate) enum PermissionDto {
     ProbeTestsRun,
     #[serde(rename = "agents:read")]
     AgentsRead,
+    #[serde(rename = "alerting:read")]
+    AlertingRead,
+    #[serde(rename = "alerting:write")]
+    AlertingWrite,
+    #[serde(rename = "schedules:read")]
+    SchedulesRead,
+    #[serde(rename = "schedules:write")]
+    SchedulesWrite,
 }
 
 impl From<Permission> for PermissionDto {
@@ -66,6 +74,10 @@ impl From<Permission> for PermissionDto {
             Permission::AuthProfilesWrite => Self::AuthProfilesWrite,
             Permission::ProbeTestsRun => Self::ProbeTestsRun,
             Permission::AgentsRead => Self::AgentsRead,
+            Permission::AlertingRead => Self::AlertingRead,
+            Permission::AlertingWrite => Self::AlertingWrite,
+            Permission::SchedulesRead => Self::SchedulesRead,
+            Permission::SchedulesWrite => Self::SchedulesWrite,
         }
     }
 }

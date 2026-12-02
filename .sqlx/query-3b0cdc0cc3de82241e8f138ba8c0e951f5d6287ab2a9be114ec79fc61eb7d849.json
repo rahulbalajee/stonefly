@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select id, tenant_id, name, labels,\n                    created_at as \"created_at: Timestamp\",\n                    updated_at as \"updated_at: Timestamp\", version\n               from channels\n              where tenant_id = $1 and deleted_at is null\n                and ($2::uuid is null or id > $2)\n                and labels @> $3\n              order by id\n              limit $4",
+  "query": "select id, tenant_id, name, labels, schedule_id,\n                    created_at as \"created_at: Timestamp\",\n                    updated_at as \"updated_at: Timestamp\", version\n               from channels\n              where tenant_id = $1 and deleted_at is null\n                and ($2::uuid is null or id > $2)\n                and labels @> $3\n              order by id\n              limit $4",
   "describe": {
     "columns": [
       {
@@ -49,6 +49,17 @@
       },
       {
         "ordinal": 4,
+        "name": "schedule_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "channels",
+            "name": "schedule_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
         "name": "created_at: Timestamp",
         "type_info": "Timestamptz",
         "origin": {
@@ -59,7 +70,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 6,
         "name": "updated_at: Timestamp",
         "type_info": "Timestamptz",
         "origin": {
@@ -70,7 +81,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "version",
         "type_info": "Int8",
         "origin": {
@@ -94,10 +105,11 @@
       false,
       false,
       false,
+      true,
       false,
       false,
       false
     ]
   },
-  "hash": "dfc035fdab0e8b35704d2ab37e8888fd33e561a41e8c37cb9f9399de380cf089"
+  "hash": "3b0cdc0cc3de82241e8f138ba8c0e951f5d6287ab2a9be114ec79fc61eb7d849"
 }

@@ -128,7 +128,7 @@ impl ProbeTestService {
             | WriteOutcome::NameTaken
             | WriteOutcome::EndpointNameTaken { .. }
             | WriteOutcome::MissingReference(
-                Reference::Channel | Reference::ProbeProfile,
+                Reference::Channel | Reference::ProbeProfile | Reference::Schedule,
             )
             | WriteOutcome::HostsInUse { .. }
             | WriteOutcome::InUse { .. }) => {

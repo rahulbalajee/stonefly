@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update mutes\n                set deleted_at = $3, updated_at = $3, version = version + 1\n              where tenant_id = $1 and id = $2 and deleted_at is null",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "73b32913440dbec19e593fb43219ea676a25c2614188b92e2cdc66c127a12699"
+}

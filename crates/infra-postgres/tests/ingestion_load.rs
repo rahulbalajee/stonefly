@@ -744,6 +744,7 @@ async fn seed(pool: &PgPool, endpoints: usize, credential: bool) {
             tenant_id: tenant,
             name: ChannelName::parse(&format!("channel {n}")).unwrap(),
             labels: Labels::default(),
+            schedule_id: None,
             now: base(),
         });
         let outcome = channels

@@ -5,6 +5,7 @@
 //! `infra-*` crates implement those traits; the transport layer (`api`) calls the services.
 
 pub mod agents;
+pub mod alerting;
 pub mod audit;
 pub mod engine;
 mod error;

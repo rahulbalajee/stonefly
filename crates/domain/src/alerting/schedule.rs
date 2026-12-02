@@ -89,6 +89,18 @@ impl ScheduleZone {
         Ok(Self { zone, name })
     }
 
+    /// A stored zone, under the name it was stored with, without the shape and place checks of
+    /// [`Self::parse`]: a later release may tighten them, and a stored schedule must still
+    /// read. Only repositories call this. Refused only when `db` has no zone by that name at
+    /// all; IANA never removes a name (an old one stays as a link), so that takes an image
+    /// whose database lacks it.
+    pub fn restore(stored: String, db: &TimeZoneDatabase) -> Result<Self, ValidationError> {
+        let zone = db.get(&stored).map_err(|_| {
+            ValidationError::new("time_zone", "the zone database has no zone of this name")
+        })?;
+        Ok(Self { zone, name: stored })
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -149,21 +161,39 @@ impl Weekdays {
         self.0 == 0
     }
 
+    /// The lowercase English name of `day` (`monday`), as storage and audit entries write it.
+    pub fn name(day: Weekday) -> &'static str {
+        match day {
+            Weekday::Monday => "monday",
+            Weekday::Tuesday => "tuesday",
+            Weekday::Wednesday => "wednesday",
+            Weekday::Thursday => "thursday",
+            Weekday::Friday => "friday",
+            Weekday::Saturday => "saturday",
+            Weekday::Sunday => "sunday",
+        }
+    }
+
+    /// The day [`Self::name`] gives `name`, if any.
+    pub fn day(name: &str) -> Option<Weekday> {
+        ALL_DAYS.into_iter().find(|day| Self::name(*day) == name)
+    }
+
     /// The days, Monday first.
     pub fn iter(self) -> impl Iterator<Item = Weekday> {
-        [
-            Weekday::Monday,
-            Weekday::Tuesday,
-            Weekday::Wednesday,
-            Weekday::Thursday,
-            Weekday::Friday,
-            Weekday::Saturday,
-            Weekday::Sunday,
-        ]
-        .into_iter()
-        .filter(move |day| self.contains(*day))
+        ALL_DAYS.into_iter().filter(move |day| self.contains(*day))
     }
 }
+
+const ALL_DAYS: [Weekday; 7] = [
+    Weekday::Monday,
+    Weekday::Tuesday,
+    Weekday::Wednesday,
+    Weekday::Thursday,
+    Weekday::Friday,
+    Weekday::Saturday,
+    Weekday::Sunday,
+];
 
 fn bit(day: Weekday) -> u8 {
     1 << day.to_monday_zero_offset()

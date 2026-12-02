@@ -78,6 +78,10 @@ fn written(
                 (Reference::ProbeProfile, Fields::InlineEndpoint) => {
                     ("endpoints.probe_profile_id", "no such probe profile")
                 }
+                // Only a channel names a schedule.
+                (Reference::Schedule, Fields::Endpoint | Fields::InlineEndpoint) => {
+                    ("schedule_id", "no such schedule")
+                }
             };
             ValidationError::new(field, reason).into()
         }

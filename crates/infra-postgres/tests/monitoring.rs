@@ -88,6 +88,7 @@ fn channel(n: u128, tenant_n: u128, name: &str, tier: &str) -> Channel {
         tenant_id: tenant(tenant_n),
         name: ChannelName::parse(name).unwrap(),
         labels: labels(&[("tier", tier), ("customer", "Example Sports")]),
+        schedule_id: None,
         now: now(),
     })
 }
@@ -315,6 +316,7 @@ async fn channel_names_are_unique_among_live_channels_of_a_tenant(pool: PgPool) 
             ChannelChanges {
                 name: Some(ChannelName::parse("sports 1").unwrap()),
                 labels: None,
+                schedule_id: None,
             },
             now(),
         )
@@ -368,6 +370,7 @@ async fn a_stale_version_is_a_conflict_and_writes_nothing(pool: PgPool) {
                 ChannelChanges {
                     name: Some(ChannelName::parse(name).unwrap()),
                     labels: None,
+                    schedule_id: None,
                 },
                 now(),
             )
@@ -767,15 +770,16 @@ async fn another_tenant_can_neither_change_nor_delete_a_row(pool: PgPool) {
         .unwrap();
     let audit_before = audit_actions(&pool).await.len();
     // The same ids presented as another tenant's rows, one version on.
-    let foreign_channel = Channel::restore(
-        sports.id(),
-        tenant(OTHER),
-        ChannelName::parse("Taken over").unwrap(),
-        sports.labels().clone(),
-        now(),
-        now(),
-        2,
-    );
+    let foreign_channel = Channel::restore(stonefly_domain::monitoring::StoredChannel {
+        id: sports.id(),
+        tenant_id: tenant(OTHER),
+        name: ChannelName::parse("Taken over").unwrap(),
+        labels: sports.labels().clone(),
+        schedule_id: None,
+        created_at: now(),
+        updated_at: now(),
+        version: 2,
+    });
     let foreign_endpoint = Endpoint::restore(stonefly_domain::monitoring::StoredEndpoint {
         tenant_id: tenant(OTHER),
         enabled: false,
@@ -1755,6 +1759,7 @@ async fn a_channel_created_through_the_service_lands_with_its_endpoints(pool: Pg
             CreateChannel {
                 name: ChannelName::parse("Sports 1").unwrap(),
                 labels: labels(&[("tier", "premium")]),
+                schedule_id: None,
                 endpoints: vec![EndpointSpec {
                     name: EndpointName::parse("primary").unwrap(),
                     labels: Labels::default(),
@@ -1840,6 +1845,7 @@ async fn inline_endpoints_whose_names_clash_in_the_database_are_reported_as_endp
             CreateChannel {
                 name: ChannelName::parse("Sports 2").unwrap(),
                 labels: Labels::default(),
+                schedule_id: None,
                 endpoints: vec![spec("primary"), spec("İzmir"), spec("izmir")],
             },
         )

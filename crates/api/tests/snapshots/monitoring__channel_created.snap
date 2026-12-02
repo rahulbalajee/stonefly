@@ -10,6 +10,7 @@ expression: body
     "tier": "premium"
   },
   "name": "Sports 1",
+  "schedule_id": null,
   "updated_at": "2027-01-15T08:00:00Z",
   "version": 1
 }

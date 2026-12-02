@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update schedules\n                set name = $3, time_zone = $4, windows = $5, start_grace_seconds = $6,\n                    end_grace_seconds = $7, updated_at = $8, version = $9\n              where tenant_id = $1 and id = $2 and deleted_at is null",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Int4",
+        "Int4",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f9a9ecdb953b478834972e079ce3287b4f05ac373c96cc7965d062fb270bad0b"
+}

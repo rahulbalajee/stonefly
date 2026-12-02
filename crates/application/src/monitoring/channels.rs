@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use stonefly_domain::ValidationError;
+use stonefly_domain::alerting::ScheduleId;
 use stonefly_domain::identity::{Actor, Permission};
 use stonefly_domain::monitoring::{
     Channel, ChannelChanges, ChannelId, ChannelName, Endpoint, EndpointId, LabelSelector, Labels,
@@ -18,6 +19,8 @@ use crate::ports::{ChannelRepository, Clock, IdGenerator, Page, PageRequest, Wri
 pub struct CreateChannel {
     pub name: ChannelName,
     pub labels: Labels,
+    /// The schedule saying when it is expected live; `None`: always.
+    pub schedule_id: Option<ScheduleId>,
     pub endpoints: Vec<EndpointSpec>,
 }
 
@@ -78,6 +81,7 @@ impl ChannelService {
             tenant_id: actor.tenant(),
             name: cmd.name,
             labels: cmd.labels,
+            schedule_id: cmd.schedule_id,
             now,
         });
         let mut audit = vec![details::entry(

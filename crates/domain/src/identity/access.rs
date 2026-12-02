@@ -31,10 +31,18 @@ pub enum Permission {
     /// Read the probe agents: region, last poll, streams assigned, clock offset. Nothing
     /// secret.
     AgentsRead,
+    /// Read alert rules, notification channels (never their secrets), routes and mutes.
+    AlertingRead,
+    /// Create, change and delete alert rules, notification channels, routes and mutes.
+    AlertingWrite,
+    /// Read schedules: when streams are expected live.
+    SchedulesRead,
+    /// Create, change and delete schedules.
+    SchedulesWrite,
 }
 
 impl Permission {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 14] = [
         Self::ViewMonitoring,
         Self::ManageMonitoring,
         Self::ManageAlerting,
@@ -45,6 +53,10 @@ impl Permission {
         Self::AuthProfilesWrite,
         Self::ProbeTestsRun,
         Self::AgentsRead,
+        Self::AlertingRead,
+        Self::AlertingWrite,
+        Self::SchedulesRead,
+        Self::SchedulesWrite,
     ];
 
     /// The resource permissions of the API plan (`channels:read`) are named resource then
@@ -61,6 +73,10 @@ impl Permission {
             Self::AuthProfilesWrite => "auth_profiles:write",
             Self::ProbeTestsRun => "probe_tests:run",
             Self::AgentsRead => "agents:read",
+            Self::AlertingRead => "alerting:read",
+            Self::AlertingWrite => "alerting:write",
+            Self::SchedulesRead => "schedules:read",
+            Self::SchedulesWrite => "schedules:write",
         }
     }
 }
@@ -97,12 +113,16 @@ impl Role {
             Permission::ViewMonitoring
             | Permission::ChannelsRead
             | Permission::AuthProfilesRead
-            | Permission::AgentsRead => true,
+            | Permission::AgentsRead
+            | Permission::AlertingRead
+            | Permission::SchedulesRead => true,
             Permission::ManageMonitoring
             | Permission::ManageAlerting
             | Permission::ChannelsWrite
             | Permission::AuthProfilesWrite
-            | Permission::ProbeTestsRun => match self {
+            | Permission::ProbeTestsRun
+            | Permission::AlertingWrite
+            | Permission::SchedulesWrite => match self {
                 Self::Viewer => false,
                 Self::Operator | Self::Admin => true,
             },
@@ -210,6 +230,8 @@ mod tests {
                     Permission::ChannelsRead,
                     Permission::AuthProfilesRead,
                     Permission::AgentsRead,
+                    Permission::AlertingRead,
+                    Permission::SchedulesRead,
                 ],
             ),
             (
@@ -224,6 +246,10 @@ mod tests {
                     Permission::AuthProfilesWrite,
                     Permission::ProbeTestsRun,
                     Permission::AgentsRead,
+                    Permission::AlertingRead,
+                    Permission::AlertingWrite,
+                    Permission::SchedulesRead,
+                    Permission::SchedulesWrite,
                 ],
             ),
             (Role::Admin, Permission::ALL.to_vec()),

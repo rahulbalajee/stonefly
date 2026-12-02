@@ -215,8 +215,25 @@ impl LabelSelector {
         self.0.is_empty()
     }
 
+    /// A stored selector, trusted as it passed the rules of [`Labels::parse`] when it was
+    /// written. Only repositories call this.
+    pub fn restore<I>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        Self(Labels::restore(pairs).0)
+    }
+
     /// The terms, ordered by key.
     pub fn terms(&self) -> impl Iterator<Item = (&str, &str)> {
         self.0.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+}
+
+/// A selector of exactly these labels: what a JSON body sends as an object of keys to values,
+/// checked by the rules labels follow.
+impl From<Labels> for LabelSelector {
+    fn from(labels: Labels) -> Self {
+        Self(labels.0)
     }
 }
