@@ -122,6 +122,20 @@ describe.each([
     expect(ratio("line-strong", surface)).toBeGreaterThanOrEqual(3);
   });
 
+  it("a status shown as not live is dimmed, yet its mark stands out 3:1 and its word 4.5:1", () => {
+    // Inside a NotLive region a status is drawn in these tokens, never faded: opacity took
+    // the words of the pills under 4.5:1 and most marks under 3:1.
+    for (const surface of [...PANELS, ...TINTS, "accent-soft"]) {
+      expect(ratio("stale", surface)).toBeGreaterThanOrEqual(3);
+      expect(ratio("muted", surface)).toBeGreaterThanOrEqual(4.5);
+    }
+    // A grey, and quieter than any live mark, so it never reads as a current status.
+    expect(theme["stale"]?.c).toBeLessThanOrEqual(0.01);
+    for (const status of STATUSES) {
+      expect(ratio("stale", "surface")).toBeLessThan(ratio(`status-${status}`, "surface"));
+    }
+  });
+
   it("a placeholder reads 4.5:1 on the input it is drawn in", () => {
     // The input class is the source: a lighter token or a lower percent there fails here.
     expect(placeholder, "no placeholder:text-<token> in input.tsx").not.toBeNull();

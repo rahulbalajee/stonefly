@@ -202,8 +202,9 @@ function NeedsAttention({ live }: { live: LiveSnapshot }) {
 
 /**
  * Nothing needs attention. While the page is not live that is known only as of a moment, so
- * it is dimmed and says when, as every status in a `NotLive` region does: a wall scrolled past
- * the banner must never read an all-clear from before the stream stopped as current.
+ * it is dimmed (its icon in the not-live grey) and says when, as every status in a `NotLive`
+ * region does: a wall scrolled past the banner must never read an all-clear from before the
+ * stream stopped as current.
  */
 function AllClear({ filtered }: { filtered: boolean }) {
   const asOf = useNotLiveAsOf();
@@ -212,12 +213,7 @@ function AllClear({ filtered }: { filtered: boolean }) {
       data-not-live={asOf === undefined ? undefined : ""}
       className="flex flex-col gap-0.5 px-5 py-4"
     >
-      <p
-        className={cn(
-          "flex items-center gap-2 text-sm text-muted",
-          asOf !== undefined && "opacity-60 grayscale",
-        )}
-      >
+      <p className="flex items-center gap-2 text-sm text-muted">
         <StatusIcon status="up" />
         {filtered ? "Every stream matching the filter is up." : "Every stream is up."}
       </p>

@@ -1,4 +1,5 @@
 import { SlidersHorizontal } from "lucide-react";
+import type { RefObject } from "react";
 import { TEXT_SIZES, type TextSize, THEMES, type Theme } from "@/lib/preferences";
 import { usePreferences } from "@/lib/preferences-context";
 import { cn } from "@/lib/utils";
@@ -34,8 +35,17 @@ function isTextSize(value: unknown): value is TextSize {
   return TEXT_SIZES.some((size) => size === value);
 }
 
-/** Theme and text size. Kept in this browser; nothing is sent to the server. */
-export function DisplayMenu({ className }: { className?: string }) {
+/**
+ * Theme and text size. Kept in this browser; nothing is sent to the server. `container` is the
+ * landmark the menu opens in (the app's header), so it is not loose outside every landmark.
+ */
+export function DisplayMenu({
+  className,
+  container,
+}: {
+  className?: string;
+  container?: RefObject<HTMLElement | null>;
+}) {
   const { preferences, update } = usePreferences();
   return (
     <DropdownMenu>
@@ -45,7 +55,7 @@ export function DisplayMenu({ className }: { className?: string }) {
       >
         <SlidersHorizontal aria-hidden="true" />
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start">
+      <DropdownMenuContent align="start" {...(container === undefined ? {} : { container })}>
         <DropdownMenuGroup>
           <DropdownMenuLabel>Theme</DropdownMenuLabel>
           <DropdownMenuRadioGroup

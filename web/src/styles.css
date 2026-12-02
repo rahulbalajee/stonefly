@@ -41,6 +41,12 @@
   --tint-unknown: oklch(0.96 0.005 258.3);
   /* Advisories: worth knowing, never a status, so a hue none of the statuses or links use. */
   --advisory: oklch(0.52 0.094 223.1);
+  /*
+   * A status the page cannot vouch for (not live): its mark in this grey, its word in muted.
+   * Quieter than every live mark, yet 3:1 on every surface; fading the status with opacity
+   * took most marks under 3:1 and the words in pills under 4.5:1.
+   */
+  --stale: oklch(0.6 0 0);
 
   /* Elevation: cards sit just off the page; menus and dialogs float well above it. */
   --elevation-card: 0 1px 2px oklch(0.2 0.03 265 / 0.06), 0 1px 3px oklch(0.2 0.03 265 / 0.08);
@@ -73,6 +79,7 @@
   --tint-down: oklch(0.229 0.038 14.9);
   --tint-unknown: oklch(0.251 0.019 262.2);
   --advisory: oklch(0.797 0.134 211.5);
+  --stale: oklch(0.6 0 0);
 
   --elevation-card: 0 1px 2px oklch(0 0 0 / 0.45);
   --elevation-popover: 0 0.75rem 2rem oklch(0 0 0 / 0.55);
@@ -106,6 +113,7 @@
   --color-tint-down: var(--tint-down);
   --color-tint-unknown: var(--tint-unknown);
   --color-advisory: var(--advisory);
+  --color-stale: var(--stale);
   --color-overlay: var(--overlay);
 
   /*

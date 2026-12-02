@@ -215,18 +215,25 @@ function AgentRow({ agent, asOf }: { agent: Agent; asOf: string }) {
   const offset = agent.clock_offset_ms;
   const large = offset !== null && offset !== undefined && Math.abs(offset) > LARGE_OFFSET_MS;
   const notLiveAsOf = useNotLiveAsOf();
-  // Drawn as a status badge is (`StatusBadge`), dimmed with its moment the same way.
+  // Drawn as a status badge is (`StatusBadge`): in the not-live tokens, with its moment.
+  const notLive = notLiveAsOf !== undefined;
   const liveness = (
     <span
       className={cn(
         "inline-flex items-center gap-1.5 font-semibold whitespace-nowrap",
-        notLiveAsOf !== undefined && "opacity-60 grayscale",
+        notLive && "text-muted",
       )}
     >
       {agent.live ? (
-        <CircleCheck aria-hidden="true" className="size-4 text-status-up" />
+        <CircleCheck
+          aria-hidden="true"
+          className={cn("size-4", notLive ? "text-stale" : "text-status-up")}
+        />
       ) : (
-        <CircleMinus aria-hidden="true" className="size-4 text-status-unknown" />
+        <CircleMinus
+          aria-hidden="true"
+          className={cn("size-4", notLive ? "text-stale" : "text-status-unknown")}
+        />
       )}
       {agent.live ? "Live" : "Not seen lately"}
     </span>

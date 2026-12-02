@@ -30,6 +30,7 @@ theme is a change to that file alone. Colours are OKLCH, light in `:root` and da
   `danger`;
 - status: `status-up`, `status-degraded`, `status-down`, `status-unknown`, each with a `tint-*`
   for the badge or callout that carries it; and `advisory`;
+- `stale`, the grey of a status mark the page cannot vouch for (not live; see below);
 - `overlay`, the page dimmed behind a modal dialog (black at 45 % in both themes today). It
   carries no meaning, so it has no contrast pairing; it is a token so a theme can change it and
   no component draws a raw palette colour (`styles.test.ts` fails on any Tailwind palette
@@ -78,6 +79,15 @@ outlined count tag, never a status's tint. Each endpoint's advisories region is 
 own heading and its endpoint's ("Advisories Endpoint primary"), so a page with several
 endpoints has distinct landmarks.
 
+**Not live.** While the page is not live (stale, or reloading after a resync) every status in a
+`NotLive` region, the overview's all-clear included, says "as of" its moment and is drawn in
+tokens, never faded: its icon, pill edge and strip cells in `stale` (a neutral grey, quieter
+than every live mark), its word in `muted`, no tint behind a pill. The first look faded them
+with opacity and greyscale; measured in Chrome on a card it failed: pill words 4.35 to 4.40
+light (5.77 to 6.00 dark), icons 2.32 to 3.36 light (2.73 to 4.29 dark), strip cells at 40 %
+2.12 light (1.90 dark). Drawn in the tokens they measure 7.72 light and 6.79 dark for the words,
+3.95 light and 4.41 dark for icons and cells, on a card; the lowest pairings are in the table.
+
 **Contrast.** Measured from the tokens with the WCAG formula, at the lowest pairing over every
 surface named (`src/styles.test.ts` asserts each line in both themes):
 
@@ -96,13 +106,19 @@ surface named (`src/styles.test.ts` asserts each line in both themes):
 | Unknown mark: every panel / its own tint | 3 | 4.11 / 4.24 | 5.14 / 5.14 |
 | Advisory mark on background, surface and raised | 3 | 4.78 | 8.83 |
 | Placeholder (muted at 85 %) on an input | 4.5 | 5.21 | 5.28 |
+| Not-live mark (stale) on every panel, tint and accent-soft | 3 | 3.40 | 3.67 |
+| Not-live word (muted) on the same | 4.5 | 6.66 | 5.66 |
 
 The panels are `background`, `sidebar`, `surface` and `surface-raised`.
 
-**Checks that hold it.** `src/styles.test.ts` measures the table above and that the type scale
-is all rem. The e2e suite runs axe (WCAG 2.0, 2.1 and 2.2 A and AA, plus best practice) on
-every page in both themes at 16 and 20 px and fails on any violation (`e2e/accessibility.spec.ts`),
-and walks every page with Tab at both sizes, requiring a visible focus outline at every stop,
+**Checks that hold it.** `src/styles.test.ts` measures the table above, that the type scale
+is all rem, and that no component draws a Tailwind palette colour. The e2e suite runs axe (WCAG
+2.0, 2.1 and 2.2 A and AA, plus best practice) on every page in both themes at 16 and 20 px and
+fails on any violation (`e2e/accessibility.spec.ts`). It also scans what a settled page does
+not show: the Display menu open, the delete confirmation open, the overview and a stream not
+live, and the agents after a failed read. The Display menu opens inside the header (its
+popup's portal is the `banner`), so its items sit in a landmark like its trigger. The suite
+walks every page with Tab at both sizes, requiring a visible focus outline at every stop,
 none under the top bar, and every control reached (`e2e/keyboard.spec.ts`). Both first check
 that the stored theme and text size took (the `dark` class and the root font size), with the
 app's own storage key, so a preference the app stops reading cannot leave them measuring light
