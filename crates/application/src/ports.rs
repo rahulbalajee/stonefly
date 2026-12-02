@@ -11,7 +11,7 @@ use secrecy::SecretSlice;
 use stonefly_domain::identity::{Email, Tenant, TenantId, TenantSlug, User, UserId};
 use stonefly_domain::monitoring::{
     AuthProfile, AuthProfileId, Channel, ChannelId, Endpoint, EndpointId, LabelSelector,
-    NamedProbeProfile, ProbeProfileId,
+    NamedProbeProfile, ProbeProfileId, ProbingChange,
 };
 use url::Url;
 use uuid::Uuid;
@@ -229,17 +229,24 @@ pub trait ChannelRepository: Send + Sync {
 /// Builds the audit entry for one endpoint a channel delete takes with it.
 pub type EndpointAudit<'a> = &'a (dyn Fn(&Endpoint) -> AuditEntry + Send + Sync);
 
-/// An endpoint update that starts the endpoint's probing afresh ([`EndpointRepository::update`]).
-/// `ids` mints the id of the status change to unknown, inside the update's transaction, so the
-/// change commits within the bound of a status change's transaction after its id (ADR 0015).
+/// An endpoint update that may start the endpoint's probing afresh
+/// ([`EndpointRepository::update`]). `change` is what the update changes of the endpoint's
+/// probing; the repository starts it afresh when that probes differently
+/// ([`ProbingChange::probes_differently`]), which for another probe profile turns on the kinds
+/// of the two profiles, which the store holds. `ids` mints the id of the status change to
+/// unknown, inside the update's transaction, so the change commits within the bound of a
+/// status change's transaction after its id (ADR 0015).
 #[derive(Clone, Copy)]
 pub struct ProbeRestart<'a> {
+    pub change: ProbingChange,
     pub ids: &'a dyn IdGenerator,
 }
 
 impl fmt::Debug for ProbeRestart<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ProbeRestart").finish_non_exhaustive()
+        f.debug_struct("ProbeRestart")
+            .field("change", &self.change)
+            .finish_non_exhaustive()
     }
 }
 
@@ -287,12 +294,15 @@ pub trait EndpointRepository: Send + Sync {
     ) -> Result<WriteOutcome, RepoError>;
 
     /// Stores `endpoint`, whose version the caller already advanced, if the stored version is
-    /// still `expected_version`. With `restart` (the update changes how the endpoint is probed,
-    /// [`Endpoint::probes_differently`]) the same transaction starts its probing afresh (ADR
-    /// 0015): the assignment's generation moves on, so reports of sessions running the old
-    /// configuration are fenced, and the endpoint's stored probe memory is set aside, the
-    /// endpoint turning unknown with a recorded status change. Without it the assignment and
-    /// the memory stay as they are.
+    /// still `expected_version`. With `restart` (the update changes how the endpoint may be
+    /// probed, [`Endpoint::probing_change`]) the same transaction starts its probing afresh
+    /// when it probes differently (ADR 0015): always for another source or format, and for
+    /// another probe profile when its kind differs from the stored one's, as both are read
+    /// under the row lock. Then the assignment's generation moves on, so reports of sessions
+    /// running the old configuration are fenced, and the endpoint's stored probe memory is set
+    /// aside, the endpoint turning unknown with a recorded status change. Otherwise, a move
+    /// between profiles of one kind included, the assignment and the memory stay as they are,
+    /// and the next report is judged by the new profile's severities.
     async fn update(
         &self,
         endpoint: &Endpoint,
@@ -382,8 +392,15 @@ pub trait UrlRedaction: Send + Sync {
 /// only, scoped by tenant in every statement, so a built-in is never found to change.
 #[async_trait]
 pub trait ProbeProfileRepository: Send + Sync {
-    /// The built-ins first, lightest first, then the tenant's live profiles in id order.
-    async fn list(&self, tenant: TenantId) -> Result<Vec<NamedProbeProfile>, RepoError>;
+    /// The built-ins first, lightest first, then the tenant's live profiles in id order, a
+    /// page at a time. Nothing makes a tenant's id sort after the built-ins' fixed ones, so
+    /// the order is not the ids' alone: a cursor on a built-in continues with the built-ins
+    /// after it and then the tenant's own, and any other cursor with the tenant's own after it.
+    async fn list(
+        &self,
+        tenant: TenantId,
+        page: PageRequest,
+    ) -> Result<Page<NamedProbeProfile>, RepoError>;
 
     /// A built-in, or a live profile of the tenant.
     async fn get(
@@ -402,10 +419,13 @@ pub trait ProbeProfileRepository: Send + Sync {
     ) -> Result<WriteOutcome, RepoError>;
 
     /// Stores `profile`'s name, description and check severities, whose version the caller
-    /// already advanced, if the stored version is still `expected_version`. Never its kind,
-    /// which is fixed, so the update changes how its endpoints are judged and nothing else: no
-    /// assignment's generation moves and no endpoint's measurements are set aside. Their next
-    /// report is judged by the new severities.
+    /// already advanced, if the stored version is still `expected_version`. The severities are
+    /// written only when they differ from what the stored ones read as, and then keep every
+    /// stored entry of a kind this build does not know, so a rename never rewrites them and a
+    /// newer build's overrides survive. Never its kind, which is fixed, so the update changes
+    /// how its endpoints are judged and nothing else: no assignment's generation moves and no
+    /// endpoint's measurements are set aside. Their next report is judged by the new
+    /// severities.
     async fn update(
         &self,
         profile: &NamedProbeProfile,

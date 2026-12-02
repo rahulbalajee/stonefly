@@ -25,8 +25,8 @@ use stonefly_application::ingest::{
     BatchInput, IngestService, IngestWindow, heard_at, judge_report,
 };
 use stonefly_application::monitoring::{
-    AuthProfileService, CreateAuthProfile, EndpointService, IngestScrubber, ProbeSecrets,
-    UpdateEndpoint,
+    AuthProfileService, CreateAuthProfile, EndpointService, IngestScrubber, ProbeProfileService,
+    ProbeSecrets, UpdateEndpoint, UpdateProbeProfile, UpdatedEndpoint,
 };
 use stonefly_application::ports::{
     AgentCap, AgentRegistration, AgentRepository, AgentSeen, AgentToken, AgentTokenRepository,
@@ -3487,6 +3487,380 @@ async fn a_profiles_severities_judge_the_next_report_and_move_nothing(pool: PgPo
             ("degraded".into(), "up".into(), "ingest".into()),
         ]
     );
+}
+
+/// What agent A is handed when it polls with no version known: the set's version, and each
+/// endpoint with its generation and config version, which together decide whether the agent
+/// keeps a session (same config version), restarts it (another) or is fenced (another
+/// generation).
+async fn handed(server: &Server) -> (String, Vec<(EndpointId, i64, String)>) {
+    let view = server
+        .agents
+        .poll(&server.who, agent_id(AGENT_A), None, None)
+        .await
+        .unwrap();
+    let assignments = view
+        .assignments
+        .unwrap_or_default()
+        .into_iter()
+        .map(|assignment| {
+            (
+                assignment.endpoint.id(),
+                assignment.generation,
+                assignment.config_version,
+            )
+        })
+        .collect();
+    (view.version, assignments)
+}
+
+/// Changing a profile through the console's service restarts no endpoint's probing: the agent
+/// is handed the same set (same generation and config version, so its session goes on and is
+/// not fenced), the endpoint's stored memory stays and no status change is recorded. The next
+/// report of the same session is judged by the new severities.
+#[sqlx::test(migrations = "../../migrations")]
+async fn changing_a_profile_restarts_no_endpoints_probing(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let wall = tenant_profile(&pool, 61, ProfileKind::Standard, Severity::Degraded).await;
+    let actor = operator(&pool).await;
+    move_endpoint(&endpoint_service(&pool, plus(25.0)), &actor, 1, wall).await;
+    let ids = SequentialIds::default();
+    assert_eq!(
+        judged_ahead(&pool, &ids, 1, 1, 0.0, 10).await,
+        judged("degraded", "degraded")
+    );
+    let server = server(&pool, plus(5.0));
+    let before = (
+        handed(&server).await,
+        memory_of(&pool, ENDPOINT).await,
+        changes_of(&pool, ENDPOINT).await,
+    );
+    assert_eq!(before.0.1.len(), 1, "{:?}", before.0);
+    let profiles = ProbeProfileService::new(
+        Arc::new(PgProbeProfileRepository::new(pool.clone())),
+        Arc::new(FixedClock::at(plus(26.0))),
+        Arc::new(SequentialIds::starting_after(2_000_000)),
+    );
+
+    profiles
+        .update(
+            &actor,
+            wall,
+            UpdateProbeProfile {
+                version: 1,
+                name: Some(ProbeProfileName::parse("Back to the defaults").unwrap()),
+                description: None,
+                check_severities: Some(CheckSeverities::default()),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        (
+            handed(&server).await,
+            memory_of(&pool, ENDPOINT).await,
+            changes_of(&pool, ENDPOINT).await,
+        ),
+        before,
+        "a change of the profile restarted, fenced or reset the endpoint's probing"
+    );
+    assert_eq!(
+        judged_ahead(&pool, &ids, 2, 1, 6.0, 11).await,
+        judged("up", "advisory")
+    );
+}
+
+/// A stored severity of another shape (a number where a severity's name belongs) is skipped
+/// when ingestion reads the profile, as on every read: that kind keeps its default, the rest of
+/// the profile judges, and the report is stored instead of failing for every endpoint on it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stored_severity_of_another_shape_never_fails_a_report(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let wall = tenant_profile(&pool, 61, ProfileKind::Standard, Severity::Degraded).await;
+    sqlx::query(
+        "update probe_profiles
+            set check_severities = '{\"timestamps_ahead\": \"degraded\", \"segment_slow\": 3}'
+          where id = $1",
+    )
+    .bind(wall.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("update endpoints set probe_profile_id = $2 where id = $1")
+        .bind(Uuid::from_u128(ENDPOINT))
+        .bind(wall.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ids = SequentialIds::default();
+
+    assert_eq!(
+        judged_ahead(&pool, &ids, 1, 1, 0.0, 10).await,
+        judged("degraded", "degraded")
+    );
+    assert_eq!(
+        stored_severity(&pool, ENDPOINT, "segment_slow").await,
+        "down"
+    );
+}
+
+/// A stored profile of the home tenant, of `kind`, judging `timestamps_ahead` at `ahead` and
+/// every other check kind at its default.
+async fn tenant_profile(
+    pool: &PgPool,
+    n: u128,
+    kind: ProfileKind,
+    ahead: Severity,
+) -> ProbeProfileId {
+    let profile = NamedProbeProfile::new(NewProbeProfile {
+        id: ProbeProfileId::from_uuid(Uuid::from_u128(n)),
+        tenant_id: tenant(HOME),
+        name: ProbeProfileName::parse(&format!("Profile {n}")).unwrap(),
+        description: ProbeProfileDescription::parse("").unwrap(),
+        kind,
+        check_severities: CheckSeverities::new(BTreeMap::from([(
+            CheckKind::TimestampsAhead,
+            ahead,
+        )])),
+    });
+    let outcome = PgProbeProfileRepository::new(pool.clone())
+        .insert(
+            &profile,
+            now(),
+            &audit(400 + n, tenant(HOME), "probe_profile.created"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, WriteOutcome::Written);
+    profile.id()
+}
+
+/// Moves the endpoint to `profile` through the console's service. Returns the update.
+async fn move_endpoint(
+    service: &EndpointService,
+    actor: &Actor,
+    version: i64,
+    profile: ProbeProfileId,
+) -> UpdatedEndpoint {
+    let updated = service
+        .update(
+            actor,
+            endpoint_id(ENDPOINT),
+            UpdateEndpoint {
+                version,
+                changes: EndpointChanges {
+                    probe_profile_id: Some(profile),
+                    ..EndpointChanges::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.endpoint.probe_profile_id(), profile);
+    updated
+}
+
+/// Moves the endpoint to `profile`, a profile of the kind it is on, and checks the move is
+/// judgement only: no memory set aside, no status change recorded, the same agent at the same
+/// generation and the same stored memory. Returns the endpoint's version after the move.
+async fn move_judging_only(
+    pool: &PgPool,
+    service: &EndpointService,
+    actor: &Actor,
+    version: i64,
+    profile: ProbeProfileId,
+) -> i64 {
+    let before = (
+        assignment(pool, ENDPOINT).await,
+        memory_of(pool, ENDPOINT).await,
+        changes_of(pool, ENDPOINT).await,
+    );
+    let updated = move_endpoint(service, actor, version, profile).await;
+    assert_eq!(updated.memory_reset, None, "the move set the memory aside");
+    assert_eq!(
+        (
+            assignment(pool, ENDPOINT).await,
+            memory_of(pool, ENDPOINT).await,
+            changes_of(pool, ENDPOINT).await,
+        ),
+        before,
+        "a move between profiles of one kind moved the generation, the memory or the status"
+    );
+    updated.endpoint.version()
+}
+
+/// Ingests a read whose timestamps run ahead of the clock (a `timestamps_ahead` warning) at
+/// `generation`, from the session the endpoint has at it. Returns the status it reads and the
+/// severity stored for the check.
+async fn judged_ahead(
+    pool: &PgPool,
+    ids: &SequentialIds,
+    batch: u128,
+    generation: i64,
+    at: f64,
+    sequence: u64,
+) -> (String, String) {
+    let next = report(ENDPOINT, generation, vec![ahead(at, sequence)]);
+    let outcome = ingest(pool, AGENT_A, batch, &next, ids).await;
+    assert!(
+        matches!(
+            outcome,
+            IngestOutcome::Stored {
+                memory_reset: None,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    (
+        state_row(pool, ENDPOINT).await.0,
+        stored_severity(pool, ENDPOINT, "timestamps_ahead").await,
+    )
+}
+
+fn judged(status: &str, severity: &str) -> (String, String) {
+    (status.to_owned(), severity.to_owned())
+}
+
+/// From a built-in to a tenant's profile of its kind: the probing is the same, only the
+/// severities differ, so the move is judgement only, as a change of the profile's severities
+/// is. The same session's next report is judged by the profile it moved to.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_move_from_a_builtin_to_a_profile_of_its_kind_only_judges_anew(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let wall = tenant_profile(&pool, 61, ProfileKind::Standard, Severity::Degraded).await;
+    let ids = SequentialIds::default();
+    let actor = operator(&pool).await;
+    let service = endpoint_service(&pool, plus(25.0));
+    assert_eq!(
+        judged_ahead(&pool, &ids, 1, 1, 0.0, 10).await,
+        judged("up", "advisory")
+    );
+
+    move_judging_only(&pool, &service, &actor, 1, wall).await;
+
+    assert_eq!(
+        judged_ahead(&pool, &ids, 2, 1, 6.0, 11).await,
+        judged("degraded", "degraded")
+    );
+}
+
+/// From a tenant's profile back to the built-in of its kind: judgement only too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_move_from_a_profile_to_the_builtin_of_its_kind_only_judges_anew(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let wall = tenant_profile(&pool, 61, ProfileKind::Standard, Severity::Degraded).await;
+    let ids = SequentialIds::default();
+    let actor = operator(&pool).await;
+    let service = endpoint_service(&pool, plus(25.0));
+    let version = move_endpoint(&service, &actor, 1, wall)
+        .await
+        .endpoint
+        .version();
+    assert_eq!(
+        judged_ahead(&pool, &ids, 1, 1, 0.0, 10).await,
+        judged("degraded", "degraded")
+    );
+
+    move_judging_only(&pool, &service, &actor, version, ProbeProfileId::STANDARD).await;
+
+    assert_eq!(
+        judged_ahead(&pool, &ids, 2, 1, 6.0, 11).await,
+        judged("up", "advisory")
+    );
+}
+
+/// Between two of a tenant's profiles of one kind, either way: judgement only.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_move_between_two_profiles_of_one_kind_only_judges_anew(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let wall = tenant_profile(&pool, 61, ProfileKind::Standard, Severity::Degraded).await;
+    // Keeps no override: `timestamps_ahead` at its default, advisory.
+    let quiet = tenant_profile(&pool, 62, ProfileKind::Standard, Severity::Advisory).await;
+    let ids = SequentialIds::default();
+    let actor = operator(&pool).await;
+    let service = endpoint_service(&pool, plus(25.0));
+    let version = move_endpoint(&service, &actor, 1, wall)
+        .await
+        .endpoint
+        .version();
+    assert_eq!(
+        judged_ahead(&pool, &ids, 1, 1, 0.0, 10).await,
+        judged("degraded", "degraded")
+    );
+
+    let version = move_judging_only(&pool, &service, &actor, version, quiet).await;
+    assert_eq!(
+        judged_ahead(&pool, &ids, 2, 1, 6.0, 11).await,
+        judged("up", "advisory")
+    );
+
+    move_judging_only(&pool, &service, &actor, version, wall).await;
+    assert_eq!(
+        judged_ahead(&pool, &ids, 3, 1, 12.0, 12).await,
+        judged("degraded", "degraded")
+    );
+}
+
+/// A move to a profile of another kind changes what the agent fetches, so it measures afresh
+/// as any new probe configuration does (ADR 0015), between a built-in and a tenant's profile
+/// either way and between two of a tenant's: the memory is set aside, the endpoint reads
+/// unknown with a recorded change, the generation moves on and the old session is fenced.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_move_to_a_profile_of_another_kind_measures_afresh(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let full = tenant_profile(&pool, 63, ProfileKind::Full, Severity::Degraded).await;
+    let light = tenant_profile(&pool, 64, ProfileKind::Light, Severity::Degraded).await;
+    let ids = SequentialIds::default();
+    let actor = operator(&pool).await;
+    let service = endpoint_service(&pool, plus(25.0));
+    assert_eq!(judged_ahead(&pool, &ids, 1, 1, 0.0, 10).await.0, "up");
+
+    let mut version = 1;
+    let mut generation = 1;
+    // Standard built-in to a Full profile, to a Light profile, to the Standard built-in.
+    for (n, profile) in [(1_u32, full), (2, light), (3, ProbeProfileId::STANDARD)] {
+        let updated = move_endpoint(&service, &actor, version, profile).await;
+        version = updated.endpoint.version();
+        assert_eq!(
+            updated.memory_reset,
+            Some(MemoryReset {
+                endpoint: endpoint_id(ENDPOINT),
+                stored_format: i64::from(current_format()),
+                cause: MemoryResetCause::ConfigChanged,
+            }),
+            "move {n}"
+        );
+        let (status, reason, ..) = state_row(&pool, ENDPOINT).await;
+        assert_eq!(status, "unknown", "move {n}");
+        assert!(reason.contains("probe configuration changed"), "{reason}");
+        let (_, to, source, ..) = changes_of(&pool, ENDPOINT).await.pop().unwrap();
+        assert_eq!((to.as_str(), source.as_str()), ("unknown", "config"));
+        assert_eq!(
+            assignment(&pool, ENDPOINT).await,
+            (Some(Uuid::from_u128(AGENT_A)), generation + 1),
+            "move {n}"
+        );
+        // The session of the old kind is fenced; the new one measures from nothing.
+        let batch = 10 * u128::from(n);
+        let (at, sequence) = (6.0 * f64::from(n), 10 + u64::from(n));
+        assert_eq!(
+            ingest(
+                &pool,
+                AGENT_A,
+                batch,
+                &report(ENDPOINT, generation, vec![ahead(at, sequence)]),
+                &ids
+            )
+            .await,
+            IngestOutcome::Fenced {
+                current_generation: Some(generation + 1)
+            }
+        );
+        generation += 1;
+        judged_ahead(&pool, &ids, batch + 1, generation, at, sequence).await;
+    }
 }
 
 // --- rollups ----------------------------------------------------------------------------------

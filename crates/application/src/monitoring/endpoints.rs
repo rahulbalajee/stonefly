@@ -142,11 +142,13 @@ impl EndpointService {
     }
 
     /// Applies `cmd` to the endpoint. An update that changes how the endpoint is probed (its
-    /// source, format or probe profile, [`Endpoint::probes_differently`]) also starts its
-    /// probing afresh, in the same transaction: the measurements of the old configuration are
-    /// set aside (it reads unknown until the new one is measured, never down) and the sessions
-    /// still running it are fenced (ADR 0015). Its name, labels, `enabled` or auth profile
-    /// keep both.
+    /// source or format, or its probe profile for one of another kind,
+    /// [`Endpoint::probing_change`]) also starts its probing afresh, in the same transaction:
+    /// the measurements of the old configuration are set aside (it reads unknown until the new
+    /// one is measured, never down) and the sessions still running it are fenced (ADR 0015).
+    /// A move between probe profiles of one kind changes only how it is judged, as a change of
+    /// the profile's severities does, and keeps both, as its name, labels, `enabled` or auth
+    /// profile do.
     pub async fn update(
         &self,
         actor: &Actor,
@@ -185,8 +187,11 @@ impl EndpointService {
             change,
         );
         // The version the caller read is the one stored (checked again under the row lock),
-        // so comparing with what it read judges what the stored configuration becomes.
-        let restart = current.probes_differently(&next).then_some(ProbeRestart {
+        // so comparing with what it read judges what the stored configuration becomes. Whether
+        // a move between probe profiles probes differently turns on their kinds, which the
+        // store reads in the same transaction.
+        let restart = current.probing_change(&next).map(|change| ProbeRestart {
+            change,
             ids: self.ids.as_ref(),
         });
         let updated = self

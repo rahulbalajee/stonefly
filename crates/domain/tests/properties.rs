@@ -18,6 +18,9 @@
 //! - How reports are batched never changes a transition or the verdict.
 //! - An advisory never changes the status, its reason or a transition, whatever kinds the
 //!   severities make advisories: judging without those checks gives the same change sequence.
+//! - A stream whose every read fails is never up, whatever the severities: once each playlist
+//!   has failed for a run the availability checks warn of, it reads unknown if its results
+//!   would add up to up (ADR 0022).
 //! - No input panics, and the status always agrees with the check results.
 //!
 //! `PROPTEST_CASES` raises every property's case count for a soak run (the committed counts
@@ -39,17 +42,17 @@ use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 use stonefly_domain::probe::{
     CadenceIrregular, Check, CheckKind, CheckSet, CheckSeverities, EndpointState, FailureKind,
-    FetchFailure, Judging, LatencyHigh, Level, LiveEdge, ManifestInvalid, ManifestUnreachable,
-    Observations, PlaylistStalled, ProductionRate, ReadOutcome, RenditionMissing, RenditionRead,
-    RenditionSnapshot, SegmentExceedsTarget, SegmentMissing, SegmentSlow, Severity, SpecBreach,
-    SpecWarning, Status, StatusChange, StreamEnded, TargetDurationInflated, Thresholds,
-    TimestampsAhead, WindowShort,
+    FetchFailure, Judging, LadderOutcome, LadderRead, LadderSnapshot, LatencyHigh, Level, LiveEdge,
+    ManifestInvalid, ManifestUnreachable, Observations, PlaylistStalled, ProductionRate,
+    ReadOutcome, RenditionMissing, RenditionRead, RenditionSnapshot, SegmentExceedsTarget,
+    SegmentMissing, SegmentSlow, Severity, SpecBreach, SpecWarning, Status, StatusChange,
+    StreamEnded, TargetDurationInflated, Thresholds, TimestampsAhead, WindowShort,
 };
 use support::sim::{
     ClockStep, Origin, Pacing, Served, Slow, Spread, agent_reads, agent_reads_paced,
     agent_reads_served, agent_reads_through, batches,
 };
-use support::{key, plus, secs, ts};
+use support::{key, plus, secs, snapshot, ts};
 
 fn epoch() -> Timestamp {
     ts("2026-11-23T10:00:00Z")
@@ -858,6 +861,119 @@ proptest! {
         let reads = agent_reads_paced(&origin, "v.m3u8", origin.segment * 2.0, 500.0, read_time, pacing);
         let reports = batches(epoch(), reads, batch_every, SignedDuration::ZERO);
         prop_assert_eq!(judged_both_ways(&reports, &severities), None);
+    }
+
+    #[test]
+    fn a_stream_whose_every_read_fails_is_never_up(
+        healthy in 0_u32..4,
+        failing in 1_u32..10,
+        renditions in 1_usize..4,
+        through_ladder in any::<bool>(),
+        interval in 0.5..9.0_f64,
+        kinds in prop::collection::vec(failure_kind(), 1..5),
+        severities in severities_demoting_availability(),
+    ) {
+        // Good reads first (none at all included), then every read failing: every rendition's
+        // and, through a ladder, the multivariant playlist's too. Once every playlist has
+        // failed as many reads in a row as the availability checks warn at, the stream is
+        // never up, whatever the severities: unknown, or down or degraded by a check they did
+        // not demote. With no good read at all it was never up.
+        let checks = CheckSet::transport();
+        let thresholds = Thresholds::default();
+        let judging = Judging { checks: &checks, thresholds: &thresholds, severities: &severities };
+        let names: Vec<String> = (0..renditions).map(|n| format!("r{n}.m3u8")).collect();
+        let mut state = EndpointState::new();
+        let mut kind = kinds.iter().cycle();
+        for step in 0..healthy {
+            let at = plus(epoch(), 6.0 * f64::from(step));
+            state.apply(&step_report(through_ladder, &names, at, Ok(10 + u64::from(step))), &judging);
+        }
+        let from = 6.0 * f64::from(healthy);
+        for step in 1..=failing {
+            let at = plus(epoch(), from + interval * f64::from(step - 1));
+            let failure = *kind.next().unwrap();
+            state.apply(&step_report(through_ladder, &names, at, Err(failure)), &judging);
+            if healthy == 0 || step >= thresholds.unreachable_warn_after {
+                prop_assert_ne!(
+                    state.status(),
+                    Status::Up,
+                    "{} failed reads in a row after {} good ones: {}",
+                    step,
+                    healthy,
+                    state.reason()
+                );
+            }
+        }
+    }
+}
+
+/// How a read can fail.
+fn failure_kind() -> impl Strategy<Value = FailureKind> {
+    prop::sample::select(vec![
+        FailureKind::HttpStatus(404),
+        FailureKind::HttpStatus(503),
+        FailureKind::Timeout,
+        FailureKind::Invalid,
+        FailureKind::Network,
+    ])
+}
+
+/// [`severities`], with both availability checks demoted to advisories half the time: only
+/// then can the results of a stream whose every read fails add up to up, which the derive step
+/// must refuse.
+fn severities_demoting_availability() -> impl Strategy<Value = CheckSeverities> {
+    (severities(), any::<bool>()).prop_map(|(severities, demote)| {
+        if !demote {
+            return severities;
+        }
+        let mut overrides = severities.overrides().clone();
+        overrides.insert(CheckKind::ManifestUnreachable, Severity::Advisory);
+        overrides.insert(CheckKind::ManifestInvalid, Severity::Advisory);
+        CheckSeverities::new(overrides)
+    })
+}
+
+/// One reload of every playlist at `at`: through a ladder, its read first (listing `names`
+/// when it reads), then each rendition's in turn. Every read lists `Ok(sequence)` as its newest
+/// segment, or every read fails as `Err(kind)`.
+fn step_report(
+    through_ladder: bool,
+    names: &[String],
+    at: Timestamp,
+    read: Result<u64, FailureKind>,
+) -> Observations {
+    let failure = |kind: FailureKind| FetchFailure::new(kind, "synthetic");
+    let ladder_reads = through_ladder
+        .then(|| LadderRead {
+            started_at: at,
+            outcome: match read {
+                Ok(_) => LadderOutcome::Ok(LadderSnapshot {
+                    renditions: names.iter().map(|name| key(name)).collect(),
+                    spec_warnings: Vec::new(),
+                }),
+                Err(kind) => LadderOutcome::Failed(failure(kind)),
+            },
+        })
+        .into_iter()
+        .collect();
+    let rendition_reads = names
+        .iter()
+        .zip(1_u32..)
+        .map(|(name, n)| RenditionRead {
+            rendition: key(name),
+            started_at: plus(at, 0.01 * f64::from(n)),
+            elapsed: secs(0.1),
+            outcome: match read {
+                Ok(sequence) => ReadOutcome::Ok(snapshot(sequence)),
+                Err(kind) => ReadOutcome::Failed(failure(kind)),
+            },
+        })
+        .collect();
+    Observations {
+        ladder_reads,
+        rendition_reads,
+        clock_offset: Some(SignedDuration::ZERO),
+        ..Observations::default()
     }
 }
 

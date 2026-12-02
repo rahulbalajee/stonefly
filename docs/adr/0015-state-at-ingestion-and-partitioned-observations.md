@@ -102,16 +102,19 @@ step, logged and counted in `stonefly_state_memory_resets_total{cause="config_ch
 source="config"}`. The same transaction moves the assignment's generation on (ADR 0013), so
 reports of sessions still running the old configuration, a batch in flight included, are
 fenced instead of being judged into the fresh memory; the agent restarts the session on the
-new assignment. Probe-relevant (`Endpoint::probes_differently`) are:
+new assignment. Probe-relevant (`Endpoint::probing_change`) are:
 
 - the source: its kind and its configuration, the stream URL among them. Another URL may be
   another stream, origin or CDN, and nothing tells the server when it is not, so sequence
   numbers, lag history and failure runs read from the old one say nothing of it;
 - the format: another reader, another snapshot (fixed when the endpoint is created today, and
   listed so that an update path added later cannot miss it);
-- the probe profile: it decides which renditions are read and every threshold the memory was
-  judged against, and one profile's verdicts over another's history is how a Light profile
-  once counted renditions it never read.
+- the probe profile's kind: it decides which renditions are read and every threshold the
+  memory was judged against, and one profile's verdicts over another's history is how a Light
+  profile once counted renditions it never read.
+
+A move between two probe profiles of one kind, like a change of a profile's severities, is
+judgement only and skips this reset: ADR 0022.
 
 Not probe-relevant, so the measurements and the generation stay: the name and labels (what
 people call and group it), `enabled` (disabling stops the reports, and the staleness pass

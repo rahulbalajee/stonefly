@@ -11,6 +11,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
 use stonefly_application::monitoring::{CreateProbeProfile, UpdateProbeProfile};
+use stonefly_application::ports::Page;
 use stonefly_domain::monitoring::{
     NamedProbeProfile, ProbeProfileDescription, ProbeProfileId, ProbeProfileName,
     parse_check_severities,
@@ -26,8 +27,8 @@ use crate::auth::{Authenticated, Authorized, ProbeProfilesWrite};
 use crate::channels::created;
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiPath, ApiQuery};
-use crate::fields::VersionParam;
-use crate::problems::{CreateProblems, DeleteProblems, GetProblems, UpdateProblems};
+use crate::fields::{VersionParam, next_cursor, page_request};
+use crate::problems::{CreateProblems, DeleteProblems, GetProblems, ListProblems, UpdateProblems};
 use crate::state::AppState;
 use crate::status::SeverityDto;
 
@@ -138,6 +139,36 @@ impl From<NamedProbeProfile> for ProbeProfileResponse {
                 .collect(),
         }
     }
+}
+
+/// One page of probe profiles: the built-ins first, then the tenant's own, oldest first.
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct ProbeProfilePage {
+    items: Vec<ProbeProfileResponse>,
+    /// Pass as `cursor` for the next page; null on the last page.
+    next_cursor: Option<String>,
+}
+
+impl From<Page<NamedProbeProfile>> for ProbeProfilePage {
+    fn from(page: Page<NamedProbeProfile>) -> Self {
+        Self {
+            next_cursor: next_cursor(&page),
+            items: page
+                .items
+                .into_iter()
+                .map(ProbeProfileResponse::from)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct ProbeProfileListParams {
+    /// Page size, 1 to 200. Default 50.
+    limit: Option<u32>,
+    /// The `next_cursor` of the previous page.
+    cursor: Option<String>,
 }
 
 /// Check severities as sent: each kind's name to a severity. A name that is no check kind is
@@ -254,20 +285,25 @@ impl From<CheckKind> for CheckKindInfoResponse {
 }
 
 /// The probe profiles an endpoint can select: the three built-ins, lightest first, then the
-/// tenant's own, oldest first.
+/// tenant's own, oldest first. Paged like the other lists; the built-ins open the first page.
 #[utoipa::path(
     get,
     path = "/probe-profiles",
     tag = "probe_profiles",
     operation_id = "listProbeProfiles",
-    responses((status = 200, description = "Every probe profile", body = Vec<ProbeProfileResponse>), GetProblems)
+    params(ProbeProfileListParams),
+    responses((status = 200, description = "One page of probe profiles", body = ProbeProfilePage), ListProblems)
 )]
 pub(crate) async fn list_probe_profiles(
     State(state): State<AppState>,
     Authenticated(actor): Authenticated,
-) -> Result<Json<Vec<ProbeProfileResponse>>, ApiError> {
-    let profiles = state.probe_profiles.list(&actor).await?;
-    Ok(Json(profiles.into_iter().map(Into::into).collect()))
+    ApiQuery(params): ApiQuery<ProbeProfileListParams>,
+) -> Result<Json<ProbeProfilePage>, ApiError> {
+    let mut v = Validator::default();
+    let page = page_request(&mut v, params.limit, params.cursor.as_deref());
+    let page = v.finish(|| page)?;
+    let page = state.probe_profiles.list(&actor, page).await?;
+    Ok(Json(page.into()))
 }
 
 /// Create a probe profile of the tenant's own: a built-in kind's probing, judged by its own

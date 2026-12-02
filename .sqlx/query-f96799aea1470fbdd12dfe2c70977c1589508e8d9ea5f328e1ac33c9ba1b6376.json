@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select stored.kind as stored_kind, taken.kind as taken_kind\n           from endpoints e\n           join probe_profiles stored on stored.id = e.probe_profile_id\n           join probe_profiles taken on taken.id = $3\n          where e.tenant_id = $1 and e.id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "stored_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "probe_profiles",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "taken_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "probe_profiles",
+            "name": "kind"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "f96799aea1470fbdd12dfe2c70977c1589508e8d9ea5f328e1ac33c9ba1b6376"
+}

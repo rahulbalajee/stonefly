@@ -2598,18 +2598,47 @@
         "tags": [
           "probe_profiles"
         ],
-        "summary": "The probe profiles an endpoint can select: the three built-ins, lightest first, then the\ntenant's own, oldest first.",
+        "summary": "The probe profiles an endpoint can select: the three built-ins, lightest first, then the\ntenant's own, oldest first. Paged like the other lists; the built-ins open the first page.",
         "operationId": "listProbeProfiles",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 200. Default 50.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "The `next_cursor` of the previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
-            "description": "Every probe profile",
+            "description": "One page of probe profiles",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/ProbeProfile"
-                  }
+                  "$ref": "#/components/schemas/ProbeProfilePage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -2634,8 +2663,8 @@
               }
             }
           },
-          "404": {
-            "description": "No such resource in the caller's tenant",
+          "422": {
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -5045,6 +5074,28 @@
           "standard",
           "full"
         ]
+      },
+      "ProbeProfilePage": {
+        "type": "object",
+        "description": "One page of probe profiles: the built-ins first, then the tenant's own, oldest first.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProbeProfile"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `cursor` for the next page; null on the last page."
+          }
+        }
       },
       "ProbeTest": {
         "type": "object",

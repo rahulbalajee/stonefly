@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 
 use jiff::SignedDuration;
 
+pub(super) use availability::run_warns;
 pub use availability::{ManifestInvalid, ManifestUnreachable, RenditionMissing};
 pub use cadence::CadenceIrregular;
 pub use ended::StreamEnded;
@@ -105,7 +106,7 @@ fn per_rendition(
 
 /// [`per_rendition`] for a check that reports what a rendition's latest successful read showed,
 /// which holds only while its reads succeed: once its failures are a warning themselves
-/// ([`availability::run_warns`]), that read is no longer a current fact (an advisory from it
+/// ([`run_warns`]), that read is no longer a current fact (an advisory from it
 /// would present an old read as now), and the failures are the availability checks' to judge.
 /// Such a rendition reads unknown, which never hides a verdict on another one. One dropped
 /// request is no warning, so through it the verdict stands, and with it the result's `since`.
@@ -118,7 +119,7 @@ fn per_current_read(
     per_rendition(history, nothing_yet, |rendition| {
         let failing = rendition
             .failures()
-            .is_some_and(|run| availability::run_warns(run, thresholds));
+            .is_some_and(|run| run_warns(run, thresholds));
         if rendition.latest().is_some() && failing {
             return Some(Verdict::unknown(
                 "the latest reads of the playlist fail, so its last successful read is not \

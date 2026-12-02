@@ -1411,6 +1411,87 @@ async fn the_built_in_probe_profiles_are_listed() {
     insta::assert_json_snapshot!("probe_profiles", body);
 }
 
+#[tokio::test]
+async fn the_probe_profiles_are_listed_a_page_at_a_time_and_a_bad_page_is_refused_unquoted() {
+    let api = Api::new();
+    for name in ["Early", "Night", "Late"] {
+        probe_profile(&api, name).await;
+    }
+    let names = |page: &Value| -> Vec<String> {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|profile| profile["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let mut pages = Vec::new();
+    let mut path = "/api/v1/probe-profiles?limit=2".to_owned();
+    loop {
+        let (response, page, _) = api.call(Role::Viewer, request("GET", &path, None)).await;
+        assert_eq!(response.status(), StatusCode::OK, "{page}");
+        pages.push(names(&page));
+        let Some(cursor) = page["next_cursor"].as_str() else {
+            assert_eq!(page["next_cursor"], Value::Null);
+            break;
+        };
+        assert!(pages.len() < 10, "the walk repeats itself: {pages:?}");
+        path = format!("/api/v1/probe-profiles?limit=2&cursor={cursor}");
+    }
+    assert_eq!(
+        pages,
+        [
+            vec!["light", "standard"],
+            vec!["full", "Early"],
+            vec!["Night", "Late"]
+        ]
+    );
+    // Without a limit, a page holds 50.
+    let (_, all, _) = api
+        .call(Role::Viewer, request("GET", "/api/v1/probe-profiles", None))
+        .await;
+    assert_eq!(names(&all).len(), 6);
+
+    let forged = "not-a-cursor-we-issued";
+    for (query, field, sent) in [
+        ("limit=0", "limit", None),
+        ("limit=201", "limit", Some("201")),
+        ("limit=200", "", None),
+        ("limit=1", "", None),
+        (&format!("cursor={forged}") as &str, "cursor", Some(forged)),
+    ] {
+        let (response, body, _) = api
+            .call(
+                Role::Viewer,
+                request("GET", &format!("/api/v1/probe-profiles?{query}"), None),
+            )
+            .await;
+        if field.is_empty() {
+            assert_eq!(response.status(), StatusCode::OK, "{query}: {body}");
+            continue;
+        }
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{query}: {body}"
+        );
+        assert_eq!(problem_code(&body), "validation_failed", "{query}");
+        assert_eq!(
+            body["errors"].as_array().unwrap().len(),
+            1,
+            "{query}: {body}"
+        );
+        assert_eq!(body["errors"][0]["field"], field, "{query}");
+        if field == "limit" {
+            assert_eq!(body["errors"][0]["reason"], "must be 1 to 200", "{query}");
+        }
+        if let Some(sent) = sent {
+            assert!(!body.to_string().contains(sent), "{query}: {body}");
+        }
+    }
+}
+
 fn probe_profile_body(name: &str) -> Value {
     json!({
         "name": name,
@@ -1456,13 +1537,14 @@ async fn a_probe_profile_is_created_with_its_overrides_only_and_listed_after_the
     let (_, listed, _) = api
         .call(Role::Viewer, request("GET", "/api/v1/probe-profiles", None))
         .await;
-    let names: Vec<_> = listed
+    let names: Vec<_> = listed["items"]
         .as_array()
         .unwrap()
         .iter()
         .map(|profile| profile["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["light", "standard", "full", "Wall clock"]);
+    assert_eq!(listed["next_cursor"], Value::Null);
     let entries = api.store.audit_entries();
     let entry = entries.last().unwrap();
     assert_eq!(entry.action, "probe_profile.created");
@@ -1686,7 +1768,7 @@ async fn another_tenants_probe_profile_is_neither_seen_nor_used() {
         .await;
 
     assert_eq!(read.status(), StatusCode::NOT_FOUND);
-    assert_eq!(listed.as_array().unwrap().len(), 3, "{listed}");
+    assert_eq!(listed["items"].as_array().unwrap().len(), 3, "{listed}");
     assert_eq!(used.status(), StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["errors"][0]["field"], "probe_profile_id");
 }
@@ -1743,6 +1825,7 @@ async fn the_openapi_document_describes_the_new_routes_and_write_only_secrets() 
         }
     }
     for (path, method, operation) in [
+        ("/api/v1/probe-profiles", "get", "listProbeProfiles"),
         ("/api/v1/probe-profiles", "post", "createProbeProfile"),
         ("/api/v1/probe-profiles/{id}", "patch", "updateProbeProfile"),
         (
@@ -1769,6 +1852,7 @@ async fn the_openapi_document_describes_the_new_routes_and_write_only_secrets() 
             &["kind", "default_severity", "description"][..],
         ),
         ("ProbeProfile", &["version", "check_severities"][..]),
+        ("ProbeProfilePage", &["items", "next_cursor"][..]),
     ] {
         for field in fields {
             assert!(
@@ -1780,6 +1864,22 @@ async fn the_openapi_document_describes_the_new_routes_and_write_only_secrets() 
     assert!(
         schemas["UpdateProbeProfile"]["properties"]["kind"].is_null(),
         "the kind is fixed once created"
+    );
+    // The probe profiles are paged like every other tenant-owned list.
+    let params: Vec<_> = doc["paths"]["/api/v1/probe-profiles"]["get"]["parameters"]
+        .as_array()
+        .map(|params| {
+            params
+                .iter()
+                .map(|param| param["name"].as_str().unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(params, ["limit", "cursor"]);
+    assert_eq!(
+        doc["paths"]["/api/v1/probe-profiles"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["$ref"],
+        "#/components/schemas/ProbeProfilePage"
     );
     let input = doc["components"]["schemas"]["CredentialInput"].to_string();
     assert!(input.contains("\"writeOnly\":true"), "{input}");

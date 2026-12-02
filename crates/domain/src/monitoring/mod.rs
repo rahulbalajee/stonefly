@@ -30,7 +30,7 @@ pub use credential::{
     Credential, CredentialKind, CredentialSummary, MAX_NAME_LEN, NameError, RESERVED_HEADERS,
     StaticCredential, check_cookie_name, check_header_name, check_query_name,
 };
-pub use endpoint::{Endpoint, EndpointChanges, NewEndpoint, StoredEndpoint};
+pub use endpoint::{Endpoint, EndpointChanges, NewEndpoint, ProbingChange, StoredEndpoint};
 pub use ids::{AuthProfileId, ChannelId, EndpointId, ProbeProfileId};
 pub use labels::{LabelKey, LabelSelector, LabelValue, Labels};
 pub use names::{AuthProfileName, ChannelName, EndpointName, ProbeProfileName};

@@ -2,7 +2,9 @@ use async_trait::async_trait;
 use jiff_sqlx::ToSqlx;
 use sqlx::{PgConnection, PgPool};
 use stonefly_application::audit::AuditEntry;
-use stonefly_application::ports::{ProbeProfileRepository, RepoError, WriteOutcome};
+use stonefly_application::ports::{
+    Page, PageRequest, ProbeProfileRepository, RepoError, WriteOutcome,
+};
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{
     NamedProbeProfile, ProbeProfileDescription, ProbeProfileId, ProbeProfileName,
@@ -13,7 +15,9 @@ use uuid::Uuid;
 
 use crate::audit;
 use crate::error::{corrupt, map_sqlx};
-use crate::rows::{severities_from_json, severities_to_json, violates};
+use crate::rows::{
+    fetch_limit, page, severities_from_json, severities_to_json, severities_written, violates,
+};
 
 const LIVE_NAME: &str = "probe_profiles_live_name";
 
@@ -79,22 +83,42 @@ fn version_check(current: Option<i64>, expected: i64) -> Option<WriteOutcome> {
 
 #[async_trait]
 impl ProbeProfileRepository for PgProbeProfileRepository {
-    /// The built-ins first, lightest first (their fixed ids sort that way), then the tenant's.
-    async fn list(&self, tenant: TenantId) -> Result<Vec<NamedProbeProfile>, RepoError> {
-        sqlx::query_as!(
+    /// The built-ins first, lightest first (their fixed ids sort that way), then the tenant's
+    /// in id order: the order of the pair (not a built-in, id). Nothing makes a tenant's id sort
+    /// after a built-in's, so the cursor's side of that pair is read from the table: on a
+    /// built-in, the page goes on with the built-ins after it and then the tenant's own; on any
+    /// other id (one of the tenant's, deleted since or not), with the tenant's own after it.
+    /// Only the built-ins are looked up, so another tenant's id reads like any id that is no
+    /// built-in.
+    async fn list(
+        &self,
+        tenant: TenantId,
+        request: PageRequest,
+    ) -> Result<Page<NamedProbeProfile>, RepoError> {
+        let rows = sqlx::query_as!(
             ProbeProfileRow,
             "select id, tenant_id, name, description, kind, builtin, check_severities, version
                from probe_profiles
               where (tenant_id is null or tenant_id = $1) and deleted_at is null
-              order by builtin desc, id",
+                and ($2::uuid is null
+                     or (not builtin, id)
+                        > (not exists (select 1 from probe_profiles cursor_row
+                                        where cursor_row.builtin and cursor_row.id = $2),
+                           $2))
+              order by not builtin, id
+              limit $3",
             tenant.as_uuid(),
+            request.after,
+            fetch_limit(request.limit),
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(map_sqlx)?
-        .into_iter()
-        .map(NamedProbeProfile::try_from)
-        .collect()
+        .map_err(map_sqlx)?;
+        let rows = rows
+            .into_iter()
+            .map(|row| Ok((row.id, NamedProbeProfile::try_from(row)?)))
+            .collect::<Result<Vec<_>, RepoError>>()?;
+        Ok(page(rows, request.limit))
     }
 
     async fn get(
@@ -167,8 +191,8 @@ impl ProbeProfileRepository for PgProbeProfileRepository {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         // NO KEY UPDATE: endpoint writes that name the profile hold it FOR KEY SHARE, and a
         // change of judgement need not wait for them, nor they for it. Only a delete must.
-        let current = sqlx::query_scalar!(
-            "select version from probe_profiles
+        let current = sqlx::query!(
+            "select version, check_severities from probe_profiles
               where tenant_id = $1 and id = $2 and deleted_at is null
               for no key update",
             tenant.as_uuid(),
@@ -177,24 +201,32 @@ impl ProbeProfileRepository for PgProbeProfileRepository {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        if let Some(outcome) = version_check(current, expected_version) {
+        if let Some(outcome) =
+            version_check(current.as_ref().map(|row| row.version), expected_version)
+        {
             return Ok(outcome);
         }
+        let severities = current
+            .map(|row| severities_written(&row.check_severities, profile.check_severities()))
+            .transpose()?
+            .flatten();
         if builtin_name(&mut tx, profile.name()).await? {
             return Ok(WriteOutcome::NameTaken);
         }
         // Scoped by tenant again, after the lock that already was. The kind is not written:
         // it is fixed (the table refuses a change), so nothing an agent fetches changes, and
-        // no assignment or stored measurement is touched.
+        // no assignment or stored measurement is touched. The severities are written only when
+        // they change, and then keep what this build cannot read (`severities_written`).
         let updated = sqlx::query!(
             "update probe_profiles
-                set name = $3, description = $4, check_severities = $5, version = $6
+                set name = $3, description = $4,
+                    check_severities = coalesce($5, check_severities), version = $6
               where tenant_id = $1 and id = $2 and deleted_at is null",
             tenant.as_uuid(),
             profile.id().as_uuid(),
             profile.name().as_str(),
             profile.description().as_str(),
-            severities_to_json(profile.check_severities()),
+            severities,
             profile.version(),
         )
         .execute(&mut *tx)

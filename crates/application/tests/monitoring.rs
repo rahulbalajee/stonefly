@@ -168,7 +168,7 @@ async fn a_viewer_reads_configuration_but_cannot_change_it() {
 
     h.channels.get(&viewer(), channel.id()).await.unwrap();
     h.auth.get(&viewer(), profile.id()).await.unwrap();
-    h.probes.list(&viewer()).await.unwrap();
+    h.probes.list(&viewer(), first_page()).await.unwrap();
 
     assert_forbidden(
         h.channels
@@ -1619,9 +1619,9 @@ async fn a_profile_s_hosts_cannot_be_narrowed_under_an_endpoint_using_it() {
 async fn the_three_built_in_probe_profiles_are_listed() {
     let h = harness();
 
-    let profiles = h.probes.list(&viewer()).await.unwrap();
+    let profiles = h.probes.list(&viewer(), first_page()).await.unwrap();
 
-    let ids: Vec<_> = profiles.iter().map(|p| p.id()).collect();
+    let ids: Vec<_> = profiles.items.iter().map(|p| p.id()).collect();
     assert_eq!(
         ids,
         [

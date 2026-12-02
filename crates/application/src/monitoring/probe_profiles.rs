@@ -10,7 +10,7 @@ use stonefly_domain::probe::{CheckKind, CheckSeverities, ProfileKind};
 
 use super::{Fields, details, written};
 use crate::AppError;
-use crate::ports::{Clock, IdGenerator, ProbeProfileRepository};
+use crate::ports::{Clock, IdGenerator, Page, PageRequest, ProbeProfileRepository};
 
 #[derive(Debug)]
 pub struct CreateProbeProfile {
@@ -67,9 +67,13 @@ impl ProbeProfileService {
         }
     }
 
-    pub async fn list(&self, actor: &Actor) -> Result<Vec<NamedProbeProfile>, AppError> {
+    pub async fn list(
+        &self,
+        actor: &Actor,
+        page: PageRequest,
+    ) -> Result<Page<NamedProbeProfile>, AppError> {
         actor.require(Permission::ChannelsRead)?;
-        Ok(self.profiles.list(actor.tenant()).await?)
+        Ok(self.profiles.list(actor.tenant(), page).await?)
     }
 
     pub async fn get(

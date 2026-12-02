@@ -2,46 +2,49 @@
 source: crates/api/tests/monitoring.rs
 expression: body
 ---
-[
-  {
-    "builtin": true,
-    "check_severities": {},
-    "description": "Top and bottom rendition, one segment a minute from the lowest. For fleet-wide coverage at the least CDN egress.",
-    "id": "00000000-0000-0000-0000-000000000b01",
-    "kind": "light",
-    "name": "light",
-    "renditions": "top_and_bottom",
-    "segment_sampling": {
-      "interval_seconds": 60,
-      "mode": "lowest_every"
+{
+  "items": [
+    {
+      "builtin": true,
+      "check_severities": {},
+      "description": "Top and bottom rendition, one segment a minute from the lowest. For fleet-wide coverage at the least CDN egress.",
+      "id": "00000000-0000-0000-0000-000000000b01",
+      "kind": "light",
+      "name": "light",
+      "renditions": "top_and_bottom",
+      "segment_sampling": {
+        "interval_seconds": 60,
+        "mode": "lowest_every"
+      },
+      "version": 1
     },
-    "version": 1
-  },
-  {
-    "builtin": true,
-    "check_severities": {},
-    "description": "Every rendition, one segment per rendition a minute, staggered. The default.",
-    "id": "00000000-0000-0000-0000-000000000b02",
-    "kind": "standard",
-    "name": "standard",
-    "renditions": "all",
-    "segment_sampling": {
-      "interval_seconds": 60,
-      "mode": "each_rendition_every"
+    {
+      "builtin": true,
+      "check_severities": {},
+      "description": "Every rendition, one segment per rendition a minute, staggered. The default.",
+      "id": "00000000-0000-0000-0000-000000000b02",
+      "kind": "standard",
+      "name": "standard",
+      "renditions": "all",
+      "segment_sampling": {
+        "interval_seconds": 60,
+        "mode": "each_rendition_every"
+      },
+      "version": 1
     },
-    "version": 1
-  },
-  {
-    "builtin": true,
-    "check_severities": {},
-    "description": "Every rendition, every new segment. For premium events.",
-    "id": "00000000-0000-0000-0000-000000000b03",
-    "kind": "full",
-    "name": "full",
-    "renditions": "all",
-    "segment_sampling": {
-      "mode": "every_new_segment"
-    },
-    "version": 1
-  }
-]
+    {
+      "builtin": true,
+      "check_severities": {},
+      "description": "Every rendition, every new segment. For premium events.",
+      "id": "00000000-0000-0000-0000-000000000b03",
+      "kind": "full",
+      "name": "full",
+      "renditions": "all",
+      "segment_sampling": {
+        "mode": "every_new_segment"
+      },
+      "version": 1
+    }
+  ],
+  "next_cursor": null
+}

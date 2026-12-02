@@ -194,6 +194,45 @@ describe("adding a stream", () => {
     expect(within(endpoints).getByText("CDN token")).toBeInTheDocument();
   });
 
+  it("offers every probe profile, the tenant's own on a later page of the list too", async () => {
+    const fake = new FakeApi();
+    fake.pageSize = 2;
+    fake.addProbeProfile("Wall clock");
+    render(fake, "/streams/new");
+
+    const first = await screen.findByRole("group", { name: "Endpoint 1" });
+    const select = within(first).getByRole("combobox", { name: "Probe profile" });
+    await waitFor(() => expect(select).toHaveValue(STANDARD_PROFILE_ID));
+    expect(
+      within(select)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["Light", "Standard", "Full", "Wall clock"]);
+    expect(sent(fake, "GET", "/api/v1/probe-profiles")).toHaveLength(2);
+  });
+
+  it("offers a probe profile created elsewhere when the form is opened again", async () => {
+    const fake = new FakeApi();
+    const { router } = render(fake, "/streams/new");
+    const select = async () =>
+      within(await screen.findByRole("group", { name: "Endpoint 1" })).getByRole("combobox", {
+        name: "Probe profile",
+      });
+    await waitFor(async () => expect(await select()).toHaveValue(STANDARD_PROFILE_ID));
+
+    // Tenants write probe profiles, so a list read an hour ago may lack one.
+    fake.addProbeProfile("Wall clock");
+    await router.navigate({ to: "/" });
+    await screen.findByText("No streams are monitored yet");
+    await router.navigate({ to: "/streams/new" });
+
+    await waitFor(async () =>
+      expect(
+        within(await select()).getByRole("option", { name: "Wall clock" }),
+      ).toBeInTheDocument(),
+    );
+  });
+
   it("asks for what is missing without calling the API", async () => {
     const fake = new FakeApi();
     const user = userEvent.setup();
@@ -306,6 +345,26 @@ describe("editing a stream", () => {
       await user.type(field, name);
     }
   }
+
+  it("shows an endpoint's own probe profile from a later page of the list as chosen", async () => {
+    const fake = new FakeApi();
+    fake.pageSize = 2;
+    const own = fake.addProbeProfile("Wall clock", "full");
+    const { channel, endpoints } = fake.addChannel("Example Sports 1", {}, [
+      { name: "primary", url: "https://origin.example.com/live/master.m3u8" },
+    ]);
+    const [endpoint] = endpoints;
+    if (endpoint === undefined) throw new Error("seeded without an endpoint");
+    fake.editEndpoint(endpoint.id, { probe_profile_id: own.id });
+    render(fake, `/streams/${channel.id}/edit`);
+
+    const first = await screen.findByRole("group", { name: "Endpoint 1" });
+    const select = within(first).getByRole<HTMLSelectElement>("combobox", {
+      name: "Probe profile",
+    });
+    await waitFor(() => expect(select.selectedOptions[0]?.textContent).toBe("Wall clock"));
+    expect(select).toHaveValue(own.id);
+  });
 
   it("swaps two endpoints' names in one save", async () => {
     const { fake, channel, endpoints } = seeded();

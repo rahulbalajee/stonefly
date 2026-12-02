@@ -7,7 +7,7 @@
  */
 
 import { infiniteQueryOptions, type QueryKey, queryOptions, useQuery } from "@tanstack/react-query";
-import type { ApiClient, AuthProfile, Endpoint, Permission } from "./client";
+import type { ApiClient, AuthProfile, Endpoint, Permission, ProbeProfile } from "./client";
 import { unwrap } from "./client";
 import { useApiClient } from "./context";
 import { STATUS_READ, useMe } from "./queries";
@@ -32,6 +32,7 @@ export const monitoringKeys = {
   authProfileAll: ["auth-profiles", "all"] as const,
   authProfile: (id: string) => ["auth-profiles", "detail", id] as const,
   probeProfiles: ["probe-profiles"] as const,
+  probeProfileAll: ["probe-profiles", "all"] as const,
 
   /**
    * Status reads. Everything under `status` is what the live event stream keeps current, and
@@ -196,12 +197,24 @@ export const authProfileQuery = (api: ApiClient, id: string) =>
       unwrap(await api.GET("/api/v1/auth-profiles/{id}", { params: { path: { id } }, signal })),
   });
 
-/** The built-in probe profiles change only with a server release. */
+/**
+ * Every probe profile, for choosing one on an endpoint and naming it in tables: the built-ins,
+ * then the tenant's own. Tenants write their own, so it is read as fresh as the auth profiles.
+ */
 export const probeProfilesQuery = (api: ApiClient) =>
   queryOptions({
-    queryKey: monitoringKeys.probeProfiles,
-    queryFn: async ({ signal }) => unwrap(await api.GET("/api/v1/probe-profiles", { signal })),
-    staleTime: 60 * 60_000,
+    queryKey: monitoringKeys.probeProfileAll,
+    queryFn: ({ signal }): Promise<ProbeProfile[]> =>
+      allPages(async (cursor) =>
+        unwrap(
+          await api.GET("/api/v1/probe-profiles", {
+            params: {
+              query: { limit: FULL_PAGE_SIZE, ...(cursor === undefined ? {} : { cursor }) },
+            },
+            signal,
+          }),
+        ),
+      ),
   });
 
 export function useProbeProfiles() {

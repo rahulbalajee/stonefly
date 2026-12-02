@@ -11,7 +11,8 @@ use stonefly_domain::monitoring::{
     ChannelChanges, ChannelId, ChannelName, Credential, CredentialKind, CredentialSummary,
     Endpoint, EndpointChanges, EndpointId, EndpointName, EndpointSource, LabelSelector, Labels,
     NamedProbeProfile, NewAuthProfile, NewChannel, NewEndpoint, PlaybackUrl, ProbeProfileId,
-    SourceKind, StaticCredential, StoredAuthProfile, StoredEndpoint, StreamFormat, UrlDifferences,
+    ProbingChange, SourceKind, StaticCredential, StoredAuthProfile, StoredEndpoint, StreamFormat,
+    UrlDifferences,
 };
 use stonefly_domain::probe::{ProbeProfile, ProfileKind};
 use uuid::Uuid;
@@ -902,11 +903,13 @@ fn an_endpoint_change_bumps_the_version_and_a_no_op_does_not() {
 
 /// Only what decides which stream is read and how it is judged makes an update start the
 /// endpoint's measurements afresh: the source (its URL) and the probe profile (the format is
-/// fixed at creation). A new name, labels, `enabled` or auth profile keeps them.
+/// fixed at creation). A new name, labels, `enabled` or auth profile keeps them. A new probe
+/// profile alone is told apart from a new source, because it probes differently only when
+/// the profiles' kinds differ.
 #[test]
 fn only_a_new_source_or_probe_profile_probes_an_endpoint_differently() {
     let original = endpoint();
-    assert!(!original.probes_differently(&original));
+    assert_eq!(original.probing_change(&original), None);
     let after = |changes: EndpointChanges| original.apply(changes, t(5)).unwrap();
     let kept = [
         EndpointChanges {
@@ -928,29 +931,66 @@ fn only_a_new_source_or_probe_profile_probes_an_endpoint_differently() {
     ];
     for changes in kept {
         let next = after(changes.clone());
-        assert!(!original.probes_differently(&next), "{changes:?}");
+        assert_eq!(original.probing_change(&next), None, "{changes:?}");
     }
+    let new_url = || {
+        Some(EndpointSource::Static {
+            url: PlaybackUrl::parse("https://cdn.example.com/live.m3u8?token=new").unwrap(),
+        })
+    };
     let afresh = [
-        EndpointChanges {
-            source: Some(EndpointSource::Static {
-                url: PlaybackUrl::parse("https://cdn.example.com/live.m3u8?token=new").unwrap(),
-            }),
-            ..EndpointChanges::default()
-        },
-        EndpointChanges {
-            probe_profile_id: Some(ProbeProfileId::FULL),
-            ..EndpointChanges::default()
-        },
+        (
+            EndpointChanges {
+                source: new_url(),
+                ..EndpointChanges::default()
+            },
+            ProbingChange::Reads,
+        ),
+        (
+            EndpointChanges {
+                probe_profile_id: Some(ProbeProfileId::FULL),
+                ..EndpointChanges::default()
+            },
+            ProbingChange::Profile,
+        ),
+        // A new URL in the same update probes differently whatever the profiles.
+        (
+            EndpointChanges {
+                source: new_url(),
+                probe_profile_id: Some(ProbeProfileId::FULL),
+                ..EndpointChanges::default()
+            },
+            ProbingChange::Reads,
+        ),
     ];
-    for changes in afresh {
+    for (changes, change) in afresh {
         let next = after(changes.clone());
-        assert!(original.probes_differently(&next), "{changes:?}");
+        assert_eq!(original.probing_change(&next), Some(change), "{changes:?}");
         // A rename in the same update does not hide it.
         let renamed = after(EndpointChanges {
             name: Some(EndpointName::parse("backup").unwrap()),
             ..changes
         });
-        assert!(original.probes_differently(&renamed));
+        assert_eq!(original.probing_change(&renamed), Some(change));
+    }
+}
+
+/// Profiles of one kind fetch alike and differ in check severities only, so a move between
+/// them probes no differently; a move to another kind, or a new source, does.
+#[test]
+fn a_new_probe_profile_probes_differently_only_when_its_kind_differs() {
+    for from in ProfileKind::ALL {
+        for to in ProfileKind::ALL {
+            assert_eq!(
+                ProbingChange::Profile.probes_differently(from, to),
+                from != to,
+                "{from} to {to}"
+            );
+            assert!(
+                ProbingChange::Reads.probes_differently(from, to),
+                "{from} to {to}"
+            );
+        }
     }
 }
 

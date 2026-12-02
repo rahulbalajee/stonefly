@@ -27,8 +27,8 @@ use stonefly_domain::monitoring::{
     AllowedHosts, AuthProfile, AuthProfileId, AuthProfileName, Channel, ChannelChanges, ChannelId,
     ChannelName, Credential, CredentialSummary, Endpoint, EndpointChanges, EndpointId,
     EndpointName, EndpointSource, LabelSelector, Labels, NamedProbeProfile, NewAuthProfile,
-    NewChannel, NewEndpoint, PlaybackUrl, ProbeProfileId, StaticCredential, StoredAuthProfile,
-    StreamFormat,
+    NewChannel, NewEndpoint, PlaybackUrl, ProbeProfileId, ProbingChange, StaticCredential,
+    StoredAuthProfile, StreamFormat,
 };
 use stonefly_infra_crypto::{AesGcmCipher, LocalKey};
 use stonefly_infra_postgres::{
@@ -178,9 +178,10 @@ async fn the_migration_seeds_exactly_the_built_in_probe_profiles(pool: PgPool) {
     seed_tenants(&pool).await;
     let repo = PgProbeProfileRepository::new(pool.clone());
 
-    let listed = repo.list(tenant(HOME)).await.unwrap();
+    let listed = repo.list(tenant(HOME), first_page()).await.unwrap();
 
-    assert_eq!(listed, NamedProbeProfile::builtins());
+    assert_eq!(listed.items, NamedProbeProfile::builtins());
+    assert_eq!(listed.next_after, None);
     assert_eq!(
         repo.get(tenant(OTHER), ProbeProfileId::FULL).await.unwrap(),
         Some(NamedProbeProfile::builtin(
@@ -806,6 +807,7 @@ async fn another_tenant_can_neither_change_nor_delete_a_row(pool: PgPool) {
                 1,
                 &audit(201, tenant(OTHER), "x"),
                 Some(ProbeRestart {
+                    change: ProbingChange::Reads,
                     ids: &SequentialIds::default(),
                 }),
             )

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select id, tenant_id, name, description, kind, builtin, check_severities, version\n               from probe_profiles\n              where (tenant_id is null or tenant_id = $1) and deleted_at is null\n              order by builtin desc, id",
+  "query": "select id, tenant_id, name, description, kind, builtin, check_severities, version\n               from probe_profiles\n              where (tenant_id is null or tenant_id = $1) and deleted_at is null\n                and ($2::uuid is null\n                     or (not builtin, id)\n                        > (not exists (select 1 from probe_profiles cursor_row\n                                        where cursor_row.builtin and cursor_row.id = $2),\n                           $2))\n              order by not builtin, id\n              limit $3",
   "describe": {
     "columns": [
       {
@@ -94,7 +94,9 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "Uuid",
+        "Uuid",
+        "Int8"
       ]
     },
     "nullable": [
@@ -108,5 +110,5 @@
       false
     ]
   },
-  "hash": "f724baa6d348d2f67a3c6411f027abadf57158e89d44bdc81b725cb48adf06f7"
+  "hash": "bee1ae5e4c92194fa1d052ff80a5a315fc1e53ce061f3bec6e39e18d2d950ed1"
 }

@@ -181,7 +181,7 @@ fn judge_run(what: &str, run: &FailureRun, thresholds: &Thresholds) -> Verdict {
 /// playlist judged by its failures instead of by what its last successful read showed: one
 /// dropped request rates ok (failures warn from two in a row, ADR 0012), so that read's
 /// findings stand through it, with their `since`.
-pub(super) fn run_warns(run: &FailureRun, thresholds: &Thresholds) -> bool {
+pub(in crate::probe) fn run_warns(run: &FailureRun, thresholds: &Thresholds) -> bool {
     run.count >= thresholds.unreachable_warn_after || run.span() > thresholds.unreachable_fail_span
 }
 

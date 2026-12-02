@@ -451,6 +451,18 @@ impl EndpointRepository for InMemoryMonitoringStore {
         if state.endpoint_name_taken(endpoint) {
             return Ok(EndpointUpdate::plain(WriteOutcome::NameTaken));
         }
+        // As the database does, by the kinds of the profile left and the one taken.
+        let tenant = endpoint.tenant_id();
+        let kind = |id: ProbeProfileId| {
+            state
+                .visible_probe_profile(tenant, id.as_uuid())
+                .map(|profile| profile.kind())
+        };
+        let restart = restart.filter(|restart| {
+            kind(current.probe_profile_id())
+                .zip(kind(endpoint.probe_profile_id()))
+                .is_none_or(|(from, to)| restart.change.probes_differently(from, to))
+        });
         state.endpoints.insert(
             endpoint.id().as_uuid(),
             Row {
@@ -667,18 +679,39 @@ impl AuthProfileRepository for InMemoryMonitoringStore {
 
 #[async_trait]
 impl ProbeProfileRepository for InMemoryMonitoringStore {
-    async fn list(&self, tenant: TenantId) -> Result<Vec<NamedProbeProfile>, RepoError> {
+    /// In the order of the pair (not a built-in, id), as the database pages them: a cursor on a
+    /// built-in goes on with the built-ins after it, any other with the tenant's own after it.
+    async fn list(
+        &self,
+        tenant: TenantId,
+        request: PageRequest,
+    ) -> Result<Page<NamedProbeProfile>, RepoError> {
         self.ensure_available()?;
         let state = lock(&self.state);
-        let mut profiles = NamedProbeProfile::builtins();
-        profiles.extend(
-            state
-                .probe_profiles
-                .values()
-                .filter(|row| !row.deleted && row.value.tenant_id() == Some(tenant))
-                .map(|row| row.value.clone()),
-        );
-        Ok(profiles)
+        let builtins = NamedProbeProfile::builtins();
+        let after = request.after.map(|id| {
+            let builtin = builtins.iter().any(|profile| profile.id().as_uuid() == id);
+            (!builtin, id)
+        });
+        let own = state
+            .probe_profiles
+            .values()
+            .filter(|row| !row.deleted && row.value.tenant_id() == Some(tenant))
+            .map(|row| row.value.clone());
+        let rows = builtins
+            .into_iter()
+            .chain(own)
+            .map(|profile| ((!profile.is_builtin(), profile.id().as_uuid()), profile))
+            .filter(|(key, _)| after.is_none_or(|after| *key > after))
+            .map(|((_, id), profile)| (id, profile));
+        // The cursor is applied above, by the pair; `page` takes the first `limit` of the rest.
+        Ok(page(
+            rows,
+            PageRequest {
+                after: None,
+                limit: request.limit,
+            },
+        ))
     }
 
     async fn get(

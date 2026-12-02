@@ -137,6 +137,9 @@ dropped request is no warning, so through it an advisory stands with its `since`
 warnings follow the same rule, so a ladder over the agent's limit stays degraded through one
 failed ladder read.
 
+Tenant probe profiles, and what no severity can do (show up a stream with no successful read):
+ADR 0022.
+
 Advisories are the reason the live edge was split. Its two warnings are checks of their own:
 `timestamps_ahead` (the newest segment ends more than 1 segdur ahead of the clock) and
 `latency_high` (the lag held steady above 6 segdur; unknown while it grows, which is the live
