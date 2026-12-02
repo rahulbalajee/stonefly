@@ -778,3 +778,31 @@ async fn no_command_result_or_opened_channel_prints_a_secret() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_slack_secret_opens_whole_and_an_unknown_channel_opens_nothing() {
+    let s = services();
+    let chat = s
+        .channels
+        .create(&operator(), slack("Chat"))
+        .await
+        .unwrap()
+        .channel;
+    match opened(&s, &chat).await {
+        ChannelSecret::Slack { bot_token } => assert_eq!(bot_token.expose_secret(), BOT_TOKEN),
+        other => panic!("{other:?}"),
+    }
+    let unknown = NotificationChannelId::from_uuid(Uuid::from_u128(0xdead));
+    assert!(
+        s.secrets
+            .open(chat.tenant_id(), unknown)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Names are unique ignoring case; the refusal names the channel, never its secret.
+    match s.channels.create(&operator(), slack("CHAT")).await {
+        Err(AppError::Conflict(message)) => assert!(!message.contains("token"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+}
