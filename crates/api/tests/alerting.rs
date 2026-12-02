@@ -801,7 +801,7 @@ async fn notification_channels_of_each_kind_keep_their_secrets_out_of_every_resp
     texts.push(text);
     assert_eq!(chat["slack_channel"], "#noc-alerts");
 
-    let (status, hook, text) = api
+    let (status, hook, _) = api
         .send_checked(
             "POST",
             "/api/v1/notification-channels",

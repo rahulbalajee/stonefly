@@ -735,3 +735,46 @@ async fn another_tenants_channel_or_route_is_not_found_for_every_call() {
         1
     );
 }
+
+#[tokio::test]
+async fn no_command_result_or_opened_channel_prints_a_secret() {
+    let s = services();
+    let printed = [
+        format!("{:?}", pagerduty("Pager")),
+        format!("{:?}", slack("Chat")),
+        format!("{:?}", webhook("Hook")),
+        format!(
+            "{:?}",
+            UpdateNotificationChannel {
+                bot_token: Some(token("bot_token", BOT_TOKEN)),
+                url: Some(url(WEBHOOK_URL)),
+                ..no_channel_changes(1)
+            }
+        ),
+    ];
+    let saved = s
+        .channels
+        .create(&operator(), webhook("Hook"))
+        .await
+        .unwrap();
+    let opened = s
+        .secrets
+        .open(saved.channel.tenant_id(), saved.channel.id())
+        .await
+        .unwrap()
+        .unwrap();
+    for text in printed
+        .iter()
+        .cloned()
+        .chain([format!("{saved:?}"), format!("{opened:?}")])
+    {
+        for secret in [
+            ROUTING_KEY,
+            BOT_TOKEN,
+            "secret-path",
+            FakeSigningSecrets::nth(1).as_str(),
+        ] {
+            assert!(!text.contains(secret), "a Debug output shows a secret");
+        }
+    }
+}
