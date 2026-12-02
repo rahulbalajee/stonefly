@@ -3,14 +3,15 @@ import type { ComponentProps } from "react";
 import { cn } from "@/lib/utils";
 
 export const buttonVariants = cva(
-  "inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium transition-colors disabled:pointer-events-none disabled:opacity-50 [&_svg]:size-4 [&_svg]:shrink-0",
+  "inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-md border text-sm font-semibold transition-colors disabled:pointer-events-none disabled:opacity-50 [&_svg]:size-4 [&_svg]:shrink-0",
   {
     variants: {
       variant: {
-        primary: "bg-accent text-accent-foreground hover:bg-accent/90",
-        outline: "border border-line bg-surface hover:bg-surface-raised",
-        ghost: "hover:bg-surface-raised",
-        danger: "border border-danger/50 bg-surface text-danger hover:bg-danger/10",
+        primary: "border-accent bg-accent text-accent-foreground shadow-xs hover:bg-accent/90",
+        outline:
+          "border-line-strong/45 bg-surface text-foreground shadow-xs hover:border-line-strong/70 hover:bg-surface-raised",
+        ghost: "border-transparent text-foreground hover:bg-surface-raised",
+        danger: "border-danger/60 bg-surface text-danger shadow-xs hover:bg-tint-down",
       },
       size: {
         sm: "h-8 px-3",
@@ -26,6 +27,11 @@ export type ButtonProps = ComponentProps<"button"> & VariantProps<typeof buttonV
 
 export function Button({ className, variant, size, type = "button", ...props }: ButtonProps) {
   return (
-    <button type={type} className={cn(buttonVariants({ variant, size }), className)} {...props} />
+    <button
+      type={type}
+      data-slot="button"
+      className={cn(buttonVariants({ variant, size }), className)}
+      {...props}
+    />
   );
 }

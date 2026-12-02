@@ -1,3 +1,4 @@
+import { CSPProvider } from "@base-ui/react/csp-provider";
 import { type QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider } from "@tanstack/react-router";
 import type { ApiClient } from "./api/client";
@@ -14,17 +15,24 @@ interface AppProps {
   live: LiveEvents;
 }
 
-/** Every provider the app needs. Tests render this with fakes instead of the real API. */
+/**
+ * Every provider the app needs. Tests render this with fakes instead of the real API.
+ *
+ * The Content Security Policy refuses inline `<style>` elements (style-src 'self'), so Base UI
+ * is told not to write any; the one rule it would write is in styles.css.
+ */
 export function App({ api, queryClient, router, live }: AppProps) {
   return (
-    <PreferencesProvider>
-      <ApiClientProvider client={api}>
-        <QueryClientProvider client={queryClient}>
-          <LiveEventsProvider live={live}>
-            <RouterProvider router={router} />
-          </LiveEventsProvider>
-        </QueryClientProvider>
-      </ApiClientProvider>
-    </PreferencesProvider>
+    <CSPProvider disableStyleElements>
+      <PreferencesProvider>
+        <ApiClientProvider client={api}>
+          <QueryClientProvider client={queryClient}>
+            <LiveEventsProvider live={live}>
+              <RouterProvider router={router} />
+            </LiveEventsProvider>
+          </QueryClientProvider>
+        </ApiClientProvider>
+      </PreferencesProvider>
+    </CSPProvider>
   );
 }

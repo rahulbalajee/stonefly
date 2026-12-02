@@ -32,6 +32,7 @@ import { Card, CardDescription, CardHeader, CardTitle } from "./ui/card";
 import { Field } from "./ui/field";
 import { Select } from "./ui/input";
 import { Skeleton } from "./ui/skeleton";
+import { Table, TableCaption, TableHead, TableHeader, TableRow } from "./ui/table";
 
 export type RequestLogKind = "polls" | "samples";
 
@@ -61,7 +62,7 @@ export function EndpointHistory({
   const name = endpoints.find((e) => e.id === endpointId)?.name ?? "";
   return (
     <Card aria-labelledby="history-heading">
-      <CardHeader className="pb-4">
+      <CardHeader>
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
             <CardTitle id="history-heading">History</CardTitle>
@@ -86,7 +87,7 @@ export function EndpointHistory({
           )}
         </div>
       </CardHeader>
-      <div className="flex flex-col gap-6 px-5 pb-5">
+      <div className="flex flex-col divide-y divide-line px-5 [&>*]:py-5">
         <TimelineSection
           endpointId={endpointId}
           name={name}
@@ -118,13 +119,14 @@ function Toggle<T extends string>({
   onChange: (value: T) => void;
 }) {
   return (
-    <fieldset className="flex min-w-0 flex-wrap gap-1">
+    <fieldset className="inline-flex min-w-0 flex-wrap gap-0.5 rounded-md border border-line-strong/45 bg-surface p-0.5 shadow-xs">
       <legend className="sr-only">{label}</legend>
       {options.map((option) => (
         <Button
           key={option.value}
           size="sm"
-          variant={option.value === value ? "primary" : "outline"}
+          variant={option.value === value ? "primary" : "ghost"}
+          className="h-7 rounded-sm px-2.5 shadow-none"
           aria-pressed={option.value === value}
           onClick={() => onChange(option.value)}
         >
@@ -214,7 +216,7 @@ function TimelineSection({
   return (
     <section aria-labelledby="timeline-heading" className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 id="timeline-heading" className="font-semibold">
+        <h3 id="timeline-heading" className="text-heading font-semibold">
           Timeline of {name}, {RESOLUTIONS[resolution].span}
         </h3>
         <Toggle
@@ -325,7 +327,7 @@ function StatusChanges({ endpointId, name }: { endpointId: string; name: string 
   const items: StatusChange[] = changes.data?.pages.flatMap((page) => page.items) ?? [];
   return (
     <section aria-labelledby="changes-heading" className="flex flex-col gap-3">
-      <h3 id="changes-heading" className="font-semibold">
+      <h3 id="changes-heading" className="text-heading font-semibold">
         Status changes of {name}
       </h3>
       {changes.isPending ? (
@@ -352,12 +354,12 @@ function StatusChanges({ endpointId, name }: { endpointId: string; name: string 
           ) : (
             <ol
               aria-label={`Status changes of ${name}, newest first`}
-              className="flex flex-col divide-y divide-line rounded-md border border-line"
+              className="flex flex-col divide-y divide-line overflow-hidden rounded-md border border-line"
             >
               {items.map((change) => (
                 <li
                   key={change.id}
-                  className="flex flex-col gap-1 px-4 py-2.5 text-sm sm:flex-row sm:gap-4"
+                  className="flex flex-col gap-1 px-3 py-2.5 text-sm sm:flex-row sm:items-baseline sm:gap-4"
                 >
                   <time
                     dateTime={change.at}
@@ -401,7 +403,7 @@ function RequestLog({
   return (
     <section aria-labelledby="log-heading" className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 id="log-heading" className="font-semibold">
+        <h3 id="log-heading" className="text-heading font-semibold">
           Request log of {name}
         </h3>
         <Toggle
@@ -446,20 +448,20 @@ function LogTable({
   children: ReactNode;
 }) {
   return (
-    <div className="overflow-x-auto rounded-md border border-line">
-      <table className="w-full border-collapse text-left text-sm">
-        <caption className="sr-only">{caption}</caption>
-        <thead>
-          <tr className="border-b border-line text-xs text-muted">
+    <div className="overflow-hidden rounded-md border border-line">
+      <Table>
+        <TableCaption>{caption}</TableCaption>
+        <TableHeader>
+          <TableRow>
             {headers.map((header) => (
-              <th key={header} scope="col" className="px-3 py-2 font-medium whitespace-nowrap">
+              <TableHead key={header} className="py-2 first:pl-3 last:pr-3">
                 {header}
-              </th>
+              </TableHead>
             ))}
-          </tr>
-        </thead>
-        <tbody>{children}</tbody>
-      </table>
+          </TableRow>
+        </TableHeader>
+        <tbody className="[&_tr:last-child]:border-b-0">{children}</tbody>
+      </Table>
     </div>
   );
 }
@@ -530,7 +532,7 @@ function PollLog({ endpointId }: { endpointId: string }) {
             <td className="px-3 py-2 whitespace-nowrap tabular-nums">{formatBytes(poll.bytes)}</td>
             <td className="px-3 py-2">
               <details>
-                <summary className="cursor-pointer whitespace-nowrap">
+                <summary className="cursor-pointer font-medium whitespace-nowrap text-accent">
                   {poll.renditions.length + (poll.ladder ? 1 : 0)} requests
                 </summary>
                 <ul className="mt-2 flex min-w-80 flex-col gap-3">

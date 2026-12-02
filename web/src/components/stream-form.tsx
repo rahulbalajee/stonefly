@@ -166,7 +166,7 @@ export function StreamForm({
       />
       {banner}
 
-      <section className="flex flex-col gap-4 rounded-lg border border-line bg-surface p-5">
+      <section className="flex flex-col gap-5 rounded-lg border border-line bg-surface p-5 shadow-card">
         <Field
           path="name"
           label="Stream name"
@@ -200,7 +200,7 @@ export function StreamForm({
 
       <section aria-labelledby="endpoints-heading" className="flex flex-col gap-4">
         <div>
-          <h2 id="endpoints-heading" className="text-lg font-semibold">
+          <h2 id="endpoints-heading" className="text-xl font-bold tracking-tight">
             Endpoints
           </h2>
           <p className="text-sm text-muted">
@@ -281,11 +281,11 @@ function EndpointFieldset({
     <fieldset
       id={groupId}
       tabIndex={-1}
-      className="flex min-w-0 flex-col gap-4 rounded-lg border border-line bg-surface p-5"
+      className="flex min-w-0 flex-col gap-4 rounded-lg border border-line bg-surface p-5 shadow-card"
     >
       <legend className="sr-only">Endpoint {position}</legend>
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <p aria-hidden="true" className="font-semibold">
+      <div className="-mx-5 -mt-5 flex flex-wrap items-center justify-between gap-2 rounded-t-lg border-b border-line px-5 py-3">
+        <p aria-hidden="true" className="text-heading font-semibold">
           Endpoint {position}
         </p>
         {onRemove !== undefined && (
@@ -399,7 +399,7 @@ function EndpointFieldset({
       </div>
       <EnabledToggle endpoint={endpoint} onChange={onChange} />
       <details open={labelsOpen} className="group rounded-md">
-        <summary className="cursor-pointer text-sm font-medium">
+        <summary className="cursor-pointer text-sm font-semibold">
           Endpoint labels ({endpoint.labels.length})
         </summary>
         <div className="pt-3">
@@ -438,7 +438,7 @@ function EnabledToggle({
         onChange={(event) => onChange({ ...endpoint, enabled: event.target.checked })}
       />
       <div className="flex flex-col">
-        <label htmlFor={id} className="text-sm font-medium">
+        <label htmlFor={id} className="text-sm font-semibold">
           Enabled
         </label>
         <p id={`${id}-help`} className="text-sm text-muted">

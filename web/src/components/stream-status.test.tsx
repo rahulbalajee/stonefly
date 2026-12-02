@@ -79,7 +79,7 @@ describe("an endpoint's advisories", () => {
       "Latency high",
     ]);
 
-    const section = screen.getByRole("region", { name: "Advisories" });
+    const section = screen.getByRole("region", { name: "Advisories Endpoint primary" });
     expect(section).toHaveTextContent("They never change the status and never notify.");
     const advisories = within(section).getByRole("table", {
       name: "Advisories of endpoint primary",
@@ -94,6 +94,28 @@ describe("an endpoint's advisories", () => {
     expect(section.querySelectorAll(".text-advisory")).toHaveLength(3);
   });
 
+  it("are named after their own heading and their endpoint's, so two endpoints' differ", () => {
+    const advisory = check("timestamps_ahead", "warn", "advisory", "ends 8.1 s ahead of the clock");
+    render(
+      <>
+        <EndpointHealth endpoint={endpoint([advisory])} />
+        <EndpointHealth
+          endpoint={{
+            ...endpoint([advisory]),
+            id: "0000000e-0000-4000-8000-000000000003",
+            name: "cdn-b",
+          }}
+        />
+      </>,
+    );
+    // A landmark's name must tell it from the others on the page: two regions both named
+    // "Advisories" read the same in a screen reader's landmark list.
+    const sections = screen.getAllByRole("region", { name: /Advisories/ });
+    expect(sections).toHaveLength(2);
+    expect(screen.getByRole("region", { name: "Advisories Endpoint primary" })).toBe(sections[0]);
+    expect(screen.getByRole("region", { name: "Advisories Endpoint cdn-b" })).toBe(sections[1]);
+  });
+
   it("leave no section when none stands", () => {
     render(
       <EndpointHealth
@@ -103,7 +125,7 @@ describe("an endpoint's advisories", () => {
         ])}
       />,
     );
-    expect(screen.queryByRole("region", { name: "Advisories" })).toBeNull();
+    expect(screen.queryByRole("region", { name: /Advisories/ })).toBeNull();
     const checks = screen.getByRole("table", { name: "Checks of endpoint primary" });
     expect(rowNames(checks)).toEqual(["Playlist stalled", "Timestamps ahead"]);
   });
@@ -139,7 +161,9 @@ describe("an endpoint's advisories", () => {
     renderApp(fetchHandler(fake), `/streams/${channel.id}`);
 
     const health = await screen.findByRole("region", { name: "Endpoint primary" });
-    const section = await within(health).findByRole("region", { name: "Advisories" });
+    const section = await within(health).findByRole("region", {
+      name: "Advisories Endpoint primary",
+    });
     expect(section).toHaveTextContent("Target duration inflated");
     expect(section).toHaveTextContent("target duration 12 s is 2.0x the longest segment (6 s)");
     // The status stays what the checks make it.

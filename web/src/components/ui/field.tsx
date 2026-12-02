@@ -78,7 +78,7 @@ export function Field({
   const hasDescription = description !== undefined;
   return (
     <div className={cn("flex min-w-0 flex-col gap-1.5", className)}>
-      <label htmlFor={id} className="text-sm font-medium">
+      <label htmlFor={id} className="text-sm font-semibold">
         {label}
         {required && (
           <span className="font-normal text-muted">

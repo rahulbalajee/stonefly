@@ -5,7 +5,18 @@ import { formatDateTime, formatMs, formatRatio, formatTime } from "@/lib/format"
 import { cn } from "@/lib/utils";
 import { NoData } from "./no-data";
 import { StatusBadge } from "./status-badge";
-import { Card, CardDescription, CardHeader, CardTitle } from "./ui/card";
+import { Badge } from "./ui/badge";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./ui/card";
+import {
+  Table,
+  TableBody,
+  TableCaption,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+  TableRowHeader,
+} from "./ui/table";
 
 const LEVEL: Readonly<
   Record<CheckLevel, { word: string; icon: typeof CircleCheck; tone: string }>
@@ -47,15 +58,16 @@ function AdvisoryIcon({ className }: { className?: string }) {
 
 /**
  * A row's marker for its stream's active advisories (decision D5): how many, and nothing when
- * there are none. A count only: nothing sorts, filters or asks for attention by it.
+ * there are none. A count only: nothing sorts, filters or asks for attention by it, so it is a
+ * quiet outlined tag, never a status's tint.
  */
 export function AdvisoryCount({ count }: { count: number }) {
   if (count === 0) return null;
   return (
-    <span className="inline-flex items-center gap-1 text-xs text-muted">
+    <Badge className="self-start">
       <AdvisoryIcon className="size-3.5" />
       {count} {count === 1 ? "advisory" : "advisories"}
-    </span>
+    </Badge>
   );
 }
 
@@ -69,18 +81,23 @@ function When({ at, children }: { at: string | null | undefined; children?: Reac
 export function StreamStatusCard({ status }: { status: ChannelStatus }) {
   return (
     <Card aria-labelledby="status-heading">
-      <CardHeader className="pb-5">
+      <CardHeader>
         <CardTitle id="status-heading">Status</CardTitle>
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-          <StatusBadge status={status.status} className="text-lg" />
+      </CardHeader>
+      <CardContent className="flex flex-col gap-1.5 py-5">
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+          <StatusBadge
+            status={status.status}
+            className="text-2xl leading-tight font-bold [&_svg]:size-7 [&_svg]:self-center"
+          />
           {status.since !== null && status.since !== undefined && (
-            <span className="text-sm text-muted">
+            <span className="text-muted">
               since <When at={status.since} />
             </span>
           )}
         </div>
-        <CardDescription className="break-words">{status.reason}</CardDescription>
-      </CardHeader>
+        <p className="break-words">{status.reason}</p>
+      </CardContent>
     </Card>
   );
 }
@@ -97,16 +114,16 @@ export function EndpointHealth({ endpoint }: { endpoint: EndpointCurrentStatus }
   const checks = endpoint.checks.filter((check) => !isAdvisory(check));
   return (
     <Card aria-labelledby={headingId}>
-      <CardHeader className="pb-3">
+      <CardHeader>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <CardTitle id={headingId}>Endpoint {endpoint.name}</CardTitle>
-          <StatusBadge status={endpoint.status} />
+          <StatusBadge status={endpoint.status} pill />
         </div>
         <CardDescription className="break-words">
           {endpoint.enabled ? endpoint.reason : "Paused: not probed, so its status stays unknown."}
         </CardDescription>
       </CardHeader>
-      <dl className="grid gap-x-6 gap-y-2 px-5 pb-4 text-sm sm:grid-cols-3">
+      <dl className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,13rem),1fr))] gap-x-6 gap-y-3 px-5 py-4 text-sm">
         <Fact term="Status since">
           <When at={endpoint.since} />
         </Fact>
@@ -159,75 +176,75 @@ export function EndpointHealth({ endpoint }: { endpoint: EndpointCurrentStatus }
         </p>
       ) : (
         checks.length > 0 && (
-          <div className="overflow-x-auto border-t border-line">
-            <table className="w-full border-collapse text-left text-sm">
-              <caption className="sr-only">Checks of endpoint {endpoint.name}</caption>
-              <thead>
-                <tr className="border-b border-line text-xs text-muted">
-                  <th scope="col" className="px-5 py-2.5 font-medium">
-                    Check
-                  </th>
-                  <th scope="col" className="px-5 py-2.5 font-medium">
-                    Verdict
-                  </th>
-                  <th scope="col" className="px-5 py-2.5 font-medium">
-                    Evidence
-                  </th>
-                  <th scope="col" className="px-5 py-2.5 font-medium">
-                    Since
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
+          <div className="border-t border-line">
+            <Table>
+              <TableCaption>Checks of endpoint {endpoint.name}</TableCaption>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Check</TableHead>
+                  <TableHead>Verdict</TableHead>
+                  <TableHead>Evidence</TableHead>
+                  <TableHead>Since</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
                 {checks.map((check) => (
-                  <tr
-                    key={`${check.kind}-${check.rendition ?? ""}`}
-                    className="border-b border-line last:border-b-0"
-                  >
-                    <th scope="row" className="px-5 py-2.5 align-top font-medium">
+                  <TableRow key={`${check.kind}-${check.rendition ?? ""}`}>
+                    <TableRowHeader className="py-2.5">
                       {checkName(check.kind)}
                       {check.rendition !== null && check.rendition !== undefined && (
                         <span className="block font-mono text-xs font-normal text-muted break-all">
                           {check.rendition}
                         </span>
                       )}
-                    </th>
-                    <td className="px-5 py-2.5 align-top">
+                    </TableRowHeader>
+                    <TableCell className="py-2.5">
                       <CheckVerdict level={check.level} />
-                    </td>
-                    <td className="max-w-md px-5 py-2.5 align-top break-words">{check.summary}</td>
-                    <td className="px-5 py-2.5 align-top whitespace-nowrap text-muted">
+                    </TableCell>
+                    <TableCell className="max-w-md py-2.5 break-words">{check.summary}</TableCell>
+                    <TableCell className="py-2.5 whitespace-nowrap text-muted tabular-nums">
                       <time dateTime={check.since}>{formatTime(check.since)}</time>
-                    </td>
-                  </tr>
+                    </TableCell>
+                  </TableRow>
                 ))}
-              </tbody>
-            </table>
+              </TableBody>
+            </Table>
           </div>
         )
       )}
       {advisories.length > 0 && (
-        <Advisories endpointId={endpoint.id} endpointName={endpoint.name} advisories={advisories} />
+        <Advisories
+          endpointId={endpoint.id}
+          endpointName={endpoint.name}
+          endpointHeadingId={headingId}
+          advisories={advisories}
+        />
       )}
     </Card>
   );
 }
 
-/** An endpoint's active advisories, each with its evidence, in the server's order. */
+/**
+ * An endpoint's active advisories, each with its evidence, in the server's order. The region
+ * is named by its own heading and its endpoint's ("Advisories Endpoint primary"): every
+ * endpoint on the page has one, and a landmark list must tell them apart.
+ */
 function Advisories({
   endpointId,
   endpointName,
+  endpointHeadingId,
   advisories,
 }: {
   endpointId: string;
   endpointName: string;
+  endpointHeadingId: string;
   advisories: readonly Check[];
 }) {
   const headingId = `advisories-${endpointId}`;
   return (
-    <section aria-labelledby={headingId} className="border-t border-line">
-      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-5 pt-4 pb-2">
-        <h3 id={headingId} className="inline-flex items-center gap-1.5 text-sm font-semibold">
+    <section aria-labelledby={`${headingId} ${endpointHeadingId}`} className="border-t border-line">
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-5 pt-4 pb-3">
+        <h3 id={headingId} className="inline-flex items-center gap-1.5 self-center font-semibold">
           <AdvisoryIcon />
           Advisories
         </h3>
@@ -235,57 +252,46 @@ function Advisories({
           Worth knowing, harmless to playback today. They never change the status and never notify.
         </p>
       </div>
-      <div className="overflow-x-auto">
-        <table className="w-full border-collapse text-left text-sm">
-          <caption className="sr-only">Advisories of endpoint {endpointName}</caption>
-          <thead>
-            <tr className="border-b border-line text-xs text-muted">
-              <th scope="col" className="px-5 py-2.5 font-medium">
-                Advisory
-              </th>
-              <th scope="col" className="px-5 py-2.5 font-medium">
-                Evidence
-              </th>
-              <th scope="col" className="px-5 py-2.5 font-medium">
-                Since
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {advisories.map((check) => (
-              <tr
-                key={`${check.kind}-${check.rendition ?? ""}`}
-                className="border-b border-line last:border-b-0"
-              >
-                <th scope="row" className="px-5 py-2.5 align-top font-medium">
-                  <span className="inline-flex items-center gap-1.5">
-                    <AdvisoryIcon />
-                    {checkName(check.kind)}
+      <Table>
+        <TableCaption>Advisories of endpoint {endpointName}</TableCaption>
+        <TableHeader>
+          <TableRow>
+            <TableHead>Advisory</TableHead>
+            <TableHead>Evidence</TableHead>
+            <TableHead>Since</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {advisories.map((check) => (
+            <TableRow key={`${check.kind}-${check.rendition ?? ""}`}>
+              <TableRowHeader className="py-2.5">
+                <span className="inline-flex items-center gap-1.5">
+                  <AdvisoryIcon />
+                  {checkName(check.kind)}
+                </span>
+                {check.rendition !== null && check.rendition !== undefined && (
+                  <span className="block font-mono text-xs font-normal text-muted break-all">
+                    {check.rendition}
                   </span>
-                  {check.rendition !== null && check.rendition !== undefined && (
-                    <span className="block font-mono text-xs font-normal text-muted break-all">
-                      {check.rendition}
-                    </span>
-                  )}
-                </th>
-                <td className="max-w-md px-5 py-2.5 align-top break-words">{check.summary}</td>
-                <td className="px-5 py-2.5 align-top whitespace-nowrap text-muted">
-                  <time dateTime={check.since}>{formatTime(check.since)}</time>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+                )}
+              </TableRowHeader>
+              <TableCell className="max-w-md py-2.5 break-words">{check.summary}</TableCell>
+              <TableCell className="py-2.5 whitespace-nowrap text-muted tabular-nums">
+                <time dateTime={check.since}>{formatTime(check.since)}</time>
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
     </section>
   );
 }
 
 function Fact({ term, children }: { term: string; children: ReactNode }) {
   return (
-    <div className="flex flex-col gap-0.5">
-      <dt className="text-xs text-muted">{term}</dt>
-      <dd>{children}</dd>
+    <div className="flex min-w-0 flex-col gap-0.5">
+      <dt className="text-label text-muted">{term}</dt>
+      <dd className="font-semibold tabular-nums">{children}</dd>
     </div>
   );
 }

@@ -27,7 +27,7 @@ import { StatusStrip, StripLegend } from "@/components/status-strip";
 import { AdvisoryCount } from "@/components/stream-status";
 import { type StreamColumn, StreamTable } from "@/components/stream-table";
 import { Button, buttonVariants } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
+import { Card, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -149,11 +149,9 @@ function NeedsAttention({ live }: { live: LiveSnapshot }) {
 
   return (
     <Card aria-labelledby="attention-heading">
-      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-line px-5 py-4">
-        <h2 id="attention-heading" className="text-base font-semibold">
-          Needs attention
-        </h2>
-        <p className="text-sm text-muted">Down, degraded and unknown streams, worst first.</p>
+      <CardHeader className="flex-row flex-wrap items-baseline gap-x-3 gap-y-1">
+        <CardTitle id="attention-heading">Needs attention</CardTitle>
+        <CardDescription>Down, degraded and unknown streams, worst first.</CardDescription>
         {attention.isRefetchError && first !== undefined && (
           <div className="basis-full">
             <ReadFailed
@@ -164,7 +162,7 @@ function NeedsAttention({ live }: { live: LiveSnapshot }) {
             />
           </div>
         )}
-      </div>
+      </CardHeader>
       {attention.isPending ? (
         <div className="p-5">
           <Skeleton className="h-8 w-full" />
@@ -178,7 +176,8 @@ function NeedsAttention({ live }: { live: LiveSnapshot }) {
           />
         </div>
       ) : rows.length === 0 || first === undefined ? (
-        <p className="px-5 py-4 text-sm text-muted">
+        <p className="flex items-center gap-2 px-5 py-4 text-sm text-muted">
+          <StatusIcon status="up" />
           {labels === "" ? "Every stream is up." : "Every stream matching the filter is up."}
         </p>
       ) : (
@@ -191,7 +190,7 @@ function NeedsAttention({ live }: { live: LiveSnapshot }) {
             />
           </NotLive>
           {capped && (
-            <p className="border-t border-line px-5 py-3 text-sm text-muted">
+            <p className="border-t border-line bg-surface-raised/50 px-5 py-3 text-sm text-muted">
               Showing the first {rows.length} of {Math.max(total, rows.length)} streams that need
               attention. Filter the list below by status to see them all.
             </p>
@@ -251,11 +250,11 @@ function overviewColumns(page: StatusOverview): StreamColumn<ChannelOverview>[] 
     {
       header: "Stream",
       cell: (channel) => (
-        <div className="flex flex-col gap-1.5">
+        <div className="flex min-w-36 flex-col gap-1.5">
           <Link
             to="/streams/$id"
             params={{ id: channel.id }}
-            className="font-medium text-accent underline-offset-4 hover:underline"
+            className="self-start font-semibold text-accent underline-offset-4 hover:underline"
           >
             {channel.name}
           </Link>
@@ -266,14 +265,14 @@ function overviewColumns(page: StatusOverview): StreamColumn<ChannelOverview>[] 
     },
     {
       header: "Reason",
-      className: "max-w-sm break-words text-muted",
+      className: "max-w-sm break-words text-sm text-muted",
       cell: (channel) => {
         const disagreement = endpointDisagreement(channel);
         return (
           <div className="flex flex-col gap-1">
             <span>{channel.reason}</span>
             {disagreement !== undefined && (
-              <span className="font-medium text-foreground">{disagreement}</span>
+              <span className="font-semibold text-foreground">{disagreement}</span>
             )}
           </div>
         );
@@ -355,11 +354,9 @@ function StreamList({ live }: { live: LiveSnapshot }) {
   const filtered = labels !== "" || statuses.length > 0;
 
   return (
-    <Card aria-labelledby="streams-heading">
-      <div className="flex flex-col gap-4 border-b border-line px-5 py-4">
-        <h2 id="streams-heading" className="text-base font-semibold">
-          Streams
-        </h2>
+    <Card id="streams" aria-labelledby="streams-heading" className="scroll-mt-24">
+      <CardHeader className="gap-4">
+        <CardTitle id="streams-heading">Streams</CardTitle>
         <StatusFilter
           counts={first?.counts}
           selected={statuses}
@@ -418,7 +415,7 @@ function StreamList({ live }: { live: LiveSnapshot }) {
             readAt={first.as_of}
           />
         )}
-      </div>
+      </CardHeader>
       {list.isPending ? (
         <div className="flex flex-col gap-2 p-5">
           <Skeleton className="h-8 w-full" />
@@ -439,11 +436,11 @@ function StreamList({ live }: { live: LiveSnapshot }) {
         <EmptyStreams filtered={filtered} />
       ) : (
         <>
-          <StripLegend className="px-5 pt-3" />
+          <StripLegend className="px-5 py-2.5" />
           <NotLive asOf={shownAsOf(live, list.dataUpdatedAt)}>
             <StreamTable rows={channels} columns={overviewColumns(first)} />
           </NotLive>
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-5 py-3">
+          <CardFooter>
             <p className="text-sm text-muted">
               Showing {channels.length} {channels.length === 1 ? "stream" : "streams"}
               {list.hasNextPage ? ", more to load" : ""}
@@ -457,7 +454,7 @@ function StreamList({ live }: { live: LiveSnapshot }) {
                 {list.isFetchingNextPage ? "Loading" : "Show more"}
               </Button>
             )}
-          </div>
+          </CardFooter>
           {list.isFetchNextPageError && (
             <div className="px-5 pb-5">
               <ErrorPanel
@@ -496,9 +493,12 @@ function StatusFilter({
     );
   const pill = (pressed: boolean) =>
     cn(
-      "h-auto min-h-9 gap-2 px-3 py-1.5",
-      pressed && "border-accent bg-accent/10 text-foreground ring-1 ring-accent",
+      "h-auto min-h-10 gap-2 px-3.5 py-1.5",
+      pressed &&
+        "border-accent bg-accent-soft text-foreground ring-1 ring-accent hover:bg-accent-soft",
     );
+  const count =
+    "min-w-6 rounded-full bg-surface-raised px-1.5 text-center text-sm font-bold tabular-nums";
   return (
     <fieldset className="flex min-w-0 flex-wrap gap-2">
       <legend className="sr-only">Filter by status</legend>
@@ -507,7 +507,7 @@ function StatusFilter({
         className={pill(selected.length === 0)}
         onClick={() => onChange([])}
       >
-        All <span className="tabular-nums text-muted">{total ?? ""}</span>
+        All <span className={count}>{total ?? ""}</span>
       </Button>
       {STATUSES.map((status) => (
         <Button
@@ -517,8 +517,7 @@ function StatusFilter({
           onClick={() => toggle(status)}
         >
           <StatusIcon status={status} />
-          {STATUS_WORD[status]}{" "}
-          <span className="tabular-nums text-muted">{counts?.[status] ?? ""}</span>
+          {STATUS_WORD[status]} <span className={count}>{counts?.[status] ?? ""}</span>
         </Button>
       ))}
     </fieldset>

@@ -27,8 +27,8 @@ export function LiveIndicator({ live }: { live: LiveSnapshot }) {
   return (
     <p
       className={cn(
-        "flex items-center gap-2 rounded-full border px-3 py-1 text-sm whitespace-nowrap",
-        warn ? "border-status-degraded bg-status-degraded/15 font-semibold" : "border-line",
+        "inline-flex items-center gap-2 rounded-full border bg-surface px-3 py-1 text-sm font-medium whitespace-nowrap",
+        warn ? "border-status-degraded bg-tint-degraded font-semibold" : "border-line-strong/45",
       )}
       {...(live.liveAsOf === undefined ? {} : { title: `Live as of ${formatTime(live.liveAsOf)}` })}
     >
@@ -93,10 +93,10 @@ export function LiveBanner({ live }: { live: LiveSnapshot }) {
 
 function Warning({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <div className="flex items-start gap-3 rounded-lg border border-status-degraded/60 bg-status-degraded/10 p-4">
+    <div className="flex items-start gap-3 rounded-lg border border-line border-l-4 border-l-status-degraded bg-tint-degraded p-4 shadow-card">
       <CircleAlert className="mt-0.5 size-5 shrink-0 text-status-degraded" aria-hidden="true" />
       <div className="flex flex-col gap-1">
-        <p className="font-medium">{title}</p>
+        <p className="font-semibold">{title}</p>
         <p className="text-sm text-muted">{children}</p>
       </div>
     </div>

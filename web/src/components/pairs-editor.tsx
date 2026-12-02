@@ -65,7 +65,7 @@ export function PairsEditor({
       }
       className="flex min-w-0 flex-col gap-2"
     >
-      <legend className="mb-1.5 text-sm font-medium">{legend}</legend>
+      <legend className="mb-1.5 text-sm font-semibold">{legend}</legend>
       {description !== undefined && (
         <p id={`${id}-help`} className="-mt-1 text-sm text-muted">
           {description}
@@ -75,7 +75,7 @@ export function PairsEditor({
       {rows.length > 0 && (
         <div
           aria-hidden="true"
-          className="hidden grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_2.25rem] gap-2 text-xs font-medium text-muted sm:grid"
+          className="hidden grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_2.25rem] gap-2 text-label font-semibold text-muted sm:grid"
         >
           <span>{nameLabel}</span>
           <span>{valueLabel}</span>

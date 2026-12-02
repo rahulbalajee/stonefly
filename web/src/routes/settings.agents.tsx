@@ -9,8 +9,18 @@ import { NotLive, useNotLiveAsOf } from "@/components/not-live";
 import { PageHeader } from "@/components/page-header";
 import { ReadFailed } from "@/components/read-failed";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
+import { Card, CardFooter } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Table,
+  TableBody,
+  TableCaption,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+  TableRowHeader,
+} from "@/components/ui/table";
 import { formatDateTime, formatMs, formatTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
@@ -60,13 +70,14 @@ function Agents() {
         title="Agents"
         description="The probe processes that read the streams: where they run, when each was last heard from, and how much each carries. A restarted agent registers as a new one."
       />
-      <fieldset className="flex min-w-0 flex-wrap gap-1">
+      <fieldset className="inline-flex min-w-0 flex-wrap gap-0.5 self-start rounded-md border border-line-strong/45 bg-surface p-0.5 shadow-xs">
         <legend className="sr-only">Show agents</legend>
         {FILTERS.map((filter) => (
           <Button
             key={filter.value}
             size="sm"
-            variant={filter.value === live ? "primary" : "outline"}
+            variant={filter.value === live ? "primary" : "ghost"}
+            className="h-7 rounded-sm px-2.5 shadow-none"
             aria-pressed={filter.value === live}
             onClick={() =>
               void navigate({
@@ -127,7 +138,7 @@ function Agents() {
           </div>
         ) : (
           <>
-            <div className="overflow-x-auto">
+            <div>
               {/*
                 After a failed read the rows are the last read's: each agent's liveness is
                 dimmed and says as of when, as a stream's status does while the page is not
@@ -138,10 +149,10 @@ function Agents() {
                   list.isRefetchError && first !== undefined ? Date.parse(first.as_of) : undefined
                 }
               >
-                <table className="w-full border-collapse text-left text-sm">
-                  <caption className="sr-only">Agents</caption>
-                  <thead>
-                    <tr className="border-b border-line text-xs text-muted">
+                <Table>
+                  <TableCaption>Agents</TableCaption>
+                  <TableHeader>
+                    <TableRow>
                       {[
                         "Agent",
                         "Region",
@@ -151,25 +162,19 @@ function Agents() {
                         "Clock offset",
                         "Version",
                       ].map((header) => (
-                        <th
-                          key={header}
-                          scope="col"
-                          className="px-5 py-2.5 font-medium whitespace-nowrap"
-                        >
-                          {header}
-                        </th>
+                        <TableHead key={header}>{header}</TableHead>
                       ))}
-                    </tr>
-                  </thead>
-                  <tbody>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
                     {agents.map(({ agent, asOf }) => (
                       <AgentRow key={agent.id} agent={agent} asOf={asOf} />
                     ))}
-                  </tbody>
-                </table>
+                  </TableBody>
+                </Table>
               </NotLive>
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-5 py-3">
+            <CardFooter>
               <p className="text-sm text-muted">
                 Showing {agents.length} {agents.length === 1 ? "agent" : "agents"}
                 {list.hasNextPage ? ", more to load" : ""}
@@ -183,7 +188,7 @@ function Agents() {
                   {list.isFetchingNextPage ? "Loading" : "Show more"}
                 </Button>
               )}
-            </div>
+            </CardFooter>
             {list.isFetchNextPageError && (
               <div className="px-5 pb-5">
                 <ErrorPanel
@@ -214,7 +219,7 @@ function AgentRow({ agent, asOf }: { agent: Agent; asOf: string }) {
   const liveness = (
     <span
       className={cn(
-        "inline-flex items-center gap-1.5 whitespace-nowrap",
+        "inline-flex items-center gap-1.5 font-semibold whitespace-nowrap",
         notLiveAsOf !== undefined && "opacity-60 grayscale",
       )}
     >
@@ -227,13 +232,13 @@ function AgentRow({ agent, asOf }: { agent: Agent; asOf: string }) {
     </span>
   );
   return (
-    <tr className="border-b border-line align-top last:border-b-0">
-      <th scope="row" className="px-5 py-3 font-medium">
+    <TableRow>
+      <TableRowHeader>
         {agent.name}
         <span className="block font-mono text-xs font-normal text-muted break-all">{agent.id}</span>
-      </th>
-      <td className="px-5 py-3 font-mono text-xs">{agent.region}</td>
-      <td className="px-5 py-3">
+      </TableRowHeader>
+      <TableCell className="font-mono text-xs leading-6">{agent.region}</TableCell>
+      <TableCell>
         {notLiveAsOf === undefined ? (
           liveness
         ) : (
@@ -244,15 +249,15 @@ function AgentRow({ agent, asOf }: { agent: Agent; asOf: string }) {
             </span>
           </span>
         )}
-      </td>
-      <td className="px-5 py-3 whitespace-nowrap">
+      </TableCell>
+      <TableCell className="whitespace-nowrap tabular-nums">
         <time dateTime={agent.last_seen_at} title={formatDateTime(agent.last_seen_at)}>
           {formatTime(agent.last_seen_at)}
         </time>
         <span className="block text-xs text-muted">{seenAgo(agent.last_seen_at, asOf)}</span>
-      </td>
-      <td className="px-5 py-3 tabular-nums">{agent.assigned_endpoints}</td>
-      <td className={cn("px-5 py-3 whitespace-nowrap tabular-nums", large && "font-medium")}>
+      </TableCell>
+      <TableCell className="tabular-nums">{agent.assigned_endpoints}</TableCell>
+      <TableCell className={cn("whitespace-nowrap tabular-nums", large && "font-semibold")}>
         {offset === null || offset === undefined ? (
           <span className="text-muted">Not measured</span>
         ) : (
@@ -264,8 +269,8 @@ function AgentRow({ agent, asOf }: { agent: Agent; asOf: string }) {
             {large && <span className="sr-only">, large</span>}
           </span>
         )}
-      </td>
-      <td className="px-5 py-3 font-mono text-xs">{agent.version}</td>
-    </tr>
+      </TableCell>
+      <TableCell className="font-mono text-xs leading-6">{agent.version}</TableCell>
+    </TableRow>
   );
 }

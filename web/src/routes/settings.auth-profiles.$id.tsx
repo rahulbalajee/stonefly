@@ -74,9 +74,12 @@ function AuthProfilePage() {
 function ProfileGone() {
   return (
     <div className="flex flex-col items-start gap-2">
-      <h2 className="text-xl font-semibold">Auth profile not found</h2>
+      <h2 className="text-xl font-bold tracking-tight">Auth profile not found</h2>
       <p className="text-muted">It may have been deleted.</p>
-      <Link to="/settings/auth-profiles" className="text-accent underline underline-offset-4">
+      <Link
+        to="/settings/auth-profiles"
+        className="font-medium text-accent underline underline-offset-4"
+      >
         Go to the auth profiles
       </Link>
     </div>
@@ -202,7 +205,12 @@ function EditAuthProfile({ profile }: { profile: AuthProfile }) {
         actions={canWrite ? <DeleteAuthProfile profile={base} /> : undefined}
       />
       {notice === "saved" || notice === "kept" || notice === "unchanged" ? (
-        <div ref={noticeRef} role="status" tabIndex={-1} className="text-sm">
+        <div
+          ref={noticeRef}
+          role="status"
+          tabIndex={-1}
+          className="rounded-md border border-line border-l-4 border-l-accent bg-surface-raised px-4 py-3 text-sm font-medium"
+        >
           {notice === "saved"
             ? "Saved."
             : notice === "kept"
