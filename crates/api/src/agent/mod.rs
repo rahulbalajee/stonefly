@@ -11,6 +11,7 @@
 //! any lookup.
 
 mod auth;
+mod batch;
 mod convert;
 mod error;
 mod handlers;

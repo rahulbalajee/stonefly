@@ -187,13 +187,14 @@ agent:
   # E5 (deploy/kind/load.sh, 2026-11-25) measured one agent holding 300 streams (3 renditions
   # at 4 s, standard profile) on kind: 0.06 cores mean, 0.09 at peak, 150 MiB working set, about
   # 0.4 MiB a stream (29 MiB with 20 streams). While the control plane is unreachable the upload
-  # buffer adds up to about 190 MiB of resident memory: its defaults hold 100,000 observations
-  # (STONEFLY_AGENT_UPLOAD_BUFFER) or 128 MiB of their JSON
-  # (STONEFLY_AGENT_UPLOAD_BUFFER_BYTES), whichever fills first, and the heap holds about 1.2 KB
-  # an observation (measured at 300 busy streams by the agent's buffer_memory test). Size the
-  # memory request for the streams one agent is expected to hold: 192Mi covers the 300 streams
-  # Phase 1 plans per agent with headroom; the 512Mi limit covers those streams plus a full
-  # buffer (about 150 + 190 MiB). Raise it with the buffer if the buffer settings are raised.
+  # buffer holds up to 5 minutes of observations, those that have waited 10 s compressed; its
+  # defaults (STONEFLY_AGENT_UPLOAD_BUFFER 400,000 observations, STONEFLY_AGENT_UPLOAD_BUFFER_BYTES
+  # 128 MiB as held) keep the whole 5 minutes of 300 busy streams, 375,000 observations, in about
+  # 50 MiB of buffer, 73 MiB of heap and 100 to 162 MiB more resident memory (the agent's
+  # buffer_memory test; ADR 0015). Size the memory request for the streams one agent is expected
+  # to hold: 192Mi covers the 300 streams Phase 1 plans per agent with headroom; the 512Mi limit
+  # covers those streams plus a full buffer (about 150 + 162 MiB). Raise it with the buffer if the
+  # buffer settings are raised.
   resources:
     requests:
       cpu: 100m

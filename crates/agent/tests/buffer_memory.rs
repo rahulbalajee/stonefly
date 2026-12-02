@@ -2,8 +2,11 @@
 //! worst-case load (300 busy endpoints, about 1,250 observations a second, ADR 0015) against a
 //! control plane that is down, with observations shaped as a session reports them (good reads
 //! with their snapshot and request record, a CloudFront-like URL and the response headers the
-//! fetcher keeps). Each test reads the process's resident memory before and after and prints
-//! what the buffer holds. Ignored: run in release, one test a process, as nextest does:
+//! fetcher keeps, every number jittered as real reads are). Each test reads the process's
+//! resident memory before and after and prints what the buffer holds, plain and compressed;
+//! under the default caps the buffer must hold 5 minutes of the load and, with the 150 MiB
+//! the sessions of 300 streams take (E5), stay inside the chart's 512Mi memory limit with room
+//! to spare. Ignored: run in release, one test a process, as nextest does:
 //!
 //! ```text
 //! cargo nextest run --release -p stonefly-agent-core --test buffer_memory --run-ignored only --no-capture
@@ -45,6 +48,27 @@ use uuid::Uuid;
 
 /// The worst case ADR 0015 prices: 300 endpoints of eight renditions at a 2 s target duration.
 const ENDPOINTS: u64 = 300;
+
+/// The sessions' own working set at 300 streams, as E5 measured it on kind (the chart's
+/// `agent.resources` comment).
+const SESSIONS: u64 = 150 * 1024 * 1024;
+
+/// The chart's memory limit for an agent.
+const LIMIT: u64 = 512 * 1024 * 1024;
+
+/// What the measurement leaves for the allocator, the runtime and everything else the buffer
+/// is not: a buffer that needs more than the rest does not fit.
+const HEADROOM: u64 = 96 * 1024 * 1024;
+
+/// Numbers that vary as real reads do (timings, sizes, which edge answered), so the buffer
+/// compresses no better than it would in production: xorshift, seeded per value.
+fn jitter(seed: u64, below: u64) -> u64 {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    x.wrapping_mul(0x2545_F491_4F6C_DD1D) % below.max(1)
+}
 
 /// How long ingestion still takes an observation, so how long the buffer keeps one.
 const KEPT: Duration = Duration::from_secs(300);
@@ -105,46 +129,83 @@ impl ControlPlane for DownPlane {
 }
 
 /// A request record as the fetcher keeps one for a CloudFront edge: a redacted BLIVE-shaped
-/// URL to `file` and the allowlisted headers such an edge answers with.
-fn request(file: &str, bytes: u64) -> RequestRecord {
-    let header = |name: &str, value: &str| Header {
+/// URL of the endpoint's own job to `file`, and the allowlisted headers such an edge answers
+/// with, from one of the endpoint's edges.
+fn request(endpoint: u64, file: &str, bytes: u64, seed: u64) -> RequestRecord {
+    let header = |name: &str, value: String| Header {
         name: name.to_owned(),
-        value: value.to_owned(),
+        value,
     };
+    let edge = jitter(seed, 8);
+    let elapsed = 8_000 + jitter(seed + 1, 240_000);
     RequestRecord {
         url: format!(
-            "https://d2abcdefghij3.cdn.example.com/0123456789abcdef0123456789abcdef/us-east-1/\
-             1234567890001/REDACTED/{file}"
+            "https://d{:013x}.cdn.example.com/{:032x}/us-east-1/12345678900{:02}/REDACTED/{file}",
+            jitter(endpoint, 1 << 52),
+            (u128::from(jitter(endpoint + 7, u64::MAX)) << 64) | u128::from(endpoint),
+            endpoint % 40,
         ),
         status: Some(200),
-        server_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 17))),
-        time_to_first_byte: Some(SignedDuration::from_millis(23)),
-        elapsed: SignedDuration::from_millis(31),
+        server_ip: Some(IpAddr::V4(Ipv4Addr::new(
+            192,
+            0,
+            2,
+            u8::try_from(1 + ((endpoint * 8 + edge) % 250)).unwrap(),
+        ))),
+        time_to_first_byte: Some(SignedDuration::from_micros(
+            i64::try_from(elapsed * 2 / 3).unwrap(),
+        )),
+        elapsed: SignedDuration::from_micros(i64::try_from(elapsed).unwrap()),
         bytes,
         headers: vec![
-            header("age", "1"),
-            header("cache-control", "max-age=1"),
-            header("server", "AmazonS3"),
+            header("age", jitter(seed + 2, 4).to_string()),
+            header("cache-control", "max-age=1".to_owned()),
+            header("server", "AmazonS3".to_owned()),
             header(
                 "via",
-                "1.1 0123456789abcdef0123456789abcde.cdn.example.com (CloudFront)",
+                format!(
+                    "1.1 {:032x}.cdn.example.com (CloudFront)",
+                    u128::from(jitter(endpoint * 16 + edge, u64::MAX))
+                ),
             ),
-            header("x-cache", "Hit from cloudfront"),
-            header("x-amz-cf-pop", "IAD89-P1"),
+            header(
+                "x-cache",
+                [
+                    "Hit from cloudfront",
+                    "Miss from cloudfront",
+                    "RefreshHit from cloudfront",
+                ][usize::try_from(jitter(seed + 3, 3)).unwrap()]
+                .to_owned(),
+            ),
+            header(
+                "x-amz-cf-pop",
+                format!("IAD{}-P{}", 50 + edge, 1 + edge % 3),
+            ),
         ],
         redirects: Vec::new(),
     }
 }
 
-fn snapshot(newest: u64, at: Timestamp) -> Snapshot {
+fn snapshot(newest: u64, at: Timestamp, seed: u64) -> Snapshot {
     Snapshot {
         target_duration: SignedDuration::from_secs(2),
         newest_sequence: newest,
         segment_count: 10,
-        newest_segment_duration: SignedDuration::from_millis(2_002),
-        newest_segment_start: Some(at),
-        mean_segment_duration: SignedDuration::from_millis(2_000),
-        cadence_spread: Some(SignedDuration::from_millis(4)),
+        newest_segment_duration: SignedDuration::from_millis(
+            [2_002, 1_968, 2_000, 2_035][usize::try_from(jitter(seed, 4)).unwrap()],
+        ),
+        newest_segment_start: Some(
+            at.checked_sub(SignedDuration::from_millis(
+                1_000 + i64::try_from(jitter(seed + 1, 5_000)).unwrap(),
+            ))
+            .unwrap(),
+        ),
+        mean_segment_duration: SignedDuration::from_micros(
+            1_995_000 + i64::try_from(jitter(seed + 2, 10_000)).unwrap(),
+        ),
+        cadence_spread: Some(SignedDuration::from_micros(
+            i64::try_from(jitter(seed + 3, 40_000)).unwrap(),
+        )),
         ended: false,
         gaps: None,
         timeline_breaks: Vec::new(),
@@ -160,12 +221,27 @@ const AUDIO: [&str; 2] = ["audio-en", "audio-es"];
 
 /// One round of good reads of `names`, with the ladder when `ladder`.
 fn round(endpoint: u64, names: &[&str], ladder: bool, newest: u64, at: Timestamp) -> Observed {
-    let read = |name: &&str| RenditionRead {
-        rendition: format!("{name}/index.m3u8"),
-        started_at: at,
-        elapsed: SignedDuration::from_millis(31),
-        outcome: ReadOutcome::Ok(snapshot(newest, at)),
-        request: Some(request(&format!("{name}/index.m3u8"), 1_400)),
+    let read = |(n, name): (usize, &&str)| {
+        let seed = (endpoint << 40) ^ (newest << 8) ^ (u64::try_from(n).unwrap() * 97);
+        let started = at
+            .checked_add(SignedDuration::from_nanos(
+                i64::try_from(jitter(seed, 50_000_000)).unwrap(),
+            ))
+            .unwrap();
+        RenditionRead {
+            rendition: format!("{name}/index.m3u8"),
+            started_at: started,
+            elapsed: SignedDuration::from_micros(
+                8_000 + i64::try_from(jitter(seed + 5, 240_000)).unwrap(),
+            ),
+            outcome: ReadOutcome::Ok(snapshot(newest, started, seed + 11)),
+            request: Some(request(
+                endpoint,
+                &format!("{name}/index.m3u8"),
+                900 + jitter(seed + 17, 900),
+                seed + 23,
+            )),
+        }
     };
     Observed {
         endpoint_id: Uuid::from_u128(u128::from(endpoint) + 1),
@@ -181,32 +257,58 @@ fn round(endpoint: u64, names: &[&str], ladder: bool, newest: u64, at: Timestamp
                         .collect(),
                     spec_warnings: Vec::new(),
                 },
-                request: Some(request("master.m3u8", 1_100)),
+                request: Some(request(
+                    endpoint,
+                    "master.m3u8",
+                    900 + jitter(newest ^ endpoint, 500),
+                    (newest << 20) ^ endpoint,
+                )),
             }),
-            renditions: names.iter().map(read).collect(),
+            renditions: names.iter().enumerate().map(read).collect(),
         }),
         clock_offset: None,
     }
 }
 
 fn sample(endpoint: u64, sequence: u64, at: Timestamp) -> Observed {
+    let seed = (endpoint << 32) ^ sequence ^ 0x5a5a;
+    let total = 80_000 + jitter(seed, 820_000);
+    let bytes = 300_000 + jitter(seed + 1, 600_000);
     Observed {
         endpoint_id: Uuid::from_u128(u128::from(endpoint) + 1),
         generation: 1,
         item: Item::Sample(Sample {
             rendition: "360p/index.m3u8".to_owned(),
             sequence,
-            started_at: at,
+            started_at: at
+                .checked_add(SignedDuration::from_nanos(
+                    i64::try_from(jitter(seed + 2, 50_000_000)).unwrap(),
+                ))
+                .unwrap(),
             segment_duration: SignedDuration::from_millis(2_002),
             outcome: SampleOutcome::Downloaded {
-                time_to_first_byte: SignedDuration::from_millis(40),
-                total: SignedDuration::from_millis(300),
-                bytes: 500_000,
+                time_to_first_byte: SignedDuration::from_micros(i64::try_from(total / 5).unwrap()),
+                total: SignedDuration::from_micros(i64::try_from(total).unwrap()),
+                bytes,
             },
-            request: Some(request(&format!("360p/segment_{sequence}.ts"), 500_000)),
+            request: Some(request(
+                endpoint,
+                &format!("360p/segment_{sequence}.ts"),
+                bytes,
+                seed + 3,
+            )),
         }),
         clock_offset: None,
     }
+}
+
+/// An item's JSON, as the uploader counts it.
+fn json(observed: &Observed) -> u64 {
+    let bytes = match &observed.item {
+        Item::Poll(poll) => serde_json::to_vec(poll).unwrap().len(),
+        Item::Sample(sample) => serde_json::to_vec(sample).unwrap().len(),
+    };
+    u64::try_from(bytes).unwrap()
 }
 
 /// The resident memory of this process, in bytes, as `ps` reports it.
@@ -229,9 +331,37 @@ struct Held {
     outage: Duration,
     emitted: u64,
     held: u64,
-    json_bytes: u64,
+    /// The JSON of everything made during the outage, as the uploader counts it.
+    json_made: u64,
+    /// What the buffer held in memory: the JSON of its newest observations, held plain, and
+    /// the blocks holding the rest compressed.
+    plain_bytes: u64,
+    compressed_bytes: u64,
     resident_before: u64,
     resident_after: u64,
+}
+
+impl Held {
+    fn resident_growth(&self) -> u64 {
+        self.resident_after.saturating_sub(self.resident_before)
+    }
+
+    /// Whether the agent fits its memory limit holding this: the sessions' working set, the
+    /// buffer as resident memory grew with it, and headroom.
+    fn fits(&self) {
+        assert!(
+            SESSIONS + self.resident_growth() + HEADROOM <= LIMIT,
+            "the buffer grew resident memory by {} MiB: with the sessions' 150 MiB and 96 MiB \
+             of headroom that is over the 512 MiB limit",
+            self.resident_growth() / (1024 * 1024)
+        );
+        // Resident memory can read low when the system compresses pages; what the buffer
+        // counts itself cannot.
+        assert!(
+            SESSIONS + self.plain_bytes + self.compressed_bytes + HEADROOM <= LIMIT,
+            "{self:?}"
+        );
+    }
 }
 
 /// Every 2 s of an outage of `outage`, each endpoint's video round (the ladder every 30 s) and
@@ -267,6 +397,7 @@ async fn fill(settings: UploaderSettings, outage: Duration) -> Held {
     let resident_before = resident();
 
     let mut emitted = 0_u64;
+    let mut json_made = 0_u64;
     let ticks = outage.as_secs() / 2;
     for tick in 0..ticks {
         let at = clock.now();
@@ -277,11 +408,14 @@ async fn fill(settings: UploaderSettings, outage: Duration) -> Held {
             emitted +=
                 u64::try_from(video.item.observation_count() + audio.item.observation_count())
                     .unwrap();
+            json_made += json(&video) + json(&audio);
             assert!(sink.emit(video));
             assert!(sink.emit(audio));
             // A sample every 7.5 s: in the ticks where a multiple of 7.5 s falls.
             if (tick * 2 * 2) / 15 != ((tick + 1) * 2 * 2) / 15 {
-                assert!(sink.emit(sample(endpoint, newest, at)));
+                let sample = sample(endpoint, newest, at);
+                json_made += json(&sample);
+                assert!(sink.emit(sample));
                 emitted += 1;
             }
         }
@@ -312,29 +446,34 @@ async fn fill(settings: UploaderSettings, outage: Duration) -> Held {
         outage,
         emitted,
         held: emitted - stats.dropped - stats.delivered,
-        json_bytes: gauge("stonefly_agent_upload_buffered_bytes"),
+        json_made,
+        plain_bytes: gauge(r#"stonefly_agent_upload_buffer_bytes{form="plain"}"#),
+        compressed_bytes: gauge(r#"stonefly_agent_upload_buffer_bytes{form="compressed"}"#),
         resident_before,
         resident_after,
     }
 }
 
 fn report(what: &str, held: &Held) {
-    let growth = held.resident_after.saturating_sub(held.resident_before);
+    let growth = held.resident_growth();
     #[expect(clippy::cast_precision_loss, reason = "a printed measurement")]
     let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
     #[expect(clippy::cast_precision_loss, reason = "a printed measurement")]
     let per = |bytes: u64| bytes as f64 / held.held.max(1) as f64;
     #[expect(clippy::cast_precision_loss, reason = "a printed measurement")]
     let seconds = held.held as f64 / (held.emitted as f64 / held.outage.as_secs_f64());
+    #[expect(clippy::cast_precision_loss, reason = "a printed measurement")]
+    let json_each = held.json_made as f64 / held.emitted.max(1) as f64;
     eprintln!(
-        "{what}: {} observations made in {} s, {} held ({seconds:.0} s of the load); JSON \
-         {:.1} MiB ({:.0} B each); resident {:.1} MiB before, {:.1} MiB after, +{:.1} MiB \
-         ({:.0} B each held)",
+        "{what}: {} observations made in {} s ({json_each:.0} B of JSON each), {} held \
+         ({seconds:.0} s of the load) in {:.1} MiB plain and {:.1} MiB compressed ({:.0} B \
+         each held); resident {:.1} MiB before, {:.1} MiB after, +{:.1} MiB ({:.0} B each held)",
         held.emitted,
         held.outage.as_secs(),
         held.held,
-        mib(held.json_bytes),
-        per(held.json_bytes),
+        mib(held.plain_bytes),
+        mib(held.compressed_bytes),
+        per(held.plain_bytes + held.compressed_bytes),
         mib(held.resident_before),
         mib(held.resident_after),
         mib(growth),
@@ -364,8 +503,9 @@ async fn a_5_minute_backlog_of_the_worst_case_load_held_whole() {
 async fn a_5_minute_backlog_of_the_worst_case_load_under_the_default_caps() {
     let held = fill(UploaderSettings::default(), KEPT).await;
     report("5 minutes, default caps", &held);
-    // The count binds, not the bytes: 80 s of this load.
-    assert_eq!(held.held, 100_000, "{held:?}");
+    // All of it: neither cap binds before the age limit.
+    assert_eq!(held.held, held.emitted, "{held:?}");
+    held.fits();
 }
 
 /// An outage twice as long as the buffer keeps anything: from the fifth minute on, the oldest
@@ -375,6 +515,9 @@ async fn a_5_minute_backlog_of_the_worst_case_load_under_the_default_caps() {
 async fn a_10_minute_outage_of_the_worst_case_load_under_the_default_caps() {
     let held = fill(UploaderSettings::default(), KEPT * 2).await;
     report("10 minutes, default caps", &held);
+    // The newest 5 minutes, or within a few seconds of them.
+    assert!(held.held * 100 >= held.emitted * 49, "{held:?}");
+    held.fits();
 }
 
 #[tokio::test(start_paused = true)]

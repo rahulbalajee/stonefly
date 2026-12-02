@@ -61,6 +61,10 @@ insta = { version = "1.49.0", features = ["json"] }
 ipnet = "2.12.2"
 jiff = { version = "1.0.2", features = ["serde"] }
 jiff-sqlx = { version = "1.0.0", features = ["postgres"] }
+# The agent's upload buffer compresses what waits through an outage. Pure Rust, built with its
+# safe code only (no `unsafe` paths, no frame format); 0.14.2 checked on 2026-11-28 against the
+# other pure-Rust codecs and zstd (ADR 0015, "The agent's upload buffer").
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 proptest = "1.12.0"
 # Test only: a throwaway certificate authority for the fetcher's TLS origin. aws-lc-rs, the
 # provider rustls already uses here, instead of the default ring.
@@ -124,6 +128,10 @@ uninlined_format_args = "warn"
 debug = "line-tables-only"
 
 [profile.dev.package.sqlx-macros]
+opt-level = 3
+
+# The uploader's outage tests compress hundreds of megabytes of observations.
+[profile.dev.package.lz4_flex]
 opt-level = 3
 
 [profile.release]
