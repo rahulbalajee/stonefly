@@ -25,8 +25,8 @@ use stonefly_application::ingest::{
     BatchInput, IngestService, IngestWindow, heard_at, judge_report,
 };
 use stonefly_application::monitoring::{
-    AuthProfileService, CreateAuthProfile, EndpointService, IngestScrubber, ProbeSecrets,
-    UpdateEndpoint, UpdatedEndpoint,
+    AuthProfileService, CreateAuthProfile, EndpointService, IngestScrubber, ProbeProfileService,
+    ProbeSecrets, UpdateEndpoint, UpdateProbeProfile, UpdatedEndpoint,
 };
 use stonefly_application::ports::{
     AgentCap, AgentRegistration, AgentRepository, AgentSeen, AgentToken, AgentTokenRepository,
@@ -3486,6 +3486,88 @@ async fn a_profiles_severities_judge_the_next_report_and_move_nothing(pool: PgPo
             ("unknown".into(), "degraded".into(), "ingest".into()),
             ("degraded".into(), "up".into(), "ingest".into()),
         ]
+    );
+}
+
+/// What agent A is handed when it polls with no version known: the set's version, and each
+/// endpoint with its generation and config version, which together decide whether the agent
+/// keeps a session (same config version), restarts it (another) or is fenced (another
+/// generation).
+async fn handed(server: &Server) -> (String, Vec<(EndpointId, i64, String)>) {
+    let view = server
+        .agents
+        .poll(&server.who, agent_id(AGENT_A), None, None)
+        .await
+        .unwrap();
+    let assignments = view
+        .assignments
+        .unwrap_or_default()
+        .into_iter()
+        .map(|assignment| {
+            (
+                assignment.endpoint.id(),
+                assignment.generation,
+                assignment.config_version,
+            )
+        })
+        .collect();
+    (view.version, assignments)
+}
+
+/// Changing a profile through the console's service restarts no endpoint's probing: the agent
+/// is handed the same set (same generation and config version, so its session goes on and is
+/// not fenced), the endpoint's stored memory stays and no status change is recorded. The next
+/// report of the same session is judged by the new severities.
+#[sqlx::test(migrations = "../../migrations")]
+async fn changing_a_profile_restarts_no_endpoints_probing(pool: PgPool) {
+    seed_assigned(&pool, 1).await;
+    let wall = tenant_profile(&pool, 61, ProfileKind::Standard, Severity::Degraded).await;
+    let actor = operator(&pool).await;
+    move_endpoint(&endpoint_service(&pool, plus(25.0)), &actor, 1, wall).await;
+    let ids = SequentialIds::default();
+    assert_eq!(
+        judged_ahead(&pool, &ids, 1, 1, 0.0, 10).await,
+        judged("degraded", "degraded")
+    );
+    let server = server(&pool, plus(5.0));
+    let before = (
+        handed(&server).await,
+        memory_of(&pool, ENDPOINT).await,
+        changes_of(&pool, ENDPOINT).await,
+    );
+    assert_eq!(before.0.1.len(), 1, "{:?}", before.0);
+    let profiles = ProbeProfileService::new(
+        Arc::new(PgProbeProfileRepository::new(pool.clone())),
+        Arc::new(FixedClock::at(plus(26.0))),
+        Arc::new(SequentialIds::starting_after(2_000_000)),
+    );
+
+    profiles
+        .update(
+            &actor,
+            wall,
+            UpdateProbeProfile {
+                version: 1,
+                name: Some(ProbeProfileName::parse("Back to the defaults").unwrap()),
+                description: None,
+                check_severities: Some(CheckSeverities::default()),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        (
+            handed(&server).await,
+            memory_of(&pool, ENDPOINT).await,
+            changes_of(&pool, ENDPOINT).await,
+        ),
+        before,
+        "a change of the profile restarted, fenced or reset the endpoint's probing"
+    );
+    assert_eq!(
+        judged_ahead(&pool, &ids, 2, 1, 6.0, 11).await,
+        judged("up", "advisory")
     );
 }
 

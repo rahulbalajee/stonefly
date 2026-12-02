@@ -502,34 +502,6 @@ async fn a_profile_in_use_is_not_deleted_and_a_deleted_one_is_gone() {
         .unwrap();
 }
 
-#[tokio::test]
-async fn changing_a_profile_restarts_no_endpoints_probing() {
-    let h = harness();
-    let profile = h
-        .profiles
-        .create(&operator(), create("Wall clock", &[]))
-        .await
-        .unwrap();
-    endpoint_on(&h, profile.id()).await.unwrap();
-
-    h.profiles
-        .update(
-            &operator(),
-            profile.id(),
-            UpdateProbeProfile {
-                check_severities: Some(severities(&[(
-                    CheckKind::TimestampsAhead,
-                    Severity::Degraded,
-                )])),
-                ..update(1)
-            },
-        )
-        .await
-        .unwrap();
-
-    assert!(h.store.restarted().is_empty());
-}
-
 /// A move between probe profiles of one kind changes how the endpoint is judged and nothing
 /// the agent fetches, so its probing goes on, in every direction. A move to another kind
 /// starts it afresh, and so does a new URL in the same update as a move of one kind.
