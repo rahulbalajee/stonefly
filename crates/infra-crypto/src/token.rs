@@ -1,11 +1,13 @@
-//! Agent tokens: `sfa_` and 256 bits from the operating system's random number generator,
-//! written as 64 lowercase hexadecimal characters, and stored as the SHA-256 of the whole
-//! string (ADR 0013).
+//! Agent tokens and webhook signing secrets: a prefix secret scanners recognise (`sfa_`,
+//! `sfws_`) and 256 bits from the operating system's random number generator, written as 64
+//! lowercase hexadecimal characters. An agent token is stored as the SHA-256 of the whole
+//! string (ADR 0013); a signing secret is sealed with its webhook's URL.
 
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
 use stonefly_application::ports::{
-    EntropyUnavailable, SigningSecretGenerator, TokenHash, TokenMinter,
+    EntropyUnavailable, SIGNING_SECRET_HEX_DIGITS, SIGNING_SECRET_PREFIX, SigningSecretGenerator,
+    TokenHash, TokenMinter,
 };
 use stonefly_domain::agents::{AGENT_TOKEN_HEX_DIGITS, AGENT_TOKEN_PREFIX};
 
@@ -13,37 +15,19 @@ use stonefly_domain::agents::{AGENT_TOKEN_HEX_DIGITS, AGENT_TOKEN_PREFIX};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RandomTokenMinter;
 
-/// The [`SigningSecretGenerator`] the server runs with: 256 bits from the operating system's
-/// random number generator as 64 lowercase hexadecimal characters, without a prefix, since no
-/// name for one was chosen.
+/// The [`SigningSecretGenerator`] the server runs with.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RandomSigningSecrets;
 
 impl SigningSecretGenerator for RandomSigningSecrets {
     fn generate(&self) -> Result<SecretString, EntropyUnavailable> {
-        let mut bytes = [0_u8; 32];
-        getrandom::fill(&mut bytes).map_err(|_| EntropyUnavailable)?;
-        let mut secret = String::with_capacity(64);
-        for byte in bytes {
-            secret.push(HEX[usize::from(byte >> 4)]);
-            secret.push(HEX[usize::from(byte & 0x0f)]);
-        }
-        Ok(SecretString::from(secret))
+        prefixed_random_hex::<{ SIGNING_SECRET_HEX_DIGITS / 2 }>(SIGNING_SECRET_PREFIX)
     }
 }
 
 impl TokenMinter for RandomTokenMinter {
     fn mint(&self) -> Result<SecretString, EntropyUnavailable> {
-        let mut bytes = [0_u8; AGENT_TOKEN_HEX_DIGITS / 2];
-        getrandom::fill(&mut bytes).map_err(|_| EntropyUnavailable)?;
-        let mut token = String::with_capacity(AGENT_TOKEN_PREFIX.len() + AGENT_TOKEN_HEX_DIGITS);
-        // The prefix is what lets a secret scanner recognise a leaked token.
-        token.push_str(AGENT_TOKEN_PREFIX);
-        for byte in bytes {
-            token.push(HEX[usize::from(byte >> 4)]);
-            token.push(HEX[usize::from(byte & 0x0f)]);
-        }
-        Ok(SecretString::from(token))
+        prefixed_random_hex::<{ AGENT_TOKEN_HEX_DIGITS / 2 }>(AGENT_TOKEN_PREFIX)
     }
 
     /// A plain hash is enough: a token is 256 random bits, so there is nothing to guess and no
@@ -58,6 +42,20 @@ const HEX: [char; 16] = [
     '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
 ];
 
+/// `prefix` and `N` random bytes as `2 * N` lowercase hexadecimal characters. The prefix is
+/// what lets a secret scanner recognise a leaked one.
+fn prefixed_random_hex<const N: usize>(prefix: &str) -> Result<SecretString, EntropyUnavailable> {
+    let mut bytes = [0_u8; N];
+    getrandom::fill(&mut bytes).map_err(|_| EntropyUnavailable)?;
+    let mut secret = String::with_capacity(prefix.len() + 2 * N);
+    secret.push_str(prefix);
+    for byte in bytes {
+        secret.push(HEX[usize::from(byte >> 4)]);
+        secret.push(HEX[usize::from(byte & 0x0f)]);
+    }
+    Ok(SecretString::from(secret))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, reason = "tests")]
@@ -67,15 +65,18 @@ mod tests {
 
     use super::*;
 
+    /// `sfws_` and 64 lowercase hexadecimal characters: the form secret scanners match
+    /// (`sfws_[0-9a-f]{64}`), as they match the agent token's `sfa_`.
     #[test]
-    fn signing_secrets_are_64_lowercase_hex_characters_and_never_repeat() {
+    fn signing_secrets_are_sfws_and_64_lowercase_hex_characters_and_never_repeat() {
         let first = RandomSigningSecrets.generate().unwrap();
         let second = RandomSigningSecrets.generate().unwrap();
         let secret = first.expose_secret();
-        assert_eq!(secret.len(), 64);
+        assert_eq!(secret.len(), 69);
+        let hex = secret.strip_prefix("sfws_").unwrap();
+        assert_eq!(hex.len(), 64);
         assert!(
-            secret
-                .bytes()
+            hex.bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         );
         assert_ne!(secret, second.expose_secret());

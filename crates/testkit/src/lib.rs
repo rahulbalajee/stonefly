@@ -24,7 +24,8 @@ use secrecy::SecretString;
 use stonefly_application::audit::AuditEntry;
 use stonefly_application::ports::{
     Clock, DependencyCheck, EntropyUnavailable, IdGenerator, InsertOutcome, RepoError,
-    SigningSecretGenerator, TenantRepository, TokenHash, TokenMinter, UserRepository,
+    SIGNING_SECRET_PREFIX, SigningSecretGenerator, TenantRepository, TokenHash, TokenMinter,
+    UserRepository,
 };
 use stonefly_domain::identity::{Email, Tenant, TenantId, TenantSlug, User, UserId};
 use uuid::Uuid;
@@ -110,16 +111,16 @@ impl TokenMinter for FakeTokenMinter {
     }
 }
 
-/// Webhook signing secrets of the real form, 64 hexadecimal characters, counting up from a
-/// base no other test value shares (`5160..01`), so a test can look for each one it was shown
-/// in every response and stored row.
+/// Webhook signing secrets of the real form, `sfws_` and 64 hexadecimal characters, counting
+/// up from a base no other test value shares (`sfws_5160..01`), so a test can look for each one
+/// it was shown in every response and stored row.
 #[derive(Debug, Default)]
 pub struct FakeSigningSecrets(AtomicU64);
 
 impl FakeSigningSecrets {
     /// The `n`th secret this generator makes, counting from 1.
     pub fn nth(n: u64) -> String {
-        format!("5160{n:060x}")
+        format!("{SIGNING_SECRET_PREFIX}5160{n:060x}")
     }
 }
 

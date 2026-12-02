@@ -298,6 +298,9 @@ async fn a_webhook_signing_secret_is_shown_on_create_and_on_rotation_only() {
         .unwrap();
     let first = saved.signing_secret.unwrap();
     assert_eq!(first.expose_secret(), FakeSigningSecrets::nth(1));
+    // The fake's are of the real form, so tests see what a receiver is given.
+    assert!(first.expose_secret().starts_with("sfws_"));
+    assert_eq!(first.expose_secret().len(), 69);
     let channel = saved.channel;
     assert_eq!(channel.secret_summary(), "https://hooks.example.com");
 
