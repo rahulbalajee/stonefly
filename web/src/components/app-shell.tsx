@@ -1,6 +1,6 @@
 import { createLink, Link, useLocation } from "@tanstack/react-router";
 import { LayoutDashboard, type LucideIcon, Radio, Settings } from "lucide-react";
-import { type ComponentProps, type ReactNode, useRef } from "react";
+import { type ComponentProps, type ReactNode, type RefObject, useEffect, useRef } from "react";
 import { useMe } from "@/api/queries";
 import { DisplayMenu } from "./display-menu";
 import { ErrorPanel } from "./error-panel";
@@ -116,6 +116,34 @@ function MainNav() {
 }
 
 /**
+ * While the header is a bar across the top, the page keeps that much clear above anything it
+ * scrolls into view (`scroll-padding-top`): focus moved by Shift+Tab or the skip link, and an
+ * anchor such as `/#streams`. Without it the browser brings the target in at the very top,
+ * under the bar. The bar's height is measured, since it wraps onto more rows in a narrow
+ * window; the sidebar covers nothing, so it sets none.
+ */
+function useClearOfTopBar(header: RefObject<HTMLElement | null>) {
+  useEffect(() => {
+    const bar = header.current;
+    if (bar === null) return;
+    const root = document.documentElement;
+    const update = () => {
+      const box = bar.getBoundingClientRect();
+      const across = box.width >= root.clientWidth - 1;
+      root.style.scrollPaddingTop = across ? `${Math.ceil(box.height)}px` : "";
+    };
+    update();
+    // The bar changes size when it folds, unfolds, wraps or the window is resized.
+    const observer = new ResizeObserver(update);
+    observer.observe(bar);
+    return () => {
+      observer.disconnect();
+      root.style.scrollPaddingTop = "";
+    };
+  }, [header]);
+}
+
+/**
  * The shell is one layout that folds. Where the window is at least 76rem wide (in the reader's
  * own rem, so the largest text size counts), the header is a sidebar the height of the window;
  * narrower, or at the largest text on a laptop, it is a bar across the top, so tables keep
@@ -124,6 +152,7 @@ function MainNav() {
  */
 export function AppShell({ children }: { children: ReactNode }) {
   const header = useRef<HTMLElement>(null);
+  useClearOfTopBar(header);
   return (
     <div className="@container/shell">
       <a

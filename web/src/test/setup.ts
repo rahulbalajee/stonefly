@@ -12,6 +12,15 @@ afterEach(() => {
 // jsdom does not implement scrolling; the router restores scroll positions on navigation.
 window.scrollTo = vi.fn() as unknown as typeof window.scrollTo;
 
+// jsdom has no layout, so no ResizeObserver; the shell measures its top bar with one.
+if (window.ResizeObserver === undefined) {
+  window.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+}
+
 // jsdom has no matchMedia. Default to a light system theme; tests override as needed.
 if (window.matchMedia === undefined) {
   Object.defineProperty(window, "matchMedia", {

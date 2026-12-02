@@ -59,7 +59,10 @@ state in them stays in view. The navigation is Overview, Streams and Settings; I
 Alerting join with their screens. A section's entry is current on every page below it
 (`aria-current="true"`), and the skip link is fixed above the header. One entry at most is
 current: Streams opens a part of the overview (`/#streams`), so it is never the page itself,
-which the router would otherwise mark beside Overview.
+which the router would otherwise mark beside Overview. While the header is a bar across the
+top, the shell sets the page's `scroll-padding-top` to the bar's measured height (it wraps onto
+more rows in a narrow window), so whatever is scrolled into view (focus moved by Shift+Tab, the
+skip link's target, `/#streams`) lands below the bar, not under it.
 
 **CSPProvider.** Base UI writes one rule (hiding a scrollbar) in a `<style>` element of its
 own, which the policy refuses. The app is wrapped in Base UI's `CSPProvider` with
@@ -118,11 +121,13 @@ fails on any violation (`e2e/accessibility.spec.ts`). It also scans what a settl
 not show: the Display menu open, the delete confirmation open, the overview and a stream not
 live, and the agents after a failed read. The Display menu opens inside the header (its
 popup's portal is the `banner`), so its items sit in a landmark like its trigger. The suite
-walks every page with Tab at both sizes, requiring a visible focus outline at every stop,
-none under the top bar, and every control reached (`e2e/keyboard.spec.ts`). Both first check
-that the stored theme and text size took (the `dark` class and the root font size), with the
-app's own storage key, so a preference the app stops reading cannot leave them measuring light
-at 16 px.
+walks every page with Tab from the top and with Shift+Tab from the last control, at both sizes,
+requiring a visible focus outline at every stop, none under the top bar, and every control
+reached; it also checks that the skip link moves focus to `main` with the page's heading clear
+of the bar, and that Streams opens its list clear of it (`e2e/keyboard.spec.ts`). Both first
+check that the stored theme and text size took (the `dark` class and the root font size), with
+the app's own storage key, so a preference the app stops reading cannot leave them measuring
+light at 16 px.
 
 **Deferred.** The Control room wall view and the Timeline first lanes are not adopted now;
 they return as an option with wall mode and charts in PR 2.10. The new screens are built on
@@ -137,7 +142,7 @@ reader to find it.
 
 Every new colour needs a token and a pairing in `styles.test.ts`. A Base UI upgrade can add
 style-element rules, which then need porting to `styles.css`; the browser tests catch it as a
-policy error. The axe and keyboard checks add 48 browser tests.
+policy error. The axe and keyboard checks add 88 browser tests.
 
 Revisit if a wall display needs a denser layout than cards and tables (PR 2.10), or if a text
 size above 20 px is added (check the 76rem fold at that size).
