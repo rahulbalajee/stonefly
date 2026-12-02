@@ -107,13 +107,8 @@ new assignment. Probe-relevant (`Endpoint::probing_change`) are:
   memory was judged against, and one profile's verdicts over another's history is how a Light
   profile once counted renditions it never read.
 
-A move between two probe profiles of one kind (a built-in and a tenant's profile of its kind,
-or two of a tenant's) is judgement only, as a change of a profile's severities is (PR 2.0c):
-both fetch alike and use the same thresholds, and differ in check severities only, so the
-memory and the generation stay and the next report is judged by the new profile's severities.
-The agent is sent the same probe settings, which carry the kind alone; the assignment's
-`config_version` moves with the endpoint's version, as for a rename. The repository reads both
-kinds under the endpoint's row lock before it writes the row; a kind is fixed once created.
+A move between two probe profiles of one kind, like a change of a profile's severities, is
+judgement only and skips this reset: ADR 0022.
 
 Not probe-relevant, so the measurements and the generation stay: the name and labels (what
 people call and group it), `enabled` (disabling stops the reports, and the staleness pass

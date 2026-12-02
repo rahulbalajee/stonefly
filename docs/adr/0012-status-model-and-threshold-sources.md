@@ -130,6 +130,9 @@ property test (`an_advisory_never_changes_a_simulated_streams_transitions` in
 `crates/domain/tests/properties.rs`) feeds the same streams with and without the advisory kinds
 and requires the same status, reason and sequence of changes.
 
+Tenant probe profiles, and what no severity can do (show up a stream with no successful read):
+ADR 0022.
+
 Advisories are the reason the live edge was split. Its two warnings are checks of their own:
 `timestamps_ahead` (the newest segment ends more than 1 segdur ahead of the clock) and
 `latency_high` (the lag held steady above 6 segdur; unknown while it grows, which is the live
