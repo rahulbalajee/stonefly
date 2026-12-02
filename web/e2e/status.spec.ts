@@ -68,22 +68,32 @@ test("the page warns when live updates stop, and stops warning when they resume"
   // Liveness never depends on today's date: `ready` and the heartbeats both come from the
   // fake's clock.
   await page.clock.install({ time: FAKE_EPOCH });
-  api.addChannel("Example Sports 1", {}, [
+  const { endpoints } = api.addChannel("Example Sports 1", {}, [
     { name: "primary", url: "https://origin.example.com/live/master.m3u8" },
   ]);
+  const primary = endpoints[0];
+  if (primary === undefined) throw new Error("no endpoint");
+  api.setStatus(primary.id, "up", "all checks pass");
   await page.goto("/");
   await expect(page.getByText("Live", { exact: true })).toBeVisible();
   const banner = page.getByRole("status", { name: "Live updates" });
   await expect(banner).toBeEmpty();
+  const attention = page.getByRole("region", { name: "Needs attention" });
+  await expect(attention).toContainText("Every stream is up.");
+  await expect(attention).not.toContainText("as of");
 
   // Heartbeats come every 15 s; none for over 30 s means what is shown may be out of date.
   await page.clock.fastForward("00:31");
   await expect(banner).toContainText("Live updates have stopped");
   await expect(page.getByText("Not live", { exact: true })).toBeVisible();
+  // The all-clear is from before the stream stopped: dimmed, and says so in words.
+  await expect(attention.locator("[data-not-live]")).toContainText("Every stream is up.");
+  await expect(attention).toContainText(/as of \d/);
 
   await live.send(api.heartbeat());
   await expect(banner).toBeEmpty();
   await expect(page.getByText("Live", { exact: true })).toBeVisible();
+  await expect(attention).not.toContainText("as of");
 });
 
 test("a day of minutes fits the timeline, newest minute included", async ({ page, api }) => {
