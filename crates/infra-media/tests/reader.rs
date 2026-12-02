@@ -91,27 +91,36 @@ fn a_ladder_reads_in_time_linear_in_its_entries() {
     // de-duplicated as the ladder is read; comparing each with every earlier one took minutes
     // of a worker thread on such a ladder, before any limit of the agent could apply.
     //
-    // Measured as how the time grows, not against a wall-clock limit, which a machine busy
-    // with other builds failed (5.09 s against 5 s). Ten times the entries take about ten
-    // times as long when the reader is linear and about a hundred times when it compares each
-    // entry with every earlier one; 30 sits between with room for either. Each size counts
+    // Measured mainly as how the time grows, not against a tight wall-clock limit, which a
+    // machine busy with other builds failed (5.09 s against 5 s for 100,000 entries). Ten
+    // times the entries take about ten times as long when the reader is linear and about a
+    // hundred times when it compares each entry with every earlier one; 40 sits between with
+    // room for either. Each size counts
     // its fastest read, since load only ever slows a read down, and the sizes take turns so a
-    // spell of load falls on both. The sizes are small so a quadratic reader fails this in
-    // seconds rather than hanging it.
-    let (small, large) = (wide_ladder(1_000), wide_ladder(10_000));
-    let mut fastest = (std::time::Duration::MAX, std::time::Duration::MAX);
+    // spell of load falls on both. The sizes are large enough that a read lasts tens of
+    // milliseconds at least (at 1,000 entries a 4 ms read under load gave a ratio of 41), and a
+    // first read of the smaller size fails a quadratic reader in seconds rather than letting
+    // the larger one hang the run: 10,000 entries take well under a second when linear and
+    // about 20 s when each entry is compared with every earlier one.
+    let (small, large) = (wide_ladder(10_000), wide_ladder(100_000));
+    let first = read_time(&small);
+    assert!(
+        first < std::time::Duration::from_secs(5),
+        "10,000 entries took {first:?}: is each entry compared with every earlier one?"
+    );
+    let mut fastest = (first, std::time::Duration::MAX);
     let mut ratio = f64::INFINITY;
-    for _ in 0..5 {
+    for _ in 0..3 {
         fastest.0 = fastest.0.min(read_time(&small));
         fastest.1 = fastest.1.min(read_time(&large));
         ratio = fastest.1.as_secs_f64() / fastest.0.as_secs_f64();
-        if ratio < 30.0 {
+        if ratio < 40.0 {
             break;
         }
     }
     assert!(
-        ratio < 30.0,
-        "10 times the entries took {ratio:.0} times as long ({:?} for 1,000, {:?} for 10,000)",
+        ratio < 40.0,
+        "10 times the entries took {ratio:.0} times as long ({:?} for 10,000, {:?} for 100,000)",
         fastest.0,
         fastest.1
     );
