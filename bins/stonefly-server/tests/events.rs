@@ -27,7 +27,9 @@ use stonefly_api::{
     AppState, AuthError, Authenticator, EventHub, EventStreamSettings, HttpLimits, router,
 };
 use stonefly_application::agents::{AgentDirectory, ProbeTestService};
-use stonefly_application::alerting::{AlertRuleService, MuteService, ScheduleService};
+use stonefly_application::alerting::{
+    AlertRuleService, MuteService, NotificationChannelService, RouteService, ScheduleService,
+};
 use stonefly_application::audit::{AuditActor, AuditEntry};
 use stonefly_application::engine::{RendezvousPlanner, RetentionPlan};
 use stonefly_application::identity::IdentityService;
@@ -58,10 +60,11 @@ use stonefly_infra_http::Redaction;
 use stonefly_infra_postgres::{
     PgAgentRepository, PgAgentTokenRepository, PgAlertRuleRepository, PgAuthProfileRepository,
     PgChannelRepository, PgEndpointRepository, PgEngineStore, PgIngestStore, PgMuteRepository,
-    PgProbeProfileRepository, PgProbeTestRepository, PgScheduleRepository, PgStatusFeed,
-    PgStatusStore, PgTenantRepository, PgUserRepository,
+    PgNotificationChannelRepository, PgProbeProfileRepository, PgProbeTestRepository,
+    PgRouteRepository, PgScheduleRepository, PgStatusFeed, PgStatusStore, PgTenantRepository,
+    PgUserRepository,
 };
-use stonefly_testkit::FakeCipher;
+use stonefly_testkit::{FakeCipher, FakeSigningSecrets};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -381,6 +384,18 @@ fn server(pool: &PgPool) -> Server {
         )),
         schedules: Arc::new(ScheduleService::new(
             Arc::new(PgScheduleRepository::new(pool.clone())),
+            clock.clone(),
+            ids.clone(),
+        )),
+        notification_channels: Arc::new(NotificationChannelService::new(
+            Arc::new(PgNotificationChannelRepository::new(pool.clone())),
+            Arc::new(FakeCipher::default()),
+            Arc::new(FakeSigningSecrets::default()),
+            clock.clone(),
+            ids.clone(),
+        )),
+        notification_routes: Arc::new(RouteService::new(
+            Arc::new(PgRouteRepository::new(pool.clone())),
             clock.clone(),
             ids.clone(),
         )),

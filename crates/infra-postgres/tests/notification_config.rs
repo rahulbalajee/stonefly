@@ -4,7 +4,12 @@
 //! ciphertext that does not open once moved, the seeded routes edited like any other, and the
 //! lock order between a channel's delete, its edits and the route writes that name it.
 
-#![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::wildcard_enum_match_arm,
+    reason = "tests: a panic shows whatever other variant came back"
+)]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -709,7 +714,7 @@ async fn copy_secret(pool: &PgPool, from: NotificationChannelId, to: Notificatio
     .unwrap();
 }
 
-fn refused(result: Result<Option<stonefly_application::ports::OpenedChannel>, AppError>) {
+fn refused(result: &Result<Option<stonefly_application::ports::OpenedChannel>, AppError>) {
     assert!(
         matches!(result, Err(AppError::Secrets(CipherError::Open))),
         "{result:?}"
@@ -776,10 +781,10 @@ async fn a_ciphertext_moved_to_another_channel_tenant_or_generation_does_not_ope
 
     // Another channel's ciphertext, of the same tenant and generation.
     copy_secret(&pool, mine.id(), sibling.id()).await;
-    refused(s.secrets.open(tenant(HOME), sibling.id()).await);
+    refused(&s.secrets.open(tenant(HOME), sibling.id()).await);
     // Another tenant's.
     copy_secret(&pool, mine.id(), theirs.id()).await;
-    refused(s.secrets.open(tenant(OTHER), theirs.id()).await);
+    refused(&s.secrets.open(tenant(OTHER), theirs.id()).await);
 
     // An older generation's: the replaced key's ciphertext put back over the new one.
     let old: Vec<u8> =
@@ -813,7 +818,7 @@ async fn a_ciphertext_moved_to_another_channel_tenant_or_generation_does_not_ope
         .execute(&pool)
         .await
         .unwrap();
-    refused(s.secrets.open(tenant(HOME), mine.id()).await);
+    refused(&s.secrets.open(tenant(HOME), mine.id()).await);
 }
 
 #[sqlx::test(migrations = "../../migrations")]

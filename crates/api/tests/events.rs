@@ -27,7 +27,9 @@ use stonefly_api::{
     AppState, AuthError, Authenticator, EventHub, EventStreamSettings, HttpLimits, router,
 };
 use stonefly_application::agents::{AgentDirectory, ProbeTestService};
-use stonefly_application::alerting::{AlertRuleService, MuteService, ScheduleService};
+use stonefly_application::alerting::{
+    AlertRuleService, MuteService, NotificationChannelService, RouteService, ScheduleService,
+};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::monitoring::{
     AuthProfileService, ChannelService, EndpointService, EndpointUrlService, ProbeProfileService,
@@ -43,8 +45,8 @@ use stonefly_domain::monitoring::{ChannelId, EndpointId};
 use stonefly_domain::probe::Status;
 use stonefly_infra_http::Redaction;
 use stonefly_testkit::{
-    FakeCipher, FakeStatusFeed, InMemoryAgentStore, InMemoryAlertingStore, InMemoryIdentityStore,
-    InMemoryMonitoringStore, InMemoryStatusStore, SequentialIds,
+    FakeCipher, FakeSigningSecrets, FakeStatusFeed, InMemoryAgentStore, InMemoryAlertingStore,
+    InMemoryIdentityStore, InMemoryMonitoringStore, InMemoryStatusStore, SequentialIds,
 };
 use tokio::sync::oneshot;
 use tower::ServiceExt;
@@ -309,6 +311,18 @@ impl Events {
                 ids.clone(),
             )),
             schedules: Arc::new(ScheduleService::new(
+                Arc::new(InMemoryAlertingStore::default()),
+                clock.clone(),
+                ids.clone(),
+            )),
+            notification_channels: Arc::new(NotificationChannelService::new(
+                Arc::new(InMemoryAlertingStore::default()),
+                Arc::new(FakeCipher::default()),
+                Arc::new(FakeSigningSecrets::default()),
+                clock.clone(),
+                ids.clone(),
+            )),
+            notification_routes: Arc::new(RouteService::new(
                 Arc::new(InMemoryAlertingStore::default()),
                 clock.clone(),
                 ids.clone(),

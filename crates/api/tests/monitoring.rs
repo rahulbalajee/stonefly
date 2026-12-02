@@ -21,7 +21,9 @@ use stonefly_api::{
     AppState, AuthError, Authenticator, EventHub, EventStreamSettings, HttpLimits, router,
 };
 use stonefly_application::agents::{AgentDirectory, ProbeTestService};
-use stonefly_application::alerting::{AlertRuleService, MuteService, ScheduleService};
+use stonefly_application::alerting::{
+    AlertRuleService, MuteService, NotificationChannelService, RouteService, ScheduleService,
+};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::monitoring::{
     AuthProfileService, ChannelService, EndpointService, EndpointUrlService, ProbeProfileService,
@@ -32,8 +34,9 @@ use stonefly_domain::identity::{Actor, Role, TenantId, UserId};
 use stonefly_domain::monitoring::EndpointId;
 use stonefly_infra_http::Redaction;
 use stonefly_testkit::{
-    FakeCipher, FakeStatusFeed, FixedClock, InMemoryAgentStore, InMemoryAlertingStore,
-    InMemoryIdentityStore, InMemoryMonitoringStore, InMemoryStatusStore, SequentialIds,
+    FakeCipher, FakeSigningSecrets, FakeStatusFeed, FixedClock, InMemoryAgentStore,
+    InMemoryAlertingStore, InMemoryIdentityStore, InMemoryMonitoringStore, InMemoryStatusStore,
+    SequentialIds,
 };
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -144,6 +147,18 @@ impl Api {
                 self.ids.clone(),
             )),
             schedules: Arc::new(ScheduleService::new(
+                Arc::new(InMemoryAlertingStore::default()),
+                self.clock.clone(),
+                self.ids.clone(),
+            )),
+            notification_channels: Arc::new(NotificationChannelService::new(
+                Arc::new(InMemoryAlertingStore::default()),
+                Arc::new(FakeCipher::default()),
+                Arc::new(FakeSigningSecrets::default()),
+                self.clock.clone(),
+                self.ids.clone(),
+            )),
+            notification_routes: Arc::new(RouteService::new(
                 Arc::new(InMemoryAlertingStore::default()),
                 self.clock.clone(),
                 self.ids.clone(),

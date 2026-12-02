@@ -4,7 +4,12 @@
 //! another kind refused by field, audit entries that hold no secret, versions, no-op edits that
 //! write nothing, and routes checked with the stored parts an update leaves out.
 
-#![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::wildcard_enum_match_arm,
+    reason = "tests: a panic shows whatever other variant came back"
+)]
 
 use std::sync::Arc;
 

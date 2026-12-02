@@ -22,7 +22,9 @@ use stonefly_api::{
     AppState, AuthError, Authenticator, EventHub, EventStreamSettings, HttpLimits, router,
 };
 use stonefly_application::agents::{AgentDirectory, ProbeTestService};
-use stonefly_application::alerting::{AlertRuleService, MuteService, ScheduleService};
+use stonefly_application::alerting::{
+    AlertRuleService, MuteService, NotificationChannelService, RouteService, ScheduleService,
+};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::monitoring::{
     AuthProfileService, ChannelService, EndpointService, EndpointUrlService, ProbeProfileService,
@@ -33,8 +35,9 @@ use stonefly_domain::alerting::ScheduleId;
 use stonefly_domain::identity::{Actor, Role, TenantId, UserId};
 use stonefly_infra_http::Redaction;
 use stonefly_testkit::{
-    FakeCipher, FakeStatusFeed, FixedClock, InMemoryAgentStore, InMemoryAlertingStore,
-    InMemoryIdentityStore, InMemoryMonitoringStore, InMemoryStatusStore, SequentialIds,
+    FakeCipher, FakeSigningSecrets, FakeStatusFeed, FixedClock, InMemoryAgentStore,
+    InMemoryAlertingStore, InMemoryIdentityStore, InMemoryMonitoringStore, InMemoryStatusStore,
+    SequentialIds,
 };
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -69,6 +72,7 @@ struct Api {
     monitoring: Arc<InMemoryMonitoringStore>,
     clock: Arc<FixedClock>,
     ids: Arc<SequentialIds>,
+    signing: Arc<FakeSigningSecrets>,
 }
 
 impl Api {
@@ -78,6 +82,7 @@ impl Api {
             monitoring: Arc::new(InMemoryMonitoringStore::default()),
             clock: Arc::new(FixedClock::default_start()),
             ids: Arc::new(SequentialIds::default()),
+            signing: Arc::new(FakeSigningSecrets::default()),
         }
     }
 
@@ -153,6 +158,18 @@ impl Api {
                 self.ids.clone(),
             )),
             schedules: Arc::new(ScheduleService::new(
+                self.alerting.clone(),
+                self.clock.clone(),
+                self.ids.clone(),
+            )),
+            notification_channels: Arc::new(NotificationChannelService::new(
+                self.alerting.clone(),
+                Arc::new(FakeCipher::default()),
+                self.signing.clone(),
+                self.clock.clone(),
+                self.ids.clone(),
+            )),
+            notification_routes: Arc::new(RouteService::new(
                 self.alerting.clone(),
                 self.clock.clone(),
                 self.ids.clone(),
@@ -705,5 +722,569 @@ fn the_openapi_document_describes_the_alerting_routes() {
     }
     for name in ["UpdateAlertRule", "UpdateSchedule", "UpdateMute"] {
         assert_eq!(schemas[name]["required"], json!(["version"]), "{name}");
+    }
+}
+
+// --- notification channels and routes ---------------------------------------------------------
+
+const ROUTING_KEY: &str = "pd-routing-key-example-0000000001";
+// Split so no scanner sees a Slack token shape whole.
+const BOT_TOKEN: &str = concat!("xox", "b-", "1234-5678-example-token-0001");
+const WEBHOOK_URL: &str = "https://hooks.example.com/services/T000/B000/secret-path-0001";
+const OTHER_WEBHOOK_URL: &str = "https://hooks.example.com/services/T000/B000/secret-path-0002";
+
+/// Every secret a request in these tests sends. None may appear in any response body.
+const SENT_SECRETS: [&str; 6] = [
+    ROUTING_KEY,
+    BOT_TOKEN,
+    WEBHOOK_URL,
+    OTHER_WEBHOOK_URL,
+    "secret-path",
+    "example-token",
+];
+
+fn assert_no_secret(text: &str) {
+    for secret in SENT_SECRETS {
+        assert!(
+            !text.contains(secret),
+            "a response holds a secret it was sent"
+        );
+    }
+}
+
+impl Api {
+    /// As [`Api::send`], with the raw body checked for every secret sent.
+    async fn send_checked(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value, String) {
+        let (response, json, text) = self
+            .call_as(actor_of(HOME, Role::Operator), request(method, path, body))
+            .await;
+        assert_no_secret(&text);
+        (response.status(), json, text)
+    }
+}
+
+#[tokio::test]
+async fn notification_channels_of_each_kind_keep_their_secrets_out_of_every_response() {
+    let api = Api::new();
+    let mut texts = Vec::new();
+    let (status, pager, text) = api
+        .send_checked(
+            "POST",
+            "/api/v1/notification-channels",
+            Some(json!({ "name": "Pager", "kind": "pagerduty", "routing_key": ROUTING_KEY })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{pager}");
+    texts.push(text);
+    assert_eq!(pager["kind"], "pagerduty");
+    assert_eq!(pager["secret_summary"], "routing key ending in 0001");
+    assert_eq!(pager["slack_channel"], Value::Null);
+    assert!(pager.get("signing_secret").is_none());
+    assert!(pager.get("routing_key").is_none());
+
+    let (status, chat, text) = api
+        .send_checked(
+            "POST",
+            "/api/v1/notification-channels",
+            Some(json!({
+                "name": "Chat", "kind": "slack", "bot_token": BOT_TOKEN,
+                "slack_channel": "#noc-alerts"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{chat}");
+    texts.push(text);
+    assert_eq!(chat["slack_channel"], "#noc-alerts");
+
+    let (status, hook, text) = api
+        .send_checked(
+            "POST",
+            "/api/v1/notification-channels",
+            Some(json!({ "name": "Hook", "kind": "webhook", "url": WEBHOOK_URL })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{hook}");
+    assert_eq!(hook["secret_summary"], "https://hooks.example.com");
+    assert_eq!(hook["signing_secret"], FakeSigningSecrets::nth(1).as_str());
+    let hook_path = format!(
+        "/api/v1/notification-channels/{}",
+        hook["id"].as_str().unwrap()
+    );
+
+    // Reads, a rename and a Slack conversation change show no signing secret.
+    let (status, read, text) = api.send_checked("GET", &hook_path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    texts.push(text);
+    assert!(read.get("signing_secret").is_none(), "{read}");
+    let (_, list, text) = api
+        .send_checked("GET", "/api/v1/notification-channels", None)
+        .await;
+    texts.push(text);
+    assert_eq!(list["items"].as_array().unwrap().len(), 3);
+    let (status, renamed, text) = api
+        .send_checked(
+            "PATCH",
+            &hook_path,
+            Some(json!({ "version": 1, "name": "Hook 2" })),
+        )
+        .await;
+    assert_eq!((status, &renamed["version"]), (StatusCode::OK, &json!(2)));
+    texts.push(text);
+    let chat_path = format!(
+        "/api/v1/notification-channels/{}",
+        chat["id"].as_str().unwrap()
+    );
+    let (status, moved, text) = api
+        .send_checked(
+            "PATCH",
+            &chat_path,
+            Some(json!({ "version": 1, "slack_channel": "C0123ABCD", "bot_token": BOT_TOKEN })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    texts.push(text);
+    assert_eq!(moved["slack_channel"], "C0123ABCD");
+
+    // A new URL rotates the signing secret, shown in that response only.
+    let (status, rotated, _) = api
+        .send_checked(
+            "PATCH",
+            &hook_path,
+            Some(json!({ "version": 2, "url": OTHER_WEBHOOK_URL })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    assert_eq!(
+        rotated["signing_secret"],
+        FakeSigningSecrets::nth(2).as_str()
+    );
+    let (_, after, text) = api.send_checked("GET", &hook_path, None).await;
+    texts.push(text);
+    assert!(after.get("signing_secret").is_none());
+    for text in &texts {
+        for n in [1, 2] {
+            assert!(
+                !text.contains(&FakeSigningSecrets::nth(n)),
+                "a signing secret outside the response that made it"
+            );
+        }
+    }
+    let (status, _, _) = api
+        .send_checked("DELETE", &format!("{hook_path}?version=3"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = api.send_checked("GET", &hook_path, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Nothing secret reached the audit log either.
+    let audit = serde_json::to_string(
+        &api.alerting
+            .audit_entries()
+            .iter()
+            .map(|e| &e.details)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert_no_secret(&audit);
+    assert!(!audit.contains(&FakeSigningSecrets::nth(1)));
+}
+
+#[tokio::test]
+async fn each_kind_requires_its_own_fields_and_refuses_the_others_without_quoting_them() {
+    let api = Api::new();
+    let cases = [
+        (
+            json!({ "name": "A", "kind": "pagerduty" }),
+            vec!["routing_key"],
+        ),
+        (
+            json!({ "name": "B", "kind": "pagerduty", "routing_key": ROUTING_KEY,
+                    "bot_token": BOT_TOKEN, "url": WEBHOOK_URL }),
+            vec!["bot_token", "url"],
+        ),
+        (
+            json!({ "name": "C", "kind": "slack", "routing_key": ROUTING_KEY }),
+            vec!["routing_key", "bot_token", "slack_channel"],
+        ),
+        (
+            json!({ "name": "D", "kind": "webhook", "url": "ftp://hooks.example.com/secret-path" }),
+            vec!["url"],
+        ),
+        (
+            json!({ "name": "E", "kind": "webhook", "url": "https://hooks.example.com/secret-path#x",
+                    "slack_channel": "#noc" }),
+            vec!["slack_channel", "url"],
+        ),
+        (
+            json!({ "name": "F", "kind": "pagerduty", "routing_key": "secret-path with space" }),
+            vec!["routing_key"],
+        ),
+        (
+            json!({ "name": "G", "kind": "slack", "bot_token": BOT_TOKEN, "slack_channel": "two words" }),
+            vec!["slack_channel"],
+        ),
+    ];
+    for (body, fields) in cases {
+        let (status, problem, text) = api
+            .send_checked("POST", "/api/v1/notification-channels", Some(body.clone()))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let got: Vec<_> = field_errors(&problem).into_iter().map(|(f, _)| f).collect();
+        assert_eq!(got, fields, "{body}");
+        assert!(!text.contains("hooks.example.com"), "{text}");
+    }
+    // A secret of the wrong JSON type is not quoted either.
+    let (status, problem, _) = api
+        .send_checked(
+            "POST",
+            "/api/v1/notification-channels",
+            Some(json!({ "name": "H", "kind": "pagerduty", "routing_key": 987_654_321 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!problem.to_string().contains("987654321"), "{problem}");
+
+    // On update the kind is fixed and another kind's field is refused by name.
+    let (_, pager, _) = api
+        .send_checked(
+            "POST",
+            "/api/v1/notification-channels",
+            Some(json!({ "name": "Pager", "kind": "pagerduty", "routing_key": ROUTING_KEY })),
+        )
+        .await;
+    let path = format!(
+        "/api/v1/notification-channels/{}",
+        pager["id"].as_str().unwrap()
+    );
+    let (status, problem, _) = api
+        .send_checked(
+            "PATCH",
+            &path,
+            Some(json!({ "version": 1, "url": WEBHOOK_URL })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        field_errors(&problem),
+        [(
+            "url".to_owned(),
+            "is not a setting of a pagerduty channel".to_owned()
+        )]
+    );
+    let (status, problem, _) = api
+        .send_checked(
+            "PATCH",
+            &path,
+            Some(json!({ "version": 1, "kind": "slack" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    // The kind is fixed: the update schema has no such field.
+    assert_eq!(
+        field_errors(&problem),
+        [(
+            "body".to_owned(),
+            "has a field this request does not accept".to_owned()
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_viewer_reads_notification_config_and_is_refused_writes_before_the_body_is_read() {
+    let api = Api::new();
+    let viewer = actor_of(HOME, Role::Viewer);
+    for (method, path) in [
+        ("POST", "/api/v1/notification-channels"),
+        ("POST", "/api/v1/notification-routes"),
+    ] {
+        // An invalid body: a 422 here would mean the body was read before the permission.
+        let (response, _, text) = api
+            .call_as(
+                viewer.clone(),
+                request(method, path, Some(json!({ "routing_key": ROUTING_KEY }))),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        assert_no_secret(&text);
+    }
+    for path in [
+        "/api/v1/notification-channels",
+        "/api/v1/notification-routes",
+    ] {
+        let (response, _, _) = api
+            .call_as(viewer.clone(), request("GET", path, None))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn routes_send_to_live_channels_of_the_tenant_and_hold_them() {
+    let api = Api::new();
+    let (_, pager, _) = api
+        .send_checked(
+            "POST",
+            "/api/v1/notification-channels",
+            Some(json!({ "name": "Pager", "kind": "pagerduty", "routing_key": ROUTING_KEY })),
+        )
+        .await;
+    let pager_id = pager["id"].as_str().unwrap().to_owned();
+    let (status, route, _) = api
+        .send_checked(
+            "POST",
+            "/api/v1/notification-routes",
+            Some(json!({ "name": "Night", "severities": ["critical"], "channel_ids": [pager_id] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{route}");
+    assert_eq!(route["severities"], json!(["critical"]));
+    assert_eq!(route["selector"], json!({}));
+    assert_eq!(route["channel_ids"], json!([pager_id]));
+    let route_path = format!(
+        "/api/v1/notification-routes/{}",
+        route["id"].as_str().unwrap()
+    );
+
+    // The channel is held while the route sends to it.
+    let pager_path = format!("/api/v1/notification-channels/{pager_id}");
+    let (status, problem, _) = api
+        .send_checked("DELETE", &format!("{pager_path}?version=1"), None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert_eq!(problem["code"], "conflict");
+
+    // A channel that does not exist, or is another tenant's, is no channel.
+    let (_, theirs, _) = api
+        .call_as(
+            actor_of(OTHER, Role::Operator),
+            request(
+                "POST",
+                "/api/v1/notification-channels",
+                Some(json!({ "name": "Theirs", "kind": "pagerduty", "routing_key": ROUTING_KEY })),
+            ),
+        )
+        .await;
+    for missing in [json!(Uuid::from_u128(0xdead)), theirs["id"].clone()] {
+        let (status, problem, _) = api
+            .send_checked(
+                "POST",
+                "/api/v1/notification-routes",
+                Some(
+                    json!({ "name": "Late", "severities": ["warning"], "channel_ids": [missing] }),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+        assert_eq!(
+            field_errors(&problem),
+            [(
+                "channel_ids".to_owned(),
+                "no such notification channel".to_owned()
+            )]
+        );
+    }
+    let (status, problem, _) = api
+        .send_checked(
+            "POST",
+            "/api/v1/notification-routes",
+            Some(json!({ "name": "None", "severities": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_errors(&problem)[0].0, "severities");
+
+    // A stale version, then the channel taken out and deleted.
+    let (status, stale, _) = api
+        .send_checked(
+            "PATCH",
+            &route_path,
+            Some(json!({ "version": 9, "name": "X" })),
+        )
+        .await;
+    assert_eq!(
+        (status, &stale["code"]),
+        (StatusCode::CONFLICT, &json!("version_conflict"))
+    );
+    let (status, emptied, _) = api
+        .send_checked(
+            "PATCH",
+            &route_path,
+            Some(json!({ "version": 1, "channel_ids": [], "selector": { "tier": "premium" } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{emptied}");
+    assert_eq!(
+        (
+            &emptied["channel_ids"],
+            &emptied["severities"],
+            &emptied["selector"]
+        ),
+        (
+            &json!([]),
+            &json!(["critical"]),
+            &json!({ "tier": "premium" })
+        )
+    );
+    let (status, _, _) = api
+        .send_checked("DELETE", &format!("{pager_path}?version=1"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = api
+        .send_checked("DELETE", &format!("{route_path}?version=2"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let actions: Vec<_> = api
+        .alerting
+        .audit_entries()
+        .iter()
+        .map(|e| e.action)
+        .filter(|a| a.starts_with("notification_route"))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "notification_route.created",
+            "notification_route.updated",
+            "notification_route.deleted"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn another_tenants_channels_and_routes_are_not_found() {
+    let api = Api::new();
+    let (_, pager, _) = api
+        .send_checked(
+            "POST",
+            "/api/v1/notification-channels",
+            Some(json!({ "name": "Pager", "kind": "pagerduty", "routing_key": ROUTING_KEY })),
+        )
+        .await;
+    let (_, route, _) = api
+        .send_checked(
+            "POST",
+            "/api/v1/notification-routes",
+            Some(json!({ "name": "Night", "severities": ["critical"] })),
+        )
+        .await;
+    let stranger = actor_of(OTHER, Role::Operator);
+    for base in [
+        format!(
+            "/api/v1/notification-channels/{}",
+            pager["id"].as_str().unwrap()
+        ),
+        format!(
+            "/api/v1/notification-routes/{}",
+            route["id"].as_str().unwrap()
+        ),
+    ] {
+        for (method, path, body) in [
+            ("GET", base.clone(), None),
+            (
+                "PATCH",
+                base.clone(),
+                Some(json!({ "version": 1, "name": "Mine" })),
+            ),
+            ("DELETE", format!("{base}?version=1"), None),
+        ] {
+            let (response, problem, _) = api
+                .call_as(stranger.clone(), request(method, &path, body))
+                .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "{method} {path} {problem}"
+            );
+        }
+        let (status, still, _) = api.send_checked("GET", &base, None).await;
+        assert_eq!((status, &still["version"]), (StatusCode::OK, &json!(1)));
+    }
+}
+
+#[test]
+fn the_openapi_document_describes_the_notification_routes() {
+    let doc = serde_json::to_value(stonefly_api::openapi()).unwrap();
+    for (path, method, id) in [
+        (
+            "/api/v1/notification-channels",
+            "get",
+            "listNotificationChannels",
+        ),
+        (
+            "/api/v1/notification-channels",
+            "post",
+            "createNotificationChannel",
+        ),
+        (
+            "/api/v1/notification-channels/{id}",
+            "get",
+            "getNotificationChannel",
+        ),
+        (
+            "/api/v1/notification-channels/{id}",
+            "patch",
+            "updateNotificationChannel",
+        ),
+        (
+            "/api/v1/notification-channels/{id}",
+            "delete",
+            "deleteNotificationChannel",
+        ),
+        (
+            "/api/v1/notification-routes",
+            "get",
+            "listNotificationRoutes",
+        ),
+        (
+            "/api/v1/notification-routes",
+            "post",
+            "createNotificationRoute",
+        ),
+        (
+            "/api/v1/notification-routes/{id}",
+            "get",
+            "getNotificationRoute",
+        ),
+        (
+            "/api/v1/notification-routes/{id}",
+            "patch",
+            "updateNotificationRoute",
+        ),
+        (
+            "/api/v1/notification-routes/{id}",
+            "delete",
+            "deleteNotificationRoute",
+        ),
+    ] {
+        assert_eq!(
+            doc["paths"][path][method]["operationId"], id,
+            "{method} {path}"
+        );
+    }
+    let schemas = &doc["components"]["schemas"];
+    for name in [
+        "NotificationChannel",
+        "CreateNotificationChannel",
+        "UpdateNotificationChannel",
+        "NotificationChannelPage",
+        "NotificationRoute",
+        "CreateNotificationRoute",
+        "UpdateNotificationRoute",
+        "NotificationRoutePage",
+    ] {
+        assert!(schemas.get(name).is_some(), "{name}");
+    }
+    for schema in ["CreateNotificationChannel", "UpdateNotificationChannel"] {
+        for field in ["routing_key", "bot_token", "url"] {
+            assert_eq!(
+                schemas[schema]["properties"][field]["writeOnly"],
+                json!(true),
+                "{schema}.{field}"
+            );
+        }
     }
 }

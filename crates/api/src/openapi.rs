@@ -9,8 +9,8 @@ use crate::events::{
 };
 use crate::state::AppState;
 use crate::{
-    agents, alert_rules, auth_profiles, channels, endpoints, events, me, mutes, probe_profiles,
-    probe_tests, schedules, status,
+    agents, alert_rules, auth_profiles, channels, endpoints, events, me, mutes,
+    notification_channels, notification_routes, probe_profiles, probe_tests, schedules, status,
 };
 
 #[derive(OpenApi)]
@@ -46,7 +46,7 @@ use crate::{
         (name = "events", description = "Status changes as they happen, as Server-Sent Events"),
         (name = "agents", description = "The probe agents"),
         (name = "probe_tests", description = "Test a stream before saving it"),
-        (name = "alerting", description = "Alert rules and mutes: when an incident opens, and when it notifies nobody"),
+        (name = "alerting", description = "Alert rules, notification channels, routes and mutes: when an incident opens, who hears of it, and when it notifies nobody"),
         (name = "schedules", description = "When streams are expected live")
     )
 )]
@@ -102,6 +102,24 @@ pub(crate) fn api_router() -> (axum::Router<AppState>, utoipa::openapi::OpenApi)
             alert_rules::get_alert_rule,
             alert_rules::update_alert_rule,
             alert_rules::delete_alert_rule
+        ))
+        .routes(routes!(
+            notification_channels::list_notification_channels,
+            notification_channels::create_notification_channel
+        ))
+        .routes(routes!(
+            notification_channels::get_notification_channel,
+            notification_channels::update_notification_channel,
+            notification_channels::delete_notification_channel
+        ))
+        .routes(routes!(
+            notification_routes::list_notification_routes,
+            notification_routes::create_notification_route
+        ))
+        .routes(routes!(
+            notification_routes::get_notification_route,
+            notification_routes::update_notification_route,
+            notification_routes::delete_notification_route
         ))
         .routes(routes!(mutes::list_mutes, mutes::create_mute))
         .routes(routes!(

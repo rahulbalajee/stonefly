@@ -19,7 +19,9 @@ use stonefly_api::{
     apply_layers, ops_router, router,
 };
 use stonefly_application::agents::{AgentDirectory, ProbeTestService};
-use stonefly_application::alerting::{AlertRuleService, MuteService, ScheduleService};
+use stonefly_application::alerting::{
+    AlertRuleService, MuteService, NotificationChannelService, RouteService, ScheduleService,
+};
 use stonefly_application::identity::{IdentityService, ProvisionUser};
 use stonefly_application::monitoring::{
     AuthProfileService, ChannelService, EndpointService, EndpointUrlService, ProbeProfileService,
@@ -29,9 +31,9 @@ use stonefly_application::status::{EventSettings, StatusEvents, StatusService, S
 use stonefly_domain::identity::{DisplayName, Email, Role, TenantName, TenantSlug};
 use stonefly_infra_http::Redaction;
 use stonefly_testkit::{
-    FakeCipher, FakeStatusFeed, FixedClock, InMemoryAgentStore, InMemoryAlertingStore,
-    InMemoryIdentityStore, InMemoryMonitoringStore, InMemoryStatusStore, SequentialIds,
-    SwitchableCheck,
+    FakeCipher, FakeSigningSecrets, FakeStatusFeed, FixedClock, InMemoryAgentStore,
+    InMemoryAlertingStore, InMemoryIdentityStore, InMemoryMonitoringStore, InMemoryStatusStore,
+    SequentialIds, SwitchableCheck,
 };
 use tower::ServiceExt;
 
@@ -126,6 +128,18 @@ fn api() -> (Router, Arc<InMemoryIdentityStore>) {
             ids.clone(),
         )),
         schedules: Arc::new(ScheduleService::new(
+            Arc::new(InMemoryAlertingStore::default()),
+            clock.clone(),
+            ids.clone(),
+        )),
+        notification_channels: Arc::new(NotificationChannelService::new(
+            Arc::new(InMemoryAlertingStore::default()),
+            Arc::new(FakeCipher::default()),
+            Arc::new(FakeSigningSecrets::default()),
+            clock.clone(),
+            ids.clone(),
+        )),
+        notification_routes: Arc::new(RouteService::new(
             Arc::new(InMemoryAlertingStore::default()),
             clock.clone(),
             ids.clone(),
