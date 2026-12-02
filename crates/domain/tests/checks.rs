@@ -345,7 +345,7 @@ mod stall {
 
     #[test]
     fn an_inflated_target_is_timed_by_its_longest_segment() {
-        // TD 12 on 6 s segments (the VBL-193 shape): the stall unit is 6 s. It warns past
+        // TD 12 on 6 s segments (the shape seen live): the stall unit is 6 s. It warns past
         // 18 s, the 1.5 target durations a compliant server may take between playlist versions
         // (RFC 8216 6.2.1), above 2.5 units (15 s), and fails past 4 units, 24 s (48 s before).
         assert_eq!(
