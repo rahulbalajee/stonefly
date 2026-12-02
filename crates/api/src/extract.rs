@@ -35,20 +35,29 @@ where
     type Rejection = ApiError;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
-        if !is_json(request.headers()) {
-            return Err(ApiError::UnsupportedMediaType);
-        }
-        let bytes = Bytes::from_request(request, state)
-            .await
-            .map_err(|rejection| {
-                if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                    ApiError::BodyTooLarge
-                } else {
-                    ApiError::BadRequest("the request body could not be read".to_owned())
-                }
-            })?;
+        let bytes = json_body(request, state).await?;
         parse_json(&bytes).map(Self)
     }
+}
+
+/// The bytes of a JSON body: 415 when the request is not `application/json`, 413 past the
+/// body limit.
+pub(crate) async fn json_body<S: Send + Sync>(
+    request: Request,
+    state: &S,
+) -> Result<Bytes, ApiError> {
+    if !is_json(request.headers()) {
+        return Err(ApiError::UnsupportedMediaType);
+    }
+    Bytes::from_request(request, state)
+        .await
+        .map_err(|rejection| {
+            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                ApiError::BodyTooLarge
+            } else {
+                ApiError::BadRequest("the request body could not be read".to_owned())
+            }
+        })
 }
 
 /// `application/json` or any `application/*+json`, parameters ignored.
@@ -82,7 +91,7 @@ pub(crate) fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiErro
 }
 
 /// What a body that does not deserialize means for the caller, without serde's text.
-fn rejection(path: &[Segment], err: &serde_json::Error) -> ApiError {
+pub(crate) fn rejection(path: &[Segment], err: &serde_json::Error) -> ApiError {
     match err.classify() {
         Category::Syntax | Category::Eof => ApiError::BadRequest(format!(
             "the body is not valid JSON (line {}, column {})",
@@ -156,7 +165,7 @@ fn data_error(path: &[Segment], message: &str) -> (String, String) {
 }
 
 /// The text between the backticks after `prefix` in a serde message (`missing field `name``).
-fn quoted<'a>(message: &'a str, prefix: &str) -> Option<&'a str> {
+pub(crate) fn quoted<'a>(message: &'a str, prefix: &str) -> Option<&'a str> {
     let rest = message
         .strip_prefix(prefix)?
         .trim_start()

@@ -1,11 +1,12 @@
 //! The uploader on paused time against a fake control plane that can go down: each endpoint's
 //! observations of 2 s in one report, batches of up to the protocol's limit once the oldest
 //! has waited 2 s, a backlog in reports of up to 20 of each endpoint's oldest, a 5-minute
-//! buffer through an outage (3 minutes loses nothing, 10 drops the oldest and counts them) and
-//! how long its backlog takes to drain against a plane costing what ingestion costs, retries
-//! that keep their batch id, the 409 `stale_generation` that stops a fenced session and is
-//! otherwise a receipt, and a 400 or 422 that loses only the observation the server cannot
-//! take.
+//! buffer through an outage (3 minutes loses nothing, 10 drops the oldest and counts them; at
+//! the worst-case load 5 minutes are held whole, most of them compressed) and how long its
+//! backlog takes to drain against a plane costing what ingestion costs, retries that keep
+//! their batch id, the 409 `stale_generation` that stops a fenced session and is otherwise a
+//! receipt, and a 400 or 422 that loses only the observation the server cannot take. The
+//! guarantees are tested with observations held plain and held compressed.
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
@@ -16,6 +17,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jiff::{SignedDuration, Timestamp};
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
 use stonefly_agent_core::clock::ClockOffset;
 use stonefly_agent_core::control::{ControlError, ControlPlane, PollQuery};
 use stonefly_agent_core::link::Link;
@@ -83,6 +85,13 @@ struct FakePlane {
     stored_samples: Mutex<Vec<u64>>,
     /// Every report stored, in the order stored.
     stored_reports: Mutex<Vec<EndpointReport>>,
+    /// Whether every batch received and every report stored is kept whole (`received`,
+    /// `stored_reports`); at the full load of a long outage only what follows is kept.
+    keep_batches: AtomicBool,
+    /// Each sample stored, by endpoint and sequence number, in the order stored.
+    stored_samples_of: Mutex<Vec<(Uuid, u64)>>,
+    /// Each round stored, by endpoint and when its first read started, in the order stored.
+    stored_polls_of: Mutex<Vec<(Uuid, Timestamp)>>,
 }
 
 impl FakePlane {
@@ -103,6 +112,9 @@ impl FakePlane {
             cost: Mutex::new(None),
             stored_samples: Mutex::new(Vec::new()),
             stored_reports: Mutex::new(Vec::new()),
+            keep_batches: AtomicBool::new(true),
+            stored_samples_of: Mutex::new(Vec::new()),
+            stored_polls_of: Mutex::new(Vec::new()),
         })
     }
 
@@ -165,12 +177,15 @@ impl ControlPlane for FakePlane {
                 detail: "outcome.kind: unknown variant `tls`".to_owned(),
             })
         });
+        let keep = self.keep_batches.load(Ordering::SeqCst);
         if let Some(refusal) = refusal {
-            self.received.lock().unwrap().push(Received {
-                at: self.start.elapsed(),
-                batch: batch.clone(),
-                answered: false,
-            });
+            if keep {
+                self.received.lock().unwrap().push(Received {
+                    at: self.start.elapsed(),
+                    batch: batch.clone(),
+                    answered: false,
+                });
+            }
             return Err(refusal);
         }
         let down = self.down.load(Ordering::SeqCst);
@@ -199,15 +214,33 @@ impl ControlPlane for FakePlane {
                         .lock()
                         .unwrap()
                         .extend(report.samples.iter().map(|sample| sample.sequence));
-                    self.stored_reports.lock().unwrap().push(report.clone());
+                    self.stored_samples_of.lock().unwrap().extend(
+                        report
+                            .samples
+                            .iter()
+                            .map(|sample| (report.endpoint_id, sample.sequence)),
+                    );
+                    self.stored_polls_of
+                        .lock()
+                        .unwrap()
+                        .extend(report.polls.iter().filter_map(|poll| {
+                            poll.renditions
+                                .first()
+                                .map(|read| (report.endpoint_id, read.started_at))
+                        }));
+                    if keep {
+                        self.stored_reports.lock().unwrap().push(report.clone());
+                    }
                 }
             }
         }
-        self.received.lock().unwrap().push(Received {
-            at: self.start.elapsed(),
-            batch: batch.clone(),
-            answered: stored_now,
-        });
+        if keep {
+            self.received.lock().unwrap().push(Received {
+                at: self.start.elapsed(),
+                batch: batch.clone(),
+                answered: stored_now,
+            });
+        }
         if down {
             return Err(ControlError::Unavailable("connection refused".to_owned()));
         }
@@ -391,6 +424,44 @@ fn start(settings: UploaderSettings) -> Running {
         stop,
         task,
     }
+}
+
+/// Settings that seal what has waited 3 s, in blocks of two observations, so a test of a few
+/// observations goes through the compressed buffer as a busy agent's outage does.
+fn sealing_early() -> UploaderSettings {
+    UploaderSettings {
+        seal_after: Duration::from_secs(3),
+        block_observations: 2,
+        ..UploaderSettings::default()
+    }
+}
+
+/// The default settings, and the same sealing early: a guarantee holds either way.
+fn plain_and_sealed() -> [(&'static str, UploaderSettings); 2] {
+    [
+        ("plain", UploaderSettings::default()),
+        ("sealed", sealing_early()),
+    ]
+}
+
+/// This test's own metrics: the uploader runs on the test's thread, so a recorder set for the
+/// thread sees what it records.
+fn recorder() -> PrometheusRecorder {
+    PrometheusBuilder::new().build_recorder()
+}
+
+/// The bytes the buffer holds compressed, as its gauge says now.
+fn compressed(metrics: &PrometheusHandle) -> u64 {
+    series(
+        &metrics.render(),
+        r#"stonefly_agent_upload_buffer_bytes{form="compressed"}"#,
+    )
+}
+
+/// Whether the buffer holds anything compressed now exactly when it should: in the sealed
+/// form, while observations have waited past the time to seal them.
+fn sealed_as_expected(form: &str, metrics: &PrometheusHandle) {
+    assert_eq!(compressed(metrics) > 0, form == "sealed", "{form}");
 }
 
 impl Running {
@@ -685,9 +756,17 @@ async fn a_busy_agent_reports_each_endpoints_window_whole() {
     // 300 busy endpoints, 1,250 observations a second: each endpoint's report carries its
     // 2 s window (about 8 observations), batches fill to the protocol's limit, so ingestion
     // takes about 150 reports a second instead of one per endpoint for every few reads.
+    let recorder = recorder();
+    let _local = metrics::set_default_local_recorder(&recorder);
     let running = start(UploaderSettings::default());
     let mut sequence = 0;
-    let emitted = emit_busy(&running, 300, 0.0, 40.0, &mut sequence).await;
+    let mut emitted = 0;
+    // Nothing waits long enough to be compressed while the plane takes everything.
+    for second in (0..40).step_by(5) {
+        let from = f64::from(second);
+        emitted += emit_busy(&running, 300, from, from + 5.0, &mut sequence).await;
+        assert_eq!(compressed(&recorder.handle()), 0, "at {second} s");
+    }
     let (plane, uploader) = running.finish().await;
     let shapes = Shapes::of(&plane.received(), Duration::from_secs(10));
     eprintln!("busy agent, live: {}", shapes.line(30.0));
@@ -783,72 +862,93 @@ async fn an_endpoints_window_goes_whole_however_many_it_holds() {
 
 #[tokio::test(start_paused = true)]
 async fn the_api_down_for_3_minutes_loses_nothing() {
-    let running = start(UploaderSettings::default());
-    running.produce(0, 10).await;
-    running.plane.down.store(true, Ordering::SeqCst);
-    running.produce(10, 180).await;
-    running.plane.down.store(false, Ordering::SeqCst);
-    running.produce(190, 60).await;
-    let (plane, uploader) = running.finish().await;
+    for (form, settings) in plain_and_sealed() {
+        let recorder = recorder();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let running = start(settings);
+        running.produce(0, 10).await;
+        running.plane.down.store(true, Ordering::SeqCst);
+        running.produce(10, 180).await;
+        sealed_as_expected(form, &recorder.handle());
+        running.plane.down.store(false, Ordering::SeqCst);
+        running.produce(190, 60).await;
+        let (plane, uploader) = running.finish().await;
 
-    let stored = plane.stored_sequences();
-    assert_eq!(stored, (0..250).collect::<Vec<_>>(), "in order, each once");
-    assert_eq!(uploader.stats().dropped, 0);
-    assert_eq!(uploader.stats().delivered, 250);
-    // The backlog is delivered within the longest retry wait of the API coming back.
-    let caught_up = plane
-        .received()
-        .iter()
-        .find(|received| {
-            received.answered
-                && received.batch.reports[0]
-                    .samples
-                    .iter()
-                    .any(|sample| sample.sequence == 189)
-        })
-        .unwrap()
-        .at;
-    assert!(caught_up <= Duration::from_secs(190 + 11), "{caught_up:?}");
+        let stored = plane.stored_sequences();
+        assert_eq!(
+            stored,
+            (0..250).collect::<Vec<_>>(),
+            "{form}: in order, each once"
+        );
+        assert_eq!(uploader.stats().dropped, 0, "{form}");
+        assert_eq!(uploader.stats().delivered, 250, "{form}");
+        // The backlog is delivered within the longest retry wait of the API coming back.
+        let caught_up = plane
+            .received()
+            .iter()
+            .find(|received| {
+                received.answered
+                    && received.batch.reports[0]
+                        .samples
+                        .iter()
+                        .any(|sample| sample.sequence == 189)
+            })
+            .unwrap()
+            .at;
+        assert!(
+            caught_up <= Duration::from_secs(190 + 11),
+            "{form}: {caught_up:?}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn the_api_down_for_10_minutes_drops_the_oldest_and_counts_them() {
-    let running = start(UploaderSettings::default());
-    running.plane.down.store(true, Ordering::SeqCst);
-    running.produce(0, 600).await;
-    running.plane.down.store(false, Ordering::SeqCst);
-    running.produce(600, 30).await;
-    let (plane, uploader) = running.finish().await;
+    for (form, settings) in plain_and_sealed() {
+        let recorder = recorder();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let running = start(settings);
+        running.plane.down.store(true, Ordering::SeqCst);
+        running.produce(0, 600).await;
+        sealed_as_expected(form, &recorder.handle());
+        running.plane.down.store(false, Ordering::SeqCst);
+        running.produce(600, 30).await;
+        let (plane, uploader) = running.finish().await;
 
-    let stored = plane.stored_sequences();
-    let first = stored[0];
-    // What is kept is the newest five minutes, in order, without holes.
-    assert_eq!(stored, (first..630).collect::<Vec<_>>());
-    // Kept: what was under 5 minutes old when the first retry after recovery went, which is
-    // up to the longest retry wait (10 s) after it.
-    assert!((300..=312).contains(&first), "first kept {first}");
-    let stats = uploader.stats();
-    assert_eq!(stats.dropped, first);
-    assert_eq!(stats.delivered + stats.dropped, 630);
+        let stored = plane.stored_sequences();
+        let first = stored[0];
+        // What is kept is the newest five minutes, in order, without holes.
+        assert_eq!(stored, (first..630).collect::<Vec<_>>(), "{form}");
+        // Kept: what was under 5 minutes old when the first retry after recovery went,
+        // which is up to the longest retry wait (10 s) after it.
+        assert!((300..=312).contains(&first), "{form}: first kept {first}");
+        let stats = uploader.stats();
+        assert_eq!(stats.dropped, first, "{form}");
+        assert_eq!(stats.delivered + stats.dropped, 630, "{form}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_full_buffer_drops_the_oldest_first() {
-    let settings = UploaderSettings {
-        max_buffered: 100,
-        ..UploaderSettings::default()
-    };
-    let running = start(settings);
-    running.plane.down.store(true, Ordering::SeqCst);
-    running.produce(0, 150).await;
-    running.plane.down.store(false, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_secs(20)).await;
-    let (plane, uploader) = running.finish().await;
-    let stored = plane.stored_sequences();
-    let first = stored[0];
-    assert_eq!(stored, (first..150).collect::<Vec<_>>());
-    assert!(stored.len() <= 100, "{}", stored.len());
-    assert_eq!(uploader.stats().dropped, first);
+    for (form, settings) in plain_and_sealed() {
+        let recorder = recorder();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let running = start(UploaderSettings {
+            max_buffered: 100,
+            ..settings
+        });
+        running.plane.down.store(true, Ordering::SeqCst);
+        running.produce(0, 150).await;
+        sealed_as_expected(form, &recorder.handle());
+        running.plane.down.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let (plane, uploader) = running.finish().await;
+        let stored = plane.stored_sequences();
+        let first = stored[0];
+        assert_eq!(stored, (first..150).collect::<Vec<_>>(), "{form}");
+        assert!(stored.len() <= 100, "{form}: {}", stored.len());
+        assert_eq!(uploader.stats().dropped, first, "{form}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -882,6 +982,148 @@ async fn a_retry_keeps_its_batch_id_and_backs_off_with_jitter() {
     }
     assert!(received.last().unwrap().answered);
     assert_eq!(uploader.stats().delivered, 1);
+}
+
+/// A batch taken from compressed blocks is the same batch on every attempt: a 503, another,
+/// then an answer lost on the way all send it again under the one id, and ingestion stores it
+/// once.
+#[tokio::test(start_paused = true)]
+async fn a_batch_from_sealed_blocks_keeps_its_id_through_503s_and_a_lost_answer() {
+    let recorder = recorder();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let running = start(UploaderSettings {
+        seal_after: Duration::from_secs(1),
+        ..sealing_early()
+    });
+    running.plane.refusals.lock().unwrap().extend([
+        ControlError::Unavailable("503: ingestion is busy".to_owned()),
+        ControlError::Unavailable("503: ingestion is busy".to_owned()),
+    ]);
+    running.plane.lose_answers.store(true, Ordering::SeqCst);
+    // Pushed every half second: the first two are sealed before the first batch goes at 2 s.
+    for sequence in 0..4 {
+        assert!(
+            running
+                .sink
+                .emit(observed(1, 1, sequence, running.clock.now()))
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(compressed(&recorder.handle()) > 0);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let (plane, uploader) = running.finish().await;
+    let received = plane.received();
+    assert_eq!(received.len(), 4, "two 503s, a lost answer, the duplicate");
+    let ids: BTreeSet<Uuid> = received.iter().map(|r| r.batch.batch_id).collect();
+    assert_eq!(ids.len(), 1, "one batch id");
+    assert_eq!(plane.stored_sequences(), [0, 1, 2, 3]);
+    assert_eq!(uploader.stats().delivered, 4);
+    assert_eq!(compressed(&recorder.handle()), 0, "the block let go");
+}
+
+/// A batch taken from compressed blocks is halved and searched like any other: only the
+/// observation the server cannot take is lost.
+#[tokio::test(start_paused = true)]
+async fn a_batch_from_sealed_blocks_loses_only_the_observation_refused() {
+    let recorder = recorder();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let running = start(sealing_early());
+    running.plane.invalid.lock().unwrap().insert(13);
+    running.plane.down.store(true, Ordering::SeqCst);
+    for sequence in 0..40 {
+        let endpoint = u128::from(sequence % 4);
+        running
+            .sink
+            .emit(observed(endpoint, 1, sequence, running.clock.now()));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(compressed(&recorder.handle()) > 0);
+    running.plane.down.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let (plane, uploader) = running.finish().await;
+    let mut stored = plane.stored_sequences();
+    stored.sort_unstable();
+    let expected: Vec<u64> = (0..40).filter(|sequence| *sequence != 13).collect();
+    assert_eq!(stored, expected);
+    let stats = uploader.stats();
+    assert_eq!((stats.delivered, stats.dropped), (39, 1));
+    let refused: Vec<Received> = plane
+        .received()
+        .into_iter()
+        .filter(|received| !received.answered && received.at > Duration::from_secs(20))
+        .collect();
+    assert!(
+        !refused.is_empty(),
+        "the refused observation was searched for"
+    );
+    let ids: BTreeSet<Uuid> = refused.iter().map(|r| r.batch.batch_id).collect();
+    assert_eq!(ids.len(), refused.len(), "each half under a new id");
+}
+
+/// The bytes cap counts what the buffer holds: compressed, the same bytes hold many more
+/// observations than plain, and past them the oldest still go first.
+#[tokio::test(start_paused = true)]
+async fn the_bytes_cap_counts_compressed_blocks_and_drops_the_oldest() {
+    let mut kept = Vec::new();
+    for (form, settings) in [
+        ("plain", UploaderSettings::default()),
+        (
+            "sealed",
+            UploaderSettings {
+                block_observations: 4,
+                ..sealing_early()
+            },
+        ),
+    ] {
+        let recorder = recorder();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let running = start(UploaderSettings {
+            max_buffered_bytes: 20_000,
+            ..settings
+        });
+        running.plane.down.store(true, Ordering::SeqCst);
+        let mut most_held = 0;
+        for sequence in 0..250 {
+            assert!(
+                running
+                    .sink
+                    .emit(heavy(sequence, running.clock.now(), 2_000))
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let rendered = recorder.handle().render();
+            most_held = most_held.max(
+                series(
+                    &rendered,
+                    r#"stonefly_agent_upload_buffer_bytes{form="plain"}"#,
+                ) + series(
+                    &rendered,
+                    r#"stonefly_agent_upload_buffer_bytes{form="compressed"}"#,
+                ),
+            );
+        }
+        // Never past the cap by more than what arrives while a batch is out.
+        assert!(most_held <= 20_000 + 2 * 2_100, "{form}: {most_held}");
+        running.plane.down.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let (plane, uploader) = running.finish().await;
+        let stored = plane.stored_sequences();
+        let first = stored[0];
+        assert_eq!(
+            stored,
+            (first..250).collect::<Vec<_>>(),
+            "{form}: the newest, in order"
+        );
+        let stats = uploader.stats();
+        assert_eq!(
+            (stats.dropped, stats.delivered),
+            (first, 250 - first),
+            "{form}"
+        );
+        kept.push(stored.len());
+    }
+    // A 2 KB sample fits about 9 times in 20 KB as JSON; compressed, far more.
+    assert!(kept[0] <= 10, "{kept:?}");
+    assert!(kept[1] >= 3 * kept[0], "{kept:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -939,6 +1181,7 @@ async fn a_configuration_change_drops_the_old_sessions_buffered_reports_on_the_4
     // A probe configuration change moves the assignment to a new generation with the same
     // agent (PR #13). Until the old session learns of it, it keeps reporting under the old
     // generation; batches take 2 s here, so its reports pile up behind the batch in flight.
+    // (A fence of observations held compressed: the next test.)
     let mut running = start(UploaderSettings::default());
     *running.plane.cost.lock().unwrap() = Some(Cost {
         base: Duration::from_secs(2),
@@ -1003,6 +1246,54 @@ async fn a_configuration_change_drops_the_old_sessions_buffered_reports_on_the_4
     );
 }
 
+/// A fence of a session whose observations wait compressed through an outage: when the plane
+/// is back and refuses its generation, everything it holds of that generation goes, blocks and
+/// all, counted as fenced; the other endpoint's and the new generation's are delivered.
+#[tokio::test(start_paused = true)]
+async fn a_fence_drops_what_the_session_holds_compressed() {
+    let recorder = recorder();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let mut running = start(sealing_early());
+    running.plane.down.store(true, Ordering::SeqCst);
+    for sequence in 0..20 {
+        let at = running.clock.now();
+        assert!(running.sink.emit(observed(1, 1, sequence, at)));
+        assert!(running.sink.emit(observed(2, 1, 100 + sequence, at)));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(compressed(&recorder.handle()) > 0);
+    *running.plane.fence.lock().unwrap() = Some(FencedEndpoint {
+        endpoint_id: Uuid::from_u128(1),
+        current_generation: Some(2),
+    });
+    running.plane.down.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    let Event::Fenced(fence) = running.events.try_recv().unwrap() else {
+        panic!("not a fence");
+    };
+    assert_eq!((fence.refused, fence.current_generation), (1, Some(2)));
+    for sequence in 200..203 {
+        assert!(
+            running
+                .sink
+                .emit(observed(1, 2, sequence, running.clock.now()))
+        );
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (plane, uploader) = running.finish().await;
+    let mut stored = plane.stored_sequences();
+    stored.sort_unstable();
+    let expected: Vec<u64> = (100..120).chain(200..203).collect();
+    assert_eq!(stored, expected);
+    let stats = uploader.stats();
+    assert_eq!(
+        (stats.delivered, stats.fenced, stats.dropped),
+        (23, 20, 0),
+        "{stats:?}"
+    );
+    assert_eq!(compressed(&recorder.handle()), 0, "every block let go");
+}
+
 #[tokio::test(start_paused = true)]
 async fn observations_lost_before_the_uploader_took_them_count_as_dropped() {
     let plane = FakePlane::new();
@@ -1040,15 +1331,31 @@ async fn observations_lost_before_the_uploader_took_them_count_as_dropped() {
 async fn each_observation_is_judged_by_the_clock_offset_of_its_moment() {
     // Made while the agent's clock ran 3 s ahead; then, during an outage, the clock is
     // stepped right and the next poll measures it. Sent after the outage, the first must
-    // still carry 3 s: its times are on the clock as it was.
-    let running = start(UploaderSettings::default());
+    // still carry 3 s: its times are on the clock as it was, sealed or not.
+    for (form, settings) in plain_and_sealed() {
+        offsets_of_their_moment_with(form, settings).await;
+    }
+}
+
+async fn offsets_of_their_moment_with(form: &str, settings: UploaderSettings) {
+    let recorder = recorder();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let running = start(settings);
     running.plane.down.store(true, Ordering::SeqCst);
     running.offset.set(SignedDuration::from_secs(3));
     running.sink.emit(observed(1, 1, 0, running.clock.now()));
     tokio::time::sleep(Duration::from_secs(1)).await;
     running.offset.set(SignedDuration::from_millis(5));
     running.sink.emit(observed(1, 1, 1, running.clock.now()));
-    tokio::time::sleep(Duration::from_secs(20)).await;
+    // Two more at the second's offset, so the second and third are sealed while the plane is
+    // down (the first waits in the batch being retried).
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    running.sink.emit(observed(1, 1, 2, running.clock.now()));
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    running.sink.emit(observed(1, 1, 3, running.clock.now()));
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    sealed_as_expected(form, &recorder.handle());
+    tokio::time::sleep(Duration::from_secs(12)).await;
     running.plane.down.store(false, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(20)).await;
     let (plane, uploader) = running.finish().await;
@@ -1070,10 +1377,11 @@ async fn each_observation_is_judged_by_the_clock_offset_of_its_moment() {
         reports,
         [
             (vec![0], Some(SignedDuration::from_secs(3))),
-            (vec![1], Some(SignedDuration::from_millis(5)))
-        ]
+            (vec![1, 2, 3], Some(SignedDuration::from_millis(5)))
+        ],
+        "{form}"
     );
-    assert_eq!(uploader.stats().delivered, 2);
+    assert_eq!(uploader.stats().delivered, 4, "{form}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1210,18 +1518,13 @@ struct Drained {
 #[tokio::test(start_paused = true)]
 async fn a_5_minute_backlog_of_300_busy_endpoints_drains_within_a_minute() {
     // An agent's worst case (ADR 0015): 300 busy endpoints, 1,250 observations a second, each
-    // read and each sample one, so about 375,000 wait when the plane comes back. The buffer
-    // here holds all of them; the default one holds 100,000, the last 80 s of this load, and
-    // drops the older ones (the `buffer_memory` test measures both). Reports of about 16 of each
-    // endpoint's oldest, 30 reports a batch, go at about 9,000 observations a second against
-    // the plane's cost, so the backlog goes in well under a minute; observations that reach
-    // the 5-minute age limit meanwhile are dropped, as ingestion would refuse them.
-    let settings = UploaderSettings {
-        max_buffered: 500_000,
-        max_buffered_bytes: 1 << 30,
-        ..UploaderSettings::default()
-    };
-    let drained = drain_after_an_outage(settings, 300).await;
+    // read and each sample one, so about 375,000 wait when the plane comes back, all of them
+    // in the default buffer, most compressed (the `buffer_memory` test measures what that
+    // takes). Reports of about 16 of each endpoint's oldest, 30 reports a batch, go at about
+    // 9,000 observations a second against the plane's cost, so the backlog goes in well under
+    // a minute; observations that reach the 5-minute age limit meanwhile are dropped, as
+    // ingestion would refuse them.
+    let drained = drain_after_an_outage(UploaderSettings::default(), 300).await;
     eprintln!(
         "a 5-minute outage of 300 busy endpoints ({} observations made during it): the first \
          batch taken {:.1} s after the plane came back, the first endpoint caught up after \
@@ -1234,6 +1537,348 @@ async fn a_5_minute_backlog_of_300_busy_endpoints_drains_within_a_minute() {
         drained.stats.dropped,
     );
     assert!(drained.all < Duration::from_secs(60), "{drained:?}");
+}
+
+/// A series' value in rendered metrics: `name{labels} value`, 0 when absent.
+fn series(rendered: &str, name: &str) -> u64 {
+    let value = rendered
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{name} ")))
+        .map_or(0.0, |value| value.trim().parse::<f64>().unwrap());
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a count the metric holds as a float"
+    )]
+    let value = value as u64;
+    value
+}
+
+/// The JSON a second of the busy load of `endpoints` endpoints makes, as the uploader counts
+/// it (each round's and sample's JSON).
+fn busy_json_per_second(endpoints: u64) -> usize {
+    let at = Timestamp::constant(1_800_000_000, 0);
+    let bytes: usize = busy_load(endpoints, 0.0, 30.0)
+        .into_iter()
+        .map(
+            |(_, endpoint, what)| match busy_observed(endpoint, what, 1_000_000, at).item {
+                Item::Poll(poll) => serde_json::to_vec(&poll).unwrap().len(),
+                Item::Sample(sample) => serde_json::to_vec(&sample).unwrap().len(),
+            },
+        )
+        .sum();
+    bytes / 30
+}
+
+/// What an outage of the control plane did at the worst-case load (300 busy endpoints, 1,250
+/// observations a second): 10 s live, then `outage` seconds down, then 90 s up again.
+#[derive(Debug)]
+struct FullLoad {
+    made_before: usize,
+    made_during: usize,
+    made_after: usize,
+    /// When the plane came back: what the buffer held, in observations and in bytes held
+    /// plain and compressed.
+    held: u64,
+    plain: u64,
+    compressed: u64,
+    /// After the 90 s with the plane up: the bytes the buffer still held.
+    plain_after: u64,
+    compressed_after: u64,
+    /// The JSON one second of the load makes.
+    json_per_second: usize,
+    /// Samples made during the outage, by endpoint and sequence number, oldest first.
+    outage_samples: Vec<(Uuid, u64)>,
+    /// Samples made after it.
+    later_samples: Vec<(Uuid, u64)>,
+    stats: UploadStats,
+    too_old: u64,
+    buffer_full: u64,
+    stored_samples: Vec<(Uuid, u64)>,
+    stored_polls: Vec<(Uuid, Timestamp)>,
+}
+
+impl FullLoad {
+    /// The samples made during the outage that were never stored, and the oldest stored.
+    fn lost_and_first_kept(&self) -> (Vec<(Uuid, u64)>, Option<u64>) {
+        let stored: HashSet<u64> = self.stored_samples.iter().map(|(_, n)| *n).collect();
+        let (kept, lost): (Vec<_>, Vec<_>) = self
+            .outage_samples
+            .iter()
+            .copied()
+            .partition(|(_, sequence)| stored.contains(sequence));
+        (lost, kept.iter().map(|(_, sequence)| *sequence).min())
+    }
+
+    /// What each endpoint lost of the outage is its oldest: no sample of an endpoint is lost
+    /// that is newer than one of it kept, so its history has no hole. (Across endpoints the
+    /// pending batch goes first, which holds a few seconds more of its endpoints.)
+    fn lost_only_the_oldest(&self) {
+        let (lost, _) = self.lost_and_first_kept();
+        let mut newest_lost: std::collections::HashMap<Uuid, u64> =
+            std::collections::HashMap::new();
+        for (endpoint, sequence) in lost {
+            let newest = newest_lost.entry(endpoint).or_insert(sequence);
+            *newest = (*newest).max(sequence);
+        }
+        let first_of_the_outage = self.outage_samples.first().map_or(0, |(_, first)| *first);
+        for (endpoint, sequence) in &self.stored_samples {
+            if *sequence < first_of_the_outage {
+                continue;
+            }
+            if let Some(newest) = newest_lost.get(endpoint) {
+                assert!(
+                    newest < sequence,
+                    "endpoint {endpoint}: sample {newest} lost, older {sequence} kept"
+                );
+            }
+        }
+        let stored: HashSet<u64> = self.stored_samples.iter().map(|(_, n)| *n).collect();
+        let later_lost = self
+            .later_samples
+            .iter()
+            .filter(|(_, sequence)| !stored.contains(sequence))
+            .count();
+        assert_eq!(later_lost, 0, "samples made after the outage lost");
+    }
+
+    /// Each endpoint's observations stored in the order made, each once.
+    fn stored_in_order(&self) {
+        let mut samples: std::collections::HashMap<Uuid, u64> = std::collections::HashMap::new();
+        for (endpoint, sequence) in &self.stored_samples {
+            let last = samples.insert(*endpoint, *sequence);
+            assert!(
+                last.is_none_or(|last| last < *sequence),
+                "samples out of order"
+            );
+        }
+        let mut polls: std::collections::HashMap<Uuid, Timestamp> =
+            std::collections::HashMap::new();
+        for (endpoint, at) in &self.stored_polls {
+            let last = polls.insert(*endpoint, *at);
+            assert!(last.is_none_or(|last| last <= *at), "rounds out of order");
+        }
+    }
+
+    fn line(&self) -> String {
+        #[expect(clippy::cast_precision_loss, reason = "a printed measurement")]
+        let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+        format!(
+            "{} made during the outage, {} held as it ended ({:.1} MiB plain, {:.1} MiB \
+             compressed); {} delivered, {} dropped ({} too old, {} buffer full)",
+            self.made_during,
+            self.held,
+            mib(self.plain),
+            mib(self.compressed),
+            self.stats.delivered,
+            self.stats.dropped,
+            self.too_old,
+            self.buffer_full,
+        )
+    }
+}
+
+async fn outage_at_full_load(settings: UploaderSettings, outage: f64) -> FullLoad {
+    const ENDPOINTS: u64 = 300;
+    let recorder = recorder();
+    let handle = recorder.handle();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let running = start(settings);
+    running.plane.keep_batches.store(false, Ordering::SeqCst);
+    let mut sequence = 0;
+    let made_before = emit_busy(&running, ENDPOINTS, 0.0, 10.0, &mut sequence).await;
+    running.plane.down.store(true, Ordering::SeqCst);
+    let first = sequence;
+    let samples_of = |from: u64, start: f64, end: f64| -> Vec<(Uuid, u64)> {
+        busy_load(ENDPOINTS, start, end)
+            .iter()
+            .zip(from..)
+            .filter(|((_, _, what), _)| matches!(what, Busy::Sample))
+            .map(|((_, endpoint, _), sequence)| {
+                (Uuid::from_u128(u128::from(*endpoint) + 1), sequence)
+            })
+            .collect()
+    };
+    let outage_samples = samples_of(first, 10.0, 10.0 + outage);
+    let made_during = emit_busy(&running, ENDPOINTS, 10.0, 10.0 + outage, &mut sequence).await;
+    let rendered = handle.render();
+    running.plane.down.store(false, Ordering::SeqCst);
+    let later_samples = samples_of(sequence, 10.0 + outage, 100.0 + outage);
+    let made_after = emit_busy(
+        &running,
+        ENDPOINTS,
+        10.0 + outage,
+        100.0 + outage,
+        &mut sequence,
+    )
+    .await;
+    let after = handle.render();
+    let (plane, uploader) = running.finish().await;
+    let dropped = handle.render();
+    let stored_samples = plane.stored_samples_of.lock().unwrap().clone();
+    let stored_polls = plane.stored_polls_of.lock().unwrap().clone();
+    FullLoad {
+        made_before,
+        made_during,
+        made_after,
+        held: series(&rendered, "stonefly_agent_upload_buffered_observations"),
+        plain: series(
+            &rendered,
+            r#"stonefly_agent_upload_buffer_bytes{form="plain"}"#,
+        ),
+        compressed: series(
+            &rendered,
+            r#"stonefly_agent_upload_buffer_bytes{form="compressed"}"#,
+        ),
+        plain_after: series(
+            &after,
+            r#"stonefly_agent_upload_buffer_bytes{form="plain"}"#,
+        ),
+        compressed_after: series(
+            &after,
+            r#"stonefly_agent_upload_buffer_bytes{form="compressed"}"#,
+        ),
+        json_per_second: busy_json_per_second(ENDPOINTS),
+        outage_samples,
+        later_samples,
+        stats: uploader.stats(),
+        too_old: series(
+            &dropped,
+            r#"stonefly_agent_observations_dropped_total{reason="too_old"}"#,
+        ),
+        buffer_full: series(
+            &dropped,
+            r#"stonefly_agent_observations_dropped_total{reason="buffer_full"}"#,
+        ),
+        stored_samples,
+        stored_polls,
+    }
+}
+
+/// What the buffer holds while the plane is down, by the default caps: the newest seconds
+/// plain, everything older compressed, together well under what it would take as JSON.
+fn held_compressed(load: &FullLoad, settings: &UploaderSettings) {
+    assert!(load.compressed > 0, "nothing sealed: {}", load.line());
+    let newest = settings.seal_after + settings.flush_after * 2 + Duration::from_secs(1);
+    let plain_most = u64::try_from(
+        load.json_per_second * usize::try_from(newest.as_secs()).unwrap() + settings.batch_bytes,
+    )
+    .unwrap();
+    assert!(
+        load.plain <= plain_most,
+        "{} plain over {plain_most}",
+        load.line()
+    );
+    // Once the backlog has gone, every block it took has been let go.
+    assert_eq!(load.compressed_after, 0, "{}", load.line());
+    assert!(load.plain_after <= plain_most, "{}", load.line());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_api_down_for_5_minutes_at_full_load_loses_nothing_ingestion_would_take() {
+    // The default buffer holds 5 minutes of the worst case whole: nothing is dropped for
+    // space. Ingestion takes an observation for 5 minutes, so what ages past that before its
+    // turn comes (the retry wait after the plane is back, then the backlog ahead of it) is
+    // dropped as too old, and only that: the oldest seconds of the outage, never a newer one.
+    let settings = UploaderSettings::default();
+    let load = outage_at_full_load(settings, 300.0).await;
+    eprintln!("a 5-minute outage at full load: {}", load.line());
+    assert_eq!(load.buffer_full, 0, "{}", load.line());
+    assert_eq!(load.stats.dropped, load.too_old, "{}", load.line());
+    // Everything the outage made, but what reached the age limit as it ended.
+    assert!(
+        load.held + 2_500 >= u64::try_from(load.made_during).unwrap(),
+        "{}",
+        load.line()
+    );
+    let made = load.made_before + load.made_during + load.made_after;
+    assert_eq!(
+        load.stats.delivered + load.stats.dropped,
+        u64::try_from(made).unwrap(),
+        "{}",
+        load.line()
+    );
+    // Only what aged out while the backlog drained: under the first 30 s of the outage.
+    let (lost, _) = load.lost_and_first_kept();
+    let samples_in_30_s = load.outage_samples.len() / 10;
+    assert!(
+        lost.len() <= samples_in_30_s,
+        "{} lost: {}",
+        lost.len(),
+        load.line()
+    );
+    load.lost_only_the_oldest();
+    load.stored_in_order();
+    held_compressed(&load, &settings);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_api_down_for_10_minutes_at_full_load_drops_the_oldest_and_counts_them() {
+    // Twice what the buffer keeps: from the fifth minute on the oldest age out as new ones
+    // arrive, counted as too old. At this load the age limit binds before the count does
+    // (5 minutes is 375,000 observations, under the default 400,000), so nothing is dropped
+    // for space, and the newest 5 minutes are delivered in order.
+    let settings = UploaderSettings::default();
+    let load = outage_at_full_load(settings, 600.0).await;
+    eprintln!("a 10-minute outage at full load: {}", load.line());
+    assert_eq!(load.buffer_full, 0, "{}", load.line());
+    assert!(load.too_old > 0, "{}", load.line());
+    assert_eq!(load.stats.dropped, load.too_old, "{}", load.line());
+    let five_minutes = u64::try_from(load.made_during / 2).unwrap();
+    assert!(
+        load.held <= five_minutes + 2_000 && load.held + 20_000 >= five_minutes,
+        "{}",
+        load.line()
+    );
+    let made = load.made_before + load.made_during + load.made_after;
+    assert_eq!(
+        load.stats.delivered + load.stats.dropped,
+        u64::try_from(made).unwrap()
+    );
+    // The last 4 minutes of the outage are all delivered.
+    let (_, first_kept) = load.lost_and_first_kept();
+    let four_minutes_before_the_end = load.outage_samples[load.outage_samples.len() * 6 / 10].1;
+    assert!(
+        first_kept.is_some_and(|first| first <= four_minutes_before_the_end),
+        "{}",
+        load.line()
+    );
+    load.lost_only_the_oldest();
+    load.stored_in_order();
+    held_compressed(&load, &settings);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_buffer_smaller_than_the_outage_drops_its_oldest_as_buffer_full() {
+    // A buffer of 2 minutes of the worst case through a 5-minute outage: past the count the
+    // oldest are dropped for space, compressed blocks and all, and the newest 2 minutes are
+    // delivered in order.
+    let settings = UploaderSettings {
+        max_buffered: 150_000,
+        ..UploaderSettings::default()
+    };
+    let load = outage_at_full_load(settings, 300.0).await;
+    eprintln!(
+        "a 2-minute buffer through a 5-minute outage: {}",
+        load.line()
+    );
+    assert!(load.buffer_full > 100_000, "{}", load.line());
+    // The caps wait while a batch is in flight: at most what arrives meanwhile over.
+    assert!(load.held <= 150_000 + 2_000, "{}", load.line());
+    assert_eq!(
+        load.stats.dropped,
+        load.too_old + load.buffer_full,
+        "{}",
+        load.line()
+    );
+    let made = load.made_before + load.made_during + load.made_after;
+    assert_eq!(
+        load.stats.delivered + load.stats.dropped,
+        u64::try_from(made).unwrap()
+    );
+    load.lost_only_the_oldest();
+    load.stored_in_order();
+    held_compressed(&load, &settings);
 }
 
 #[tokio::test(start_paused = true)]

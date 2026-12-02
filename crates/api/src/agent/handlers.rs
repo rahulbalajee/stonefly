@@ -17,6 +17,7 @@ use stonefly_protocol as protocol;
 use uuid::Uuid;
 
 use super::auth::AgentAuth;
+use super::batch::BatchJson;
 use super::{AgentError, AgentState, convert};
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiPath, ApiQuery};
@@ -214,7 +215,7 @@ fn record_unopened(agent: AgentId, view: &PollView) {
 pub(super) async fn observations(
     State(state): State<AgentState>,
     AgentAuth(who): AgentAuth,
-    ApiJson(batch): ApiJson<protocol::ObservationBatch>,
+    BatchJson(batch): BatchJson,
 ) -> Result<Json<protocol::BatchReceipt>, AgentError> {
     let count = batch.observation_count();
     if count > protocol::MAX_OBSERVATIONS_PER_BATCH {

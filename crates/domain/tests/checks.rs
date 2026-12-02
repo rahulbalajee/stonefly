@@ -1853,6 +1853,124 @@ mod validity {
         assert_eq!(probe.verdict(CheckKind::ManifestInvalid).level, Level::Ok);
         assert_eq!(probe.status(), Status::Up);
     }
+
+    #[test]
+    fn an_older_agents_ladder_warning_without_a_code_keeps_the_stream_degraded() {
+        // An agent older than the warning codes sends its truncation warning, like every
+        // ladder warning, without one. Read as a harmless breach, a ladder only partly watched
+        // would read up while the renditions past the limit are never probed.
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        probe.ladder(warned_ladder(
+            at(1.0),
+            warning(
+                None,
+                "the ladder lists 80 renditions, more than the 64 an agent reads",
+                None,
+            ),
+        ));
+        assert_verdict(
+            probe.verdict(CheckKind::ManifestInvalid),
+            Level::Warn,
+            "multivariant playlist: the ladder lists 80 renditions, more than the 64",
+        );
+        assert_eq!(probe.status(), Status::Degraded);
+        assert_eq!(probe.verdict(CheckKind::SpecBreach).level, Level::Ok);
+    }
+
+    /// A ladder read listing [`KEY`] that warns it lists more renditions than an agent reads.
+    fn truncated_ladder(offset: f64) -> LadderRead {
+        warned_ladder(
+            at(offset),
+            warning(
+                None,
+                "the ladder lists 100 renditions, more than the 64 an agent reads",
+                Some(SpecWarning::LADDER_TRUNCATED),
+            ),
+        )
+    }
+
+    #[test]
+    fn one_failed_ladder_read_keeps_a_truncated_ladder_degraded() {
+        // One timed-out multivariant request is no warning (two in a row are). Judged by it,
+        // the ladder would read up for one reload and degraded again after it: two status
+        // changes, and up shown for a ladder only partly watched.
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        probe.ladder(truncated_ladder(1.0));
+        assert_eq!(probe.status(), Status::Degraded);
+        let since = probe.result(CheckKind::ManifestInvalid).since;
+        let changes = probe.changes.len();
+        probe.ladder(ladder_failed(at(7.0), FailureKind::Timeout));
+        assert_verdict(
+            probe.verdict(CheckKind::ManifestInvalid),
+            Level::Warn,
+            "multivariant playlist: the ladder lists 100 renditions",
+        );
+        assert_eq!(probe.result(CheckKind::ManifestInvalid).since, since);
+        assert_eq!(
+            probe.verdict(CheckKind::ManifestUnreachable).level,
+            Level::Ok
+        );
+        assert_eq!(probe.status(), Status::Degraded);
+        probe.ladder(truncated_ladder(13.0));
+        assert_eq!(probe.changes.len(), changes, "{:?}", probe.changes);
+
+        // Failures that are a warning themselves are what the ladder is judged by from then
+        // on: degraded still, then down once they span more than 15 s.
+        for offset in [19.0, 25.0] {
+            probe.ladder(ladder_failed(at(offset), FailureKind::Timeout));
+        }
+        assert_verdict(
+            probe.verdict(CheckKind::ManifestUnreachable),
+            Level::Warn,
+            "multivariant playlist: 2 reads in a row failed",
+        );
+        assert_verdict(
+            probe.verdict(CheckKind::ManifestInvalid),
+            Level::Ok,
+            "playlists valid",
+        );
+        assert_eq!(probe.status(), Status::Degraded);
+        assert_eq!(probe.changes.len(), changes, "{:?}", probe.changes);
+        for offset in [31.0, 37.0] {
+            probe.ladder(ladder_failed(at(offset), FailureKind::Timeout));
+        }
+        assert_eq!(
+            probe.verdict(CheckKind::ManifestUnreachable).level,
+            Level::Fail
+        );
+        assert_eq!(probe.status(), Status::Down);
+    }
+
+    #[test]
+    fn a_ladder_failing_past_the_fail_span_is_judged_by_its_failures_before_the_count_warns() {
+        // A profile may warn only after more reads in a row. Failures spanning more than the
+        // fail span fail all the same, and the ladder's older warnings then no longer speak.
+        let mut probe = Probe {
+            thresholds: Thresholds {
+                unreachable_warn_after: 10,
+                ..Thresholds::default()
+            },
+            ..Probe::default()
+        };
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        probe.ladder(truncated_ladder(1.0));
+        probe.ladder(ladder_failed(at(2.0), FailureKind::Timeout));
+        probe.ladder(ladder_failed(at(10.0), FailureKind::Timeout));
+        assert_eq!(probe.verdict(CheckKind::ManifestInvalid).level, Level::Warn);
+        probe.ladder(ladder_failed(at(18.0), FailureKind::Timeout));
+        assert_verdict(
+            probe.verdict(CheckKind::ManifestUnreachable),
+            Level::Fail,
+            "multivariant playlist failing for 16 s (3 reads in a row)",
+        );
+        assert_verdict(
+            probe.verdict(CheckKind::ManifestInvalid),
+            Level::Ok,
+            "playlists valid",
+        );
+    }
 }
 
 /// Breaches of the specification that players tolerate: advisories, each judged by exactly one
@@ -1912,7 +2030,11 @@ mod spec {
         probe.read(ok_read(KEY, at(0.0), snapshot(1)));
         probe.ladder(warned_ladder(
             at(1.0),
-            warning(Some(3), "EXT-X-STREAM-INF has no BANDWIDTH", None),
+            warning(
+                Some(3),
+                "EXT-X-STREAM-INF has no BANDWIDTH",
+                Some("missing_attribute"),
+            ),
         ));
         assert_verdict(
             probe.verdict(CheckKind::SpecBreach),
@@ -1920,15 +2042,21 @@ mod spec {
             "multivariant playlist: 1 specification breach(es) players tolerate, first at line 3",
         );
         assert_eq!(probe.status(), Status::Up);
-        // A failing ladder is judged by its failures, not by the breaches of an older read.
+        // One dropped request is no warning: the breaches of the last good read stand, with
+        // their since. A failing ladder is judged by its failures once they are a warning.
+        let since = probe.result(CheckKind::SpecBreach).since;
         probe.ladder(ladder_failed(at(2.0), FailureKind::Network));
+        assert_eq!(probe.verdict(CheckKind::SpecBreach).level, Level::Warn);
+        assert_eq!(probe.result(CheckKind::SpecBreach).since, since);
+        probe.ladder(ladder_failed(at(3.0), FailureKind::Network));
         assert_eq!(probe.verdict(CheckKind::SpecBreach).level, Level::Ok);
-        probe.ladder(ladder(at(3.0), &[KEY]));
+        probe.ladder(ladder(at(4.0), &[KEY]));
         assert_eq!(probe.verdict(CheckKind::SpecBreach).level, Level::Ok);
     }
 
     #[test]
     fn a_failing_rendition_is_judged_by_its_failures_not_an_older_reads_breaches() {
+        let judged = [CheckKind::SegmentExceedsTarget, CheckKind::SpecBreach];
         let mut probe = Probe::default();
         let mut breached = snapshot(1);
         breached.spec_warnings.push(warning(
@@ -1940,16 +2068,117 @@ mod spec {
             .spec_warnings
             .push(warning(Some(2), "no EXT-X-VERSION", None));
         probe.read(ok_read(KEY, at(0.0), breached));
+        let since = judged.map(|kind| probe.result(kind).since);
+        // One dropped request is no warning: the last good read's breaches stand through it.
         probe.read(failed_read(KEY, at(6.0), FailureKind::Network));
-        assert_eq!(
-            probe.verdict(CheckKind::SegmentExceedsTarget).level,
-            Level::Ok
+        for (kind, since) in judged.into_iter().zip(since) {
+            assert_eq!(probe.verdict(kind).level, Level::Warn, "{kind}");
+            assert_eq!(probe.result(kind).since, since, "{kind}");
+        }
+        probe.read(failed_read(KEY, at(12.0), FailureKind::Network));
+        for kind in judged {
+            assert_eq!(probe.verdict(kind).level, Level::Ok, "{kind}");
+        }
+    }
+
+    /// The advisories that read a rendition's latest successful read stand through one dropped
+    /// request, with their since: it is no warning. Once its failures are one, that read is no
+    /// longer a current fact, so they report nothing of it, and the failures are judged by the
+    /// checks of availability. They read it again once the playlist does.
+    #[test]
+    fn a_failing_rendition_reports_no_advisory_from_an_older_read() {
+        let read_from = [
+            CheckKind::WindowShort,
+            CheckKind::TargetDurationInflated,
+            CheckKind::TimestampsAhead,
+            CheckKind::CadenceIrregular,
+        ];
+        // VBL-193's shape: five 6 s segments under a target of 12, timestamps 13 s ahead of
+        // the clock, segment durations 2 s apart.
+        let findings = |sequence: u64, offset: f64| {
+            let mut read = snapshot(sequence);
+            read.target_duration = secs(12.0);
+            read.cadence_spread = Some(secs(2.0));
+            with_lag(read, at(offset + READ_TIME), -13.0)
+        };
+        let mut probe = Probe::default();
+        // Before any read succeeded there is no older read to speak of, however long the
+        // failures run.
+        probe.read(failed_read(KEY, at(-12.0), FailureKind::HttpStatus(404)));
+        probe.read(failed_read(KEY, at(-6.0), FailureKind::HttpStatus(404)));
+        for kind in read_from {
+            assert_verdict(
+                probe.verdict(kind),
+                Level::Unknown,
+                "no successful read yet",
+            );
+        }
+        probe.read(ok_read(KEY, at(0.0), findings(1, 0.0)));
+        for kind in read_from {
+            assert_eq!(probe.verdict(kind).level, Level::Warn, "{kind}");
+        }
+        let since = read_from.map(|kind| probe.result(kind).since);
+        let advisories = probe.state.advisories().count();
+        probe.read(failed_read(KEY, at(6.0), FailureKind::HttpStatus(404)));
+        for (kind, since) in read_from.into_iter().zip(since) {
+            assert_eq!(probe.verdict(kind).level, Level::Warn, "{kind}");
+            assert_eq!(probe.result(kind).since, since, "{kind}");
+        }
+        assert_eq!(probe.state.advisories().count(), advisories);
+        probe.read(failed_read(KEY, at(12.0), FailureKind::HttpStatus(404)));
+        for kind in read_from {
+            assert_verdict(
+                probe.verdict(kind),
+                Level::Unknown,
+                "the latest reads of the playlist fail",
+            );
+        }
+        assert_eq!(probe.state.advisories().count(), 0);
+        probe.read(ok_read(KEY, at(18.0), findings(2, 18.0)));
+        for kind in read_from {
+            assert_eq!(probe.verdict(kind).level, Level::Warn, "{kind}");
+        }
+        // A failing rendition never hides another one's finding.
+        let other = "360p.m3u8";
+        for (sequence, offset) in [(3, 24.0), (4, 30.0)] {
+            probe.read(failed_read(KEY, at(offset), FailureKind::HttpStatus(404)));
+            probe.read(ok_read(other, at(offset), findings(sequence, offset)));
+        }
+        for kind in read_from {
+            let verdict = probe.verdict(kind);
+            let on = verdict.rendition.as_ref().map(|key| key.as_str());
+            assert_eq!((verdict.level, on), (Level::Warn, Some(other)), "{kind}");
+        }
+
+        // A lag held steady at 40 s over 20 reads, then failed reads.
+        let mut probe = Probe::default();
+        for index in 0..20_u32 {
+            let offset = 6.0 * f64::from(index);
+            let steady = with_lag(
+                snapshot(100 + u64::from(index)),
+                at(offset + READ_TIME),
+                40.0,
+            );
+            probe.read(ok_read(KEY, at(offset), steady));
+        }
+        assert_eq!(probe.verdict(CheckKind::LatencyHigh).level, Level::Warn);
+        let since = probe.result(CheckKind::LatencyHigh).since;
+        probe.read(failed_read(KEY, at(120.0), FailureKind::Timeout));
+        assert_eq!(probe.verdict(CheckKind::LatencyHigh).level, Level::Warn);
+        assert_eq!(probe.result(CheckKind::LatencyHigh).since, since);
+        probe.read(failed_read(KEY, at(126.0), FailureKind::Timeout));
+        assert_verdict(
+            probe.verdict(CheckKind::LatencyHigh),
+            Level::Unknown,
+            "the latest reads of the playlist fail",
         );
-        assert_eq!(probe.verdict(CheckKind::SpecBreach).level, Level::Ok);
+        assert_eq!(probe.state.advisories().count(), 0);
     }
 
     /// Every code the parser gives a warning, the agent's own, an unknown one and none: each
-    /// warning is judged by exactly one check, on a rendition as on the ladder.
+    /// warning is judged by exactly one check, on a rendition as on the ladder. A warning
+    /// without a code is a breach on a rendition and, from an agent older than the codes, its
+    /// truncation warning on the ladder.
     #[test]
     fn no_warning_is_judged_twice() {
         let parser = [
@@ -1981,9 +2210,10 @@ mod spec {
             CheckKind::SpecBreach,
         ];
         for code in codes {
-            let expected = match code {
+            let expected = |ladder_warned: bool| match code {
                 Some("segment_exceeds_target") => CheckKind::SegmentExceedsTarget,
                 Some(SpecWarning::LADDER_TRUNCATED) => CheckKind::ManifestInvalid,
+                None if ladder_warned => CheckKind::ManifestInvalid,
                 _ => CheckKind::SpecBreach,
             };
             let mut on_rendition = Probe::default();
@@ -1995,12 +2225,16 @@ mod spec {
             let mut on_ladder = Probe::default();
             on_ladder.read(ok_read(KEY, at(0.0), snapshot(1)));
             on_ladder.ladder(warned_ladder(at(1.0), warning(Some(5), "breach", code)));
-            for probe in [&on_rendition, &on_ladder] {
+            for (probe, ladder_warned) in [(&on_rendition, false), (&on_ladder, true)] {
                 let warned: Vec<CheckKind> = judges
                     .into_iter()
                     .filter(|kind| probe.verdict(*kind).level == Level::Warn)
                     .collect();
-                assert_eq!(warned, [expected], "{code:?}");
+                assert_eq!(
+                    warned,
+                    [expected(ladder_warned)],
+                    "{code:?} on the ladder: {ladder_warned}"
+                );
             }
         }
     }

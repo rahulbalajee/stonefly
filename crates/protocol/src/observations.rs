@@ -507,8 +507,11 @@ pub struct SpecWarning {
     #[serde(default)]
     pub line: Option<u32>,
     pub message: String,
-    /// What kind of breach: the parser's code, or the agent's `ladder_truncated`. Absent from
-    /// older agents, and judged then as a plain specification breach.
+    /// What kind of breach: the parser's code, or the agent's `ladder_truncated`. It decides
+    /// which check judges the warning. Absent from older agents: a rendition's warning without
+    /// one is judged by `spec_breach` (an advisory), a ladder's by `manifest_invalid`
+    /// (degraded), because an older agent sends its truncation warning that way. An agent that
+    /// leaves the code off a ladder breach players tolerate keeps the stream degraded.
     #[serde(default)]
     pub code: Option<String>,
 }
@@ -539,7 +542,8 @@ const MAX_CODE_LENGTH: usize = 64;
 /// A warning's code as the server keeps it: a plain lowercase name (`[a-z][a-z0-9_]*`, at most
 /// [`MAX_CODE_LENGTH`] characters), or none. The code decides which check judges the warning
 /// and is stored with it, so anything else an agent puts there (a typo, a token from a broken
-/// agent) is dropped, and the warning is judged as a plain specification breach.
+/// agent) is dropped, and the warning is judged as one without a code: by `spec_breach` on a
+/// rendition, by `manifest_invalid` (degraded) on the ladder.
 fn plain_code(code: &str) -> Option<String> {
     let mut chars = code.chars();
     let plain = code.len() <= MAX_CODE_LENGTH

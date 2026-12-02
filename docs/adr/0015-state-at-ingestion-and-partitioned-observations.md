@@ -50,8 +50,14 @@ nanoseconds from the read's start. Format 4 keeps format 3's shape and changes w
 key means: no longer the URI as the ladder lists it, but its last two path segments with any
 that may carry a credential replaced (ADR 0016, "Rendition keys"), so a format 3 memory would
 name renditions by keys this build never makes, and may hold a path token in them; setting it
-aside also drops those tokens from the row at the endpoint's next report. The rule binds every
-change from here on.
+aside also drops those tokens from the row at the endpoint's next report. Format 5 adds what
+the severity model stores (ADR 0012, "Severity"): each check result keeps the severity it was
+judged with, under the six check kinds that came with it (`timestamps_ahead`, `latency_high`,
+`window_short`, `target_duration_inflated`, `segment_exceeds_target`, `spec_breach`), each
+specification warning keeps its code, and each read the longest segment it lists and the
+segments a delta update skipped; a format 4 memory holds none of these, so its endpoints
+measure afresh once, as the consequences below describe. The rule binds every change from
+here on.
 
 A test enforces it (`crates/domain/src/probe/state/memory_format.rs`). It builds a
 representative state with struct literals, so a stored field added, removed or renamed stops it
@@ -305,19 +311,42 @@ whatever it carries).
 
 **The agent's upload buffer.** While the control plane cannot take observations the agent
 holds them, up to `STONEFLY_AGENT_UPLOAD_BUFFER` observations and
-`STONEFLY_AGENT_UPLOAD_BUFFER_BYTES` bytes of JSON, and never past the 5 minutes ingestion
-accepts; past a cap the oldest are dropped and counted. The defaults, 100,000 observations and
-128 MiB, hold 5 minutes up to about 330 observations a second (80 busy endpoints) and 80 s of
-the worst case above (1,250 a second): the count binds first. Measured with the agent's
-`buffer_memory` test (release build, the worst-case load as a session reports it, a request
-record with every read and sample): an observation is 986 B of JSON as the cap counts it and
-1,186 B of heap (a counting allocator); the defaults full take 94 MiB of JSON, 112 MiB of heap
-and 188 to 193 MiB more resident memory once the oldest are being dropped. 5 minutes of the
-worst case is 375,000 observations: 353 MiB of JSON, 424 MiB of heap, 422 to 460 MiB more
-resident memory as the buffer fills and 555 to 565 MiB once the oldest age out while new ones
-arrive (the allocator does not hand every freed block back to the next observation), over
-three runs. Those figures leave out the sessions themselves and come from macOS's allocator;
-an agent run with larger caps needs a memory limit above them.
+`STONEFLY_AGENT_UPLOAD_BUFFER_BYTES` bytes as they are held, and never past the 5 minutes
+ingestion accepts; past a cap the oldest are dropped and counted. Held as they arrive, 5
+minutes of the worst case above did not fit an agent: 375,000 observations, measured with the
+agent's `buffer_memory` test (release build, the worst-case load as a session reports it, a
+request record with every read and sample) at 986 B of JSON and 1,186 B of heap each, 424 MiB
+of heap and 555 to 565 MiB more resident memory once the oldest age out, over the chart's 512Mi
+limit before the 150 MiB the sessions of 300 streams take (E5). So an observation that has
+waited 10 s, and so missed the batch it was made for, is compressed with others of its age in a
+block of about 1,000; what batching, fencing, ageing and the caps read of it (when it arrived,
+its endpoint, generation, clock offset, count and size) stays beside the block, so only taking
+a batch opens one, once for the batch. A block is freed with the last observation it holds;
+the caps and the age limit drop the oldest observation first, between sends, so the oldest
+block empties first. A healthy agent sends everything within a few seconds and compresses
+nothing. The batch id, the fences, the batch caps and the halving of refused batches are as
+before; a batch taken from blocks is sent again as it was.
+
+The codec was measured on 300 s of the worst case (374,700 observations, 367 MiB of JSON,
+blocks of about 1,000, numbers jittered as reads vary): LZ4 (`lz4_flex` 0.14, pure Rust, built
+with its safe code only) compresses it 6.0 times at 1.3 GB/s and opens a block in 0.17 ms;
+Snappy 5.4 times; Deflate (`zlib-rs`, pure Rust) 6.6 times at level 1 and 11.0 at level 6, at
+a quarter of the speed and opening blocks 2.5 times slower; Brotli (pure Rust) 9.6 to 11.8
+times at 0.1 to 0.6 GB/s; `ruzstd` (pure Rust zstd) 7.0 times at 0.29 GB/s, at its fastest level;
+zstd (C) 10.3 to 10.8 times at 1.2 to 1.4 GB/s. At 1,250 observations a second each costs
+about 1% of a core or less. LZ4 reaches the target without a C toolchain (ADR 0014), with the cheapest
+reads on the send path, so the agent uses it; zstd's better ratio is not needed.
+
+The defaults, 400,000 observations and 128 MiB, hold the whole 5 minutes of the worst case,
+the age limit binding first. Measured with the `buffer_memory` test (its observations
+jittered, 1,022 B of JSON each): the buffer holds 375,000 observations in 13 MiB of plain JSON
+(the newest 10 s) and 37 MiB of blocks, about 107 B an observation compressed (9.6 times); 73
+MiB of heap with the observations' metadata (a counting allocator); and 100 to 124 MiB more
+resident memory as it fills, 124 to 162 MiB once the oldest age out while new ones arrive,
+over four runs on macOS's allocator. With the sessions' 150 MiB that is at most about 312 MiB
+of the 512Mi limit. The bytes cap binds only when observations are several times larger than
+these: 5 minutes of the worst case take 50 MiB of it at the test's ratio and about 75 MiB at
+the codec measurement's. An agent run with larger caps needs a memory limit above them.
 
 **Partitions.** The engine creates partitions from two days behind to three days ahead, and
 drops a partition once its whole range is past retention: retention is a `DROP TABLE`, never a

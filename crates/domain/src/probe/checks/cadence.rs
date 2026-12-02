@@ -1,4 +1,4 @@
-use super::{per_rendition, secs};
+use super::{per_current_read, secs};
 use crate::probe::{Check, CheckKind, EndpointHistory, Thresholds, Verdict};
 
 /// Segment durations vary more than an encoder's steady cadence allows.
@@ -16,7 +16,7 @@ impl Check for CadenceIrregular {
     }
 
     fn evaluate(&self, history: &EndpointHistory, thresholds: &Thresholds) -> Verdict {
-        per_rendition(history, "no successful read yet", |rendition| {
+        per_current_read(history, thresholds, "no successful read yet", |rendition| {
             let snapshot = rendition.latest()?;
             let verdict = match snapshot.cadence_spread {
                 None => Verdict::unknown("fewer than two comparable segments"),

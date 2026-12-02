@@ -5,11 +5,10 @@ use std::collections::BTreeMap;
 
 use jiff::{SignedDuration, Timestamp};
 
-use super::checks::judge_run;
+use super::checks::run_warns;
 use super::{
     CheckKind, CheckResult, CheckSet, CheckSeverities, EndpointHistory, FailureRun, LadderRead,
-    Level, Observations, RenditionKey, RenditionRead, SegmentSample, Status, StatusChange,
-    Thresholds,
+    Observations, RenditionKey, RenditionRead, SegmentSample, Status, StatusChange, Thresholds,
 };
 
 /// What an endpoint is judged by: its checks, the thresholds they judge by, and the severity
@@ -348,7 +347,8 @@ impl EndpointState {
     /// The status the results and the history add up to. The worst status any result causes,
     /// down or degraded, stands as derived. Otherwise the endpoint is up once a read succeeded,
     /// unless every playlist it reads has failed since for a run the availability checks warn
-    /// of ([`failing_reads`]): a stream with no successful read is never shown up, even when a
+    /// of ([`failing_reads`], judged by their own rule, [`run_warns`], so no threshold of its
+    /// own): a stream with no successful read is never shown up, even when a
     /// probe profile demotes the checks that judge failed reads (ADR 0022). It is unknown then,
     /// which never notifies (ADR 0018), and the demoted findings stay listed as advisories. One
     /// failed read is no warning, so it never moves an up endpoint.
@@ -362,7 +362,7 @@ impl EndpointState {
             return status;
         }
         let blind = failing_reads(&self.history)
-            .is_some_and(|runs| runs.iter().all(|(_, run)| warns(run, thresholds)));
+            .is_some_and(|runs| runs.iter().all(|(_, run)| run_warns(run, thresholds)));
         if self.history.has_successful_read() && !blind {
             Status::Up
         } else {
@@ -466,16 +466,6 @@ fn failing_reads(history: &EndpointHistory) -> Option<Vec<(Option<&RenditionKey>
         .into_iter()
         .map(|(key, rendition)| rendition.failures().map(|run| (Some(key), run)))
         .collect()
-}
-
-/// Whether the availability checks rate `run` a warning or worse: their own rule
-/// ([`judge_run`]), so the endpoint turns unknown exactly when they would warn of its reads,
-/// with no threshold of its own.
-fn warns(run: &FailureRun, thresholds: &Thresholds) -> bool {
-    matches!(
-        judge_run("", run, thresholds).level,
-        Level::Warn | Level::Fail
-    )
 }
 
 #[cfg(test)]

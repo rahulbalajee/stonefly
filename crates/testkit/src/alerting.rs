@@ -1,9 +1,11 @@
 //! In-memory alerting stores, a scripted notifier and fixed expectations (PR 2.1), behaving as
 //! the adapters of PRs 2.2 to 2.5 must: tenant scoping, case-insensitive unique names among live
-//! rows, references checked on every write, soft deletes, versions and audit entries written
-//! with the change; one decision per alert state version; and the outbox's claim of only the
-//! oldest undelivered notification of each incident and channel pair, with leases that fence
-//! a deliverer whose lease another took over.
+//! rows, ids never reused, references checked on every write, soft deletes, versions and audit
+//! entries written with the change; one decision per alert state version, refused whole when
+//! its ids disagree on the tenant or name what the tenant does not have; and the outbox's claim
+//! of only the oldest undelivered notification of each incident and channel pair, with leases
+//! that fence a deliverer whose lease another took over, a resolve that supersedes a PagerDuty
+//! trigger that never arrived, and "Retry now" refusing a notification whose moment passed.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
@@ -22,8 +24,9 @@ use stonefly_application::ports::{
 };
 use stonefly_domain::alerting::{
     AlertRule, AlertRuleId, DeliveryState, Expectation, ExpectationKind, Incident,
-    IncidentEventKind, IncidentId, Mute, MuteId, NotificationChannel, NotificationChannelId,
-    NotificationChannelKind, Recipients, Route, RouteId, Schedule, ScheduleId,
+    IncidentEventKind, IncidentId, Mute, MuteId, NotificationAction, NotificationChannel,
+    NotificationChannelId, NotificationChannelKind, Recipients, Route, RouteId, Schedule,
+    ScheduleId,
 };
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::ChannelId;
@@ -175,9 +178,14 @@ impl<T: ConfigRow> Table<T> {
         })
     }
 
-    fn insert(&mut self, value: &T) -> AlertingWriteOutcome {
+    /// Stands in for the primary key: an id already used, by any tenant and even by a deleted
+    /// row, is refused rather than overwriting that row.
+    fn insert(&mut self, value: &T) -> Result<AlertingWriteOutcome, RepoError> {
+        if self.0.contains_key(&value.uuid()) {
+            return Err(RepoError::Conflict("a row with this id exists".to_owned()));
+        }
         if self.name_taken(value) {
-            return AlertingWriteOutcome::NameTaken;
+            return Ok(AlertingWriteOutcome::NameTaken);
         }
         self.0.insert(
             value.uuid(),
@@ -186,7 +194,7 @@ impl<T: ConfigRow> Table<T> {
                 deleted: false,
             },
         );
-        AlertingWriteOutcome::Written
+        Ok(AlertingWriteOutcome::Written)
     }
 
     /// The outcome of guarding a write of the live row `id` at `expected`, `None` to go ahead.
@@ -236,6 +244,9 @@ struct OutboxRow {
     entry: OutboxEntry,
     state: DeliveryState,
     attempts: u32,
+    /// Whether any attempt may have reached the receiver, one whose lease ran out included: a
+    /// supersedable trigger has none.
+    may_have_arrived: bool,
     lease: Option<(Uuid, Timestamp)>,
     next_attempt_at: Option<Timestamp>,
     delivered_at: Option<Timestamp>,
@@ -265,6 +276,14 @@ impl OutboxRow {
         let lease_free = self.lease.is_none_or(|(_, until)| until <= now);
         let due = self.next_attempt_at.is_none_or(|at| at <= now);
         lease_free && due
+    }
+
+    /// Whether the receiver has it, or may have it while an attempt holds its lease.
+    fn reached_or_reaching(&self) -> bool {
+        matches!(
+            self.state,
+            DeliveryState::Delivered | DeliveryState::Delivering
+        )
     }
 }
 
@@ -309,6 +328,42 @@ impl State {
         i64::try_from(count).unwrap_or(i64::MAX)
     }
 
+    /// The tenant's open incidents whose recipients name `channel`.
+    fn open_incidents_naming(&self, tenant: TenantId, channel: NotificationChannelId) -> i64 {
+        let count = self
+            .incidents
+            .values()
+            .filter(|incident| incident.tenant_id == tenant && incident.resolved_at.is_none())
+            .filter(|incident| {
+                self.recipients
+                    .get(&incident.id.as_uuid())
+                    .is_some_and(|recipients| {
+                        recipients
+                            .as_slice()
+                            .iter()
+                            .any(|recipient| recipient.channel == channel)
+                    })
+            })
+            .count();
+        i64::try_from(count).unwrap_or(i64::MAX)
+    }
+
+    /// The tenant's incident notifications to `channel` still to be sent: a channel test has
+    /// nothing to close, so it does not count.
+    fn deliveries_to(&self, tenant: TenantId, channel: NotificationChannelId) -> i64 {
+        let count = self
+            .outbox
+            .iter()
+            .filter(|row| {
+                row.entry.channel == channel
+                    && row.entry.notification.tenant_id == tenant
+                    && row.entry.incident.is_some()
+                    && row.undelivered()
+            })
+            .count();
+        i64::try_from(count).unwrap_or(i64::MAX)
+    }
+
     fn route_references_missing(&self, route: &Route) -> bool {
         route.target().channels().any(|channel| {
             self.channels
@@ -332,6 +387,123 @@ impl State {
             }
         }
         self.events.push(event.clone());
+    }
+
+    /// Why `decision` cannot be written as it stands, if it cannot: ids that disagree on the
+    /// tenant, an incident the tenant does not have (unless the decision opens it), a
+    /// notification channel that is not a live one of the tenant, or an incident opening
+    /// under an id already used.
+    fn inconsistency(&self, decision: &AlertDecision) -> Option<&'static str> {
+        let tenant = decision.state.tenant_id;
+        let opened = decision.opened.as_ref().map(|opened| &opened.incident);
+        if let Some(incident) = opened {
+            if incident.tenant_id != tenant {
+                return Some("the incident opens in another tenant");
+            }
+            if self.incidents.contains_key(&incident.id.as_uuid()) {
+                return Some("an incident with this id exists");
+            }
+        }
+        let known = |id: IncidentId| {
+            opened.is_some_and(|incident| incident.id == id)
+                || self
+                    .incidents
+                    .get(&id.as_uuid())
+                    .is_some_and(|incident| incident.tenant_id == tenant)
+        };
+        if decision
+            .events
+            .iter()
+            .any(|event| !known(event.incident_id))
+        {
+            return Some("an event names an incident the tenant does not have");
+        }
+        if decision
+            .recipients
+            .as_ref()
+            .is_some_and(|(incident, _)| !known(*incident))
+        {
+            return Some("recipients of an incident the tenant does not have");
+        }
+        for entry in &decision.outbox {
+            let notification = &entry.notification;
+            let snapshot_elsewhere = notification
+                .incident
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.incident.tenant_id != tenant);
+            if notification.tenant_id != tenant || snapshot_elsewhere {
+                return Some("a notification belongs to another tenant");
+            }
+            if entry.incident.is_some_and(|incident| !known(incident)) {
+                return Some("a notification names an incident the tenant does not have");
+            }
+            if self.channels.get(tenant, entry.channel.as_uuid()).is_none() {
+                return Some("a notification goes to a channel the tenant does not have");
+            }
+        }
+        None
+    }
+
+    /// Whether "Retry now" must refuse the outbox row at `index`: a failed trigger or update
+    /// whose incident resolved, or that a later row of its pair has reached or is reaching.
+    fn outdated(&self, index: usize) -> bool {
+        let row = &self.outbox[index];
+        let trigger_or_update = matches!(
+            row.entry.notification.action,
+            NotificationAction::Trigger | NotificationAction::Update
+        );
+        if row.state != DeliveryState::Failed || !trigger_or_update {
+            return false;
+        }
+        let resolved = row.entry.incident.is_some_and(|incident| {
+            self.incidents
+                .get(&incident.as_uuid())
+                .is_some_and(|incident| incident.resolved_at.is_some())
+        });
+        let pair = row.pair();
+        let overtaken = self.outbox[index + 1..]
+            .iter()
+            .any(|later| later.pair() == pair && later.reached_or_reaching());
+        resolved || overtaken
+    }
+
+    /// `Outbox::claim`'s rule for the pair whose oldest undelivered row is at `head`: a trigger
+    /// no attempt may have delivered, to a kind that supersedes unsent triggers, with the
+    /// incident's resolve written behind it, ends superseded with everything unsent behind it.
+    /// True when it did.
+    fn supersede(&mut self, head: usize) -> bool {
+        let row = &self.outbox[head];
+        let unsent_trigger = row.entry.notification.action == NotificationAction::Trigger
+            && matches!(row.state, DeliveryState::Pending | DeliveryState::Retrying)
+            && !row.may_have_arrived;
+        let kind_supersedes = self
+            .channels
+            .get(
+                row.entry.notification.tenant_id,
+                row.entry.channel.as_uuid(),
+            )
+            .is_some_and(|channel| channel.kind().supersedes_unsent_trigger());
+        let pair = row.pair();
+        let unsent = |other: &OutboxRow| {
+            other.pair() == pair
+                && matches!(
+                    other.state,
+                    DeliveryState::Pending | DeliveryState::Retrying
+                )
+        };
+        let resolve_behind = self.outbox[head + 1..].iter().any(|later| {
+            unsent(later) && later.entry.notification.action == NotificationAction::Resolve
+        });
+        if !(unsent_trigger && kind_supersedes && resolve_behind) {
+            return false;
+        }
+        for later in &mut self.outbox[head..] {
+            if unsent(later) {
+                later.state = DeliveryState::Superseded;
+                later.next_attempt_at = None;
+            }
+        }
+        true
     }
 }
 
@@ -417,7 +589,7 @@ impl AlertRuleRepository for InMemoryAlertingStore {
     ) -> Result<AlertingWriteOutcome, RepoError> {
         self.check()?;
         let mut state = lock(&self.state);
-        let outcome = state.rules.insert(rule);
+        let outcome = state.rules.insert(rule)?;
         Ok(state.audited(outcome, audit))
     }
 
@@ -476,7 +648,7 @@ impl NotificationChannelRepository for InMemoryAlertingStore {
     ) -> Result<AlertingWriteOutcome, RepoError> {
         self.check()?;
         let mut state = lock(&self.state);
-        let outcome = state.channels.insert(channel);
+        let outcome = state.channels.insert(channel)?;
         if outcome == AlertingWriteOutcome::Written {
             state.secrets.insert(
                 channel.id().as_uuid(),
@@ -524,12 +696,17 @@ impl NotificationChannelRepository for InMemoryAlertingStore {
         if let Some(refused) = state.channels.guard(tenant, id.as_uuid(), expected_version) {
             return Ok(refused);
         }
-        let count = state.routes_naming(tenant, id);
-        if count > 0 {
-            return Ok(AlertingWriteOutcome::InUse {
-                by: AlertingReference::Route,
-                count,
-            });
+        for (by, count) in [
+            (AlertingReference::Route, state.routes_naming(tenant, id)),
+            (
+                AlertingReference::Incident,
+                state.open_incidents_naming(tenant, id),
+            ),
+            (AlertingReference::Delivery, state.deliveries_to(tenant, id)),
+        ] {
+            if count > 0 {
+                return Ok(AlertingWriteOutcome::InUse { by, count });
+            }
         }
         let outcome = state
             .channels
@@ -581,7 +758,7 @@ impl RouteRepository for InMemoryAlertingStore {
                 AlertingReference::NotificationChannel,
             ));
         }
-        let outcome = state.routes.insert(route);
+        let outcome = state.routes.insert(route)?;
         Ok(state.audited(outcome, audit))
     }
 
@@ -653,7 +830,7 @@ impl MuteRepository for InMemoryAlertingStore {
     ) -> Result<AlertingWriteOutcome, RepoError> {
         self.check()?;
         let mut state = lock(&self.state);
-        let outcome = state.mutes.insert(mute);
+        let outcome = state.mutes.insert(mute)?;
         Ok(state.audited(outcome, audit))
     }
 
@@ -703,7 +880,7 @@ impl ScheduleRepository for InMemoryAlertingStore {
     ) -> Result<AlertingWriteOutcome, RepoError> {
         self.check()?;
         let mut state = lock(&self.state);
-        let outcome = state.schedules.insert(schedule);
+        let outcome = state.schedules.insert(schedule)?;
         Ok(state.audited(outcome, audit))
     }
 
@@ -790,6 +967,15 @@ impl AlertStore for InMemoryAlertingStore {
         if current != decision.expected_version {
             return Ok(DecideOutcome::VersionConflict { current });
         }
+        if let Some(why) = state.inconsistency(decision) {
+            return Err(RepoError::Conflict(why.to_owned()));
+        }
+        // The store owns the version: a caller that forgot to move it must not let the next
+        // decider through on the same one.
+        let stored = StoredAlertState {
+            version: current + 1,
+            ..stored
+        };
         if let Some(opened) = &decision.opened {
             let incident = &opened.incident;
             // Stands in for the partial unique index: one open incident per rule and channel.
@@ -824,6 +1010,7 @@ impl AlertStore for InMemoryAlertingStore {
                 entry: entry.clone(),
                 state: entry.state,
                 attempts: 0,
+                may_have_arrived: false,
                 lease: None,
                 next_attempt_at: None,
                 delivered_at: None,
@@ -964,7 +1151,7 @@ impl Outbox for InMemoryAlertingStore {
             if claimed.len() == limit {
                 break;
             }
-            if !state.outbox[index].claimable(now) {
+            if state.supersede(index) || !state.outbox[index].claimable(now) {
                 continue;
             }
             state.leases += 1;
@@ -972,6 +1159,10 @@ impl Outbox for InMemoryAlertingStore {
             let pair = state.outbox[index].pair();
             let anchor = state.anchors.get(&pair).cloned();
             let row = &mut state.outbox[index];
+            // A row still delivering lost its deliverer, which may have sent it before dying.
+            if row.state == DeliveryState::Delivering {
+                row.may_have_arrived = true;
+            }
             row.lease = Some((token, until));
             row.state = DeliveryState::Delivering;
             claimed.push(ClaimedNotification {
@@ -1015,16 +1206,23 @@ impl Outbox for InMemoryAlertingStore {
             AttemptOutcome::Retrying {
                 next_attempt_at,
                 error,
+                may_have_arrived,
                 ..
             } => {
                 row.state = DeliveryState::Retrying;
                 row.next_attempt_at = Some(*next_attempt_at);
                 row.last_error = Some(error.clone());
+                row.may_have_arrived |= *may_have_arrived;
             }
-            AttemptOutcome::Failed { error, .. } => {
+            AttemptOutcome::Failed {
+                error,
+                may_have_arrived,
+                ..
+            } => {
                 row.state = DeliveryState::Failed;
                 row.next_attempt_at = None;
                 row.last_error = Some(error.clone());
+                row.may_have_arrived |= *may_have_arrived;
             }
         }
         if let Some(anchor) = anchor {
@@ -1042,7 +1240,7 @@ impl Outbox for InMemoryAlertingStore {
     ) -> Result<AlertingWriteOutcome, RepoError> {
         self.check()?;
         let mut state = lock(&self.state);
-        let Some(row) = state.outbox.iter_mut().find(|row| {
+        let Some(index) = state.outbox.iter().position(|row| {
             row.entry.notification.id == delivery
                 && row.entry.incident == Some(incident)
                 && row.entry.notification.tenant_id == tenant
@@ -1050,6 +1248,10 @@ impl Outbox for InMemoryAlertingStore {
         }) else {
             return Ok(AlertingWriteOutcome::NotFound);
         };
+        if state.outdated(index) {
+            return Ok(AlertingWriteOutcome::Outdated);
+        }
+        let row = &mut state.outbox[index];
         row.state = DeliveryState::Retrying;
         row.next_attempt_at = Some(now);
         Ok(AlertingWriteOutcome::Written)

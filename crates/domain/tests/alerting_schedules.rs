@@ -85,6 +85,123 @@ fn a_zone_is_an_iana_name_by_its_canonical_spelling() {
 }
 
 #[test]
+fn a_zone_name_is_checked_before_the_database_reads_it() {
+    // The name comes from the API; with the system database it maps to a file under the
+    // zoneinfo directory, so nothing that could walk out of it reaches the lookup.
+    let long = "A".repeat(10 * 1024);
+    let longest_allowed = format!("Europe/{}", "x".repeat(57));
+    for hostile in [
+        "../../etc/passwd",
+        "/etc/localtime",
+        "Europe/London\0",
+        long.as_str(),
+        "",
+        "Europe//London",
+        "Europe/",
+        "Europe/./London",
+        "Europe/../Europe/London",
+        "Europe\\London",
+        "Europe/London;",
+        &format!("{longest_allowed}x"),
+    ] {
+        let shown = hostile.chars().take(40).collect::<String>();
+        let error = ScheduleZone::parse(hostile, db()).map(|zone| zone.name().to_owned());
+        assert!(
+            error
+                .as_ref()
+                .is_err_and(|error| error.field == "time_zone"),
+            "{shown:?} ({} bytes): {error:?}",
+            hostile.len()
+        );
+    }
+    assert_eq!(longest_allowed.len(), 64);
+    for fine in [
+        "Etc/GMT+5",
+        "America/Port-au-Prince",
+        "America/Argentina/Buenos_Aires",
+    ] {
+        assert_eq!(zone(fine).name(), fine);
+    }
+}
+
+#[test]
+fn a_zone_name_out_of_shape_is_refused_even_where_the_database_has_it() {
+    // jiff's own lookup refuses the names above already. This database holds a zone under
+    // each of these names, so only the check before the lookup refuses them.
+    let dir = std::env::temp_dir().join(format!("stonefly-zones-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let london = std::path::Path::new("/usr/share/zoneinfo/Europe/London");
+    let long = "L".repeat(65);
+    let names = ["Good_Zone", "Bad.Zone", "Bad Zone", long.as_str()];
+    for name in names {
+        std::fs::copy(london, dir.join(name)).unwrap();
+    }
+    let local = jiff::tz::TimeZoneDatabase::from_dir(&dir).unwrap();
+    let parsed: Vec<bool> = names
+        .iter()
+        .map(|name| ScheduleZone::parse(name, &local).is_ok())
+        .collect();
+    let known = names.map(|name| local.get(name).is_ok());
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(known, [true; 4], "the database has each of them");
+    assert_eq!(parsed, [true, false, false, false]);
+}
+
+#[test]
+fn a_zoneinfo_entry_that_is_no_time_zone_is_refused() {
+    // A system zoneinfo directory also holds `localtime` (the server's own zone, UTC in a
+    // container), `posixrules`, `Factory`, and the database again under `posix/` and `right/`;
+    // jiff answers `Etc/Unknown` from any database, with no IANA name. Each reads as a zone,
+    // and none is a place whose clock a broadcast follows. This database holds each of them,
+    // in either case.
+    let dir = std::env::temp_dir().join(format!("stonefly-not-zones-{}", std::process::id()));
+    let london = std::path::Path::new("/usr/share/zoneinfo/Europe/London");
+    let files = [
+        "Good_Zone",
+        "localtime",
+        "posixrules",
+        "FACTORY",
+        "POSIX/Europe/London",
+        "Right/Europe/London",
+    ];
+    for file in files {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::copy(london, path).unwrap();
+    }
+    let local = jiff::tz::TimeZoneDatabase::from_dir(&dir).unwrap();
+    let names = [
+        "Good_Zone",
+        "localtime",
+        "LOCALTIME",
+        "posixrules",
+        "Factory",
+        "factory",
+        "posix/Europe/London",
+        "right/Europe/London",
+        "Etc/Unknown",
+    ];
+    let known = names.map(|name| local.get(name).is_ok());
+    let parsed = names.map(|name| {
+        ScheduleZone::parse(name, &local)
+            .map(|zone| zone.name().to_owned())
+            .map_err(|error| error.field.into_owned())
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(known, [true; 9], "the database has each of them");
+    assert_eq!(parsed[0], Ok("Good_Zone".to_owned()));
+    for (name, parsed) in names.iter().zip(&parsed).skip(1) {
+        assert_eq!(parsed, &Err("time_zone".to_owned()), "{name}");
+    }
+    // The same names in the system database, where it has them, and jiff's unknown zone
+    // however it is made.
+    for name in &names[1..] {
+        assert!(ScheduleZone::parse(name, db()).is_err(), "{name}");
+    }
+    assert!(ScheduleZone::of(TimeZone::unknown()).is_err());
+}
+
+#[test]
 fn windows_are_checked() {
     let start = ts("2026-12-01T20:00:00Z");
     assert!(Window::once(start, start.checked_add(hours(2)).unwrap()).is_ok());
@@ -751,4 +868,155 @@ fn an_incident_open_at_the_end_of_its_window_resolves_as_the_schedule_ends() {
             }
         ]
     );
+}
+
+// --- a window a spring-forward change shortens ------------------------------------------------
+
+/// Sunday 00:00 in London for two hours, an hour's start grace and half an hour's end grace:
+/// valid on paper (two hours against an hour and a half), but on 2026-03-29 the clocks skip
+/// from 01:00 to 02:00, so the window lasts one real hour, no longer than both graces.
+fn short_sunday() -> ScheduleSpec {
+    spec(
+        "Europe/London",
+        vec![weekly(&[Weekday::Sunday], time(0, 0, 0, 0), hours(2))],
+        3600,
+        1800,
+    )
+}
+
+#[test]
+fn a_window_a_spring_forward_change_shortens_is_still_judged() {
+    // The occurrence lasts half its local duration, so each grace is halved: judged from
+    // 00:30 to 00:45 UTC instead of never.
+    let london = short_sunday();
+    assert_eq!(
+        span_at(&london, ts("2026-03-29T00:30:00Z")),
+        LiveSpan {
+            start: ts("2026-03-29T00:00:00Z"),
+            end: ts("2026-03-29T01:00:00Z")
+        }
+    );
+    let start = london.expectation_at(ts("2026-03-29T00:00:00Z"));
+    assert!(!start.judged());
+    assert_eq!(start.next_boundary(), Some(ts("2026-03-29T00:30:00Z")));
+    let judged = london.expectation_at(ts("2026-03-29T00:40:00Z"));
+    assert!(judged.judged(), "a stream that dies at 00:40 must page");
+    assert_eq!(judged.next_boundary(), Some(ts("2026-03-29T00:45:00Z")));
+    assert!(!london.expectation_at(ts("2026-03-29T00:45:00Z")).judged());
+    // A week earlier, on GMT, the window keeps its two hours and its whole graces.
+    assert!(!london.expectation_at(ts("2026-03-22T00:59:59Z")).judged());
+    assert!(london.expectation_at(ts("2026-03-22T01:00:00Z")).judged());
+    assert!(!london.expectation_at(ts("2026-03-22T01:30:00Z")).judged());
+    // And in autumn the window lasts three real hours with its graces whole.
+    assert!(!london.expectation_at(ts("2026-10-24T23:59:59Z")).judged());
+    assert!(london.expectation_at(ts("2026-10-25T00:00:00Z")).judged());
+    assert!(!london.expectation_at(ts("2026-10-25T01:30:00Z")).judged());
+    // Graces exactly as long as the occurrence would leave none of it judged: they shrink too.
+    let exact = spec(
+        "Europe/London",
+        vec![weekly(&[Weekday::Sunday], time(0, 0, 0, 0), hours(2))],
+        1800,
+        1800,
+    );
+    assert!(!exact.expectation_at(ts("2026-03-29T00:14:59Z")).judged());
+    assert!(exact.expectation_at(ts("2026-03-29T00:15:00Z")).judged());
+    assert!(!exact.expectation_at(ts("2026-03-29T00:45:00Z")).judged());
+}
+
+#[test]
+fn an_overnight_window_the_change_shortens_keeps_graces_that_still_fit() {
+    // Saturday 22:00 to Sunday 06:00 in London with ten minutes of grace at each end lasts
+    // seven real hours on the spring-forward night, far longer than both graces. The change at
+    // 01:00 has nothing to do with how late the stream starts, so a stream up nine minutes
+    // late is inside the grace the operator chose, as on any other night.
+    let overnight = spec(
+        "Europe/London",
+        vec![weekly(&[Weekday::Saturday], time(22, 0, 0, 0), hours(8))],
+        600,
+        600,
+    );
+    assert_eq!(
+        span_at(&overnight, ts("2026-03-29T01:00:00Z")),
+        LiveSpan {
+            start: ts("2026-03-28T22:00:00Z"),
+            end: ts("2026-03-29T05:00:00Z")
+        }
+    );
+    assert!(
+        !overnight
+            .expectation_at(ts("2026-03-28T22:09:59Z"))
+            .judged()
+    );
+    assert!(
+        overnight
+            .expectation_at(ts("2026-03-28T22:10:00Z"))
+            .judged()
+    );
+    assert!(
+        overnight
+            .expectation_at(ts("2026-03-29T04:49:59Z"))
+            .judged()
+    );
+    assert!(
+        !overnight
+            .expectation_at(ts("2026-03-29T04:50:00Z"))
+            .judged()
+    );
+    let nine_minutes_late = [
+        (ts("2026-03-28T21:00:00Z"), Status::Down),
+        (ts("2026-03-28T22:09:00Z"), Status::Up),
+    ];
+    assert_eq!(
+        judge(
+            &overnight,
+            &nine_minutes_late,
+            ts("2026-03-28T21:30:00Z"),
+            ts("2026-03-28T23:00:00Z")
+        ),
+        []
+    );
+}
+
+#[test]
+fn a_stream_that_never_starts_on_the_spring_forward_day_pages() {
+    let changes = [(ts("2026-03-28T23:00:00Z"), Status::Down)];
+    assert_eq!(
+        judge(
+            &short_sunday(),
+            &changes,
+            ts("2026-03-28T23:30:00Z"),
+            ts("2026-03-29T01:30:00Z")
+        ),
+        [
+            opened("2026-03-29T00:30:10Z"),
+            Transition::Resolved {
+                incident: IncidentId::from_uuid(Uuid::from_u128(1)),
+                at: ts("2026-03-29T00:45:00Z"),
+                resolution: Resolution::ScheduleEnded
+            }
+        ]
+    );
+}
+
+#[test]
+fn a_shortened_occurrence_merged_with_another_window_keeps_the_graces_at_its_edges() {
+    // The short Sunday lasts one real hour on 2026-03-29, less than its hour and a half of
+    // graces, so they shrink to 30 and 15 minutes. A one-off window from the same start, ended
+    // later, merges into it: the smaller start grace of the two applies, and the end grace is
+    // the one of the occurrence that ends the span, the one-off's whole 30 minutes.
+    let overrun = Window::once(ts("2026-03-29T00:00:00Z"), ts("2026-03-29T01:40:00Z")).unwrap();
+    let mut windows = short_sunday().windows().to_vec();
+    windows.push(overrun);
+    let london = spec("Europe/London", windows, 3600, 1800);
+    assert_eq!(
+        span_at(&london, ts("2026-03-29T00:30:00Z")),
+        LiveSpan {
+            start: ts("2026-03-29T00:00:00Z"),
+            end: ts("2026-03-29T01:40:00Z")
+        }
+    );
+    assert!(!london.expectation_at(ts("2026-03-29T00:29:59Z")).judged());
+    assert!(london.expectation_at(ts("2026-03-29T00:30:00Z")).judged());
+    assert!(london.expectation_at(ts("2026-03-29T01:09:59Z")).judged());
+    assert!(!london.expectation_at(ts("2026-03-29T01:10:00Z")).judged());
 }

@@ -1410,6 +1410,97 @@ async fn numbers_out_of_their_bounds_are_422() {
     assert!(body.to_string().contains("clock_offset_ms"), "{body}");
 }
 
+/// The address an agent says answered a request is stored for the request log and grouped by
+/// in the console, so it must be an address: anything else (a host name, a URL, an address
+/// with a port or a zone, text of any length) refuses the batch with its place named, and
+/// nothing of the batch is stored. The value itself is never echoed.
+#[tokio::test]
+async fn a_server_ip_that_is_not_an_address_is_422_naming_its_place() {
+    let l = registered(quick()).await;
+    l.store.assign(endpoint(20, None), Some(agent()), 1, None);
+    let long = "1".repeat(10_000);
+    for value in [
+        "edge.cdn.example.com",
+        "https://192.0.2.10/",
+        "192.0.2.10:443",
+        "fe80::1%eth0",
+        "192.0.2.256",
+        "",
+        long.as_str(),
+    ] {
+        let mut bad = read(now(&l), 2);
+        bad["request"]["server_ip"] = json!(value);
+        let mut sample = json!({
+            "rendition": "v.m3u8",
+            "sequence": 7,
+            "started_at": now(&l).to_string(),
+            "segment_duration": "PT6S",
+            "outcome": { "downloaded": {
+                "time_to_first_byte": "PT0.01S", "total": "PT0.1S", "bytes": 1000 } },
+            "request": { "url": "https://cdn.example.com/live/7.ts", "status": 200,
+                         "elapsed": "PT0.1S", "bytes": 1000, "server_ip": value }
+        });
+        for (report, place) in [
+            (
+                report(20, 1, vec![read(now(&l), 1), bad]),
+                "poll 2, rendition read 1",
+            ),
+            (
+                json!({
+                    "endpoint_id": Uuid::from_u128(20),
+                    "generation": 1,
+                    "samples": [sample.take()]
+                }),
+                "sample 1",
+            ),
+        ] {
+            let (status, _, body) = send(
+                &l.app,
+                post(
+                    "/agent/v1/observations",
+                    Some(&l.token),
+                    &batch(1, vec![report]),
+                ),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{value:.40}: {body}"
+            );
+            assert_eq!(body["code"], "invalid_report", "{body}");
+            let detail = body["detail"].as_str().unwrap();
+            assert!(
+                detail.contains(place) && detail.contains("server_ip"),
+                "{value:.40}: {detail}"
+            );
+            if !value.is_empty() {
+                assert!(!body.to_string().contains(value), "echoed: {body}");
+            }
+        }
+        assert!(
+            l.store
+                .stored(EndpointId::from_uuid(Uuid::from_u128(20)))
+                .is_none()
+        );
+    }
+    // An address of either family is taken.
+    for value in ["192.0.2.10", "2001:db8::10"] {
+        let mut good = read(now(&l), 3);
+        good["request"]["server_ip"] = json!(value);
+        let (status, _, body) = send(
+            &l.app,
+            post(
+                "/agent/v1/observations",
+                Some(&l.token),
+                &batch(2, vec![report(20, 1, vec![good])]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}: {body}");
+    }
+}
+
 #[tokio::test]
 async fn observations_outside_the_window_are_counted_in_the_receipt() {
     let l = registered(quick()).await;

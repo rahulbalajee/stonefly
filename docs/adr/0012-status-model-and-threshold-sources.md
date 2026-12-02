@@ -128,7 +128,14 @@ can promote a kind (a customer who relies on wall-clock time makes `timestamps_a
 degraded) or demote one without the check changing; the overrides arrive with PR 2.0c. A
 property test (`an_advisory_never_changes_a_simulated_streams_transitions` in
 `crates/domain/tests/properties.rs`) feeds the same streams with and without the advisory kinds
-and requires the same status, reason and sequence of changes.
+and requires the same status, reason and sequence of changes. The advisories report what each
+playlist's latest successful read showed, so none speaks for a playlist whose failed reads are
+a warning themselves (two in a row, or a span over 15 s, as for failed reads below): the
+failures are then the availability checks' to judge, and no advisory reports the older read
+(those measuring a rendition's read show it unknown) until the playlist reads again. One
+dropped request is no warning, so through it an advisory stands with its `since`. A ladder's
+warnings follow the same rule, so a ladder over the agent's limit stays degraded through one
+failed ladder read.
 
 Tenant probe profiles, and what no severity can do (show up a stream with no successful read):
 ADR 0022.
@@ -144,9 +151,12 @@ edge's lag reading and trend, so the three agree on when the lag can be judged a
 The parser's warnings reach the server with their stable codes (ADR 0011), and each is judged
 by exactly one check: `segment_exceeds_target` by the check of that name, the agent's
 `ladder_truncated` (a ladder longer than the agent reads) by `manifest_invalid`, which warns
-of it as before (degraded), and every other code, or a warning without one, by `spec_breach`.
-`manifest_invalid` keeps the fatal failures and that one warning, so no breach is reported
-twice.
+of it as before (degraded), and every other code, or a rendition's warning without one, by
+`spec_breach`. `manifest_invalid` keeps the fatal failures and that one warning, so no breach
+is reported twice. A ladder's warning without a code stays `manifest_invalid`'s (degraded), as
+every ladder warning was before the codes, for compatibility with agents that send no codes:
+they send the truncation warning that way, and a server upgraded before them must not read a
+ladder they only partly watch as up.
 
 ### Thresholds and their sources
 
@@ -173,7 +183,7 @@ duration.
 | Window | `window_short` (advisory) warns when a live playlist lists less than `window_min_targets`, 3, target durations: the mean segment duration times the segments listed plus those a delta update skipped (`EXT-X-SKIP`). Unknown when the agent does not report skipped segments; an ended playlist may be of any length | RFC 8216 6.2.2 |
 | Target duration inflated | `target_duration_inflated` (advisory) warns when the declared TD is at least `target_inflation_factor`, 1.5, times the longest segment listed and at least `target_inflation_min`, 2 s, more. Unknown when the agent does not report the longest segment | ours (below) |
 | Segment over the target | `segment_exceeds_target` (advisory) warns on an `EXTINF` that rounds above the TD, the parser's warning of that code | RFC 8216 4.3.3.1 |
-| Spec breaches | `spec_breach` (advisory) warns on every other breach the parser tolerates, and on any warning without a code | ADR 0011 |
+| Spec breaches | `spec_breach` (advisory) warns on every other breach the parser tolerates, and on a rendition's warning without a code | ADR 0011 |
 | Ladder change | a rendition gone from the ladder for 5 min, timed per rendition, is accepted as removed | ours |
 
 ### Deliberate differences from the rules we port
