@@ -1,5 +1,5 @@
 use super::live_edge::{Shape, Trend, lag_of};
-use super::per_rendition;
+use super::per_current_read;
 use crate::probe::{Check, CheckKind, EndpointHistory, Thresholds, Verdict};
 
 /// The live edge is held far behind real time: the lag stays steady above
@@ -21,7 +21,7 @@ impl Check for LatencyHigh {
     }
 
     fn evaluate(&self, history: &EndpointHistory, thresholds: &Thresholds) -> Verdict {
-        per_rendition(history, "no successful read yet", |rendition| {
+        per_current_read(history, thresholds, "no successful read yet", |rendition| {
             Some(match lag_of(rendition)? {
                 Err(unknown) => unknown,
                 Ok(lag) => judge(

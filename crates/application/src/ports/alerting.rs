@@ -44,6 +44,11 @@ pub enum AlertingReference {
     Route,
     /// A stream channel that follows the schedule being deleted.
     Channel,
+    /// An open incident whose recipients name the notification channel being deleted.
+    Incident,
+    /// A notification of an incident not yet delivered, failed or superseded, to the
+    /// notification channel being deleted.
+    Delivery,
 }
 
 /// What a guarded alerting configuration write did. As [`super::WriteOutcome`]: refusals the
@@ -62,11 +67,15 @@ pub enum AlertingWriteOutcome {
     /// The row names one that does not exist, belongs to another tenant, or was deleted.
     MissingReference(AlertingReference),
     /// The row is still named by `count` live rows of `by` and cannot be deleted: a
-    /// notification channel by routes, a schedule by stream channels.
+    /// notification channel by routes, open incidents or undelivered notifications, a schedule
+    /// by stream channels.
     InUse {
         by: AlertingReference,
         count: i64,
     },
+    /// A notification whose moment has passed, which "Retry now" refuses: see
+    /// [`Outbox::retry_now`].
+    Outdated,
 }
 
 /// Alert rules. Every write stores its audit entry in the same transaction; deletes are soft.
@@ -143,9 +152,16 @@ pub trait NotificationChannelRepository: Send + Sync {
         audit: &AuditEntry,
     ) -> Result<AlertingWriteOutcome, RepoError>;
 
-    /// Refused with `InUse { by: Route, .. }` while a live route sends to the channel, so an
-    /// incident's recipients never name a channel that is gone. A deleted channel's ciphertext
-    /// is erased.
+    /// Refused with `InUse` while anything could still send to the channel, checked in this
+    /// order: a live route sends to it (`by: Route`); an open incident's recipients name it
+    /// (`Incident`), so its resolve, or the trigger a mute's end releases, can still go
+    /// out; or a notification of an incident to it is pending, being delivered or retrying
+    /// (`Delivery`), such as the resolve of an incident that has just closed. Without this the
+    /// channel's secret would be gone and a PagerDuty incident it opened could never be
+    /// resolved. A channel test waiting to be sent does not hold the delete: it has nothing to
+    /// close, and fails once the secret is gone. The check and the delete hold the channel's
+    /// row, and [`AlertStore::decide`] holds the channels its rows name, so no notification is
+    /// written to a channel being deleted. A deleted channel's ciphertext is erased.
     async fn delete(
         &self,
         tenant: TenantId,
@@ -323,7 +339,9 @@ pub struct StoredAlertState {
     /// When the alerts loop must look again with no status change: the earliest of the end
     /// of the rule's hold, the channel's next schedule boundary and its next mute change.
     pub due_at: Option<Timestamp>,
-    /// Moves on every write. 0 for a state never stored.
+    /// Owned by the store: every write moves it by one (the adapter sets `version = version +
+    /// 1` under its version guard), whatever a decision's state says. 0 for a state never
+    /// stored.
     pub version: i64,
 }
 
@@ -397,6 +415,7 @@ pub struct OutboxEntry {
 /// leaves exactly these.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlertDecision {
+    /// The state to store. Its `version` is ignored: the store writes `expected_version + 1`.
     pub state: StoredAlertState,
     /// The version the decision read: refused if the stored state moved since, so two engines
     /// deciding the same state write one decision.
@@ -432,6 +451,18 @@ pub trait AlertStore: Send + Sync {
     /// tenant: the alerts loop's work.
     async fn due(&self, now: Timestamp, limit: u32) -> Result<Vec<StoredAlertState>, RepoError>;
 
+    /// Writes `decision` all or nothing if the stored version is still `expected_version`,
+    /// storing the state at `expected_version + 1`.
+    ///
+    /// Refused with [`RepoError::Conflict`], writing nothing, when the decision's tenant ids
+    /// disagree (the state's, the opened incident's, each notification's and its snapshot's);
+    /// when an event, the recipients or a notification names an incident the tenant does not
+    /// have and the decision does not open; when a notification goes to a notification channel
+    /// that is not a live channel of the tenant (the adapter holds the channel rows it names
+    /// until it commits, so a concurrent delete waits and then sees them); or when an incident
+    /// opens under an id already used, or while one is open for its rule and channel. The
+    /// deliverer opens a secret by the notification's tenant and channel, so a decision that
+    /// mixed tenants would send one tenant's incident to another's receiver.
     async fn decide(&self, decision: &AlertDecision) -> Result<DecideOutcome, RepoError>;
 }
 
@@ -504,21 +535,27 @@ pub struct ClaimedNotification {
     pub anchor: Option<DeliveryAnchor>,
 }
 
-/// How an attempt ended, to record.
+/// How an attempt ended, to record. `may_have_arrived` describes this attempt only; the store
+/// keeps what every attempt said (see [`Outbox::record`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttemptOutcome {
     Delivered {
         at: Timestamp,
         anchor: Option<DeliveryAnchor>,
     },
+    /// `may_have_arrived` as [`DeliveryError::Retryable`] says it.
     Retrying {
         at: Timestamp,
         next_attempt_at: Timestamp,
         error: String,
+        may_have_arrived: bool,
     },
+    /// After a permanent refusal, `may_have_arrived` is false; after a day of retrying, it is
+    /// what the last attempt's [`DeliveryError::Retryable`] said.
     Failed {
         at: Timestamp,
         error: String,
+        may_have_arrived: bool,
     },
 }
 
@@ -537,6 +574,20 @@ pub trait Outbox: Send + Sync {
     /// Claims up to `limit` notifications due at `now`, only the oldest undelivered one of each
     /// incident and channel pair, so a resolve never overtakes its trigger. Each is leased for
     /// `lease`.
+    ///
+    /// A row still delivering whose lease ran out is claimed again, and the attempt it was
+    /// left in counts as one that may have arrived: its deliverer may have sent it and died
+    /// before recording, so whatever the next attempts say, the row is never superseded.
+    ///
+    /// A pair's oldest undelivered row that is a trigger no attempt may have delivered (pending,
+    /// or retrying with every attempt's `may_have_arrived` false), to a channel whose kind
+    /// [supersedes an unsent trigger](NotificationChannelKind::supersedes_unsent_trigger)
+    /// (PagerDuty), with the incident's resolve already written behind it, is not handed out:
+    /// it, the resolve and anything between end `superseded`, in the same transaction, and
+    /// nothing of the pair is sent. Paging on-call after the stream has recovered is a false
+    /// page, and PagerDuty has nothing to close. A trigger that may have arrived (being
+    /// delivered, left by a deliverer whose lease ran out, or after a timeout) is sent and its
+    /// resolve follows. Slack and webhook channels get both, late but informative.
     async fn claim(
         &self,
         now: Timestamp,
@@ -544,6 +595,10 @@ pub trait Outbox: Send + Sync {
         limit: u32,
     ) -> Result<Vec<ClaimedNotification>, RepoError>;
 
+    /// Records how the attempt holding `lease` ended. The store keeps, per notification,
+    /// whether any attempt may have arrived: the OR of every recorded `may_have_arrived` and of
+    /// every abandoned lease (see [`Self::claim`]). A later attempt the receiver refused never
+    /// clears it, because the receiver may still hold what an earlier one sent.
     async fn record(
         &self,
         lease: Uuid,
@@ -552,6 +607,12 @@ pub trait Outbox: Send + Sync {
 
     /// "Retry now": a failed or retrying notification becomes due at `now`. `NotFound` when the
     /// incident has no such delivery or it is not failed or retrying.
+    ///
+    /// A failed trigger or update is refused with `Outdated`, and left failed, once its
+    /// incident has resolved or once a later notification of the same incident to the same
+    /// channel was delivered or is being delivered. Sent then, a trigger would open a PagerDuty
+    /// incident that no resolve follows, and an update would land after newer news. A failed
+    /// resolve can always go again: closing what is not open is harmless.
     async fn retry_now(
         &self,
         tenant: TenantId,
@@ -618,15 +679,35 @@ impl fmt::Debug for OpenedChannel {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DeliveryError {
     /// May pass on a later attempt: 429, 5xx, a timeout, a network error. `after` is the
-    /// receiver's `Retry-After`, when it gave one.
+    /// receiver's `Retry-After`, when it gave one. `may_have_arrived` is false only when the
+    /// receiver said it did not take the notification (429, 503) or the request never left
+    /// (no connection): after a timeout, a connection lost once the request was sent, or any
+    /// other 5xx (a 500, 502 or 504 can come from a proxy that gave up after the receiver took
+    /// it), the receiver may have it. Only a trigger no attempt may have delivered can be
+    /// superseded (see [`Outbox::claim`]); [`Self::retryable_answer`] applies the rule to a
+    /// status code.
     #[error("delivery failed, will retry: {detail}")]
     Retryable {
         after: Option<SignedDuration>,
         detail: String,
+        may_have_arrived: bool,
     },
     /// Will not pass as it is: 400, 401, 403, 404, 413, 422, a refused address.
     #[error("delivery failed: {detail}")]
     Permanent { detail: String },
+}
+
+impl DeliveryError {
+    /// A retryable answer with HTTP `status` (429 or 5xx), which may have arrived unless it
+    /// is a 429 or a 503. Guessing wrong one way sends a trigger and its resolve late, a brief
+    /// page; the other way supersedes a trigger PagerDuty took, an incident nothing closes.
+    pub fn retryable_answer(status: u16, after: Option<SignedDuration>, detail: String) -> Self {
+        Self::Retryable {
+            after,
+            detail,
+            may_have_arrived: !matches!(status, 429 | 503),
+        }
+    }
 }
 
 /// Delivers notifications to one kind of channel. Adapters live in `crates/infra-http` and

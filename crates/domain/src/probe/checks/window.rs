@@ -1,4 +1,4 @@
-use super::{per_rendition, secs};
+use super::{per_current_read, secs};
 use crate::probe::{Check, CheckKind, EndpointHistory, Thresholds, Verdict};
 
 /// A live playlist lists less than `window_min_targets` target durations of segments: RFC 8216
@@ -19,7 +19,7 @@ impl Check for WindowShort {
     }
 
     fn evaluate(&self, history: &EndpointHistory, thresholds: &Thresholds) -> Verdict {
-        per_rendition(history, "no successful read yet", |rendition| {
+        per_current_read(history, thresholds, "no successful read yet", |rendition| {
             let snapshot = rendition.latest()?;
             if snapshot.ended {
                 return Some(Verdict::ok(
@@ -73,7 +73,7 @@ impl Check for TargetDurationInflated {
     }
 
     fn evaluate(&self, history: &EndpointHistory, thresholds: &Thresholds) -> Verdict {
-        per_rendition(history, "no successful read yet", |rendition| {
+        per_current_read(history, thresholds, "no successful read yet", |rendition| {
             let snapshot = rendition.latest()?;
             let Some(longest) = snapshot.longest_segment_duration else {
                 return Some(Verdict::unknown(

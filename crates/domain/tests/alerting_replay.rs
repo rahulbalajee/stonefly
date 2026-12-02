@@ -9,7 +9,9 @@
 //!   of step take the probe down for one read (ADR 0012 option A), which the hold absorbs;
 //! - exactly one "Stream down" incident, opened and resolved, on each broken session: a stall,
 //!   an unreachable origin, and a 0.85x starve that an encoder restart ends; and no "Stream
-//!   degraded" incident from any of them.
+//!   degraded" incident from any of them;
+//! - exactly one "Stream degraded" incident, held 120 s each way, on a degraded spell of five
+//!   minutes (an encoder 2.5 times faster than real time), and no "Stream down".
 //!
 //! Reports are uploaded every 2 s and ingested 0.3 s after their last read, as the agent's
 //! uploader does; the alerts loop ticks every second. Two models of the loop are replayed: it
@@ -388,6 +390,9 @@ fn healthy_sessions_open_no_incident_under_the_default_rules() {
         let (mut incidents, mut down, mut degraded) = (0, 0, 0);
         for session in &sessions {
             let replayed = replay(session, model);
+            if replayed.statuses.is_empty() {
+                failures.push(format!("{model:?} {}: no status to judge", session.label));
+            }
             down += usize::from(replayed.statuses.contains(&Status::Down));
             degraded += usize::from(replayed.statuses.contains(&Status::Degraded));
             for (rule, outcome) in replayed.rules {
@@ -405,6 +410,9 @@ fn healthy_sessions_open_no_incident_under_the_default_rules() {
              down in {down} of them and degraded in {degraded}, briefly enough for the holds",
             sessions.len()
         );
+        // Zero incidents over sessions that never left `up` would prove nothing about the
+        // 120 s hold of "Stream degraded".
+        assert!(degraded > 0, "{model:?}: no healthy session went degraded");
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
@@ -557,17 +565,125 @@ fn a_brief_false_down_behind_out_of_step_edges_opens_no_incident() {
 }
 
 #[test]
-fn a_healthy_session_has_status_changes_to_judge() {
-    // The replay judges what the probe decides: a harness that never feeds a change would
-    // pass every healthy session vacuously.
-    let session = &broken_sessions()[0];
-    let checks = CheckSet::transport();
-    let thresholds = Thresholds::default();
-    let mut endpoint = EndpointState::new();
-    let changes: Vec<_> = batches(epoch(), session.reads.clone(), FLUSH, SignedDuration::ZERO)
+fn the_replay_feeds_the_rules_every_status_change() {
+    // A harness that never fed the rules a change would pass every healthy session vacuously,
+    // so this goes through `replay` itself.
+    let healthy = replay(&healthy_sessions()[0], Loop::Observed);
+    assert_eq!(healthy.statuses.first(), Some(&Status::Up));
+    let broken = replay(&broken_sessions()[0], Loop::Observed);
+    assert!(broken.statuses.contains(&Status::Down));
+    let down = broken
+        .rules
         .iter()
-        .flat_map(|report| endpoint.apply(report, &Judging::new(&checks, &thresholds)))
-        .collect();
-    assert!(changes.iter().any(|change| change.to == Status::Up));
-    assert!(changes.iter().any(|change| change.to == Status::Down));
+        .find(|(rule, _)| rule.name == "Stream down")
+        .map(|(_, outcome)| outcome.opened.len());
+    assert_eq!(down, Some(1), "the rules saw the down");
+}
+
+/// A degraded spell well over the 120 s hold, as the simulator can make one: from 300 s the
+/// encoder publishes 2.5 times faster than real time for five minutes (`production_rate` calls
+/// that degraded, and the live edge sees the timestamps run ahead of the clock), then
+/// restarts on real time, as the starve does.
+fn degraded_sessions() -> Vec<Session> {
+    let (rate, length) = (2.5, 300.0);
+    let mut out = Vec::new();
+    for segment in [2.0, 4.0, 6.0] {
+        for ttl in [0.0, 1.0] {
+            for (label, pacing) in pacings(5) {
+                let mut copy = origin(segment, 1.0, ttl, 0.37);
+                copy.slow.push(Slow {
+                    from: FAULT_AT,
+                    until: FAULT_AT + length,
+                    rate,
+                });
+                let pause = 2.0 * segment / rate;
+                copy.stalls
+                    .push((FAULT_AT + length, FAULT_AT + length + pause));
+                let fault_end = FAULT_AT + length + pause;
+                let end = fault_end + 600.0;
+                out.push(Session {
+                    label: format!("burst segment {segment} s, TTL {ttl} seg, {label}"),
+                    reads: agent_reads_through(
+                        std::slice::from_ref(&copy),
+                        "v.m3u8",
+                        segment * 2.0,
+                        end,
+                        0.05,
+                        pacing,
+                        Spread::Alternate,
+                    ),
+                    fault_at: Some(FAULT_AT),
+                    fault_end: Some(fault_end),
+                    end,
+                });
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_long_degraded_spell_opens_one_stream_degraded_incident_and_resolves_it() {
+    // The broken sessions only require "Stream degraded" to stay silent; a rule that could
+    // never open would pass them.
+    let sessions = degraded_sessions();
+    let mut failures = Vec::new();
+    for model in [Loop::WallClock, Loop::Observed] {
+        let (mut opened_after, mut resolved_after) = (None, None);
+        for session in &sessions {
+            let (fault_at, fault_end) = (session.fault_at.unwrap(), session.fault_end.unwrap());
+            for (rule, outcome) in replay(session, model).rules {
+                let expected = usize::from(rule.name == "Stream degraded");
+                let recovered = outcome
+                    .resolved
+                    .iter()
+                    .all(|(_, resolution)| *resolution == Resolution::Recovered);
+                let early = outcome
+                    .opened
+                    .iter()
+                    .any(|at| *at < plus(epoch(), fault_at));
+                // Degraded at the earliest from the burst's start and at the latest to its
+                // end, the holds put the open and the resolve at least 120 s after those.
+                let held = outcome
+                    .opened
+                    .iter()
+                    .all(|at| seconds_after(*at, fault_at) >= 120.0)
+                    && outcome
+                        .resolved
+                        .iter()
+                        .all(|(at, _)| seconds_after(*at, fault_end) >= 120.0);
+                if outcome.opened.len() != expected
+                    || outcome.resolved.len() != expected
+                    || !recovered
+                    || early
+                    || !held
+                {
+                    failures.push(format!(
+                        "{model:?} {}: {} opened {:?}, resolved {:?}",
+                        session.label, rule.name, outcome.opened, outcome.resolved
+                    ));
+                    continue;
+                }
+                if let (Some(opened), Some((resolved, _))) =
+                    (outcome.opened.first(), outcome.resolved.first())
+                {
+                    opened_after = Range::of(opened_after, seconds_after(*opened, fault_at));
+                    resolved_after = Range::of(resolved_after, seconds_after(*resolved, fault_end));
+                }
+            }
+        }
+        let show = |range: Option<Range>| {
+            range.map_or("-".to_owned(), |Range(low, high)| {
+                format!("{low:.1} to {high:.1}")
+            })
+        };
+        println!(
+            "E9 degraded spell, {model:?} loop: {} sessions, one Stream degraded incident each: \
+             opened {} s after the burst began, resolved {} s after it ended",
+            sessions.len(),
+            show(opened_after),
+            show(resolved_after)
+        );
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }

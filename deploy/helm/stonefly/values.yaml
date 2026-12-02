@@ -187,17 +187,26 @@ agent:
   # E5 (deploy/kind/load.sh, 2026-11-25) measured one agent holding 300 streams (3 renditions
   # at 4 s, standard profile) on kind: 0.06 cores mean, 0.09 at peak, 150 MiB working set, about
   # 0.4 MiB a stream (29 MiB with 20 streams). While the control plane is unreachable the upload
-  # buffer adds up to about 190 MiB of resident memory: its defaults hold 100,000 observations
-  # (STONEFLY_AGENT_UPLOAD_BUFFER) or 128 MiB of their JSON
-  # (STONEFLY_AGENT_UPLOAD_BUFFER_BYTES), whichever fills first, and the heap holds about 1.2 KB
-  # an observation (measured at 300 busy streams by the agent's buffer_memory test). Size the
-  # memory request for the streams one agent is expected to hold: 192Mi covers the 300 streams
-  # Phase 1 plans per agent with headroom; the 512Mi limit covers those streams plus a full
-  # buffer (about 150 + 190 MiB). Raise it with the buffer if the buffer settings are raised.
+  # buffer holds up to 5 minutes of observations, those that have waited 10 s compressed; its
+  # defaults (STONEFLY_AGENT_UPLOAD_BUFFER 400,000 observations, STONEFLY_AGENT_UPLOAD_BUFFER_BYTES
+  # 128 MiB as held) keep the whole 5 minutes of the worst case, 300 streams of 8 renditions at
+  # 2 s (375,000 observations), in about 50 MiB of buffer and 73 MiB of heap. On glibc, as in the
+  # agent image, that adds 83 to 91 MiB of resident memory with the sessions on 4 threads, 85 to
+  # 91 MiB on 8 and 87 to 94 MiB on 16 (99 to 144 MiB on macOS on 4; the agent's buffer_memory
+  # test, ADR 0015). The agent's runtime has a worker per CPU it sees and no CPU limit is set
+  # here, so on a larger node its sessions run on more threads and this grows, by about 0.3 MiB
+  # a thread in those runs (90 to 99 MiB on 32). The memory request is sized for an agent holding
+  # a full buffer, not only its streams: E5's 300 streams take about 150 MiB, and with a full
+  # buffer on 16 threads an agent is at about 244 MiB, so the 256Mi request keeps it within its
+  # request through a control-plane outage. A Burstable pod over its request is the kind the
+  # kubelet evicts first on a node under memory pressure, and eviction loses every observation
+  # it holds. The 512Mi limit covers E5's 300 streams plus a full buffer; the sessions of 300
+  # streams of the worst case's larger ladders have not been measured and likely take more than
+  # E5's 150 MiB. Raise the limit with the buffer if the buffer settings are raised.
   resources:
     requests:
       cpu: 100m
-      memory: 192Mi
+      memory: 256Mi
     limits:
       memory: 512Mi
   podDisruptionBudget:

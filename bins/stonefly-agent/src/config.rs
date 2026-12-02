@@ -91,18 +91,19 @@ pub(crate) struct Cli {
 
     /// The most observations held while the control plane cannot take them; past it the oldest
     /// are dropped and counted. Observations older than 5 minutes are dropped anyway: ingestion
-    /// refuses them. The default holds 5 minutes up to about 330 observations a second (80 busy
-    /// endpoints) and 80 s of the worst case, 300 busy endpoints at 1,250 a second, in about
-    /// 190 MiB of memory. 5 minutes of that worst case is 375,000 observations, which take
-    /// about 560 MiB.
-    #[arg(long, env = "STONEFLY_AGENT_UPLOAD_BUFFER", default_value_t = 100_000,
+    /// refuses them. Those that have waited 10 s are held compressed. The default holds 5
+    /// minutes of the worst case, 300 busy endpoints at 1,250 a second (375,000 observations),
+    /// in about 50 MiB of buffer and 83 to 94 MiB more resident memory on Linux with glibc, on
+    /// 4 to 16 CPUs.
+    #[arg(long, env = "STONEFLY_AGENT_UPLOAD_BUFFER", default_value_t = 400_000,
           value_parser = clap::value_parser!(u32).range(1_000..=10_000_000))]
     pub(crate) upload_buffer: u32,
 
-    /// The most bytes of observations held while the control plane cannot take them, counted
-    /// as the JSON they are sent as; past it the oldest are dropped and counted. A typical
-    /// observation is about 1 KB of JSON and 1.2 KB of memory, so the default holds the
-    /// default number of observations; 5 minutes of the worst case is about 360 MiB of JSON.
+    /// The most bytes of observations held while the control plane cannot take them, as they
+    /// are held: the JSON of those still plain, the compressed blocks of the rest. Past it the
+    /// oldest are dropped and counted. An observation is about 1 KB of JSON and 100 to 170 B
+    /// compressed, so the default binds only when observations are several times larger than
+    /// that; 5 minutes of the worst case is 50 to 75 MiB.
     #[arg(long, env = "STONEFLY_AGENT_UPLOAD_BUFFER_BYTES", default_value_t = 128 * 1024 * 1024,
           value_parser = clap::value_parser!(u64).range(16 * 1024 * 1024..=4 * 1024 * 1024 * 1024))]
     pub(crate) upload_buffer_bytes: u64,
@@ -338,7 +339,7 @@ mod tests {
         assert_eq!(cli.ops_listen, "0.0.0.0:9090".parse().unwrap());
         assert_eq!(cli.request_timeout, Duration::from_secs(10));
         assert_eq!(cli.poll_timeout, None, "derived from the registration");
-        assert_eq!(cli.upload_buffer, 100_000);
+        assert_eq!(cli.upload_buffer, 400_000);
         assert_eq!(cli.upload_buffer_bytes, 128 * 1024 * 1024);
         assert_eq!(cli.probe_tests_at_once, 4);
         assert_eq!(cli.max_renditions, 64);

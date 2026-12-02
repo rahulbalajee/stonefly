@@ -16,8 +16,8 @@ impl Check for SegmentExceedsTarget {
         CheckKind::SegmentExceedsTarget
     }
 
-    fn evaluate(&self, history: &EndpointHistory, _thresholds: &Thresholds) -> Verdict {
-        let found = warned(history, self.kind(), |warnings| {
+    fn evaluate(&self, history: &EndpointHistory, thresholds: &Thresholds) -> Verdict {
+        let found = warned(history, thresholds, self.kind(), |warnings| {
             describe(warnings, "segment(s) longer than the target duration")
         });
         Verdict::worst(found)
@@ -25,8 +25,8 @@ impl Check for SegmentExceedsTarget {
     }
 }
 
-/// Every other breach of the specification that players tolerate, and any warning without a
-/// code (from an agent that sends none): advisories by default (decision D8).
+/// Every other breach of the specification that players tolerate, and a rendition's warning
+/// without a code (from an agent that sends none): advisories by default (decision D8).
 ///
 /// Each warning is judged by exactly one check ([`SpecWarning::judged_by`]), so none is
 /// reported twice.
@@ -38,8 +38,8 @@ impl Check for SpecBreach {
         CheckKind::SpecBreach
     }
 
-    fn evaluate(&self, history: &EndpointHistory, _thresholds: &Thresholds) -> Verdict {
-        let found = warned(history, self.kind(), |warnings| {
+    fn evaluate(&self, history: &EndpointHistory, thresholds: &Thresholds) -> Verdict {
+        let found = warned(history, thresholds, self.kind(), |warnings| {
             describe(warnings, "specification breach(es) players tolerate")
         });
         Verdict::worst(found).unwrap_or_else(|| baseline(history, "no breach of the specification"))
