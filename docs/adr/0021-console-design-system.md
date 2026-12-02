@@ -97,7 +97,10 @@ The panels are `background`, `sidebar`, `surface` and `surface-raised`.
 is all rem. The e2e suite runs axe (WCAG 2.0, 2.1 and 2.2 A and AA, plus best practice) on
 every page in both themes at 16 and 20 px and fails on any violation (`e2e/accessibility.spec.ts`),
 and walks every page with Tab at both sizes, requiring a visible focus outline at every stop,
-none under the top bar, and every control reached (`e2e/keyboard.spec.ts`).
+none under the top bar, and every control reached (`e2e/keyboard.spec.ts`). Both first check
+that the stored theme and text size took (the `dark` class and the root font size), with the
+app's own storage key, so a preference the app stops reading cannot leave them measuring light
+at 16 px.
 
 **Deferred.** The Control room wall view and the Timeline first lanes are not adopted now;
 they return as an option with wall mode and charts in PR 2.10. The new screens are built on
