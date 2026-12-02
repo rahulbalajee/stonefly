@@ -184,8 +184,17 @@ pub struct SpecWarning {
     /// What kind of breach it is, a stable name: the parser's code for its findings
     /// (`segment_exceeds_target`, `duplicate_tag` and so on), or the agent's
     /// [`Self::LADDER_TRUNCATED`]. It decides which check judges the warning. `None` from an
-    /// agent that sends none, judged as any other breach.
+    /// agent that sends none (see [`Self::judged_by`]).
     pub code: Option<String>,
+}
+
+/// Which playlist a warning was read on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistKind {
+    /// The ladder: the HLS multivariant playlist.
+    Ladder,
+    /// A rendition's segment list.
+    Rendition,
 }
 
 impl SpecWarning {
@@ -194,15 +203,20 @@ impl SpecWarning {
     /// holds (`manifest_invalid`).
     pub const LADDER_TRUNCATED: &'static str = "ladder_truncated";
 
-    /// The one check that judges this warning, chosen by its code, so no warning is reported
-    /// twice: `segment_exceeds_target` by the check of that name, the agent's
-    /// [`Self::LADDER_TRUNCATED`] by `manifest_invalid`, and anything else, a warning without a
-    /// code included, by `spec_breach`.
-    pub fn judged_by(&self) -> CheckKind {
-        match self.code.as_deref() {
-            Some("segment_exceeds_target") => CheckKind::SegmentExceedsTarget,
-            Some(Self::LADDER_TRUNCATED) => CheckKind::ManifestInvalid,
-            _ => CheckKind::SpecBreach,
+    /// The one check that judges this warning, read on a playlist of kind `on`, so no warning
+    /// is reported twice: `segment_exceeds_target` by the check of that name, the agent's
+    /// [`Self::LADDER_TRUNCATED`] by `manifest_invalid`, and anything else by `spec_breach`,
+    /// a rendition's warning without a code included. A ladder's warning without a code is
+    /// `manifest_invalid`'s, as every ladder warning was before the codes: an agent older than
+    /// them sends its truncation warning that way, and read as a harmless breach a ladder it
+    /// only partly reads would no longer keep the endpoint degraded.
+    pub fn judged_by(&self, on: PlaylistKind) -> CheckKind {
+        match (self.code.as_deref(), on) {
+            (Some("segment_exceeds_target"), _) => CheckKind::SegmentExceedsTarget,
+            (Some(Self::LADDER_TRUNCATED), _) | (None, PlaylistKind::Ladder) => {
+                CheckKind::ManifestInvalid
+            }
+            (Some(_), _) | (None, PlaylistKind::Rendition) => CheckKind::SpecBreach,
         }
     }
 }
