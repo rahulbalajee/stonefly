@@ -2235,8 +2235,57 @@ mod spec {
         }
         probe.read(failed_read(KEY, at(12.0), FailureKind::Network));
         for kind in judged {
+            assert_verdict(
+                probe.verdict(kind),
+                Level::Unknown,
+                "the latest reads of the playlist fail, so its last successful read is not judged",
+            );
+        }
+        assert_eq!(probe.state.advisories().count(), 0);
+        probe.read(ok_read(KEY, at(18.0), snapshot(2)));
+        for kind in judged {
             assert_eq!(probe.verdict(kind).level, Level::Ok, "{kind}");
         }
+    }
+
+    /// The breach checks read every playlist, the ladder too, each as `per_current_read` reads
+    /// a rendition: one whose failures are a warning says nothing of its last good read, and a
+    /// current read elsewhere still says there is no breach. Only once every playlist that
+    /// read well fails are they unknown, never "no breach" from reads no longer current.
+    #[test]
+    fn the_breach_checks_are_unknown_once_every_playlist_read_before_fails() {
+        let judged = [CheckKind::SegmentExceedsTarget, CheckKind::SpecBreach];
+        let levels = |probe: &Probe| judged.map(|kind| probe.verdict(kind).level);
+        let other = "360p.m3u8";
+
+        // A rendition never read well fails beside a clean one: no breach.
+        let mut probe = Probe::default();
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        probe.read(failed_read(other, at(0.0), FailureKind::HttpStatus(404)));
+        assert_eq!(levels(&probe), [Level::Ok; 2]);
+        // So does a ladder never read well (a URL that turned out to be one rendition).
+        probe.ladder(ladder_failed(at(7.0), FailureKind::HttpStatus(404)));
+        assert_eq!(levels(&probe), [Level::Ok; 2]);
+        // The clean rendition fails too: nothing that read well is current any more. The
+        // playlists that never read well speak for nothing, a single failure or not.
+        probe.read(failed_read(KEY, at(12.0), FailureKind::Timeout));
+        probe.read(failed_read(KEY, at(18.0), FailureKind::Timeout));
+        assert_eq!(levels(&probe), [Level::Unknown; 2]);
+
+        // A ladder read well, then failing, with its rendition failing too: unknown.
+        let mut probe = Probe::default();
+        probe.ladder(ladder(at(0.0), &[KEY]));
+        probe.read(ok_read(KEY, at(0.0), snapshot(1)));
+        probe.ladder(ladder_failed(at(6.0), FailureKind::Network));
+        probe.ladder(ladder_failed(at(12.0), FailureKind::Network));
+        assert_eq!(levels(&probe), [Level::Ok; 2], "the rendition reads well");
+        probe.read(failed_read(KEY, at(6.0), FailureKind::Network));
+        assert_eq!(levels(&probe), [Level::Ok; 2], "one dropped request");
+        probe.read(failed_read(KEY, at(12.0), FailureKind::Network));
+        assert_eq!(levels(&probe), [Level::Unknown; 2]);
+        // The ladder reads well again: its read is current, and clean.
+        probe.ladder(ladder(at(18.0), &[KEY]));
+        assert_eq!(levels(&probe), [Level::Ok; 2]);
     }
 
     /// The advisories that read a rendition's latest successful read stand through one dropped
