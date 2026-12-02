@@ -2,7 +2,9 @@ use async_trait::async_trait;
 use jiff_sqlx::ToSqlx;
 use sqlx::{PgConnection, PgPool};
 use stonefly_application::audit::AuditEntry;
-use stonefly_application::ports::{ProbeProfileRepository, RepoError, WriteOutcome};
+use stonefly_application::ports::{
+    Page, PageRequest, ProbeProfileRepository, RepoError, WriteOutcome,
+};
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{
     NamedProbeProfile, ProbeProfileDescription, ProbeProfileId, ProbeProfileName,
@@ -13,7 +15,9 @@ use uuid::Uuid;
 
 use crate::audit;
 use crate::error::{corrupt, map_sqlx};
-use crate::rows::{severities_from_json, severities_to_json, severities_written, violates};
+use crate::rows::{
+    fetch_limit, page, severities_from_json, severities_to_json, severities_written, violates,
+};
 
 const LIVE_NAME: &str = "probe_profiles_live_name";
 
@@ -79,22 +83,41 @@ fn version_check(current: Option<i64>, expected: i64) -> Option<WriteOutcome> {
 
 #[async_trait]
 impl ProbeProfileRepository for PgProbeProfileRepository {
-    /// The built-ins first, lightest first (their fixed ids sort that way), then the tenant's.
-    async fn list(&self, tenant: TenantId) -> Result<Vec<NamedProbeProfile>, RepoError> {
-        sqlx::query_as!(
+    /// The built-ins first, lightest first (their fixed ids sort that way), then the tenant's
+    /// in id order: the order of the pair (not a built-in, id). A tenant's id can sort below a
+    /// built-in's, so the cursor's side of that pair is read from the table: on a built-in, the
+    /// page goes on with the built-ins after it and then the tenant's own; on any other id
+    /// (one of the tenant's, deleted since or not), with the tenant's own after it. Only the
+    /// built-ins are looked up, so another tenant's id reads like any id that is no built-in.
+    async fn list(
+        &self,
+        tenant: TenantId,
+        request: PageRequest,
+    ) -> Result<Page<NamedProbeProfile>, RepoError> {
+        let rows = sqlx::query_as!(
             ProbeProfileRow,
             "select id, tenant_id, name, description, kind, builtin, check_severities, version
                from probe_profiles
               where (tenant_id is null or tenant_id = $1) and deleted_at is null
-              order by builtin desc, id",
+                and ($2::uuid is null
+                     or (not builtin, id)
+                        > (not exists (select 1 from probe_profiles cursor_row
+                                        where cursor_row.builtin and cursor_row.id = $2),
+                           $2))
+              order by not builtin, id
+              limit $3",
             tenant.as_uuid(),
+            request.after,
+            fetch_limit(request.limit),
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(map_sqlx)?
-        .into_iter()
-        .map(NamedProbeProfile::try_from)
-        .collect()
+        .map_err(map_sqlx)?;
+        let rows = rows
+            .into_iter()
+            .map(|row| Ok((row.id, NamedProbeProfile::try_from(row)?)))
+            .collect::<Result<Vec<_>, RepoError>>()?;
+        Ok(page(rows, request.limit))
     }
 
     async fn get(

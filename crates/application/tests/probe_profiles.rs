@@ -14,6 +14,7 @@ use stonefly_application::monitoring::{
     ChannelService, CreateChannel, CreateProbeProfile, EndpointService, EndpointSpec,
     ProbeProfileService, UpdateEndpoint, UpdateProbeProfile,
 };
+use stonefly_application::ports::PageRequest;
 use stonefly_domain::identity::{Actor, Forbidden, Permission, Role, TenantId, UserId};
 use stonefly_domain::monitoring::{
     ChannelName, EndpointChanges, EndpointName, EndpointSource, Labels, NamedProbeProfile,
@@ -60,6 +61,14 @@ fn viewer() -> Actor {
 
 fn stranger() -> Actor {
     actor_in(2000, Role::Admin)
+}
+
+/// The whole list in one page: the API's largest.
+fn every() -> PageRequest {
+    PageRequest {
+        after: None,
+        limit: 200,
+    }
 }
 
 fn severities(entries: &[(CheckKind, Severity)]) -> CheckSeverities {
@@ -148,10 +157,62 @@ async fn a_viewer_reads_profiles_but_cannot_write_one() {
             .delete(&viewer(), ProbeProfileId::from_uuid(Uuid::from_u128(77)), 1)
             .await,
     );
-    let listed = h.profiles.list(&viewer()).await.unwrap();
-    assert_eq!(listed.len(), 4);
+    let listed = h.profiles.list(&viewer(), every()).await.unwrap();
+    assert_eq!(listed.items.len(), 4);
     assert_eq!(h.profiles.get(&viewer(), mine.id()).await.unwrap(), mine);
     assert_eq!(h.store.audit_entries().len(), 1);
+}
+
+#[tokio::test]
+async fn the_list_is_read_a_page_at_a_time_the_built_ins_first() {
+    let h = harness();
+    // Sequential ids (1, 2, 3) sort below the built-ins' fixed ones, yet come after them.
+    for name in ["Early", "Night", "Late"] {
+        h.profiles
+            .create(&operator(), create(name, &[]))
+            .await
+            .unwrap();
+    }
+
+    let mut pages = Vec::new();
+    let mut request = PageRequest {
+        after: None,
+        limit: 2,
+    };
+    loop {
+        let page = h.profiles.list(&viewer(), request).await.unwrap();
+        pages.push(
+            page.items
+                .iter()
+                .map(|p| p.name().as_str().to_owned())
+                .collect::<Vec<_>>(),
+        );
+        let Some(next) = page.next_after else { break };
+        assert!(pages.len() < 10, "the walk repeats itself: {pages:?}");
+        request.after = Some(next);
+    }
+
+    assert_eq!(
+        pages,
+        [
+            vec!["light", "standard"],
+            vec!["full", "Early"],
+            vec!["Night", "Late"]
+        ]
+    );
+    let theirs = h
+        .profiles
+        .list(
+            &stranger(),
+            PageRequest {
+                after: None,
+                limit: 3,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(theirs.items, NamedProbeProfile::builtins());
+    assert_eq!(theirs.next_after, None);
 }
 
 #[tokio::test]
@@ -182,15 +243,16 @@ async fn a_created_profile_keeps_overrides_only_and_is_audited() {
     // The built-ins first, then the tenant's own; another tenant sees the built-ins only.
     let listed: Vec<_> = h
         .profiles
-        .list(&operator())
+        .list(&operator(), every())
         .await
         .unwrap()
+        .items
         .iter()
         .map(|p| p.name().as_str().to_owned())
         .collect();
     assert_eq!(listed, ["light", "standard", "full", "Wall clock"]);
     assert_eq!(
-        h.profiles.list(&stranger()).await.unwrap(),
+        h.profiles.list(&stranger(), every()).await.unwrap().items,
         NamedProbeProfile::builtins()
     );
     let audit = h.store.audit_entries();
@@ -394,7 +456,7 @@ async fn the_built_ins_are_never_changed_or_deleted() {
     }
     assert!(h.store.audit_entries().is_empty());
     assert_eq!(
-        h.profiles.list(&operator()).await.unwrap(),
+        h.profiles.list(&operator(), every()).await.unwrap().items,
         NamedProbeProfile::builtins()
     );
 }
@@ -460,7 +522,7 @@ async fn a_profile_in_use_is_not_deleted_and_a_deleted_one_is_gone() {
         .list(
             &operator(),
             &Default::default(),
-            stonefly_application::ports::PageRequest {
+            PageRequest {
                 after: None,
                 limit: 10,
             },
@@ -489,7 +551,15 @@ async fn a_profile_in_use_is_not_deleted_and_a_deleted_one_is_gone() {
         .unwrap();
 
     assert_not_found(h.profiles.get(&operator(), profile.id()).await);
-    assert_eq!(h.profiles.list(&operator()).await.unwrap().len(), 3);
+    assert_eq!(
+        h.profiles
+            .list(&operator(), every())
+            .await
+            .unwrap()
+            .items
+            .len(),
+        3
+    );
     let audit = h.store.audit_entries();
     let entry = audit.last().unwrap();
     assert_eq!(entry.action, "probe_profile.deleted");
@@ -547,7 +617,7 @@ async fn only_a_move_to_another_kind_of_profile_restarts_the_probing() {
         .list(
             &operator(),
             &Default::default(),
-            stonefly_application::ports::PageRequest {
+            PageRequest {
                 after: None,
                 limit: 10,
             },

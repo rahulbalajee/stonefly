@@ -346,7 +346,7 @@ export interface paths {
         };
         /**
          * The probe profiles an endpoint can select: the three built-ins, lightest first, then the
-         *     tenant's own, oldest first.
+         *     tenant's own, oldest first. Paged like the other lists; the built-ins open the first page.
          */
         get: operations["listProbeProfiles"];
         put?: never;
@@ -1209,6 +1209,12 @@ export interface components {
          * @enum {string}
          */
         ProbeProfileKind: "light" | "standard" | "full";
+        /** @description One page of probe profiles: the built-ins first, then the tenant's own, oldest first. */
+        ProbeProfilePage: {
+            items: components["schemas"]["ProbeProfile"][];
+            /** @description Pass as `cursor` for the next page; null on the last page. */
+            next_cursor?: string | null;
+        };
         /** @description A test of an endpoint definition. */
         ProbeTest: {
             /**
@@ -3796,20 +3802,34 @@ export interface operations {
     };
     listProbeProfiles: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Page size, 1 to 200. Default 50. */
+                limit?: number;
+                /** @description The `next_cursor` of the previous page. */
+                cursor?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Every probe profile */
+            /** @description One page of probe profiles */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ProbeProfile"][];
+                    "application/json": components["schemas"]["ProbeProfilePage"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
             /** @description Not signed in */
@@ -3830,8 +3850,8 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description No such resource in the caller's tenant */
-            404: {
+            /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

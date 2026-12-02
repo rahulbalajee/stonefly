@@ -11,8 +11,8 @@ use serde_json::json;
 use sqlx::PgPool;
 use stonefly_application::audit::{AuditActor, AuditEntry};
 use stonefly_application::ports::{
-    ChannelRepository, EndpointRepository, ProbeProfileRepository, Reference, TenantRepository,
-    WriteOutcome,
+    ChannelRepository, EndpointRepository, PageRequest, ProbeProfileRepository, Reference,
+    TenantRepository, WriteOutcome,
 };
 use stonefly_domain::identity::{Tenant, TenantId, TenantName, TenantSlug};
 use stonefly_domain::monitoring::{
@@ -309,6 +309,14 @@ fn renamed(profile: &NamedProbeProfile, name: &str) -> NamedProbeProfile {
         .unwrap()
 }
 
+/// The whole list in one page: the API's largest.
+fn every() -> PageRequest {
+    PageRequest {
+        after: None,
+        limit: 200,
+    }
+}
+
 async fn audit_actions(pool: &PgPool) -> Vec<String> {
     sqlx::query_scalar(
         "select action from audit_log
@@ -350,9 +358,12 @@ async fn a_tenants_profile_round_trips_after_the_built_ins_and_only_in_its_tenan
     assert_eq!(repo.get(tenant(OTHER), profile.id()).await.unwrap(), None);
     let mut expected = NamedProbeProfile::builtins();
     expected.push(profile.clone());
-    assert_eq!(repo.list(tenant(HOME)).await.unwrap(), expected);
     assert_eq!(
-        repo.list(tenant(OTHER)).await.unwrap(),
+        repo.list(tenant(HOME), every()).await.unwrap().items,
+        expected
+    );
+    assert_eq!(
+        repo.list(tenant(OTHER), every()).await.unwrap().items,
         NamedProbeProfile::builtins()
     );
     // Stored as overrides only, by kind name.
@@ -367,6 +378,154 @@ async fn a_tenants_profile_round_trips_after_the_built_ins_and_only_in_its_tenan
         json!({ "manifest_unreachable": "advisory", "timestamps_ahead": "degraded" })
     );
     assert_eq!(audit_actions(&pool).await, ["probe_profile.created"]);
+}
+
+// --- the list, a page at a time ----------------------------------------------------------------
+
+/// The tenant's whole list, walked `limit` at a time from `after`: each page's names.
+async fn walk(
+    repo: &PgProbeProfileRepository,
+    tenant_n: u128,
+    after: Option<Uuid>,
+    limit: u32,
+) -> Vec<Vec<String>> {
+    let mut pages = Vec::new();
+    let mut request = PageRequest { after, limit };
+    loop {
+        let page = repo.list(tenant(tenant_n), request).await.unwrap();
+        pages.push(
+            page.items
+                .iter()
+                .map(|profile| profile.name().as_str().to_owned())
+                .collect(),
+        );
+        let Some(next) = page.next_after else {
+            return pages;
+        };
+        assert!(pages.len() < 10, "the walk repeats itself: {pages:?}");
+        request.after = Some(next);
+    }
+}
+
+/// The tenant's own profiles, inserted out of id order, with ids below the built-ins' fixed
+/// ones (`...0b01` to `...0b03`) and above them: the order is the built-ins first, then the
+/// tenant's own by id, which no order of the ids alone gives.
+async fn three_of_home(repo: &PgProbeProfileRepository) {
+    for (n, name) in [(0x0c00, "Late"), (30, "Early"), (31, "Night")] {
+        let outcome = repo
+            .insert(
+                &owned(n, HOME, name, &[]),
+                now(),
+                &audit(100 + n, tenant(HOME), "a"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, WriteOutcome::Written, "{name}");
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_list_pages_through_the_built_ins_first_then_the_tenants_own_in_id_order(pool: PgPool) {
+    seed(&pool).await;
+    let repo = PgProbeProfileRepository::new(pool.clone());
+    three_of_home(&repo).await;
+
+    // A page boundary inside the built-ins, at their end, and inside the tenant's own.
+    assert_eq!(
+        walk(&repo, HOME, None, 2).await,
+        [
+            vec!["light", "standard"],
+            vec!["full", "Early"],
+            vec!["Night", "Late"]
+        ]
+    );
+    assert_eq!(
+        walk(&repo, HOME, None, 3).await,
+        [
+            vec!["light", "standard", "full"],
+            vec!["Early", "Night", "Late"]
+        ]
+    );
+    assert_eq!(
+        walk(&repo, HOME, None, 4).await,
+        [
+            vec!["light", "standard", "full", "Early"],
+            vec!["Night", "Late"]
+        ]
+    );
+    assert_eq!(walk(&repo, HOME, None, 1).await.concat().len(), 6);
+    // A page that ends exactly with the list says no more follow.
+    assert_eq!(
+        walk(&repo, HOME, None, 6).await,
+        [vec!["light", "standard", "full", "Early", "Night", "Late"]]
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_deleted_profile_is_skipped_and_its_cursor_still_leads_on(pool: PgPool) {
+    seed(&pool).await;
+    let repo = PgProbeProfileRepository::new(pool.clone());
+    three_of_home(&repo).await;
+    let first = repo
+        .list(
+            tenant(HOME),
+            PageRequest {
+                after: None,
+                limit: 4,
+            },
+        )
+        .await
+        .unwrap();
+    let early = ProbeProfileId::from_uuid(Uuid::from_u128(30));
+    assert_eq!(first.next_after, Some(early.as_uuid()));
+
+    // The profile the cursor names is deleted before the next page is read.
+    let deleted = repo
+        .delete(
+            tenant(HOME),
+            early,
+            1,
+            now(),
+            &audit(200, tenant(HOME), "d"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted, WriteOutcome::Written);
+
+    assert_eq!(
+        walk(&repo, HOME, first.next_after, 4).await,
+        [vec!["Night", "Late"]]
+    );
+    assert_eq!(
+        walk(&repo, HOME, None, 50).await,
+        [vec!["light", "standard", "full", "Night", "Late"]]
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_tenant_pages_through_its_own_profiles_and_never_anothers(pool: PgPool) {
+    seed(&pool).await;
+    let repo = PgProbeProfileRepository::new(pool.clone());
+    three_of_home(&repo).await;
+    repo.insert(
+        &owned(0x0b80, OTHER, "Theirs", &[]),
+        now(),
+        &audit(300, tenant(OTHER), "a"),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        walk(&repo, OTHER, None, 2).await,
+        [vec!["light", "standard"], vec!["full", "Theirs"]]
+    );
+    assert_eq!(walk(&repo, HOME, None, 2).await.concat().len(), 6);
+    // Another tenant's id as a cursor reads the tenant's own list after that id, nothing of
+    // the other tenant's.
+    assert_eq!(
+        walk(&repo, HOME, Some(Uuid::from_u128(0x0b80)), 50).await,
+        [vec!["Late"]]
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -523,7 +682,7 @@ async fn updates_follow_versions_and_never_reach_another_tenant_or_a_built_in(po
         Some(promoted)
     );
     assert_eq!(
-        repo.list(tenant(OTHER)).await.unwrap(),
+        repo.list(tenant(OTHER), every()).await.unwrap().items,
         NamedProbeProfile::builtins()
     );
     assert_eq!(audit_actions(&pool).await, ["a", "u"]);
@@ -577,7 +736,7 @@ async fn a_profile_in_use_is_kept_and_a_deleted_one_is_gone(pool: PgPool) {
 
     assert_eq!(repo.get(tenant(HOME), profile.id()).await.unwrap(), None);
     assert_eq!(
-        repo.list(tenant(HOME)).await.unwrap(),
+        repo.list(tenant(HOME), every()).await.unwrap().items,
         NamedProbeProfile::builtins()
     );
     assert_eq!(
@@ -664,7 +823,7 @@ async fn stored_values_of_another_shape_are_skipped_never_a_hard_error(pool: PgP
         .await
         .unwrap()
         .unwrap();
-    let listed = repo.list(tenant(HOME)).await.unwrap();
+    let listed = repo.list(tenant(HOME), every()).await.unwrap().items;
 
     let expected = severities(&[(CheckKind::SegmentSlow, Severity::Advisory)]);
     assert_eq!(read.check_severities(), &expected);

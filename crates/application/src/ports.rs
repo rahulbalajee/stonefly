@@ -392,8 +392,15 @@ pub trait UrlRedaction: Send + Sync {
 /// only, scoped by tenant in every statement, so a built-in is never found to change.
 #[async_trait]
 pub trait ProbeProfileRepository: Send + Sync {
-    /// The built-ins first, lightest first, then the tenant's live profiles in id order.
-    async fn list(&self, tenant: TenantId) -> Result<Vec<NamedProbeProfile>, RepoError>;
+    /// The built-ins first, lightest first, then the tenant's live profiles in id order, a
+    /// page at a time. The order is not the ids' alone (a tenant's id may sort below a
+    /// built-in's), so a cursor on a built-in continues with the built-ins after it and then
+    /// the tenant's own, and any other cursor with the tenant's own after it.
+    async fn list(
+        &self,
+        tenant: TenantId,
+        page: PageRequest,
+    ) -> Result<Page<NamedProbeProfile>, RepoError>;
 
     /// A built-in, or a live profile of the tenant.
     async fn get(

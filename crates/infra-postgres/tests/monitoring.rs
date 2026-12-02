@@ -178,9 +178,10 @@ async fn the_migration_seeds_exactly_the_built_in_probe_profiles(pool: PgPool) {
     seed_tenants(&pool).await;
     let repo = PgProbeProfileRepository::new(pool.clone());
 
-    let listed = repo.list(tenant(HOME)).await.unwrap();
+    let listed = repo.list(tenant(HOME), first_page()).await.unwrap();
 
-    assert_eq!(listed, NamedProbeProfile::builtins());
+    assert_eq!(listed.items, NamedProbeProfile::builtins());
+    assert_eq!(listed.next_after, None);
     assert_eq!(
         repo.get(tenant(OTHER), ProbeProfileId::FULL).await.unwrap(),
         Some(NamedProbeProfile::builtin(
