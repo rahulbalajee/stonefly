@@ -401,15 +401,21 @@ async fn wait_for(pool: &PgPool, wanted: &str, limit: Duration) -> Duration {
 
 /// A stream `demo` of two renditions and 1 s segments, on the system clock.
 fn demo_origin() -> Origin {
-    let config = OriginConfig::from_json(
-        r#"{"streams": [{
-            "name": "demo", "segment_duration": "1s", "window": 6,
+    origin_with("1s", 6)
+}
+
+/// A stream `demo` of two renditions, segments of `segment` and a window of `window` of them,
+/// on the system clock.
+fn origin_with(segment: &str, window: u32) -> Origin {
+    let config = OriginConfig::from_json(&format!(
+        r#"{{"streams": [{{
+            "name": "demo", "segment_duration": "{segment}", "window": {window},
             "renditions": [
-                {"name": "720p", "bandwidth": 2800000, "resolution": "1280x720", "codecs": "avc1.64001f,mp4a.40.2"},
-                {"name": "360p", "bandwidth": 800000, "resolution": "640x360", "codecs": "avc1.4d401e,mp4a.40.2"}
+                {{"name": "720p", "bandwidth": 2800000, "resolution": "1280x720", "codecs": "avc1.64001f,mp4a.40.2"}},
+                {{"name": "360p", "bandwidth": 800000, "resolution": "640x360", "codecs": "avc1.4d401e,mp4a.40.2"}}
             ]
-        }]}"#,
-    )
+        }}]}}"#
+    ))
     .unwrap();
     Origin::new(config, Arc::new(SystemClock), Arc::new(SyntheticSegments)).unwrap()
 }
@@ -663,6 +669,71 @@ async fn an_endpoint_goes_up_down_up_moves_on_a_graceful_stop_and_turns_unknown_
         .collect();
     assert_eq!(path, ["up", "down", "up", "unknown"], "{changes:?}");
     eprintln!("E2E total {:.1} s", started.elapsed().as_secs_f64());
+    engine.stop().await;
+    listener.stop().await;
+    running.stop().await.unwrap();
+}
+
+/// E8's shape (plan task 2.0b.3): a stream that declares a target duration of 8 s over 4 s
+/// segments, five of them listed. It reads up, with the inflated target and the short window
+/// as advisories only, until a stall takes it down at the stall unit's timing: the longest
+/// segment, 4 s, so the stall check fails past 16 s without a new segment.
+///
+/// The worst case from the stall, stage by stage: the newest segment is first listed up to
+/// one reload of a changed playlist (8 s, the declared target) after the stall froze it;
+/// then 16 s; then the unchanged reread (every 4 s) that first finds the time strictly past
+/// the line, up to one more; the uploader's 2 s; and 0.5 s for ingestion and this test's
+/// polling: 30.5 s. Counted in the target duration it would have been 32 s for the rule alone.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_inflated_target_goes_down_on_the_observed_segments(pool: PgPool) {
+    const WORST: f64 = 8.0 + 16.0 + 4.0 + 2.0 + 0.5;
+    let origin = origin_with("4s", 5);
+    origin
+        .apply_fault("demo", Fault::InflatedTarget { target_duration: 8 })
+        .unwrap();
+    let running = RunningOrigin::start(origin.clone()).await.unwrap();
+    seed(&pool, &running.media_url("/live/demo/master.m3u8")).await;
+    let engine = EngineLoops::start(&pool);
+    engine.maintain_partitions().await;
+    let listener = serve_agent_listener(&pool).await;
+    let (agent, _plane) = start_agent(&listener, "e2e-agent-1", Arc::new(SystemClock));
+
+    let up = wait_for(&pool, "up", Duration::from_secs(40)).await;
+    // A few reloads at the declared 8 s: the advisories never change the status. The stall
+    // then lands somewhere in the 8 s read cycle, taken from the clock, so runs sample it.
+    let offset = Duration::from_millis(
+        u64::from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_millis(),
+        ) * 8,
+    );
+    tokio::time::sleep(Duration::from_secs(20) + offset).await;
+    assert_eq!(status(&pool).await.as_deref(), Some("up"));
+    let stalled_at = Timestamp::now();
+    origin
+        .apply_fault("demo", Fault::Stall { rendition: None })
+        .unwrap();
+    let down = wait_for(&pool, "down", Duration::from_secs(40)).await;
+    eprintln!(
+        "E2E inflated target: up {:.1} s after the agent started; stalled {:.1} s after the \
+         20 s that follow; down {:.1} s after the stall, worst case {WORST:.1} s",
+        up.as_secs_f64(),
+        offset.as_secs_f64(),
+        down.as_secs_f64()
+    );
+    assert!(down.as_secs_f64() <= WORST, "down took {down:?}");
+    // Nothing but the stall changed the status: up, perhaps degraded on the way, then down.
+    let path: Vec<String> = changes_since(&pool, stalled_at)
+        .await
+        .into_iter()
+        .map(|(_, to)| to)
+        .filter(|status| status != "degraded")
+        .collect();
+    assert_eq!(path, ["down"], "{path:?}");
+
+    agent.stop().await;
     engine.stop().await;
     listener.stop().await;
     running.stop().await.unwrap();
