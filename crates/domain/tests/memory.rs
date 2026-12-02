@@ -86,6 +86,8 @@ fn origin(segment: f64) -> Origin {
         cache_ttl: 0.0,
         cache_phase: 0.0,
         window: 5,
+        declared_target: None,
+        publish_every: None,
         stalls: Vec::new(),
         slow: Vec::new(),
         steps: Vec::new(),

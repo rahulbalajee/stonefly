@@ -185,6 +185,8 @@ mod production_rate {
             slow: Vec::new(),
             steps: Vec::new(),
             window: 6,
+            declared_target: None,
+            publish_every: None,
         };
         let first = 3.84 * 25.0 + 0.3;
         let mut probe = Probe::default();
@@ -219,6 +221,8 @@ mod production_rate {
             slow: Vec::new(),
             steps: Vec::new(),
             window: 6,
+            declared_target: None,
+            publish_every: None,
         };
         let first = 0.01 + 7.96 * 100.0 + 0.01;
         let mut probe = Probe::default();
@@ -261,6 +265,8 @@ mod production_rate {
             }],
             steps: Vec::new(),
             window: 6,
+            declared_target: None,
+            publish_every: None,
         };
         let first = 100.3;
         let mut probe = Probe::default();

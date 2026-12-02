@@ -148,6 +148,8 @@ fn edges(segment: f64, latency: f64, caches: &[(f64, f64)]) -> Vec<Origin> {
             slow: Vec::new(),
             steps: Vec::new(),
             window: 6,
+            declared_target: None,
+            publish_every: None,
         })
         .collect()
 }
