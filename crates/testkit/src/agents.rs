@@ -20,7 +20,7 @@ use stonefly_application::ports::{
 use stonefly_domain::agents::{AgentId, AgentTokenId, Requirements};
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{AllowedHosts, Endpoint, EndpointId};
-use stonefly_domain::probe::{EndpointState, ProfileKind, StatusChange};
+use stonefly_domain::probe::{CheckSeverities, EndpointState, ProfileKind, StatusChange};
 use uuid::Uuid;
 
 use super::{lock, unavailable};
@@ -609,7 +609,12 @@ impl IngestStore for InMemoryAgentStore {
                 cause,
             }
         });
-        let judgement = judge.judge(&mut stored.state, assigned.probe_profile);
+        // The fake assigns built-in profiles only, so every kind is judged at its default.
+        let judgement = judge.judge(
+            &mut stored.state,
+            assigned.probe_profile,
+            CheckSeverities::defaults(),
+        );
         changes.extend(judgement.changes);
         stored.batches.push(unit.batch_id);
         stored.polls += judgement.polls.len();

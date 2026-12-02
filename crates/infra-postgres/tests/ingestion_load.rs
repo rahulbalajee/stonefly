@@ -1228,7 +1228,12 @@ async fn report_memory(pool: &PgPool) -> String {
     let started = Instant::now();
     for _ in 0..rounds {
         let mut copy = state.clone();
-        std::hint::black_box(judge_report(&mut copy, &input, ProfileKind::Standard));
+        std::hint::black_box(judge_report(
+            &mut copy,
+            &input,
+            ProfileKind::Standard,
+            stonefly_domain::probe::CheckSeverities::defaults(),
+        ));
     }
     writeln!(
         out,

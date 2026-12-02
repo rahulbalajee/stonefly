@@ -33,7 +33,10 @@ pub use credential::{
 pub use endpoint::{Endpoint, EndpointChanges, NewEndpoint, StoredEndpoint};
 pub use ids::{AuthProfileId, ChannelId, EndpointId, ProbeProfileId};
 pub use labels::{LabelKey, LabelSelector, LabelValue, Labels};
-pub use names::{AuthProfileName, ChannelName, EndpointName};
+pub use names::{AuthProfileName, ChannelName, EndpointName, ProbeProfileName};
 pub use playback_url::{PlaybackUrl, UrlDifferences};
-pub use probe_profile::NamedProbeProfile;
+pub use probe_profile::{
+    NamedProbeProfile, NewProbeProfile, ProbeProfileChanges, ProbeProfileDescription,
+    SeverityChange, StoredProbeProfile, parse_check_severities,
+};
 pub use source::{EndpointSource, SourceKind, StreamFormat};

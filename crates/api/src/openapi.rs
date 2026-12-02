@@ -40,7 +40,7 @@ use crate::{
         (name = "channels", description = "Logical streams, as operators name them"),
         (name = "endpoints", description = "The places a channel is watched from"),
         (name = "auth_profiles", description = "Credentials for protected streams; secrets are write-only"),
-        (name = "probe_profiles", description = "How much of a stream is fetched"),
+        (name = "probe_profiles", description = "How much of a stream is fetched, and how its findings are judged"),
         (name = "status", description = "What the probes found: status, history and the request log"),
         (name = "events", description = "Status changes as they happen, as Server-Sent Events"),
         (name = "agents", description = "The probe agents"),
@@ -78,8 +78,16 @@ pub(crate) fn api_router() -> (axum::Router<AppState>, utoipa::openapi::OpenApi)
             auth_profiles::update_auth_profile,
             auth_profiles::delete_auth_profile
         ))
-        .routes(routes!(probe_profiles::list_probe_profiles))
-        .routes(routes!(probe_profiles::get_probe_profile))
+        .routes(routes!(
+            probe_profiles::list_probe_profiles,
+            probe_profiles::create_probe_profile
+        ))
+        .routes(routes!(
+            probe_profiles::get_probe_profile,
+            probe_profiles::update_probe_profile,
+            probe_profiles::delete_probe_profile
+        ))
+        .routes(routes!(probe_profiles::list_check_kinds))
         .routes(routes!(status::overview))
         .routes(routes!(status::channel_status))
         .routes(routes!(status::endpoint_status))

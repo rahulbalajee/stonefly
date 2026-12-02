@@ -17,7 +17,7 @@ use stonefly_domain::identity::{TenantId, UserId};
 use stonefly_domain::monitoring::{
     AllowedHosts, AuthProfileId, ChannelId, Endpoint, EndpointId, EndpointSource, StreamFormat,
 };
-use stonefly_domain::probe::{EndpointState, ProfileKind, Status, StatusChange};
+use stonefly_domain::probe::{CheckSeverities, EndpointState, ProfileKind, Status, StatusChange};
 use uuid::Uuid;
 
 use super::{IdGenerator, Page, PageRequest, RepoError, WriteOutcome};
@@ -491,9 +491,16 @@ pub struct Judgement {
 }
 
 /// Judges a report against an endpoint's stored state: pure, called by the store under the
-/// state row's lock, inside the transaction that writes the result.
+/// state row's lock, inside the transaction that writes the result. `profile` is the kind of
+/// the endpoint's probe profile (its thresholds), `severities` that profile's check severities
+/// as the same locked read found them: a tenant's profile can promote or demote a kind.
 pub trait ReportJudge: Send + Sync {
-    fn judge(&self, state: &mut EndpointState, profile: ProfileKind) -> Judgement;
+    fn judge(
+        &self,
+        state: &mut EndpointState,
+        profile: ProfileKind,
+        severities: &CheckSeverities,
+    ) -> Judgement;
 }
 
 /// The report to ingest and who sent it.

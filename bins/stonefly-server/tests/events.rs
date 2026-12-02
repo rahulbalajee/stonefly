@@ -265,8 +265,13 @@ fn report(start: i64, healthy: usize, total: usize, sequence: u64) -> ReportInpu
 struct Judge<'a>(&'a ReportInput);
 
 impl ReportJudge for Judge<'_> {
-    fn judge(&self, state: &mut EndpointState, profile: ProfileKind) -> Judgement {
-        judge_report(state, self.0, profile)
+    fn judge(
+        &self,
+        state: &mut EndpointState,
+        profile: ProfileKind,
+        severities: &stonefly_domain::probe::CheckSeverities,
+    ) -> Judgement {
+        judge_report(state, self.0, profile, severities)
     }
 }
 
@@ -351,9 +356,11 @@ fn server(pool: &PgPool) -> Server {
             clock.clone(),
             ids.clone(),
         )),
-        probe_profiles: Arc::new(ProbeProfileService::new(Arc::new(
-            PgProbeProfileRepository::new(pool.clone()),
-        ))),
+        probe_profiles: Arc::new(ProbeProfileService::new(
+            Arc::new(PgProbeProfileRepository::new(pool.clone())),
+            clock.clone(),
+            ids.clone(),
+        )),
         status: Arc::new(StatusService::new(
             Arc::new(PgStatusStore::new(pool.clone())),
             scrubber.clone(),

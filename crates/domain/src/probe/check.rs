@@ -208,6 +208,11 @@ impl CheckSeverities {
             .copied()
             .unwrap_or_else(|| kind.default_severity())
     }
+
+    /// The overrides as given, by kind: what a probe profile stores.
+    pub fn overrides(&self) -> &BTreeMap<CheckKind, Severity> {
+        &self.overrides
+    }
 }
 
 /// How a check judged.

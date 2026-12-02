@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select s.channel_id, s.status, s.status_since as \"status_since: Timestamp\",\n                s.reason, s.last_observation_at as \"last_observation_at: Timestamp\",\n                s.last_heard_at as \"last_heard_at: Timestamp\",\n                s.updated_at as \"updated_at: Timestamp\",\n                s.memory::text as \"memory!\", s.memory_format, s.recent_batches,\n                p.kind as profile\n           from endpoint_state s\n           join endpoints e on e.id = s.endpoint_id\n           join probe_profiles p on p.id = e.probe_profile_id\n          where s.tenant_id = $1 and s.endpoint_id = $2\n          for update of s",
+  "query": "select s.channel_id, s.status, s.status_since as \"status_since: Timestamp\",\n                s.reason, s.last_observation_at as \"last_observation_at: Timestamp\",\n                s.last_heard_at as \"last_heard_at: Timestamp\",\n                s.updated_at as \"updated_at: Timestamp\",\n                s.memory::text as \"memory!\", s.memory_format, s.recent_batches,\n                p.kind as profile, p.check_severities\n           from endpoint_state s\n           join endpoints e on e.id = s.endpoint_id\n           join probe_profiles p on p.id = e.probe_profile_id\n          where s.tenant_id = $1 and s.endpoint_id = $2\n          for update of s",
   "describe": {
     "columns": [
       {
@@ -118,6 +118,17 @@
             "name": "kind"
           }
         }
+      },
+      {
+        "ordinal": 11,
+        "name": "check_severities",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "probe_profiles",
+            "name": "check_severities"
+          }
+        }
       }
     ],
     "parameters": {
@@ -137,8 +148,9 @@
       null,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "7c070a137df67b47358fa3000272a093b6dbc719430a8347222dd3f7a6d05587"
+  "hash": "5100d39ef8c438b65fa8ad115206f3aceda9727c508818bbe2815c64b6f5481f"
 }

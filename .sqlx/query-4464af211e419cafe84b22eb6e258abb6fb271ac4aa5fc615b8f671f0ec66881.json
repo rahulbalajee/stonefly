@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select id, tenant_id, name, description, kind, builtin\n               from probe_profiles\n              where tenant_id is null or tenant_id = $1\n              order by builtin desc, id",
+  "query": "select id, tenant_id, name, description, kind, builtin, check_severities, version\n               from probe_profiles\n              where id = $2 and (tenant_id is null or tenant_id = $1) and deleted_at is null",
   "describe": {
     "columns": [
       {
@@ -68,10 +68,33 @@
             "name": "builtin"
           }
         }
+      },
+      {
+        "ordinal": 6,
+        "name": "check_severities",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "probe_profiles",
+            "name": "check_severities"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "probe_profiles",
+            "name": "version"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
+        "Uuid",
         "Uuid"
       ]
     },
@@ -81,8 +104,10 @@
       false,
       false,
       false,
+      false,
+      false,
       false
     ]
   },
-  "hash": "2e09050f159c79abd9a4b109320e7736a0dfb76e40b80f6548c398bb4943539e"
+  "hash": "4464af211e419cafe84b22eb6e258abb6fb271ac4aa5fc615b8f671f0ec66881"
 }

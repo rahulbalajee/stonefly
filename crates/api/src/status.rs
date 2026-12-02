@@ -104,7 +104,7 @@ impl From<Level> for LevelDto {
 /// (viewers can watch, but some are affected now or soon). `advisory`: worth knowing, harmless
 /// to playback today; a `warn` or a `fail` is an advisory, which never changes the status, its
 /// reason or its version, and never notifies.
-#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 #[schema(as = CheckSeverity)]
 pub(crate) enum SeverityDto {
@@ -119,6 +119,16 @@ impl From<Severity> for SeverityDto {
             Severity::Down => Self::Down,
             Severity::Degraded => Self::Degraded,
             Severity::Advisory => Self::Advisory,
+        }
+    }
+}
+
+impl From<SeverityDto> for Severity {
+    fn from(severity: SeverityDto) -> Self {
+        match severity {
+            SeverityDto::Down => Self::Down,
+            SeverityDto::Degraded => Self::Degraded,
+            SeverityDto::Advisory => Self::Advisory,
         }
     }
 }

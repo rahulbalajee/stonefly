@@ -93,7 +93,11 @@ fn api() -> (Router, Arc<InMemoryIdentityStore>) {
             clock.clone(),
             ids.clone(),
         )),
-        probe_profiles: Arc::new(ProbeProfileService::new(monitoring)),
+        probe_profiles: Arc::new(ProbeProfileService::new(
+            monitoring,
+            clock.clone(),
+            ids.clone(),
+        )),
         status: Arc::new(StatusService::new(
             Arc::new(InMemoryStatusStore::default()),
             scrubber.clone(),
@@ -162,7 +166,8 @@ async fn me_returns_the_dev_user_with_role_and_permissions() {
             "auth_profiles:read",
             "auth_profiles:write",
             "probe_tests:run",
-            "agents:read"
+            "agents:read",
+            "probe_profiles:write"
         ])
     );
     assert!(response.headers().contains_key("x-request-id"));

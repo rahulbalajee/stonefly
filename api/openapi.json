@@ -1169,6 +1169,70 @@
         }
       }
     },
+    "/api/v1/check-kinds": {
+      "get": {
+        "tags": [
+          "probe_profiles"
+        ],
+        "summary": "Every check kind, with its default severity and what it looks for: what a probe profile's\n`check_severities` can name. In the order a status reason is chosen.",
+        "operationId": "listCheckKinds",
+        "responses": {
+          "200": {
+            "description": "Every check kind",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CheckKindInfo"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/endpoints": {
       "get": {
         "tags": [
@@ -2534,7 +2598,7 @@
         "tags": [
           "probe_profiles"
         ],
-        "summary": "The probe profiles an endpoint can select: the three built-ins, lightest first.",
+        "summary": "The probe profiles an endpoint can select: the three built-ins, lightest first, then the\ntenant's own, oldest first.",
         "operationId": "listProbeProfiles",
         "responses": {
           "200": {
@@ -2572,6 +2636,113 @@
           },
           "404": {
             "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "probe_profiles"
+        ],
+        "summary": "Create a probe profile of the tenant's own: a built-in kind's probing, judged by its own\ncheck severities.",
+        "operationId": "createProbeProfile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateProbeProfile"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created; `Location` names it",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The probe profile's URL"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProbeProfile"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is taken (`conflict`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The body is not `application/json`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2645,6 +2816,221 @@
           },
           "404": {
             "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "probe_profiles"
+        ],
+        "summary": "Delete a probe profile of the tenant's own. Refused with 409 while an endpoint uses it, and\nfor a built-in.",
+        "operationId": "deleteProbeProfile",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Probe profile id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "description": "The version you read. The delete happens only while it is still current; otherwise the\nanswer is 409 `version_conflict`.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "400": {
+            "description": "The `version` query parameter is missing or not a number",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The version sent is not current (`version_conflict`), or the resource is still in use (`conflict`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "probe_profiles"
+        ],
+        "summary": "Change a probe profile's name, description or check severities. Send the version you read.\nIts endpoints are judged by the new severities from their next report on; their probing\ndoes not restart. A built-in is 409.",
+        "operationId": "updateProbeProfile",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Probe profile id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateProbeProfile"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The probe profile as stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProbeProfile"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The version sent is not current (`version_conflict`: reload and retry), the new name is taken, or new allowed hosts would leave out an endpoint's host (`conflict`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The body is not `application/json`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -3500,6 +3886,29 @@
           }
         }
       },
+      "CheckKindInfo": {
+        "type": "object",
+        "description": "A check kind a probe profile's `check_severities` can name.",
+        "required": [
+          "kind",
+          "default_severity",
+          "description"
+        ],
+        "properties": {
+          "default_severity": {
+            "$ref": "#/components/schemas/CheckSeverity",
+            "description": "What its findings do when no probe profile says otherwise."
+          },
+          "description": {
+            "type": "string",
+            "description": "What it looks for, in plain words."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The name `check_severities` and a status's `checks[].kind` use."
+          }
+        }
+      },
       "CheckLevel": {
         "type": "string",
         "description": "A check's own measurement. What a `warn` or a `fail` does to the endpoint is the check's\n`severity`.",
@@ -3625,6 +4034,38 @@
           },
           "source": {
             "$ref": "#/components/schemas/EndpointSource"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreateProbeProfile": {
+        "type": "object",
+        "required": [
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "check_severities": {
+            "type": "object",
+            "description": "Check kind (see `listCheckKinds`) to the severity its findings should carry. A kind left\nout keeps its default; an entry equal to the default is dropped, not refused.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CheckSeverity"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "description": {
+            "type": "string",
+            "description": "Up to 500 characters on one line. Empty when left out."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ProbeProfileKind",
+            "description": "The built-in whose probing it uses: which renditions and segments agents fetch. Fixed\nonce created."
+          },
+          "name": {
+            "type": "string",
+            "description": "1 to 100 characters, unique among the tenant's profiles and the built-ins, ignoring\ncase."
           }
         },
         "additionalProperties": false
@@ -4361,7 +4802,8 @@
           "auth_profiles:read",
           "auth_profiles:write",
           "probe_tests:run",
-          "agents:read"
+          "agents:read",
+          "probe_profiles:write"
         ]
       },
       "PlaylistSnapshot": {
@@ -4549,12 +4991,24 @@
           "kind",
           "builtin",
           "renditions",
-          "segment_sampling"
+          "segment_sampling",
+          "version",
+          "check_severities"
         ],
         "properties": {
           "builtin": {
             "type": "boolean",
             "description": "Built-ins are shared by every tenant and cannot be changed."
+          },
+          "check_severities": {
+            "type": "object",
+            "description": "The check kinds judged other than by their default severity (see `listCheckKinds`),\neach to the severity its findings carry. Empty for the built-ins.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CheckSeverity"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           },
           "description": {
             "type": "string"
@@ -4564,7 +5018,8 @@
             "format": "uuid"
           },
           "kind": {
-            "$ref": "#/components/schemas/ProbeProfileKind"
+            "$ref": "#/components/schemas/ProbeProfileKind",
+            "description": "The built-in whose probing it uses. Fixed once created."
           },
           "name": {
             "type": "string"
@@ -4574,12 +5029,17 @@
           },
           "segment_sampling": {
             "$ref": "#/components/schemas/SegmentSampling"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Send it back with an update or delete; it moves on every change."
           }
         }
       },
       "ProbeProfileKind": {
         "type": "string",
-        "description": "The rule profile a probe profile is built on.",
+        "description": "The rule profile a probe profile is built on: the built-in whose probing it uses.",
         "enum": [
           "light",
           "standard",
@@ -5871,6 +6331,46 @@
           }
         },
         "additionalProperties": false
+      },
+      "UpdateProbeProfile": {
+        "type": "object",
+        "description": "The fields to change; a field left out stays as it is. There is no `kind`: it is fixed\nonce created, so an update changes how endpoints are judged and never what is fetched.",
+        "required": [
+          "version"
+        ],
+        "properties": {
+          "check_severities": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Replaces every override; `{}` puts every kind back to its default. Demoting a check\nthat makes a stream down is allowed, and the audit log records it.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CheckSeverity"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The version you read."
+          }
+        },
+        "additionalProperties": false
       }
     }
   },
@@ -5893,7 +6393,7 @@
     },
     {
       "name": "probe_profiles",
-      "description": "How much of a stream is fetched"
+      "description": "How much of a stream is fetched, and how its findings are judged"
     },
     {
       "name": "status",

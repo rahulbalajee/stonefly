@@ -13,10 +13,13 @@ pub(crate) use stonefly_application::ports::ChangeSource;
 use stonefly_application::ports::{IdGenerator, MemoryReset, MemoryResetCause, RepoError};
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{ChannelId, EndpointId};
-use stonefly_domain::probe::{EndpointState, ProfileKind, Status, StatusChange, channel_status};
+use stonefly_domain::probe::{
+    CheckSeverities, EndpointState, ProfileKind, Status, StatusChange, channel_status,
+};
 use uuid::Uuid;
 
 use crate::error::{corrupt, map_sqlx};
+use crate::rows::severities_from_json;
 
 /// The channel every status change is announced on. The payload is a small JSON object with
 /// the change's id and tenant; listeners read the row itself.
@@ -90,6 +93,9 @@ pub(crate) struct LockedState {
     pub(crate) endpoint: EndpointId,
     pub(crate) channel: ChannelId,
     pub(crate) profile: ProfileKind,
+    /// The check severities of the endpoint's probe profile, read with the lock: a profile's
+    /// update is judged by from the next report on, and moves nothing else.
+    pub(crate) severities: CheckSeverities,
     pub(crate) state: EndpointState,
     pub(crate) reason: String,
     /// When the server last heard an observation of the endpoint, on its own clock.
@@ -202,7 +208,7 @@ pub(crate) async fn lock(
                 s.last_heard_at as \"last_heard_at: Timestamp\",
                 s.updated_at as \"updated_at: Timestamp\",
                 s.memory::text as \"memory!\", s.memory_format, s.recent_batches,
-                p.kind as profile
+                p.kind as profile, p.check_severities
            from endpoint_state s
            join endpoints e on e.id = s.endpoint_id
            join probe_profiles p on p.id = e.probe_profile_id
@@ -260,6 +266,7 @@ pub(crate) async fn lock(
         endpoint,
         channel: ChannelId::from_uuid(row.channel_id),
         profile: profile_from(&row.profile)?,
+        severities: severities_from_json(&row.check_severities)?,
         state,
         reason,
         heard_at: row.last_heard_at.map(|t| t.to_jiff()),
@@ -370,7 +377,7 @@ pub(crate) async fn reconfigure(
         "select s.channel_id, s.status, s.status_since as \"status_since: Timestamp\",
                 s.last_observation_at as \"last_observation_at: Timestamp\",
                 s.last_heard_at as \"last_heard_at: Timestamp\",
-                s.memory_format, s.recent_batches, p.kind as profile
+                s.memory_format, s.recent_batches, p.kind as profile, p.check_severities
            from endpoint_state s
            join endpoints e on e.id = s.endpoint_id
            join probe_profiles p on p.id = e.probe_profile_id
@@ -396,6 +403,7 @@ pub(crate) async fn reconfigure(
         endpoint,
         channel: ChannelId::from_uuid(row.channel_id),
         profile: profile_from(&row.profile)?,
+        severities: severities_from_json(&row.check_severities)?,
         reason: change
             .as_ref()
             .map_or_else(|| state.reason(), |change| change.reason.clone()),

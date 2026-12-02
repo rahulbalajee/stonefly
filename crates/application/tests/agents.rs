@@ -1550,7 +1550,12 @@ fn failed_downloads_count_their_bytes_and_byte_sums_never_wrap() {
         ],
     });
     huge.samples.push(failed);
-    let judged = judge_report(&mut EndpointState::new(), &huge, ProfileKind::Standard);
+    let judged = judge_report(
+        &mut EndpointState::new(),
+        &huge,
+        ProfileKind::Standard,
+        stonefly_domain::probe::CheckSeverities::defaults(),
+    );
     assert_eq!(judged.samples[0].bytes, 1_234_567);
     assert_eq!(judged.polls[0].bytes, u64::MAX);
 }

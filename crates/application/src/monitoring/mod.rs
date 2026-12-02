@@ -20,7 +20,7 @@ pub use auth_profiles::{AuthProfileService, CreateAuthProfile, UpdateAuthProfile
 pub use channels::{ChannelService, CreateChannel, UpdateChannel};
 pub use endpoint_urls::EndpointUrlService;
 pub use endpoints::{EndpointService, EndpointSpec, UpdateEndpoint, UpdatedEndpoint};
-pub use probe_profiles::ProbeProfileService;
+pub use probe_profiles::{CreateProbeProfile, ProbeProfileService, UpdateProbeProfile};
 pub use probe_secrets::ProbeSecrets;
 pub use redaction::{
     FillRefused, IngestScrubber, MIN_SCRUBBED_CHARS, REDACTED, RETIRED_CREDENTIAL_KEPT,
@@ -82,9 +82,12 @@ fn written(
             ValidationError::new(field, reason).into()
         }
         WriteOutcome::InUse { endpoints } => AppError::Conflict(format!(
-            "the {entity} is used by {endpoints} endpoint{}; point them elsewhere first (the \
-             endpoints list filters by auth_profile_id)",
-            if endpoints == 1 { "" } else { "s" }
+            "the {entity} is used by {endpoints} endpoint{}; point them elsewhere first{}",
+            if endpoints == 1 { "" } else { "s" },
+            match entity {
+                "auth profile" => " (the endpoints list filters by auth_profile_id)",
+                _ => "",
+            }
         )),
         WriteOutcome::HostNotAllowed { .. } => ValidationError::new(
             match fields {

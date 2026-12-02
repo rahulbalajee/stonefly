@@ -19,8 +19,8 @@ use stonefly_domain::agents::AgentId;
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{AuthProfileId, EndpointId};
 use stonefly_domain::probe::{
-    CheckSet, EndpointState, FailureKind, Judging, LadderOutcome, Observations, ProbeProfile,
-    ProfileKind, ReadOutcome, SampleOutcome, SpecWarning, Status, StatusChange,
+    CheckSet, CheckSeverities, EndpointState, FailureKind, Judging, LadderOutcome, Observations,
+    ProbeProfile, ProfileKind, ReadOutcome, SampleOutcome, SpecWarning, Status, StatusChange,
 };
 use uuid::Uuid;
 
@@ -486,22 +486,30 @@ fn within(report: ReportInput, oldest: Timestamp, newest: Timestamp) -> (ReportI
     )
 }
 
-/// Judges a report with the transport checks and the endpoint's probe profile thresholds.
+/// Judges a report with the transport checks, the endpoint's probe profile thresholds and its
+/// profile's check severities.
 struct TransportJudge<'a> {
     report: &'a ReportInput,
 }
 
 impl ReportJudge for TransportJudge<'_> {
-    fn judge(&self, state: &mut EndpointState, profile: ProfileKind) -> Judgement {
-        judge_report(state, self.report, profile)
+    fn judge(
+        &self,
+        state: &mut EndpointState,
+        profile: ProfileKind,
+        severities: &CheckSeverities,
+    ) -> Judgement {
+        judge_report(state, self.report, profile, severities)
     }
 }
 
 /// The pure step of ingestion: applies the report to the state and describes what to store.
+/// The thresholds are the built-in `profile` kind's; `severities` are the endpoint's profile's.
 pub fn judge_report(
     state: &mut EndpointState,
     report: &ReportInput,
     profile: ProfileKind,
+    severities: &CheckSeverities,
 ) -> Judgement {
     let thresholds = ProbeProfile::builtin(profile).thresholds;
     let observations = Observations {
@@ -525,7 +533,11 @@ pub fn judge_report(
     let before = state.status();
     let changes = state.apply(
         &observations,
-        &Judging::new(&CheckSet::transport(), &thresholds),
+        &Judging {
+            checks: &CheckSet::transport(),
+            thresholds: &thresholds,
+            severities,
+        },
     );
     // The status in force once an observation at `at` was judged. Changes are stamped with the
     // time of the observation that caused them, never earlier than the one before.

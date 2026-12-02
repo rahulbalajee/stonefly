@@ -1,0 +1,34 @@
+---
+source: crates/api/tests/monitoring.rs
+expression: entry.details
+---
+{
+  "after": {
+    "check_severities": {
+      "live_edge": "degraded"
+    },
+    "description": "Demoted",
+    "kind": "standard",
+    "name": "Wall clock"
+  },
+  "before": {
+    "check_severities": {
+      "timestamps_ahead": "degraded"
+    },
+    "description": "Judged by the wall clock",
+    "kind": "standard",
+    "name": "Wall clock"
+  },
+  "severities_changed": [
+    {
+      "after": "degraded",
+      "before": "down",
+      "kind": "live_edge"
+    },
+    {
+      "after": "advisory",
+      "before": "degraded",
+      "kind": "timestamps_ahead"
+    }
+  ]
+}

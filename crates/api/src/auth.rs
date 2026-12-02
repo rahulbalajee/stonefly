@@ -111,6 +111,14 @@ impl RoutePermission for AuthProfilesWrite {
     const PERMISSION: Permission = Permission::AuthProfilesWrite;
 }
 
+/// `probe_profiles:write`: create, change and delete the tenant's own probe profiles.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProbeProfilesWrite;
+
+impl RoutePermission for ProbeProfilesWrite {
+    const PERMISSION: Permission = Permission::ProbeProfilesWrite;
+}
+
 /// Extractor for handlers that need a permission: a signed-in caller who holds `P`.
 ///
 /// Placed before the path, query and body extractors, it refuses a caller without the

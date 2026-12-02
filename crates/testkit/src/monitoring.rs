@@ -45,6 +45,8 @@ struct State {
     channels: BTreeMap<Uuid, Row<Channel>>,
     endpoints: BTreeMap<Uuid, Row<Endpoint>>,
     profiles: BTreeMap<Uuid, ProfileRow>,
+    /// Tenants' own probe profiles; the built-ins are [`NamedProbeProfile::builtins`].
+    probe_profiles: BTreeMap<Uuid, Row<NamedProbeProfile>>,
     audit: Vec<AuditEntry>,
     /// The endpoints whose probing an update asked to start afresh, in order.
     restarted: Vec<EndpointId>,
@@ -146,6 +148,35 @@ impl State {
             .filter(|row| !row.deleted && row.profile.tenant_id() == tenant)
     }
 
+    /// A built-in, or a live probe profile of the tenant.
+    fn visible_probe_profile(&self, tenant: TenantId, id: Uuid) -> Option<NamedProbeProfile> {
+        NamedProbeProfile::builtins()
+            .into_iter()
+            .find(|p| p.id().as_uuid() == id)
+            .or_else(|| self.live_probe_profile(tenant, id).cloned())
+    }
+
+    fn live_probe_profile(&self, tenant: TenantId, id: Uuid) -> Option<&NamedProbeProfile> {
+        self.probe_profiles
+            .get(&id)
+            .filter(|row| !row.deleted && row.value.tenant_id() == Some(tenant))
+            .map(|row| &row.value)
+    }
+
+    /// Whether `profile`'s name is a built-in's or another live profile's of its tenant.
+    fn probe_profile_name_taken(&self, profile: &NamedProbeProfile) -> bool {
+        let name = profile.name().as_str();
+        NamedProbeProfile::builtins()
+            .iter()
+            .any(|builtin| same_name(builtin.name().as_str(), name))
+            || self.probe_profiles.values().any(|row| {
+                !row.deleted
+                    && row.value.id() != profile.id()
+                    && row.value.tenant_id() == profile.tenant_id()
+                    && same_name(row.value.name().as_str(), name)
+            })
+    }
+
     /// Why an endpoint cannot be written as it is, if it cannot: a reference that does not
     /// resolve, or a URL host its auth profile does not allow.
     fn refusal(&self, endpoint: &Endpoint) -> Option<WriteOutcome> {
@@ -171,9 +202,9 @@ impl State {
             }
         }
         let probe = endpoint.probe_profile_id();
-        if !NamedProbeProfile::builtins()
-            .iter()
-            .any(|p| p.id() == probe)
+        if self
+            .visible_probe_profile(tenant, probe.as_uuid())
+            .is_none()
         {
             return Some(WriteOutcome::MissingReference(Reference::ProbeProfile));
         }
@@ -636,19 +667,120 @@ impl AuthProfileRepository for InMemoryMonitoringStore {
 
 #[async_trait]
 impl ProbeProfileRepository for InMemoryMonitoringStore {
-    async fn list(&self, _tenant: TenantId) -> Result<Vec<NamedProbeProfile>, RepoError> {
+    async fn list(&self, tenant: TenantId) -> Result<Vec<NamedProbeProfile>, RepoError> {
         self.ensure_available()?;
-        Ok(NamedProbeProfile::builtins())
+        let state = lock(&self.state);
+        let mut profiles = NamedProbeProfile::builtins();
+        profiles.extend(
+            state
+                .probe_profiles
+                .values()
+                .filter(|row| !row.deleted && row.value.tenant_id() == Some(tenant))
+                .map(|row| row.value.clone()),
+        );
+        Ok(profiles)
     }
 
     async fn get(
         &self,
-        _tenant: TenantId,
+        tenant: TenantId,
         id: ProbeProfileId,
     ) -> Result<Option<NamedProbeProfile>, RepoError> {
         self.ensure_available()?;
-        Ok(NamedProbeProfile::builtins()
-            .into_iter()
-            .find(|p| p.id() == id))
+        Ok(lock(&self.state).visible_probe_profile(tenant, id.as_uuid()))
+    }
+
+    async fn insert(
+        &self,
+        profile: &NamedProbeProfile,
+        _at: Timestamp,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError> {
+        self.ensure_available()?;
+        let mut state = lock(&self.state);
+        if state.probe_profile_name_taken(profile) {
+            return Ok(WriteOutcome::NameTaken);
+        }
+        state.probe_profiles.insert(
+            profile.id().as_uuid(),
+            Row {
+                value: profile.clone(),
+                deleted: false,
+            },
+        );
+        state.audit.push(audit.clone());
+        Ok(WriteOutcome::Written)
+    }
+
+    async fn update(
+        &self,
+        profile: &NamedProbeProfile,
+        expected_version: i64,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError> {
+        self.ensure_available()?;
+        let mut state = lock(&self.state);
+        let Some(tenant) = profile.tenant_id() else {
+            return Ok(WriteOutcome::NotFound);
+        };
+        let Some(current) = state.live_probe_profile(tenant, profile.id().as_uuid()) else {
+            return Ok(WriteOutcome::NotFound);
+        };
+        if current.version() != expected_version {
+            return Ok(WriteOutcome::VersionConflict {
+                current: current.version(),
+            });
+        }
+        if state.probe_profile_name_taken(profile) {
+            return Ok(WriteOutcome::NameTaken);
+        }
+        state.probe_profiles.insert(
+            profile.id().as_uuid(),
+            Row {
+                value: profile.clone(),
+                deleted: false,
+            },
+        );
+        state.audit.push(audit.clone());
+        Ok(WriteOutcome::Written)
+    }
+
+    async fn delete(
+        &self,
+        tenant: TenantId,
+        id: ProbeProfileId,
+        expected_version: i64,
+        _at: Timestamp,
+        audit: &AuditEntry,
+    ) -> Result<WriteOutcome, RepoError> {
+        self.ensure_available()?;
+        let mut state = lock(&self.state);
+        let Some(current) = state.live_probe_profile(tenant, id.as_uuid()) else {
+            return Ok(WriteOutcome::NotFound);
+        };
+        if current.version() != expected_version {
+            return Ok(WriteOutcome::VersionConflict {
+                current: current.version(),
+            });
+        }
+        let users = state
+            .endpoints
+            .values()
+            .filter(|row| {
+                !row.deleted
+                    && row.value.tenant_id() == tenant
+                    && row.value.probe_profile_id() == id
+            })
+            .count();
+        if users > 0 {
+            return Ok(WriteOutcome::InUse {
+                endpoints: i64::try_from(users).unwrap_or(i64::MAX),
+            });
+        }
+        if let Some(row) = state.probe_profiles.get_mut(&id.as_uuid()) {
+            row.deleted = true;
+        }
+        state.audit.push(audit.clone());
+        Ok(WriteOutcome::Written)
     }
 }

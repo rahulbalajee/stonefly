@@ -1,4 +1,4 @@
-//! Human names for channels, endpoints and auth profiles.
+//! Human names for channels, endpoints, auth profiles and probe profiles.
 //!
 //! Every value type in this module tree has two ways in: `parse`, which applies today's rules
 //! to input, and `restore`, which trusts what a repository stored because it passed `parse`
@@ -75,6 +75,29 @@ impl EndpointName {
 pub struct AuthProfileName(String);
 
 impl AuthProfileName {
+    pub const MAX_LEN: usize = 100;
+
+    pub fn parse(raw: &str) -> Result<Self, ValidationError> {
+        parse_name(raw, Self::MAX_LEN).map(Self)
+    }
+
+    /// A stored name, trusted as it passed [`Self::parse`] when it was written. Only
+    /// repositories call this.
+    pub fn restore(stored: String) -> Self {
+        Self(stored)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A probe profile's name, 1 to 100 characters. Unique among a tenant's live profiles and the
+/// built-ins, ignoring case, since a tenant chooses from both in one list.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProbeProfileName(String);
+
+impl ProbeProfileName {
     pub const MAX_LEN: usize = 100;
 
     pub fn parse(raw: &str) -> Result<Self, ValidationError> {

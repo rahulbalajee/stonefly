@@ -9,7 +9,8 @@ use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 use stonefly_domain::identity::Actor;
 use stonefly_domain::monitoring::{
-    AuthProfile, Channel, CredentialSummary, Endpoint, EndpointSource, Labels,
+    AuthProfile, Channel, CredentialSummary, Endpoint, EndpointSource, Labels, NamedProbeProfile,
+    SeverityChange,
 };
 use uuid::Uuid;
 
@@ -116,4 +117,38 @@ pub(super) fn auth_profile(profile: &AuthProfile) -> Value {
         "allowed_hosts": profile.allowed_hosts().to_strings(),
         "credential": summary(profile.summary()),
     })
+}
+
+/// A probe profile as its endpoints are judged by it: its overrides only, every other kind at
+/// its default.
+pub(super) fn probe_profile(profile: &NamedProbeProfile) -> Value {
+    let overrides: Map<String, Value> = profile
+        .check_severities()
+        .overrides()
+        .iter()
+        .map(|(kind, severity)| (kind.as_str().to_owned(), Value::from(severity.as_str())))
+        .collect();
+    json!({
+        "name": profile.name().as_str(),
+        "description": profile.description().as_str(),
+        "kind": profile.kind().as_str(),
+        "check_severities": overrides,
+    })
+}
+
+/// Each severity an update changed, with the one in force before and after, so a demoted
+/// check that made streams down stands out in the record.
+pub(super) fn severity_changes(changes: &[SeverityChange]) -> Value {
+    Value::Array(
+        changes
+            .iter()
+            .map(|change| {
+                json!({
+                    "kind": change.kind.as_str(),
+                    "before": change.before.as_str(),
+                    "after": change.after.as_str(),
+                })
+            })
+            .collect(),
+    )
 }

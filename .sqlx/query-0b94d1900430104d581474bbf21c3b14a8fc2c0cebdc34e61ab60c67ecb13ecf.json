@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update probe_profiles\n                set name = $3, description = $4, check_severities = $5, version = $6\n              where tenant_id = $1 and id = $2 and deleted_at is null",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0b94d1900430104d581474bbf21c3b14a8fc2c0cebdc34e61ab60c67ecb13ecf"
+}

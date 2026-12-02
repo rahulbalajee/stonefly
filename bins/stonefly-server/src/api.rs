@@ -293,9 +293,11 @@ fn state(
             clock.clone(),
             ids.clone(),
         )),
-        probe_profiles: Arc::new(ProbeProfileService::new(Arc::new(
-            PgProbeProfileRepository::new(pool.clone()),
-        ))),
+        probe_profiles: Arc::new(ProbeProfileService::new(
+            Arc::new(PgProbeProfileRepository::new(pool.clone())),
+            clock.clone(),
+            ids.clone(),
+        )),
         status: Arc::new(StatusService::new(
             Arc::new(PgStatusStore::new(pool.clone())),
             scrubber.clone(),
