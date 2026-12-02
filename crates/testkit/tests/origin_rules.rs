@@ -437,6 +437,65 @@ async fn a_stall_on_one_rendition_fails_that_rendition_only() {
     assert_eq!(on(result), Some("540p/index.m3u8"));
 }
 
+/// E8's shape through the real parser: a target duration of 8 s on the built-in 4 s segments.
+/// The stall unit is the longest segment, 4 s, so the stall fails past 16 s without a new
+/// segment, not past 32 s. From the stall, every stage bounds it: the newest segment is first
+/// listed up to one reload of a changed playlist (8 s, the declared target) after the stall
+/// froze it, and no earlier than it was published, under a segment (4 s) before; then 16 s;
+/// then the unchanged reread (every 4 s) that first finds the time strictly past the line,
+/// which on this exact clock is the one after the read at 16 s. So down comes after more than
+/// 16 s and at most 28 s after the stall, whatever the stall's moment in the read cycle.
+#[tokio::test(start_paused = true)]
+#[allow(
+    clippy::print_stdout,
+    reason = "prints every run beside its worst case, as the plan asks"
+)]
+async fn an_inflated_target_goes_down_on_the_stall_unit() {
+    const BEST: f64 = 16.0;
+    const WORST: f64 = 8.0 + 16.0 + 4.0;
+    let stalled = CheckKind::PlaylistStalled;
+    let mut downs = Vec::new();
+    for step in 0..16_u32 {
+        let mut probe = Probe::warmed_up().await;
+        probe.fault(json!({"kind": "inflated_target", "target_duration": 8}));
+        // Reloads settle on the declared 8 s; the stall then lands at 16 moments 0.5 s apart
+        // across a reload cycle.
+        let offset = 0.5 * f64::from(step);
+        let settle = secs(40)
+            .checked_add(SignedDuration::from_secs_f64(offset))
+            .unwrap();
+        probe.run(settle).await;
+        assert_eq!(
+            probe.worst(stalled),
+            Level::Ok,
+            "step {step} before the stall"
+        );
+        assert_eq!(probe.state.status(), Status::Up, "{}", probe.state.reason());
+        probe.forget();
+        let applied = probe.now();
+        probe.fault(json!({"kind": "stall"}));
+        probe.run(secs(40)).await;
+        let down = probe.reached_after(stalled, Level::Fail, applied).unwrap();
+        println!(
+            "stall at +{offset:.1} s in the cycle: down {down:.2} s after it, worst case {WORST:.0} s"
+        );
+        assert_eq!(
+            probe.state.status(),
+            Status::Down,
+            "{}",
+            probe.state.reason()
+        );
+        downs.push(down);
+    }
+    let fastest = downs.iter().copied().fold(f64::INFINITY, f64::min);
+    let slowest = downs.iter().copied().fold(0.0_f64, f64::max);
+    println!(
+        "down {fastest:.2} to {slowest:.2} s after the stall over {} runs",
+        downs.len()
+    );
+    assert!(fastest > BEST && slowest <= WORST, "{downs:?}");
+}
+
 // --- stale_cache: the apparent stall the tolerance absorbs -----------------------------------
 
 #[tokio::test(start_paused = true)]

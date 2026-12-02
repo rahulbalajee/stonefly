@@ -171,6 +171,8 @@ fn origin(segment: f64, latency: f64, cache_ttl: f64, cache_phase: f64) -> Origi
         slow: Vec::new(),
         steps: Vec::new(),
         window: 5,
+        declared_target: None,
+        publish_every: None,
     }
 }
 

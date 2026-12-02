@@ -132,20 +132,20 @@ impl Shape {
 }
 
 /// How long the newest segment has been the newest, from the read that first listed it to the
-/// latest successful read, when that is past the stall warning: a lag that rises only because
-/// nothing new arrives is the stall `playlist_stalled` judges, not latency, and nothing in it
-/// shows whether segments flow.
+/// latest successful read, when that is past the stall warning
+/// ([`Thresholds::stall_warn_after`], the same stall unit `playlist_stalled` counts in, so the
+/// two agree on when a stall has begun): a lag that rises only because nothing new arrives is
+/// the stall `playlist_stalled` judges, not latency, and nothing in it shows whether segments
+/// flow.
 fn standing_still(
     rendition: &RenditionHistory,
     snapshot: &RenditionSnapshot,
     thresholds: &Thresholds,
 ) -> Option<f64> {
-    let still = secs(
-        rendition
-            .last_ok_at()?
-            .duration_since(rendition.newest_first_seen_at()?),
-    );
-    (still > thresholds.stall_warn_factor * secs(snapshot.target_duration)).then_some(still)
+    let still = rendition
+        .last_ok_at()?
+        .duration_since(rendition.newest_first_seen_at()?);
+    (still > thresholds.stall_warn_after(snapshot)).then_some(secs(still))
 }
 
 fn judge(

@@ -185,6 +185,8 @@ fn origin(segment: f64, latency_segments: f64, ttl_segments: f64, phase: f64) ->
         slow: Vec::new(),
         steps: Vec::new(),
         window: 5,
+        declared_target: None,
+        publish_every: None,
     }
 }
 
@@ -516,6 +518,8 @@ fn out_of_step_alias() -> Session {
             slow: Vec::new(),
             steps: Vec::new(),
             window: 5,
+            declared_target: None,
+            publish_every: None,
         }
     };
     let copies = [

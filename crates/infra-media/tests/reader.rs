@@ -64,22 +64,70 @@ fn an_unusable_body_becomes_an_invalid_read_with_its_line() {
     assert!(failure.detail.contains("line 1"));
 }
 
-#[test]
-fn a_ladder_of_a_hundred_thousand_entries_reads_in_linear_time() {
-    // A 5 MiB body (the fetcher's playlist cap) holds about this many variants. Keys are
-    // de-duplicated as the ladder is read; comparing each with every earlier one took minutes
-    // of a worker thread on such a ladder, before any limit of the agent could apply.
+/// A multivariant playlist listing `entries` variants, then a repeat of the eighth one's URI
+/// with a query, which de-duplication must drop.
+fn wide_ladder(entries: usize) -> String {
     let mut body = String::from("#EXTM3U\n");
-    for index in 0..100_000 {
+    for index in 0..entries {
         body.push_str(&format!(
             "#EXT-X-STREAM-INF:BANDWIDTH={index}\nv{index}.m3u8\n"
         ));
     }
     body.push_str("#EXT-X-STREAM-INF:BANDWIDTH=1\nv7.m3u8?again=1\n");
+    body
+}
+
+fn read_time(body: &str) -> std::time::Duration {
     let started = std::time::Instant::now();
     let view = HlsReader.view(body.as_bytes()).unwrap();
     let elapsed = started.elapsed();
-    let ManifestView::Ladder(ladder) = view else {
+    assert!(matches!(view, ManifestView::Ladder(_)), "not a ladder");
+    elapsed
+}
+
+#[test]
+fn a_ladder_reads_in_time_linear_in_its_entries() {
+    // A 5 MiB body (the fetcher's playlist cap) holds about 100,000 variants. Keys are
+    // de-duplicated as the ladder is read; comparing each with every earlier one took minutes
+    // of a worker thread on such a ladder, before any limit of the agent could apply.
+    //
+    // Measured mainly as how the time grows, not against a tight wall-clock limit, which a
+    // machine busy with other builds failed (5.09 s against 5 s for 100,000 entries). Ten
+    // times the entries take about ten times as long when the reader is linear and about a
+    // hundred times when it compares each entry with every earlier one; 40 sits between with
+    // room for either. Each size counts
+    // its fastest read, since load only ever slows a read down, and the sizes take turns so a
+    // spell of load falls on both. The sizes are large enough that a read lasts tens of
+    // milliseconds at least (at 1,000 entries a 4 ms read under load gave a ratio of 41), and a
+    // first read of the smaller size fails a quadratic reader in seconds rather than letting
+    // the larger one hang the run: 10,000 entries take well under a second when linear and
+    // about 20 s when each entry is compared with every earlier one.
+    let (small, large) = (wide_ladder(10_000), wide_ladder(100_000));
+    let first = read_time(&small);
+    assert!(
+        first < std::time::Duration::from_secs(5),
+        "10,000 entries took {first:?}: is each entry compared with every earlier one?"
+    );
+    let mut fastest = (first, std::time::Duration::MAX);
+    let mut ratio = f64::INFINITY;
+    for _ in 0..3 {
+        fastest.0 = fastest.0.min(read_time(&small));
+        fastest.1 = fastest.1.min(read_time(&large));
+        ratio = fastest.1.as_secs_f64() / fastest.0.as_secs_f64();
+        if ratio < 40.0 {
+            break;
+        }
+    }
+    assert!(
+        ratio < 40.0,
+        "10 times the entries took {ratio:.0} times as long ({:?} for 10,000, {:?} for 100,000)",
+        fastest.0,
+        fastest.1
+    );
+
+    // And a ladder as wide as the cap allows reads whole, the repeat dropped.
+    let ManifestView::Ladder(ladder) = HlsReader.view(wide_ladder(100_000).as_bytes()).unwrap()
+    else {
         panic!("not a ladder");
     };
     assert_eq!(
@@ -89,8 +137,4 @@ fn a_ladder_of_a_hundred_thousand_entries_reads_in_linear_time() {
     );
     assert_eq!(ladder.snapshot.renditions.len(), 100_000);
     assert_eq!(ladder.renditions[7].uri, "v7.m3u8");
-    assert!(
-        elapsed < std::time::Duration::from_secs(5),
-        "took {elapsed:?}"
-    );
 }

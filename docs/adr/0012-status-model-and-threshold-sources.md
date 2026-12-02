@@ -11,7 +11,8 @@
   statuses say what viewers can do; each check kind has a severity, the worst status its
   findings may cause; advisories, findings that never change the status; timestamps ahead and
   a steady high lag split out of the live edge; new checks for a short window, an inflated
-  target duration and the breaches of the specification players tolerate)
+  target duration and the breaches of the specification players tolerate); 2026-12-02 (the
+  stall counted in a unit from the observed segment durations)
 
 ## Context
 
@@ -163,14 +164,14 @@ duration.
 
 | Rule | Default | Source |
 |---|---|---|
-| Playlist not advancing | warn past 2.5 TD, fail past 4 TD, between successful reads | playback monitor page |
+| Playlist not advancing | warn past the larger of 2.5 stall units and 1.5 TD, fail past 4 stall units (never before 1.5 TD), between successful reads. The stall unit is `min(TD, max(L, TD / 2))`, `L` the longest segment the read lists, and TD when the agent does not report `L` | playback monitor page; RFC 8216 6.2.1; ours (below) |
 | Failed reads | warn after 2 in a row, fail when they span more than 15 s (first to latest failure); while the ladder lists renditions nobody read, every probed one failing is at most a warning | playback monitor page |
 | Production rate | warn outside 0.4x to 2x of real time, over the last 2 min (4 TD when longer), counted between the reads that first listed each segment once they span 2 TD, and slow only if short over the shortest time in which the segments can have reached the copy read. A sequence going back warns for 2 min; a stale copy does not | egress.go, ours (below) |
 | Live edge behind | fail above 3 segdur when it has grown more than staleness explains (next row) | egress.go, live-stream-health.py |
 | Live edge growth | at two reads in a row that each list a new segment, the lag less the time since the latest read that listed the newest segment then known (once a stale copy has been read: since 2.5 TD before the read, the oldest a copy may be, whichever edge served it) exceeds the lowest lag of the last 150 TD (never less than the 2 min trend window) by more than 1 segdur plus 0.25 TD. Reads that list no new segment never count as growth, and a sequence restart starts the measurement afresh | ours (below) |
 | Stale copy | a read whose newest segment trails the newest seen by at most 2.5 TD of segments, rounded up (3 at 4 s segments, at least 1), signals the same timeline breaks among the segments both describe, and places its newest segment where the reads did (within 0.25 TD, signalled jumps taken out) is a stale CDN copy, not a restart: it neither clears nor feeds the live edge, the production rate or the stall. Anything else that goes back is a restart. No copy is taken to be older than 2.5 TD | ours (below) |
 | Live edge timeline break | a break the playlist signals (HLS `EXT-X-DISCONTINUITY`) across which the timestamps jump by more than 0.25 TD either way starts the measurement afresh, as a restart does, at the read that first lists the segment after it. A smaller or unknown jump, a break already listed, and a jump the playlist does not signal change nothing: the last is still growth. A read that lists new segments without showing whether the timestamps jump before them (missed reads moved the window past them, or an HLS delta update skipped them) starts it afresh too | ours, owner decision 2026-11-24 (below) |
-| Live edge trend | judged at all (rather than "measuring") once the 2 min window holds 3 earlier samples spanning the larger of 30 s and 8 segdur. Past the stall warning (2.5 TD with no new segment) the verdict names the stall and leaves it to `playlist_stalled`, never calling the lag steady | ours |
+| Live edge trend | judged at all (rather than "measuring") once the 2 min window holds 3 earlier samples spanning the larger of 30 s and 8 segdur. Past the stall warning (the stall check's, in stall units, with no new segment) the verdict names the stall and leaves it to `playlist_stalled`, never calling the lag steady | ours |
 | Latency high | `latency_high` (advisory) warns when the lag is steady above 6 segdur; unknown while it grows or while the playlist stands still past the stall warning | egress.go, live-stream-health.py |
 | Timestamps ahead | `timestamps_ahead` (advisory) warns when the newest segment ends more than 1 segdur ahead of the clock | egress.go |
 | Agent clock | the live edge, latency high and timestamps ahead are not judged while the agent's clock is more than 1 s off the server's | ours |
@@ -188,8 +189,8 @@ duration.
 `crates/domain/tests/conformance.rs` ports the `TestAssessEgress` cases and records these:
 
 1. **Stall.** The console calls a sequence frozen over one 16 s pair of pulls red. A playlist
-   behind a CDN cache can show no new segment for about two TD while healthy, so Stonefly uses
-   the playback page's 2.5 and 4 TD.
+   behind a CDN cache can show no new segment for about two segments while healthy, so
+   Stonefly uses the playback page's 2.5 and 4, counted in stall units (difference 7).
 2. **Failures.** The console calls one failed pull red. One dropped request must not page, so
    Stonefly warns after two and fails on a span over 15 s.
 3. **Live edge growth.** The console compares the current lag with the mean of the window's
@@ -214,6 +215,11 @@ duration.
    calls it an advisory (`cadence_irregular`), rule unchanged: ad cue splits cut segments on
    healthy streams (a 3.837 s segment then a 6.173 s one around a cue on a 6 s stream).
    Leaving cue-split segments out of the spread is left for later.
+7. **Stall unit.** The playback page counts a stall in target durations. Stonefly counts it in
+   the stall unit `min(TD, max(L, TD / 2))`, `L` the longest segment a read lists: warn past
+   the larger of 2.5 units and 1.5 TD, fail past 4 units. On a stream whose TD is its segment
+   duration nothing changes; on one declaring TD 12 over 6 s segments a stall goes down after
+   24 s without a new segment instead of 48 ("Why the stall counts in observed segments").
 
 #### Why the lag aliases
 
@@ -459,7 +465,7 @@ warns within a minute (`an_encoder_slow_from_the_first_read_still_warns_producti
 
 And the live edge stops asserting what it cannot know: during a stall the lag rises only
 because nothing new arrives, and the steady warning said "segments flow at the right rate,
-not a stall". Past the stall warning (2.5 TD) it now names the stall and leaves it to
+not a stall". Past the stall warning (the stall check's) it now names the stall and leaves it to
 `playlist_stalled`, and its steady verdicts no longer mention a stall either way.
 
 Measured. Through the fake origin (4 s segments, a 6 s latency, reads alternating), an encoder
@@ -541,6 +547,63 @@ segments quiet. Both are thresholds, validated like the rest (the factor above 1
 positive). The fake origin's `inflated_target` fault drives this check and `window_short`
 through the real parser (`crates/testkit/tests/origin_rules.rs`).
 
+#### Why the stall counts in observed segments
+
+A stall counted in target durations is seen late on a stream whose TD is far above its
+segments: TD 12 over 6 s segments went down after 48 s without a new segment. Per rendition,
+from its freshest read, the stall unit is `u = min(TD, max(L, TD / 2))`, `L` the longest
+segment the read lists (`Thresholds::stall_unit_for`); without `L` (an older agent) it is TD.
+`playlist_stalled` warns past the larger of 2.5 u and 1.5 TD and fails past 4 u, still between
+successful reads only. The 2.5 and 4 were chosen as "a cached playlist shows gaps of about two
+segment durations", a statement in segments, so on a stream whose TD is its segment duration
+nothing changes. Each bound:
+
+- **Never above TD**: a segment may be as long as the TD, and the unit never exceeds what the
+  rule tolerated before.
+- **The longest segment, not the mean**: a cue that splits a segment (0.9 to 3.8 s pieces have
+  been seen) never shortens the unit while a whole segment may still be due.
+- **At least TD / 2**: RFC 8216 6.2.1 has a server make each new playlist version available no
+  earlier than half a TD after the previous one, and reads cannot tell a packager that
+  publishes each segment as it completes from one that publishes several at once. It costs
+  nothing at TD 12 over 6 s.
+- **The warning never before 1.5 TD**: the same clause lets a server take up to 1.5 TD
+  between versions, so a compliant server can go that long without a new segment. 4 u is at
+  least 2 TD, so the fail line clears it with the defaults; it is floored at 1.5 TD too, which
+  binds only for lowered factors.
+
+The live edge's "standing still" uses the same warning line, so the two checks agree on when a
+stall has begun. Copy age, stale-copy reach, staleness, the rate horizon, the growth window and
+the margin stay in TD: larger bounds there only widen what is taken for a stale copy or slow
+growth detection, so the proofs above still hold. The copy age (2.5 TD) stays at least the
+stall warning, since a unit is at most a TD.
+
+Measured (`crates/domain/tests/stall_unit_sweep.rs`), each run judged by the unit and by the
+TD rule from the same reads, 37,440 healthy runs: segments of 1 to 10 s, TD from the segment
+rounded up to twice it, cache TTLs 0 to 2.5 segments, RFC, jittered and half-TD reloads.
+
+| Packager publishes | Down by the stall, unit / TD | Degraded by the stall, unit / TD | Down by the live edge, both rules |
+|---|---|---|---|
+| each segment as it completes | 0 / 0 | 0 / 0 | 0 |
+| in bursts a TD apart | 0 / 0 | 146 / 0 (TD 1.5 to 2 times the segment) | 134 |
+| in bursts 1.5 TD apart | 458 / 0 (TD 1.5 to 2 times the segment, cache 0.70 TD or more) | 3,440 / 164 | 1,029 to 1,227 |
+
+From a stall to down (RFC reloads, no cache to a 2-segment cache), unit against TD rule: TD 8
+over 4 s, 16 to 28 s against 32 to 44 s; TD 12 over 6 s, 24 to 41 s against 48 to 65 s; TD 20
+over 10 s, 40 to 69 s against 80 to 109 s; TD equal to the segment, the same. Through the fake
+origin (`inflated_target` at 8 over 4 s segments, the real parser), down 16.5 to 24 s after the
+stall over 16 stall moments, bounded by 28 s: first listed up to one 8 s reload late, 16 s, and
+the unchanged reread that first passes the line. The E9 replay opens no incident on its 370
+healthy sessions (3 degrade briefly, 2 under the TD rule) and exactly one on each of its 180
+broken ones.
+
+Where it costs. A packager publishing at the RFC's latest, 1.5 TD apart, that also declares a
+TD of 1.5 to 2 segments and sits behind a cache of 0.7 TD or more, shows up to about 1.5 TD
+plus the cache without a new segment, past 4 u (2 TD at the floor): the unit takes such a
+stream down where the TD rule did not. The same publishers in bursts trip the live edge under
+either rule (its staleness bound assumes the newest listed segment is at most one segment
+older than the origin's live edge, which publication in bursts breaks), so they are not a
+healthy envelope today; both are put to the owner with this amendment.
+
 Not ported: the MediaPackage active-input switch, which needs platform signals (Phase 8).
 
 ## Consequences
@@ -551,9 +614,10 @@ statuses mean what they say: a stream whose only findings are advisories is up, 
 advisories listed beside it, where before an irregular cadence, timestamps ahead or a steady
 high lag made it degraded while viewers watched normally. The price is that an operator who
 relied on those amber states must read the advisories, or promote the kind in a probe profile
-(PR 2.0c). A stalled stream behind a cache goes down after 4 TD (24 s at 6 s segments) rather
-than the console's 16 s; a single failed read no longer pages. A frozen playlist is judged by the stall rule alone: the live
-edge only counts growth that new segments show, so a freeze shorter than 4 TD no longer turns
+(PR 2.0c). A stalled stream behind a cache goes down after 4 stall units (24 s at 6 s
+segments, whatever target duration they declare) rather than the console's 16 s; a single
+failed read no longer pages. A frozen playlist is judged by the stall rule alone: the live
+edge only counts growth that new segments show, so a freeze shorter than 4 units no longer turns
 red through the live edge either. A stream that fell behind stays down for up to the growth
 window after its lag stops rising. A clock step or failover the playlist signals reads
 "measuring" for about 8 segdur instead, as a restart does, and so does the first read after

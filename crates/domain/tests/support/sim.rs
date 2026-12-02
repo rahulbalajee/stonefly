@@ -38,6 +38,15 @@ pub struct Origin {
     /// Steps of the encoder's clock, in time order.
     pub steps: Vec<ClockStep>,
     pub window: u32,
+    /// The target duration the playlist declares, in seconds; `None` for the segment duration
+    /// rounded up, as a packager that keeps to RFC 8216 declares it. A stream may declare more
+    /// (12 on 6 s segments has been seen live).
+    pub declared_target: Option<f64>,
+    /// Seconds between the moments the packager publishes, each time every segment completed
+    /// since the last one; `None` publishes each segment as it completes. RFC 8216 6.2.1 lets
+    /// a server publish a new version of the playlist between half and 1.5 target durations
+    /// after the previous one, so bursts up to 1.5 target durations apart are compliant.
+    pub publish_every: Option<f64>,
 }
 
 /// From `at` seconds after the epoch the encoder stamps every segment it publishes `by`
@@ -72,7 +81,13 @@ struct Published {
 
 impl Origin {
     pub fn target(&self) -> f64 {
-        self.segment.ceil()
+        self.declared_target.unwrap_or_else(|| self.segment.ceil())
+    }
+
+    /// The last moment at or before `t` the packager published.
+    fn published_at(&self, t: f64) -> f64 {
+        self.publish_every
+            .map_or(t, |every| ((t / every).floor() * every).min(t))
     }
 
     fn stalled_at(&self, t: f64) -> Option<f64> {
@@ -139,9 +154,10 @@ impl Origin {
         }
     }
 
-    /// The playlist a viewer gets at `t`: the origin's as of the cache's last refresh.
+    /// The playlist a viewer gets at `t`: the origin's as of the cache's last refresh, listing
+    /// what the packager had published by then.
     pub fn playlist_at(&self, t: f64) -> Option<RenditionSnapshot> {
-        let published = self.published_until(self.refreshed_at(t));
+        let published = self.published_until(self.published_at(self.refreshed_at(t)));
         let window = usize::try_from(self.window).unwrap();
         let listed = &published[published.len().saturating_sub(window)..];
         let newest = listed.last()?;

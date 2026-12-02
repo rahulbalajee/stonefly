@@ -5,6 +5,7 @@ use std::fmt;
 use jiff::SignedDuration;
 
 use crate::ValidationError;
+use crate::probe::RenditionSnapshot;
 
 /// The three built-in profiles. They differ in fetch volume (and so in CDN egress and origin
 /// load), not in thresholds.
@@ -103,10 +104,11 @@ impl ProbeProfile {
 /// `NOC-scripts/live-stream-health.py`. ADR 0012 lists each source.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Thresholds {
-    /// Playlist not advancing for longer than this many target durations: warn. A playlist
-    /// behind a CDN cache can legitimately show no new segment for about two.
+    /// Playlist not advancing for longer than this many stall units
+    /// ([`Self::stall_unit_for`]), and never less than 1.5 target durations: warn. A playlist
+    /// behind a CDN cache can legitimately show no new segment for about two segments.
     pub stall_warn_factor: f64,
-    /// Not advancing for longer than this many target durations: fail.
+    /// Not advancing for longer than this many stall units: fail.
     pub stall_fail_factor: f64,
     /// Production rate is judged once the reads of the live-edge window span at least this
     /// many target durations.
@@ -224,6 +226,61 @@ impl Default for Thresholds {
 }
 
 impl Thresholds {
+    /// RFC 8216 section 6.2.1: a server makes a new version of a live playlist available no
+    /// earlier than half a target duration after the previous one. Reads cannot tell a packager
+    /// that publishes each segment as it completes from one that publishes several at once, up
+    /// to that rarely, so the stall unit is never shorter (see [`Self::stall_unit_for`]).
+    pub const STALL_UNIT_MIN_TARGETS: f64 = 0.5;
+
+    /// RFC 8216 section 6.2.1: and no later than 1.5 target durations after it, so a compliant
+    /// server can go that long without a new segment. No stall line is ever shorter.
+    pub const PLAYLIST_VERSION_MAX_TARGETS: f64 = 1.5;
+
+    /// The span `playlist_stalled` counts in for a read of a rendition:
+    /// `min(TD, max(L, TD / 2))`, where `TD` is the target duration the read declares and `L`
+    /// the longest segment it lists; the target duration when the read does not say (an
+    /// agent older than the longest segment).
+    ///
+    /// - Never above the target duration: a segment may be as long as that, and the unit never
+    ///   exceeds what the rule tolerated before it counted in segments.
+    /// - The longest segment, not the mean, so a cue that splits a segment never shortens the
+    ///   unit while a whole one may still be due.
+    /// - At least half the target duration ([`Self::STALL_UNIT_MIN_TARGETS`]).
+    ///
+    /// On a stream whose target duration is its segment duration it is the target duration;
+    /// on one that declares a target far above its segments (12 on 6 s segments) a stall is
+    /// called in segments, twice as fast there.
+    pub fn stall_unit_for(&self, snapshot: &RenditionSnapshot) -> SignedDuration {
+        let target = snapshot.target_duration;
+        snapshot.longest_segment_duration.map_or(target, |longest| {
+            longest
+                .max(scaled(target, Self::STALL_UNIT_MIN_TARGETS))
+                .min(target)
+        })
+    }
+
+    /// How long a rendition may list no new segment, between successful reads, before
+    /// `playlist_stalled` warns: `stall_warn_factor` stall units, and never less than
+    /// [`Self::PLAYLIST_VERSION_MAX_TARGETS`] target durations, which a compliant server may
+    /// take. Past it the live edge also leaves the lag to the stall check.
+    pub fn stall_warn_after(&self, snapshot: &RenditionSnapshot) -> SignedDuration {
+        self.stall_line(snapshot, self.stall_warn_factor)
+    }
+
+    /// How long before it fails: `stall_fail_factor` stall units, never less than
+    /// [`Self::PLAYLIST_VERSION_MAX_TARGETS`] target durations either. With the defaults that
+    /// floor never binds (4 units are at least 2 target durations); it keeps a lowered factor
+    /// from failing a compliant server.
+    pub fn stall_fail_after(&self, snapshot: &RenditionSnapshot) -> SignedDuration {
+        self.stall_line(snapshot, self.stall_fail_factor)
+    }
+
+    fn stall_line(&self, snapshot: &RenditionSnapshot, factor: f64) -> SignedDuration {
+        let target = snapshot.target_duration;
+        scaled(self.stall_unit_for(snapshot), factor)
+            .max(scaled(target, Self::PLAYLIST_VERSION_MAX_TARGETS))
+    }
+
     /// Whether an agent clock this far off the server's (as the agent measured it) is close
     /// enough to judge the live edge by. `None` (not measured yet) is not. The offset is the
     /// agent's word, so any value is answered, its type's extremes included: compared by
@@ -282,12 +339,15 @@ impl Thresholds {
     }
 
     /// How old a copy of the playlist a CDN edge may serve on a healthy stream with this target
-    /// duration: the stall tolerance (`stall_warn_factor` target durations). A cache that holds
-    /// the playlist longer hides new segments for longer than `playlist_stalled` tolerates
-    /// behind one edge, and behind several it can trail a fresher copy by more than
-    /// [`Self::stale_copy_reach_for`] lets a stale copy and read as a restart. Once copies out
-    /// of step show that a read may come from any edge, the live edge bounds when a new
-    /// segment reached the copy read by this age, whichever edge served it.
+    /// duration: `stall_warn_factor` target durations, the stall tolerance before the stall
+    /// unit counted in segments, and never less than the stall warning now (a unit is at most
+    /// a target duration). Left in target durations: a longer age only widens what is taken
+    /// for a stale copy and slows growth detection, so the live edge's proofs still hold. A
+    /// cache that holds the playlist longer hides new segments for longer than
+    /// `playlist_stalled` tolerates behind one edge, and behind several it can trail a fresher
+    /// copy by more than [`Self::stale_copy_reach_for`] lets a stale copy and read as a
+    /// restart. Once copies out of step show that a read may come from any edge, the live edge
+    /// bounds when a new segment reached the copy read by this age, whichever edge served it.
     pub fn copy_age_max_for(&self, target: SignedDuration) -> SignedDuration {
         // An absurd target cannot be turned into a duration: then no age is too old.
         SignedDuration::try_from_secs_f64(target.as_secs_f64() * self.stall_warn_factor)
@@ -413,6 +473,13 @@ impl Thresholds {
     }
 }
 
+/// `duration` times `factor`; [`SignedDuration::MAX`] when that cannot be represented (an
+/// absurd target duration), so a line drawn from it is never crossed.
+fn scaled(duration: SignedDuration, factor: f64) -> SignedDuration {
+    SignedDuration::try_from_secs_f64(duration.as_secs_f64() * factor)
+        .unwrap_or(SignedDuration::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,6 +517,82 @@ mod tests {
     #[test]
     fn default_thresholds_are_valid() {
         Thresholds::default().validate().unwrap();
+    }
+
+    /// A read declaring `target` seconds whose longest listed segment is `longest`.
+    fn listing(target: f64, longest: Option<f64>) -> RenditionSnapshot {
+        let secs = SignedDuration::from_secs_f64;
+        RenditionSnapshot {
+            target_duration: secs(target),
+            newest_sequence: 9,
+            segment_count: 5,
+            newest_segment_duration: secs(target),
+            newest_segment_start: None,
+            mean_segment_duration: secs(target),
+            cadence_spread: None,
+            ended: false,
+            gaps: None,
+            timeline_breaks: Vec::new(),
+            timeline_breaks_known_from: 5,
+            spec_warnings: Vec::new(),
+            longest_segment_duration: longest.map(secs),
+            skipped_segments: Some(0),
+        }
+    }
+
+    #[test]
+    fn the_stall_unit_is_the_longest_segment_between_half_the_target_and_the_target() {
+        let thresholds = Thresholds::default();
+        let unit = |target: f64, longest: Option<f64>| {
+            thresholds
+                .stall_unit_for(&listing(target, longest))
+                .as_secs_f64()
+        };
+        // min(TD, max(L, TD / 2)).
+        assert_eq!(unit(12.0, Some(6.0)), 6.0);
+        assert_eq!(unit(12.0, Some(7.5)), 7.5);
+        assert_eq!(unit(6.0, Some(2.0)), 3.0);
+        assert_eq!(unit(6.0, Some(0.0)), 3.0);
+        assert_eq!(unit(6.0, Some(6.173)), 6.0);
+        assert_eq!(unit(4.0, Some(4.0)), 4.0);
+        assert_eq!(unit(1.0, Some(1.0)), 1.0);
+        // An agent that does not report the longest segment: the target duration.
+        assert_eq!(unit(12.0, None), 12.0);
+    }
+
+    #[test]
+    fn the_stall_lines_count_units_and_never_come_before_one_and_a_half_targets() {
+        let lines = |thresholds: &Thresholds, target: f64, longest: Option<f64>| {
+            let read = listing(target, longest);
+            (
+                thresholds.stall_warn_after(&read).as_secs_f64(),
+                thresholds.stall_fail_after(&read).as_secs_f64(),
+            )
+        };
+        let defaults = Thresholds::default();
+        // TD 12 on 6 s: 2.5 units is 15 s, under the 18 s a compliant server may take.
+        assert_eq!(lines(&defaults, 12.0, Some(6.0)), (18.0, 24.0));
+        assert_eq!(lines(&defaults, 6.0, Some(2.0)), (9.0, 12.0));
+        assert_eq!(lines(&defaults, 8.0, Some(4.0)), (12.0, 16.0));
+        assert_eq!(lines(&defaults, 4.0, Some(4.0)), (10.0, 16.0));
+        assert_eq!(lines(&defaults, 6.0, Some(5.0)), (12.5, 20.0));
+        assert_eq!(lines(&defaults, 12.0, None), (30.0, 48.0));
+        // Lowered factors still never fail a compliant server before 1.5 target durations.
+        let tight = Thresholds {
+            stall_warn_factor: 1.0,
+            stall_fail_factor: 2.0,
+            ..Thresholds::default()
+        };
+        assert_eq!(lines(&tight, 12.0, Some(6.0)), (18.0, 18.0));
+        assert_eq!(lines(&tight, 4.0, Some(4.0)), (6.0, 8.0));
+        // A target too long to scale leaves no line that can be crossed.
+        let absurd = listing(0.0, None);
+        let absurd = RenditionSnapshot {
+            target_duration: SignedDuration::from_secs(i64::MAX),
+            ..absurd
+        };
+        assert_eq!(defaults.stall_warn_after(&absurd), SignedDuration::MAX);
+        assert_eq!(defaults.stall_fail_after(&absurd), SignedDuration::MAX);
     }
 
     #[test]
