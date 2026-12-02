@@ -34,7 +34,11 @@ alerting/condition.rs`).
 (`status` in {down}, open after 10 s, resolve after 60 s, critical) and "Stream degraded"
 (`status` in {degraded}, 120 s and 120 s, warning); routes "Pages" (critical) and "Chat"
 (critical and warning), with no notification channel until an operator adds one. Advisories
-are not a status, so no Phase 2 condition can select them and they never notify.
+are not a status, so no Phase 2 condition can select them and they never notify. One SQL
+function in migration 0011 writes them: the migration runs it for each tenant that exists, and
+a trigger on `tenants` runs it in the transaction that creates a tenant, whatever code path
+does, so no tenant is ever without its default policy. The rows must equal `default_rules` and
+`default_routes`; a repository test compares them.
 
 **Hysteresis is one pure state machine** (`crates/domain/src/alerting/hysteresis.rs`) per rule
 and channel, with four phases: idle; pending since the condition turned true; firing, with an
