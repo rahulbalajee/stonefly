@@ -4,12 +4,33 @@
 
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
-use stonefly_application::ports::{EntropyUnavailable, TokenHash, TokenMinter};
+use stonefly_application::ports::{
+    EntropyUnavailable, SigningSecretGenerator, TokenHash, TokenMinter,
+};
 use stonefly_domain::agents::{AGENT_TOKEN_HEX_DIGITS, AGENT_TOKEN_PREFIX};
 
 /// The [`TokenMinter`] the server runs with.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RandomTokenMinter;
+
+/// The [`SigningSecretGenerator`] the server runs with: 256 bits from the operating system's
+/// random number generator as 64 lowercase hexadecimal characters, without a prefix, since no
+/// name for one was chosen.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RandomSigningSecrets;
+
+impl SigningSecretGenerator for RandomSigningSecrets {
+    fn generate(&self) -> Result<SecretString, EntropyUnavailable> {
+        let mut bytes = [0_u8; 32];
+        getrandom::fill(&mut bytes).map_err(|_| EntropyUnavailable)?;
+        let mut secret = String::with_capacity(64);
+        for byte in bytes {
+            secret.push(HEX[usize::from(byte >> 4)]);
+            secret.push(HEX[usize::from(byte & 0x0f)]);
+        }
+        Ok(SecretString::from(secret))
+    }
+}
 
 impl TokenMinter for RandomTokenMinter {
     fn mint(&self) -> Result<SecretString, EntropyUnavailable> {
@@ -45,6 +66,20 @@ mod tests {
     use stonefly_domain::agents::has_agent_token_form;
 
     use super::*;
+
+    #[test]
+    fn signing_secrets_are_64_lowercase_hex_characters_and_never_repeat() {
+        let first = RandomSigningSecrets.generate().unwrap();
+        let second = RandomSigningSecrets.generate().unwrap();
+        let secret = first.expose_secret();
+        assert_eq!(secret.len(), 64);
+        assert!(
+            secret
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert_ne!(secret, second.expose_secret());
+    }
 
     #[test]
     fn tokens_are_sfa_and_64_lowercase_hex_characters_and_never_repeat() {

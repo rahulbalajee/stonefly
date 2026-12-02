@@ -38,9 +38,9 @@ pub use notification::{
     Recipient, Recipients, TriggerState,
 };
 pub use notification_channel::{
-    NewNotificationChannel, NotificationChannel, NotificationChannelChanges,
+    ChannelToken, NewNotificationChannel, NotificationChannel, NotificationChannelChanges,
     NotificationChannelConfig, NotificationChannelName, SlackConversation,
-    StoredNotificationChannel,
+    StoredNotificationChannel, WebhookUrl,
 };
 pub use route::{
     DefaultRoute, NewRoute, Route, RouteChanges, RouteName, RouteTarget, StoredRoute,

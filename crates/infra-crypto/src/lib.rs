@@ -21,5 +21,5 @@ mod unconfigured;
 
 pub use gcm::AesGcmCipher;
 pub use key::{KeyFileError, LocalKey, MAX_KEY_FILE_LEN};
-pub use token::RandomTokenMinter;
+pub use token::{RandomSigningSecrets, RandomTokenMinter};
 pub use unconfigured::UnconfiguredCipher;

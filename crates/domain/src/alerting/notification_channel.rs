@@ -3,11 +3,15 @@
 //! secret. The domain holds the configuration only; the secret is sealed by the application
 //! (ADR 0014's cipher, purpose `notification_channel`) and opened only to deliver.
 
+use std::fmt;
+
 use jiff::Timestamp;
+use secrecy::{ExposeSecret, SecretString};
 
 use super::{NotificationChannelId, NotificationChannelKind};
 use crate::ValidationError;
 use crate::identity::TenantId;
+use crate::monitoring::PlaybackUrl;
 
 /// A notification channel's name, 1 to 100 characters after trimming. Unique among a tenant's
 /// notification channels, ignoring case.
@@ -44,13 +48,13 @@ impl SlackConversation {
         let value = raw.trim();
         if value.is_empty() || value.chars().count() > Self::MAX_LEN {
             return Err(ValidationError::new(
-                "config.slack_channel",
+                "slack_channel",
                 format!("must be 1 to {} characters long", Self::MAX_LEN),
             ));
         }
         if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(ValidationError::new(
-                "config.slack_channel",
+                "slack_channel",
                 "must be a Slack channel id or name, without spaces",
             ));
         }
@@ -64,6 +68,99 @@ impl SlackConversation {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// A secret a notification channel is given as one token: a PagerDuty routing key or a Slack
+/// bot token. 1 to 512 characters, without spaces or control characters, taken as sent (a
+/// secret is never trimmed into another value). Errors and `Debug` never show it.
+#[derive(Clone)]
+pub struct ChannelToken(SecretString);
+
+impl fmt::Debug for ChannelToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ChannelToken(redacted)")
+    }
+}
+
+impl ChannelToken {
+    pub const MAX_LEN: usize = 512;
+
+    /// The last characters a summary shows of a token at least this long, so a summary never
+    /// shows more than a quarter of one.
+    const SHOWN: usize = 4;
+    const SHOWN_FROM_LEN: usize = 16;
+
+    /// `field` is the request field the token came in (`routing_key`, `bot_token`).
+    pub fn parse(field: &'static str, raw: SecretString) -> Result<Self, ValidationError> {
+        let value = raw.expose_secret();
+        if value.is_empty() || value.chars().count() > Self::MAX_LEN {
+            return Err(ValidationError::new(
+                field,
+                format!("must be 1 to {} characters long", Self::MAX_LEN),
+            ));
+        }
+        if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(ValidationError::new(
+                field,
+                "must not contain spaces or control characters",
+            ));
+        }
+        Ok(Self(raw))
+    }
+
+    pub fn expose(&self) -> &str {
+        self.0.expose_secret()
+    }
+
+    /// What the console shows of the token, `what` naming it: its last four characters when
+    /// it is long enough that they are a small part of it, otherwise only that it is set.
+    pub fn summary(&self, what: &str) -> String {
+        let chars: Vec<char> = self.expose().chars().collect();
+        if chars.len() < Self::SHOWN_FROM_LEN {
+            return format!("{what} set");
+        }
+        let tail: String = chars[chars.len() - Self::SHOWN..].iter().collect();
+        format!("{what} ending in {tail}")
+    }
+}
+
+/// A webhook's URL, held as a secret: a webhook URL is often itself the credential. It follows
+/// the rules of every URL a tenant gives the fetcher (ADR 0016, [`PlaybackUrl::parse`]): `http`
+/// or `https`, a host, no user name, password or fragment, at most 4096 characters. Addresses
+/// are judged by the fetcher's policy at every send, as for stream URLs, because DNS can change
+/// after saving. Errors name `url` and never quote it.
+#[derive(Clone)]
+pub struct WebhookUrl {
+    url: SecretString,
+    summary: String,
+}
+
+impl fmt::Debug for WebhookUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WebhookUrl(redacted)")
+    }
+}
+
+impl WebhookUrl {
+    pub fn parse(raw: &SecretString) -> Result<Self, ValidationError> {
+        let parsed = PlaybackUrl::parse(raw.expose_secret())
+            .map_err(|error| ValidationError::new("url", error.reason))?;
+        let url = parsed.as_url();
+        Ok(Self {
+            summary: format!("{}://{}", url.scheme(), parsed.host()),
+            url: SecretString::from(parsed.as_str().to_owned()),
+        })
+    }
+
+    /// The URL as the fetcher will send it (normalised as [`PlaybackUrl`] keeps it).
+    pub fn expose(&self) -> &str {
+        self.url.expose_secret()
+    }
+
+    /// Its scheme and host only: the path and query are where a webhook's secret lives.
+    pub fn summary(&self) -> &str {
+        &self.summary
     }
 }
 

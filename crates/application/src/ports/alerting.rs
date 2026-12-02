@@ -624,6 +624,14 @@ pub trait Outbox: Send + Sync {
 
 // --- delivery ---------------------------------------------------------------------------------
 
+/// Makes the signing secrets of webhook channels: an adapter, because it needs the operating
+/// system's random number generator. Stonefly generates them, so every one is strong, and shows
+/// each once, when it is made.
+pub trait SigningSecretGenerator: Send + Sync {
+    /// 256 random bits as 64 lowercase hexadecimal characters.
+    fn generate(&self) -> Result<SecretString, super::EntropyUnavailable>;
+}
+
 /// A notification channel's secret, opened for one delivery. Never printed: `Debug` shows the
 /// kind only.
 pub enum ChannelSecret {
