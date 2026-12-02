@@ -42,7 +42,8 @@ impl ScheduleName {
 }
 
 /// A schedule's time zone: an IANA zone (`Europe/London`), never a fixed offset, so its windows
-/// follow the zone's daylight saving rules as the database knows them.
+/// follow the zone's daylight saving rules as the database knows them, and never a zoneinfo
+/// entry that names no place (`localtime`, `posixrules`, `Factory`, `posix/...`, `right/...`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleZone {
     zone: TimeZone,
@@ -50,19 +51,28 @@ pub struct ScheduleZone {
 }
 
 impl ScheduleZone {
+    /// The longest name looked up: twice the longest IANA name.
+    pub const MAX_NAME_LEN: usize = 64;
+
     /// The zone `raw` names in `db`, by its canonical name (`europe/london` is
     /// `Europe/London`).
     pub fn parse(raw: &str, db: &TimeZoneDatabase) -> Result<Self, ValidationError> {
-        let zone = db.get(raw.trim()).map_err(|_| {
+        let refused = || {
             ValidationError::new(
                 "time_zone",
                 "must be an IANA time zone name, for example Europe/London",
             )
-        })?;
-        Self::of(zone)
+        };
+        let name = raw.trim();
+        // The name comes from the API, and the system database keeps a zone as a file under
+        // its directory: nothing that could name another file, or flood the lookup, reaches it.
+        if !well_formed(name) {
+            return Err(refused());
+        }
+        Self::of(db.get(name).map_err(|_| refused())?)
     }
 
-    /// `zone`, if it is an IANA zone.
+    /// `zone`, if it is an IANA zone that names a place.
     pub fn of(zone: TimeZone) -> Result<Self, ValidationError> {
         let Some(name) = zone.iana_name().map(str::to_owned) else {
             return Err(ValidationError::new(
@@ -70,6 +80,12 @@ impl ScheduleZone {
                 "must be an IANA time zone name, not a fixed offset",
             ));
         };
+        if !names_a_place(&name) {
+            return Err(ValidationError::new(
+                "time_zone",
+                "must be an IANA time zone name, for example Europe/London",
+            ));
+        }
         Ok(Self { zone, name })
     }
 
@@ -80,6 +96,40 @@ impl ScheduleZone {
     pub fn time_zone(&self) -> &TimeZone {
         &self.zone
     }
+}
+
+/// The shape of an IANA zone name: ASCII letters, digits, `_`, `+`, `-` and `/`, at most
+/// [`ScheduleZone::MAX_NAME_LEN`] bytes, and no empty segment. `.` is outside the set, so no
+/// segment is `.` or `..`.
+fn well_formed(name: &str) -> bool {
+    name.len() <= ScheduleZone::MAX_NAME_LEN
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'+' | b'-' | b'/'))
+        && name.split('/').all(|segment| !segment.is_empty())
+}
+
+/// Entries of a system zoneinfo directory that read as zones but name no place: `localtime`
+/// (the server's own zone, UTC in a container), `posixrules` (what POSIX `TZ` strings borrow
+/// their rules from) and `Factory` (a placeholder with no local time). jiff lists them among
+/// a database's zones too, so its list cannot tell them apart.
+const NOT_PLACES: [&str; 3] = ["Factory", "localtime", "posixrules"];
+
+/// Directories of a system zoneinfo directory that hold the database again: `posix/` as it
+/// is, `right/` with leap seconds counted, which Unix time does not count. jiff skips both in
+/// a directory it reads, but not under another case, and the lookup ignores case.
+const NOT_PLACE_DIRS: [&str; 2] = ["posix", "right"];
+
+/// Whether a zone's `name` names a place whose clock a broadcast follows. Lookups ignore
+/// ASCII case, so these comparisons do too.
+fn names_a_place(name: &str) -> bool {
+    let dir = name.split_once('/').map_or("", |(dir, _)| dir);
+    !NOT_PLACES
+        .iter()
+        .any(|entry| entry.eq_ignore_ascii_case(name))
+        && !NOT_PLACE_DIRS
+            .iter()
+            .any(|copy| copy.eq_ignore_ascii_case(dir))
 }
 
 /// A set of days of the week.
@@ -195,6 +245,15 @@ pub struct LiveSpan {
     pub end: Timestamp,
 }
 
+/// A live span with the graces at its edges: the schedule's, or less on an occurrence a
+/// spring-forward change shortened (see [`ScheduleSpec::new`]).
+#[derive(Debug, Clone, Copy)]
+struct Graced {
+    span: LiveSpan,
+    start_grace: SignedDuration,
+    end_grace: SignedDuration,
+}
+
 /// The part of a schedule that decides the expectation: zone, windows and graces, validated
 /// together.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,7 +273,11 @@ impl ScheduleSpec {
 
     /// At least one window and at most [`Self::MAX_WINDOWS`]; each grace from zero to
     /// [`Self::MAX_GRACE`], and both together shorter than every window, so each window
-    /// judges the stream for some time.
+    /// judges the stream for some time. A weekly occurrence that a spring-forward change makes
+    /// no longer than both graces has them shrunk in the proportion it lost, so it is judged
+    /// for the same share of itself as on paper and never for none of it; one they still fit
+    /// keeps them whole. Refusing such windows instead would need the zone's largest shift (two
+    /// hours in Antarctica/Troll) added to the graces, refusing every weekly window of an hour.
     pub fn new(
         zone: ScheduleZone,
         windows: Vec<Window>,
@@ -304,6 +367,7 @@ impl ScheduleSpec {
     pub fn spans(&self, from: Timestamp, to: Timestamp) -> Vec<LiveSpan> {
         self.merged(after(from, -LOOKBACK), after(to, LOOKAHEAD))
             .into_iter()
+            .map(|graced| graced.span)
             .filter(|span| span.end > from && span.start < to)
             .collect()
     }
@@ -313,9 +377,16 @@ impl ScheduleSpec {
         let horizon = after(at, LOOKAHEAD);
         let spans = self.merged(after(at, -LOOKBACK), horizon);
         let within = |instant: Timestamp| (instant < horizon).then_some(instant);
-        if let Some(span) = spans.iter().find(|span| span.start <= at && at < span.end) {
-            let judged_from = after(span.start, self.start_grace);
-            let judged_until = after(span.end, -self.end_grace);
+        if let Some(Graced {
+            span,
+            start_grace,
+            end_grace,
+        }) = spans
+            .iter()
+            .find(|graced| graced.span.start <= at && at < graced.span.end)
+        {
+            let judged_from = after(span.start, *start_grace);
+            let judged_until = after(span.end, -*end_grace);
             let judged = judged_from <= at && at < judged_until;
             let next = [judged_from, judged_until, span.end]
                 .into_iter()
@@ -330,41 +401,56 @@ impl ScheduleSpec {
         let since = spans
             .iter()
             .rev()
-            .find(|span| span.end <= at)
-            .map(|span| span.end);
+            .find(|graced| graced.span.end <= at)
+            .map(|graced| graced.span.end);
         let until = spans
             .iter()
-            .find(|span| span.start > at)
-            .and_then(|span| within(span.start));
+            .find(|graced| graced.span.start > at)
+            .and_then(|graced| within(graced.span.start));
         Expectation::off(since, until)
     }
 
     /// Every occurrence of a window that reaches into `[from, to)`, merged where they overlap
-    /// or touch, in time order.
-    fn merged(&self, from: Timestamp, to: Timestamp) -> Vec<LiveSpan> {
-        let mut occurrences: Vec<LiveSpan> = self
+    /// or touch, in time order. A merged span takes the start grace of the occurrence that
+    /// starts it and the end grace of the one that ends it, the smaller on a tie.
+    fn merged(&self, from: Timestamp, to: Timestamp) -> Vec<Graced> {
+        let mut occurrences: Vec<Graced> = self
             .windows
             .iter()
             .flat_map(|window| self.occurrences(window, from, to))
-            .filter(|span| span.end > from && span.start < to)
+            .filter(|graced| graced.span.end > from && graced.span.start < to)
             .collect();
-        occurrences.sort_by_key(|span| (span.start, span.end));
-        let mut merged: Vec<LiveSpan> = Vec::with_capacity(occurrences.len());
-        for span in occurrences {
+        occurrences.sort_by_key(|graced| (graced.span.start, graced.span.end));
+        let mut merged: Vec<Graced> = Vec::with_capacity(occurrences.len());
+        for next in occurrences {
             match merged.last_mut() {
-                Some(last) if span.start <= last.end => last.end = last.end.max(span.end),
-                Some(_) | None => merged.push(span),
+                Some(last) if next.span.start <= last.span.end => {
+                    if next.span.start == last.span.start {
+                        last.start_grace = last.start_grace.min(next.start_grace);
+                    }
+                    if next.span.end > last.span.end {
+                        last.span.end = next.span.end;
+                        last.end_grace = next.end_grace;
+                    } else if next.span.end == last.span.end {
+                        last.end_grace = last.end_grace.min(next.end_grace);
+                    }
+                }
+                Some(_) | None => merged.push(next),
             }
         }
         merged
     }
 
-    /// The occurrences of `window` that may reach into `[from, to)`.
-    fn occurrences(&self, window: &Window, from: Timestamp, to: Timestamp) -> Vec<LiveSpan> {
+    /// The occurrences of `window` that may reach into `[from, to)`, each with its graces.
+    fn occurrences(&self, window: &Window, from: Timestamp, to: Timestamp) -> Vec<Graced> {
         match window {
-            Window::Once { start, end } => vec![LiveSpan {
-                start: *start,
-                end: *end,
+            Window::Once { start, end } => vec![Graced {
+                span: LiveSpan {
+                    start: *start,
+                    end: *end,
+                },
+                start_grace: self.start_grace,
+                end_grace: self.end_grace,
             }],
             Window::Weekly {
                 days,
@@ -381,7 +467,17 @@ impl ScheduleSpec {
                 let mut date = first;
                 while date <= last {
                     if days.contains(date.weekday()) {
-                        out.extend(occurrence(zone, date.to_datetime(*start), *duration));
+                        out.extend(occurrence(zone, date.to_datetime(*start), *duration).map(
+                            |span| {
+                                let real = span.end.duration_since(span.start);
+                                let (start_grace, end_grace) = self.graces_within(real, *duration);
+                                Graced {
+                                    span,
+                                    start_grace,
+                                    end_grace,
+                                }
+                            },
+                        ));
                     }
                     let Ok(next) = date.tomorrow() else { break };
                     date = next;
@@ -390,6 +486,36 @@ impl ScheduleSpec {
             }
         }
     }
+
+    /// The graces of a weekly occurrence that lasts `real` of its local `duration`: as
+    /// configured while they fit in it, so a late start inside the configured grace is no
+    /// outage on the night of a clock change either. A spring-forward change can make an
+    /// occurrence no longer than both together; then both shrink by the share of `duration` it
+    /// lasts, so it is judged for the same share of itself as on paper and never for none of
+    /// it (the graces together are shorter than `duration`).
+    fn graces_within(
+        &self,
+        real: SignedDuration,
+        duration: SignedDuration,
+    ) -> (SignedDuration, SignedDuration) {
+        if self.start_grace.saturating_add(self.end_grace) < real {
+            return (self.start_grace, self.end_grace);
+        }
+        (
+            scaled(self.start_grace, real, duration),
+            scaled(self.end_grace, real, duration),
+        )
+    }
+}
+
+/// `grace` times `real / duration`, whole if that does not fit in nanoseconds.
+fn scaled(grace: SignedDuration, real: SignedDuration, duration: SignedDuration) -> SignedDuration {
+    grace
+        .as_nanos()
+        .checked_mul(real.as_nanos())
+        .and_then(|scaled| scaled.checked_div(duration.as_nanos()))
+        .and_then(|nanos| i64::try_from(nanos).ok())
+        .map_or(grace, SignedDuration::from_nanos)
 }
 
 /// The occurrence of a weekly window starting at local `start` for `duration` of local time.

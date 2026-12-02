@@ -101,6 +101,23 @@ sends again, which PagerDuty's dedup key and the webhook's `Idempotency-Key` (th
 absorb, and Slack, which has none, may show twice. A failed trigger does not hold its resolve
 back.
 
+**A notification whose moment passed is not sent.** "Retry now" refuses a failed trigger or
+update once its incident has resolved, or once a later notification of its incident and
+channel pair has been delivered or is being delivered (`Outbox::retry_now`, `Outdated`): a
+trigger sent then would open a PagerDuty incident that no resolve follows, and an update would
+land after newer news. A failed resolve can always go again. And a resolve that finds its
+PagerDuty trigger never delivered supersedes it: when the deliverer claims the pair, the
+trigger, the resolve and anything between end `superseded` and neither is sent, because
+paging on-call after the stream has recovered is a false page and PagerDuty has nothing to
+close. "Never delivered" means pending, or retrying with no attempt that may have arrived: the
+adapter says whether a failed attempt may have reached the receiver (a 429 or 503 answer, or a
+request that never left, has not; a timeout or any other 5xx may have, since a proxy can answer
+502 or 504 after PagerDuty took the event), an attempt whose deliverer died holding the lease
+may have, and a trigger that may have arrived is sent so its resolve can close it. Slack and
+webhook channels still get both, late but informative. The rule belongs to the
+kind (`NotificationChannelKind::supersedes_unsent_trigger`) and the outbox applies it in the
+claim's transaction, the one place that knows what was sent.
+
 **Routes and mutes.** Every route matching an incident's severity and channel labels applies,
 and the union of their notification channels receives it, fixed when it opens: a route edited
 later applies to the next incident, so a resolve goes where its trigger went. A mute (a
@@ -113,17 +130,22 @@ webhooks; PagerDuty keeps one incident and no detail).
 **Notification channels** are a registry of kinds too (`pagerduty`, `slack`, `webhook`), each
 with its non-secret configuration; the kind never changes. The secret (routing key, bot token,
 webhook URL and signing secret) is sealed as auth profile credentials are (ADR 0014, purpose
-`notification_channel`); a replaced secret moves the channel's secret generation. ADR 0019
-(PR 2.5) records the delivery side.
+`notification_channel`); a replaced secret moves the channel's secret generation. A channel
+cannot be deleted while a route sends to it, an open incident's recipients name it, or a
+notification of an incident to it is still to be sent, so a page it opened can always be
+resolved with its secret. ADR 0019 (PR 2.5) records the delivery side.
 
 ## Consequences
 
 - Each property of the machine is a test, and the E9 replay (`crates/domain/tests/
   alerting_replay.rs`) drives the probe's state machine and the default rules over simulated
-  sessions: 370 healthy sessions and the pinned out-of-step alias open no incident (42 of the
-  healthy sessions go degraded for less than its hold), and 180 broken ones (a stall, an
+  sessions: 370 healthy sessions and the pinned out-of-step alias open no incident (2 of the
+  healthy sessions go degraded for less than its hold; 42 did before the severity model made
+  cadence and timestamp findings advisories), and 180 broken ones (a stall, an
   unreachable origin, a 0.85x starve ended by an encoder restart) open exactly one "Stream
-  down" incident each and resolve it, and no "Stream degraded" one.
+  down" incident each and resolve it, and no "Stream degraded" one; 12 degraded spells of five
+  minutes open exactly one "Stream degraded" incident each, at least 120 s in, and resolve it
+  at least 120 s after.
 - "Stream down" pages 10 s after the probe calls a stream down, on top of the probe's own
   timing; a stream down for less than 10 s never pages. An operator who wants faster pages
   shortens the hold and accepts the alias.

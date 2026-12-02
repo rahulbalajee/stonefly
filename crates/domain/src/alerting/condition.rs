@@ -74,6 +74,14 @@ impl Condition {
         StatusCondition::new(statuses).map(Self::Status)
     }
 
+    /// Rebuilds a stored `status` condition, by its structure only (see
+    /// [`StatusCondition::restore`]). Only repositories call this. Each kind has its own, as
+    /// each has its own constructor, so a repository first reads the stored kind
+    /// ([`ConditionKind::parse`]) and then that kind's configuration.
+    pub fn restore_status(statuses: impl IntoIterator<Item = Status>) -> Self {
+        Self::Status(StatusCondition::restore(statuses))
+    }
+
     pub fn kind(&self) -> ConditionKind {
         match self {
             Self::Status(_) => ConditionKind::Status,
@@ -132,6 +140,19 @@ impl StatusCondition {
             ));
         }
         Ok(Self { statuses })
+    }
+
+    /// A stored condition, rebuilt by its structure only: each status once, in
+    /// [`Status::ALL`] order, and none refused, so tightening [`Self::new`] later never turns a
+    /// stored rule into an error. Only repositories call this.
+    pub fn restore(statuses: impl IntoIterator<Item = Status>) -> Self {
+        let stored: Vec<Status> = statuses.into_iter().collect();
+        Self {
+            statuses: Status::ALL
+                .into_iter()
+                .filter(|status| stored.contains(status))
+                .collect(),
+        }
     }
 
     /// True while the channel is down.
