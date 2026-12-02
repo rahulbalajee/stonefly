@@ -202,6 +202,46 @@ fn a_zoneinfo_entry_that_is_no_time_zone_is_refused() {
 }
 
 #[test]
+fn a_stored_zone_is_restored_without_the_checks_a_new_one_passes() {
+    // A schedule stored under one image is read under the next, whose zone database or name
+    // rules may differ: a name the checks of today refuse (out of shape, or no place) still
+    // reads, under the name it was stored with, and judges by the zone the database holds.
+    let dir = std::env::temp_dir().join(format!("stonefly-restore-{}", std::process::id()));
+    let london = std::path::Path::new("/usr/share/zoneinfo/Europe/London");
+    let files = ["Old.Zone", "localtime", "Europe/London"];
+    for file in files {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::copy(london, path).unwrap();
+    }
+    let local = jiff::tz::TimeZoneDatabase::from_dir(&dir).unwrap();
+    let parsed = files.map(|name| ScheduleZone::parse(name, &local).is_ok());
+    let restored = files.map(|name| {
+        ScheduleZone::restore(name.to_owned(), &local).map(|zone| zone.name().to_owned())
+    });
+    let missing = ScheduleZone::restore("Gone/Zone".to_owned(), &local).map(|_| ());
+    let summer = ts("2026-07-01T12:00:00Z");
+    let offset = ScheduleZone::restore("Old.Zone".to_owned(), &local)
+        .unwrap()
+        .time_zone()
+        .to_offset(summer);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        parsed,
+        [false, false, true],
+        "today's checks refuse the first two"
+    );
+    assert_eq!(
+        restored,
+        files.map(|name| Ok(name.to_owned())),
+        "each reads, under its stored name"
+    );
+    assert_eq!(offset, jiff::tz::offset(1), "London's summer time");
+    // Only a name the database lacks altogether cannot be read.
+    assert_eq!(missing.unwrap_err().field, "time_zone");
+}
+
+#[test]
 fn windows_are_checked() {
     let start = ts("2026-12-01T20:00:00Z");
     assert!(Window::once(start, start.checked_add(hours(2)).unwrap()).is_ok());
