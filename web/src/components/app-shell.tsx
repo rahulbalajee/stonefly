@@ -1,6 +1,6 @@
-import { Link, useLocation } from "@tanstack/react-router";
+import { createLink, Link, useLocation } from "@tanstack/react-router";
 import { LayoutDashboard, type LucideIcon, Radio, Settings } from "lucide-react";
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { useMe } from "@/api/queries";
 import { DisplayMenu } from "./display-menu";
 import { ErrorPanel } from "./error-panel";
@@ -61,10 +61,26 @@ function AccountError() {
 }
 
 /**
+ * The anchor of a navigation entry. The router marks every link whose address matches as the
+ * page (`aria-current="page"`); an entry that opens a part of a page (`partOfPage`: Streams
+ * opens the overview's list) would claim the page on `/#streams` beside Overview. The page
+ * there is the overview, so such an entry drops that mark and is current only as a section.
+ */
+function NavAnchor({
+  partOfPage = false,
+  "aria-current": current,
+  ...props
+}: ComponentProps<"a"> & { partOfPage?: boolean }) {
+  return <a {...props} aria-current={partOfPage && current === "page" ? undefined : current} />;
+}
+
+const NavLink = createLink(NavAnchor);
+
+/**
  * The router marks only the exact page as current (`aria-current="page"`). A section entry is
  * current on every page below it too, as `aria-current="true"`: it is where the operator is,
  * not the page itself. Current reads in weight and a raised surface as well as the icon's
- * colour.
+ * colour. One entry at most is current.
  */
 function MainNav() {
   const pathname = useLocation({ select: (location) => location.pathname });
@@ -78,13 +94,11 @@ function MainNav() {
           const inSection = section !== undefined && pathname.startsWith(section);
           return (
             <li key={label}>
-              <Link
+              <NavLink
                 to={to}
-                {...(hash === undefined ? {} : { hash })}
+                {...(hash === undefined ? {} : { hash, partOfPage: true })}
                 className="group flex h-9 items-center gap-2.5 rounded-md px-2.5 text-sm font-medium text-foreground hover:bg-surface-raised aria-[current]:bg-surface aria-[current]:font-semibold aria-[current]:shadow-card"
-                // A hash entry is a part of a page, never the page: the overview alone says it
-                // is the page, and the entry is current only as a section.
-                activeOptions={{ exact: true, includeHash: hash !== undefined }}
+                activeOptions={{ exact: true }}
                 {...(inSection ? { "aria-current": "true" as const } : {})}
               >
                 <Icon
@@ -92,7 +106,7 @@ function MainNav() {
                   aria-hidden="true"
                 />
                 {label}
-              </Link>
+              </NavLink>
             </li>
           );
         })}

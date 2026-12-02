@@ -52,7 +52,9 @@ on a 1440 px laptop (76rem is 1520 px at a 20 px root) gets the top bar, so tabl
 width and every label stays in words. Both forms stick while the page scrolls, so the live
 state in them stays in view. The navigation is Overview, Streams and Settings; Incidents and
 Alerting join with their screens. A section's entry is current on every page below it
-(`aria-current="true"`), and the skip link is fixed above the header.
+(`aria-current="true"`), and the skip link is fixed above the header. One entry at most is
+current: Streams opens a part of the overview (`/#streams`), so it is never the page itself,
+which the router would otherwise mark beside Overview.
 
 **CSPProvider.** Base UI writes one rule (hiding a scrollbar) in a `<style>` element of its
 own, which the policy refuses. The app is wrapped in Base UI's `CSPProvider` with
