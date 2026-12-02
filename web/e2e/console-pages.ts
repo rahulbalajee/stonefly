@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test";
 import type { Check, Status } from "../src/api/client";
+import { type Preferences, STORAGE_KEY, type TextSize } from "../src/lib/preferences";
 import { examplePoll, exampleSample, FAKE_EPOCH, type FakeApi } from "../src/test/fake-api";
 import { expect } from "./fixtures";
 
@@ -184,12 +185,20 @@ export const CONSOLE_PAGES: readonly ConsolePage[] = [
 ];
 
 /** The text sizes the checks run at: the default (16 px) and the largest (20 px). */
-export const TEXT_SIZES = ["default", "larger"] as const;
+export const TEXT_SIZES = ["default", "larger"] as const satisfies readonly TextSize[];
+
+/** The root font size each of those sizes must give. */
+const ROOT_FONT_SIZE: Record<(typeof TEXT_SIZES)[number], string> = {
+  default: "16px",
+  larger: "20px",
+};
 
 /**
  * Opens a page in a theme and text size, as a stored preference applies them before the first
  * paint, and waits until every read on it has answered: its own sign, then no placeholder
- * left anywhere.
+ * left anywhere. Then checks the theme and size took: a stored preference the app does not read
+ * (another key, a value it no longer parses) falls back to light at 16 px without a word, and
+ * every check on the page would measure the wrong thing.
  */
 export async function openPage(
   page: Page,
@@ -198,18 +207,25 @@ export async function openPage(
   theme: "light" | "dark",
   textSize: (typeof TEXT_SIZES)[number],
 ) {
-  await page.addInitScript(
-    ([t, s]) =>
-      window.localStorage.setItem(
-        "stonefly.preferences.v1",
-        JSON.stringify({ theme: t, textSize: s }),
-      ),
-    [theme, textSize] as const,
-  );
+  const stored: Preferences = { theme, textSize };
+  await page.addInitScript(([key, value]) => window.localStorage.setItem(key, value), [
+    STORAGE_KEY,
+    JSON.stringify(stored),
+  ] as const);
   await page.clock.install({ time: FAKE_EPOCH });
   const response = await page.goto(target.path(seedFleet(api)));
   await target.ready(page);
   await expect(page.locator(".animate-pulse")).toHaveCount(0);
+  const root = page.locator("html");
+  if (theme === "dark") {
+    await expect(root, "the stored dark theme is applied").toHaveClass(/(^|\s)dark(\s|$)/);
+  } else {
+    await expect(root, "the stored light theme is applied").not.toHaveClass(/(^|\s)dark(\s|$)/);
+  }
+  await expect(root, `the stored ${textSize} text size is applied`).toHaveCSS(
+    "font-size",
+    ROOT_FONT_SIZE[textSize],
+  );
   return response;
 }
 

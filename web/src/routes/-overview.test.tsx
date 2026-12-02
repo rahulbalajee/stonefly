@@ -514,6 +514,47 @@ describe("the overview", () => {
     expect(asked).toEqual(["down"]);
   });
 
+  it("never shows the all-clear as current while the page is not live", async () => {
+    const fake = new FakeApi();
+    const [endpoint] = fake.addChannel("Example News", {}, [
+      { name: "primary", url: "https://origin.example.com/news/master.m3u8" },
+    ]).endpoints;
+    if (endpoint === undefined) throw new Error();
+    fake.setStatus(endpoint.id, "up", "all checks pass");
+    // Holds the overview's reads, to see the page while a resync's reload is on its way.
+    const answer = fetchHandler(fake);
+    let held: Promise<void> | undefined;
+    let release = () => {};
+    const { events } = renderApp(async (request) => {
+      if (held !== undefined && new URL(request.url).pathname === "/api/v1/status") await held;
+      return answer(request);
+    }, "/");
+    const section = await screen.findByRole("region", { name: /Needs attention/ });
+    await within(section).findByText("Every stream is up.");
+    events.latest().emit("ready", { live_from: "2027-01-15T08:00:10Z", replayed: 0 }, "c0");
+    await waitFor(() => expect(within(appHeader()).getByText("Live")).toBeInTheDocument());
+    expect(within(section).queryByText(/as of/)).toBeNull();
+    expect(section.querySelector("[data-not-live]")).toBeNull();
+
+    held = new Promise((resolve) => {
+      release = resolve;
+    });
+    events.latest().emit("resync", { reason: "server_gap" }, "r1");
+    await waitFor(() => expect(within(appHeader()).getByText("Reloading")).toBeInTheDocument());
+    // Dimmed and labelled in words, as the table's rows would be: a wall scrolled past the
+    // banner must not read an all-clear from before the stream stopped as current.
+    expect(
+      within(section).getByText("Every stream is up.").closest("[data-not-live]"),
+    ).not.toBeNull();
+    expect(within(section).getByText(/^as of \d/)).toBeInTheDocument();
+
+    held = undefined;
+    release();
+    await waitFor(() => expect(within(appHeader()).getByText("Live")).toBeInTheDocument());
+    expect(within(section).queryByText(/as of/)).toBeNull();
+    expect(section.querySelector("[data-not-live]")).toBeNull();
+  });
+
   it("says when more streams need attention than the section holds", async () => {
     const fake = new FakeApi();
     for (let i = 0; i <= ATTENTION_CAP; i += 1) {

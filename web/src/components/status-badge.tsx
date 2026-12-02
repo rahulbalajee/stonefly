@@ -50,16 +50,34 @@ const STATUS_PILL: Readonly<Record<Status, string>> = {
   unknown: "border-dashed border-status-unknown bg-tint-unknown",
 };
 
+/** The same pill while not live: no status colour or tint, the shape kept. */
+const NOT_LIVE_PILL: Readonly<Record<Status, string>> = {
+  up: "border-stale",
+  degraded: "border-stale",
+  down: "border-stale",
+  unknown: "border-dashed border-stale",
+};
+
+/**
+ * A status's icon. Inside a region that is not live (`<NotLive>`) it loses its colour for the
+ * `stale` grey: quieter than any live mark, so it never reads as current, and still 3:1 on
+ * every surface (styles.test.ts). Fading it with opacity took most marks under 3:1.
+ */
 export function StatusIcon({ status, className }: { status: Status; className?: string }) {
+  const notLive = useNotLiveAsOf() !== undefined;
   const Icon = STATUS_ICON[status];
   return (
-    <Icon aria-hidden="true" className={cn("size-4 shrink-0", STATUS_TEXT[status], className)} />
+    <Icon
+      aria-hidden="true"
+      className={cn("size-4 shrink-0", notLive ? "text-stale" : STATUS_TEXT[status], className)}
+    />
   );
 }
 
 /**
  * A status as its icon and word, or as a pill (`pill`) where it heads a card. Inside a region
- * that is not live (`<NotLive>`) it is dimmed and says, in words, the moment it is known as of.
+ * that is not live (`<NotLive>`) it is dimmed in the not-live tokens (the icon and edge in
+ * `stale`, the word in `muted`) and says, in words, the moment it is known as of.
  */
 export function StatusBadge({
   status,
@@ -75,8 +93,11 @@ export function StatusBadge({
     <span
       className={cn(
         "inline-flex items-center gap-1.5 font-semibold whitespace-nowrap",
-        pill && ["rounded-full border px-2.5 py-0.5 text-sm", STATUS_PILL[status]],
-        asOf !== undefined && "opacity-60 grayscale",
+        pill && [
+          "rounded-full border px-2.5 py-0.5 text-sm",
+          asOf === undefined ? STATUS_PILL[status] : NOT_LIVE_PILL[status],
+        ],
+        asOf !== undefined && "text-muted",
         className,
       )}
     >

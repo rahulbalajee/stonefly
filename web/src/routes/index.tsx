@@ -18,7 +18,7 @@ import { ErrorPanel } from "@/components/error-panel";
 import { LabelChips } from "@/components/label-chips";
 import { LiveBanner } from "@/components/live-status";
 import { NoData } from "@/components/no-data";
-import { NotLive, shownAsOf } from "@/components/not-live";
+import { NotLive, shownAsOf, useNotLiveAsOf } from "@/components/not-live";
 import { PageHeader } from "@/components/page-header";
 import { ReadFailed } from "@/components/read-failed";
 import { StatusAnnouncer, shownStatuses } from "@/components/status-announcer";
@@ -31,7 +31,7 @@ import { Card, CardDescription, CardFooter, CardHeader, CardTitle } from "@/comp
 import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
-import { formatMs, formatRatio, formatShortTime } from "@/lib/format";
+import { formatMs, formatRatio, formatShortTime, formatTime } from "@/lib/format";
 import { provisionalIndex } from "@/lib/strip";
 import { cn } from "@/lib/utils";
 
@@ -176,10 +176,9 @@ function NeedsAttention({ live }: { live: LiveSnapshot }) {
           />
         </div>
       ) : rows.length === 0 || first === undefined ? (
-        <p className="flex items-center gap-2 px-5 py-4 text-sm text-muted">
-          <StatusIcon status="up" />
-          {labels === "" ? "Every stream is up." : "Every stream matching the filter is up."}
-        </p>
+        <NotLive asOf={shownAsOf(live, attention.dataUpdatedAt)}>
+          <AllClear filtered={labels !== ""} />
+        </NotLive>
       ) : (
         <>
           <NotLive asOf={shownAsOf(live, attention.dataUpdatedAt)}>
@@ -198,6 +197,28 @@ function NeedsAttention({ live }: { live: LiveSnapshot }) {
         </>
       )}
     </Card>
+  );
+}
+
+/**
+ * Nothing needs attention. While the page is not live that is known only as of a moment, so
+ * it is dimmed (its icon in the not-live grey) and says when, as every status in a `NotLive`
+ * region does: a wall scrolled past the banner must never read an all-clear from before the
+ * stream stopped as current.
+ */
+function AllClear({ filtered }: { filtered: boolean }) {
+  const asOf = useNotLiveAsOf();
+  return (
+    <div
+      data-not-live={asOf === undefined ? undefined : ""}
+      className="flex flex-col gap-0.5 px-5 py-4"
+    >
+      <p className="flex items-center gap-2 text-sm text-muted">
+        <StatusIcon status="up" />
+        {filtered ? "Every stream matching the filter is up." : "Every stream is up."}
+      </p>
+      {asOf !== undefined && <p className="text-xs text-muted">as of {formatTime(asOf)}</p>}
+    </div>
   );
 }
 
@@ -354,7 +375,7 @@ function StreamList({ live }: { live: LiveSnapshot }) {
   const filtered = labels !== "" || statuses.length > 0;
 
   return (
-    <Card id="streams" aria-labelledby="streams-heading" className="scroll-mt-24">
+    <Card id="streams" aria-labelledby="streams-heading" className="scroll-mt-6">
       <CardHeader className="gap-4">
         <CardTitle id="streams-heading">Streams</CardTitle>
         <StatusFilter

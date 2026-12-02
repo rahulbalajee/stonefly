@@ -20,9 +20,9 @@ interface StatusStripProps {
  * colour (`CELL_HEIGHT`), so the strip reads without telling red from green. Screen readers
  * get the strip as one image with its runs in words, not sixty cells read one by one; each
  * cell's title says its minute for a pointer. Inside a region that is not live (`<NotLive>`)
- * it is dimmed, and its name says the moment it is known as of. Nothing is written over the
- * cells: the status badge beside it says "as of" in words, and a label across the middle hid
- * the minutes it qualified.
+ * every cell is drawn in the `stale` grey, its height still telling the statuses apart, and its
+ * name says the moment it is known as of. Nothing is written over the cells: the status badge
+ * beside it says "as of" in words, and a label across the middle hid the minutes it qualified.
  */
 export function StatusStrip({
   cells,
@@ -39,11 +39,7 @@ export function StatusStrip({
       role="img"
       aria-label={asOf === undefined ? summary : `As of ${formatTime(asOf)}: ${summary}`}
       data-not-live={asOf === undefined ? undefined : ""}
-      className={cn(
-        "flex h-5 min-w-40 items-end gap-px",
-        asOf !== undefined && "opacity-40 grayscale",
-        className,
-      )}
+      className={cn("flex h-5 min-w-40 items-end gap-px", className)}
     >
       {cells.map((cell, index) => {
         const open = index >= provisionalFrom;
@@ -59,7 +55,7 @@ export function StatusStrip({
             style={{ height: `${CELL_HEIGHT[cell ?? "none"]}%` }}
             className={cn(
               "min-w-0.5 flex-1 rounded-[1px]",
-              cell === null ? NO_DATA_FILL : STATUS_FILL[cell],
+              asOf !== undefined ? "bg-stale" : cell === null ? NO_DATA_FILL : STATUS_FILL[cell],
               open && "strip-provisional",
             )}
           />

@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { cwd } from "node:process";
 import { describe, expect, it } from "vitest";
@@ -33,13 +33,30 @@ function linearRgb({ l, c, h }: Oklch): Rgb {
 }
 
 function contrast(x: Oklch, y: Oklch): number {
+  return contrastOf(linearRgb(x), linearRgb(y));
+}
+
+function contrastOf(x: Rgb, y: Rgb): number {
   const luminance = ([r, g, b]: Rgb) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  const [hi, lo] = [luminance(linearRgb(x)), luminance(linearRgb(y))].sort((p, q) => q - p) as [
-    number,
-    number,
-  ];
+  const [hi, lo] = [luminance(x), luminance(y)].sort((p, q) => q - p) as [number, number];
   return (hi + 0.05) / (lo + 0.05);
 }
+
+/** `fore` drawn at `alpha` over `back`, blended as a browser blends them, in encoded sRGB. */
+function over(fore: Oklch, alpha: number, back: Oklch): Rgb {
+  const encode = (v: number) => (v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055);
+  const decode = (v: number) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+  const [f, b] = [linearRgb(fore), linearRgb(back)];
+  return f.map((c, i) => decode(alpha * encode(c) + (1 - alpha) * encode(b[i] as number))) as Rgb;
+}
+
+/**
+ * The input's placeholder as its class writes it: `placeholder:text-<token>`, with an opacity
+ * (`/<percent>`) or without.
+ */
+const placeholder = readFileSync(join(cwd(), "src", "components", "ui", "input.tsx"), "utf8").match(
+  /placeholder:text-([\w-]+)(?:\/(\d+))?/,
+);
 
 /** A theme's colour tokens, from the first block with this selector. */
 function tokens(selector: string): Record<string, Oklch> {
@@ -105,6 +122,35 @@ describe.each([
     expect(ratio("line-strong", surface)).toBeGreaterThanOrEqual(3);
   });
 
+  it("a status shown as not live is dimmed, yet its mark stands out 3:1 and its word 4.5:1", () => {
+    // Inside a NotLive region a status is drawn in these tokens, never faded: opacity took
+    // the words of the pills under 4.5:1 and most marks under 3:1.
+    for (const surface of [...PANELS, ...TINTS, "accent-soft"]) {
+      expect(ratio("stale", surface)).toBeGreaterThanOrEqual(3);
+      expect(ratio("muted", surface)).toBeGreaterThanOrEqual(4.5);
+    }
+    // A grey, and quieter than any live mark, so it never reads as a current status.
+    expect(theme["stale"]?.c).toBeLessThanOrEqual(0.01);
+    for (const status of STATUSES) {
+      expect(ratio("stale", "surface")).toBeLessThan(ratio(`status-${status}`, "surface"));
+    }
+  });
+
+  it("a placeholder reads 4.5:1 on the input it is drawn in", () => {
+    // The input class is the source: a lighter token or a lower percent there fails here.
+    expect(placeholder, "no placeholder:text-<token> in input.tsx").not.toBeNull();
+    const [, token = "", percent = "100"] = placeholder ?? [];
+    const [fore, input] = [theme[token], theme["surface"]];
+    if (fore === undefined || input === undefined) throw new Error(`no token ${token} or surface`);
+    const drawn = over(fore, Number(percent) / 100, input);
+    expect(contrastOf(drawn, linearRgb(input))).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it("defines its own overlay, the page dimmed behind a dialog", () => {
+    const block = css.match(new RegExp(`${selector}\\s*\\{([^}]*)\\}`))?.[1] ?? "";
+    expect(block).toMatch(/--overlay:\s*oklch\([^)]*\/\s*[\d.]+\)/);
+  });
+
   it("unknown is neutral: a grey, never a hue that reads as a verdict", () => {
     const unknown = theme["status-unknown"];
     expect(unknown).toBeDefined();
@@ -123,5 +169,26 @@ describe("the type scale", () => {
     for (const size of sizes) {
       expect(size?.trim()).toMatch(/^[\d.]+(rem)?$/);
     }
+  });
+});
+
+/** A colour utility on Tailwind's own palette (black and white included), which no theme sets. */
+const PALETTE_CLASS =
+  /\b(?:bg|text|border(?:-[trblxyse])?|ring|outline|fill|stroke|from|via|to|shadow|decoration|accent|caret|divide|placeholder)-(?:black|white|slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)\b/g;
+
+describe("colours in components", () => {
+  it("come from the theme's tokens, never Tailwind's palette", () => {
+    // A palette colour looks the same in both themes and escapes every pairing above.
+    const source = join(cwd(), "src");
+    const components = readdirSync(source, { recursive: true, encoding: "utf8" }).filter(
+      (file) => file.endsWith(".tsx") && !file.includes(".test."),
+    );
+    expect(components.length).toBeGreaterThan(10);
+    const found = components.flatMap((file) =>
+      [...readFileSync(join(source, file), "utf8").matchAll(PALETTE_CLASS)].map(
+        ([utility]) => `${file}: ${utility}`,
+      ),
+    );
+    expect(found).toEqual([]);
   });
 });

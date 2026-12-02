@@ -87,6 +87,19 @@ describe("app shell", () => {
     expect(within(nav).getByRole("link", { name: "Overview" })).not.toHaveAttribute("aria-current");
   });
 
+  it("marks one entry current at a time: the overview, once Streams opens its list", async () => {
+    const { router } = renderApp(shellApi);
+    const nav = await screen.findByRole("navigation", { name: "Main" });
+    await userEvent.click(within(nav).getByRole("link", { name: "Streams" }));
+    await waitFor(() => expect(router.state.location.hash).toBe("streams"));
+    // The list is a part of the overview, so the overview is still the page the reader is on.
+    const current = within(nav)
+      .getAllByRole("link")
+      .filter((link) => link.hasAttribute("aria-current"))
+      .map((link) => [link.textContent, link.getAttribute("aria-current")]);
+    expect(current).toEqual([["Overview", "page"]]);
+  });
+
   it("keeps the navigation and the live state in one header, and the page in main", async () => {
     renderApp(shellApi);
     const nav = await screen.findByRole("navigation", { name: "Main" });

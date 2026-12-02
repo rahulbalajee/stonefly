@@ -17,13 +17,21 @@ export function DropdownMenuContent({
   className,
   align = "end",
   sideOffset = 6,
+  container,
   ...props
 }: ComponentProps<typeof Menu.Popup> & {
   align?: ComponentProps<typeof Menu.Positioner>["align"];
   sideOffset?: number;
+  /**
+   * Where the popup is put in the page, the body by default. Give the landmark its trigger
+   * sits in, so the open menu is inside that landmark too (axe's `region` rule) rather than
+   * loose at the end of the body. Its box takes no room there (`contents`), and the popup is
+   * placed against it, kept inside it where it scrolls.
+   */
+  container?: ComponentProps<typeof Menu.Portal>["container"];
 }) {
   return (
-    <Menu.Portal>
+    <Menu.Portal container={container} className="contents">
       <Menu.Positioner sideOffset={sideOffset} align={align} className="z-50">
         <Menu.Popup
           data-slot="dropdown-menu-content"

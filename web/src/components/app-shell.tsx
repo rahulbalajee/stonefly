@@ -1,6 +1,6 @@
-import { Link, useLocation } from "@tanstack/react-router";
+import { createLink, Link, useLocation } from "@tanstack/react-router";
 import { LayoutDashboard, type LucideIcon, Radio, Settings } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ComponentProps, type ReactNode, type RefObject, useEffect, useRef } from "react";
 import { useMe } from "@/api/queries";
 import { DisplayMenu } from "./display-menu";
 import { ErrorPanel } from "./error-panel";
@@ -61,10 +61,26 @@ function AccountError() {
 }
 
 /**
+ * The anchor of a navigation entry. The router marks every link whose address matches as the
+ * page (`aria-current="page"`); an entry that opens a part of a page (`partOfPage`: Streams
+ * opens the overview's list) would claim the page on `/#streams` beside Overview. The page
+ * there is the overview, so such an entry drops that mark and is current only as a section.
+ */
+function NavAnchor({
+  partOfPage = false,
+  "aria-current": current,
+  ...props
+}: ComponentProps<"a"> & { partOfPage?: boolean }) {
+  return <a {...props} aria-current={partOfPage && current === "page" ? undefined : current} />;
+}
+
+const NavLink = createLink(NavAnchor);
+
+/**
  * The router marks only the exact page as current (`aria-current="page"`). A section entry is
  * current on every page below it too, as `aria-current="true"`: it is where the operator is,
  * not the page itself. Current reads in weight and a raised surface as well as the icon's
- * colour.
+ * colour. One entry at most is current.
  */
 function MainNav() {
   const pathname = useLocation({ select: (location) => location.pathname });
@@ -78,13 +94,11 @@ function MainNav() {
           const inSection = section !== undefined && pathname.startsWith(section);
           return (
             <li key={label}>
-              <Link
+              <NavLink
                 to={to}
-                {...(hash === undefined ? {} : { hash })}
+                {...(hash === undefined ? {} : { hash, partOfPage: true })}
                 className="group flex h-9 items-center gap-2.5 rounded-md px-2.5 text-sm font-medium text-foreground hover:bg-surface-raised aria-[current]:bg-surface aria-[current]:font-semibold aria-[current]:shadow-card"
-                // A hash entry is a part of a page, never the page: the overview alone says it
-                // is the page, and the entry is current only as a section.
-                activeOptions={{ exact: true, includeHash: hash !== undefined }}
+                activeOptions={{ exact: true }}
                 {...(inSection ? { "aria-current": "true" as const } : {})}
               >
                 <Icon
@@ -92,13 +106,41 @@ function MainNav() {
                   aria-hidden="true"
                 />
                 {label}
-              </Link>
+              </NavLink>
             </li>
           );
         })}
       </ul>
     </nav>
   );
+}
+
+/**
+ * While the header is a bar across the top, the page keeps that much clear above anything it
+ * scrolls into view (`scroll-padding-top`): focus moved by Shift+Tab or the skip link, and an
+ * anchor such as `/#streams`. Without it the browser brings the target in at the very top,
+ * under the bar. The bar's height is measured, since it wraps onto more rows in a narrow
+ * window; the sidebar covers nothing, so it sets none.
+ */
+function useClearOfTopBar(header: RefObject<HTMLElement | null>) {
+  useEffect(() => {
+    const bar = header.current;
+    if (bar === null) return;
+    const root = document.documentElement;
+    const update = () => {
+      const box = bar.getBoundingClientRect();
+      const across = box.width >= root.clientWidth - 1;
+      root.style.scrollPaddingTop = across ? `${Math.ceil(box.height)}px` : "";
+    };
+    update();
+    // The bar changes size when it folds, unfolds, wraps or the window is resized.
+    const observer = new ResizeObserver(update);
+    observer.observe(bar);
+    return () => {
+      observer.disconnect();
+      root.style.scrollPaddingTop = "";
+    };
+  }, [header]);
 }
 
 /**
@@ -109,6 +151,8 @@ function MainNav() {
  * state in them is always in view.
  */
 export function AppShell({ children }: { children: ReactNode }) {
+  const header = useRef<HTMLElement>(null);
+  useClearOfTopBar(header);
   return (
     <div className="@container/shell">
       <a
@@ -120,7 +164,10 @@ export function AppShell({ children }: { children: ReactNode }) {
       <div className="flex min-h-dvh flex-col @min-[76rem]/shell:grid @min-[76rem]/shell:grid-cols-[var(--spacing-sidebar)_minmax(0,1fr)]">
         {/* The sidebar's column runs the page's height; the header in it sticks to the window. */}
         <div className="contents @min-[76rem]/shell:block @min-[76rem]/shell:border-r @min-[76rem]/shell:border-line @min-[76rem]/shell:bg-sidebar">
-          <header className="sticky top-0 z-40 flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-line bg-sidebar px-4 py-2 @min-[76rem]/shell:h-dvh @min-[76rem]/shell:flex-col @min-[76rem]/shell:flex-nowrap @min-[76rem]/shell:items-stretch @min-[76rem]/shell:gap-5 @min-[76rem]/shell:overflow-y-auto @min-[76rem]/shell:border-b-0 @min-[76rem]/shell:px-3 @min-[76rem]/shell:py-5">
+          <header
+            ref={header}
+            className="sticky top-0 z-40 flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-line bg-sidebar px-4 py-2 @min-[76rem]/shell:h-dvh @min-[76rem]/shell:flex-col @min-[76rem]/shell:flex-nowrap @min-[76rem]/shell:items-stretch @min-[76rem]/shell:gap-5 @min-[76rem]/shell:overflow-y-auto @min-[76rem]/shell:border-b-0 @min-[76rem]/shell:px-3 @min-[76rem]/shell:py-5"
+          >
             <Wordmark />
             <div className="order-2 empty:hidden @min-[76rem]/shell:order-none @min-[76rem]/shell:px-1">
               <HeaderLiveIndicator />
@@ -128,7 +175,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             <MainNav />
             <div className="order-3 flex items-center gap-2 @min-[76rem]/shell:order-none @min-[76rem]/shell:mt-auto @min-[76rem]/shell:justify-between @min-[76rem]/shell:border-t @min-[76rem]/shell:border-line @min-[76rem]/shell:px-1 @min-[76rem]/shell:pt-4">
               <UserBadge />
-              <DisplayMenu />
+              <DisplayMenu container={header} />
             </div>
           </header>
         </div>
