@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 
 use jiff::SignedDuration;
 
+pub(super) use availability::judge_run;
 pub use availability::{ManifestInvalid, ManifestUnreachable, RenditionMissing};
 pub use cadence::CadenceIrregular;
 pub use ended::StreamEnded;

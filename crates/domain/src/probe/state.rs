@@ -5,9 +5,11 @@ use std::collections::BTreeMap;
 
 use jiff::{SignedDuration, Timestamp};
 
+use super::checks::judge_run;
 use super::{
-    CheckKind, CheckResult, CheckSet, CheckSeverities, EndpointHistory, LadderRead, Observations,
-    RenditionRead, SegmentSample, Status, StatusChange, Thresholds,
+    CheckKind, CheckResult, CheckSet, CheckSeverities, EndpointHistory, FailureRun, LadderRead,
+    Level, Observations, RenditionKey, RenditionRead, SegmentSample, Status, StatusChange,
+    Thresholds,
 };
 
 /// What an endpoint is judged by: its checks, the thresholds they judge by, and the severity
@@ -171,15 +173,16 @@ impl EndpointState {
         self.last_observation_at
     }
 
-    /// Why the current results add up to the current status: the first result, in reason
-    /// order, that causes it through its severity, else that every check passes (or nothing
-    /// was read yet). An advisory never causes a status, so it is never the reason: "all
-    /// checks pass" stands beside advisories. The reason can change while the status holds
-    /// (down for a stall, then down because the playlist is unreachable), which the console
-    /// shows. After [`Self::expire`] the results are gone and the expiry's own
-    /// [`StatusChange`] carries the reason.
+    /// Why the current results and history add up to the current status: the first result, in
+    /// reason order, that causes it through its severity; else that every check passes, that
+    /// every playlist read now fails (an endpoint whose results would add up to up but which
+    /// reads nothing is unknown, ADR 0022), or that nothing was read yet. An advisory never
+    /// causes a status, so it is never the reason: "all checks pass" stands beside advisories.
+    /// The reason can change while the status holds (down for a stall, then down because the
+    /// playlist is unreachable), which the console shows. After [`Self::expire`] the results
+    /// are gone and the expiry's own [`StatusChange`] carries the reason.
     pub fn reason(&self) -> String {
-        self.derive_status().1
+        self.explain(self.status)
     }
 
     pub fn history(&self) -> &EndpointHistory {
@@ -283,7 +286,8 @@ impl EndpointState {
             );
         }
 
-        let (status, reason) = self.derive_status();
+        let status = self.derive_status(thresholds);
+        let reason = self.explain(status);
         self.transition(status, reason, at)
     }
 
@@ -341,21 +345,57 @@ impl EndpointState {
         )
     }
 
-    fn derive_status(&self) -> (Status, String) {
-        // The worst status any result causes, explained by the first result that causes it.
-        for status in [Status::Down, Status::Degraded] {
-            if let Some(result) = self
-                .results
+    /// The status the results and the history add up to. The worst status any result causes,
+    /// down or degraded, stands as derived. Otherwise the endpoint is up once a read succeeded,
+    /// unless every playlist it reads has failed since for a run the availability checks warn
+    /// of ([`failing_reads`]): a stream with no successful read is never shown up, even when a
+    /// probe profile demotes the checks that judge failed reads (ADR 0022). It is unknown then,
+    /// which never notifies (ADR 0018), and the demoted findings stay listed as advisories. One
+    /// failed read is no warning, so it never moves an up endpoint.
+    fn derive_status(&self, thresholds: &Thresholds) -> Status {
+        let caused = [Status::Down, Status::Degraded].into_iter().find(|status| {
+            self.results
                 .values()
-                .find(|result| result.causes() == Some(status))
-            {
-                return (status, describe(result));
-            }
+                .any(|result| result.causes() == Some(*status))
+        });
+        if let Some(status) = caused {
+            return status;
         }
-        if self.history.has_successful_read() {
-            (Status::Up, "all checks pass".to_owned())
+        let blind = failing_reads(&self.history)
+            .is_some_and(|runs| runs.iter().all(|(_, run)| warns(run, thresholds)));
+        if self.history.has_successful_read() && !blind {
+            Status::Up
         } else {
-            (Status::Unknown, "no successful read yet".to_owned())
+            Status::Unknown
+        }
+    }
+
+    /// Why the results and the history add up to `status`: the first result, in reason
+    /// order, that causes it; else the failed reads that keep the endpoint unknown, or that
+    /// every check passes, or that nothing was read yet.
+    fn explain(&self, status: Status) -> String {
+        if let Some(result) = self
+            .results
+            .values()
+            .find(|result| result.causes() == Some(status))
+        {
+            return describe(result);
+        }
+        if status == Status::Up {
+            return "all checks pass".to_owned();
+        }
+        // The run that began last: no playlist has read successfully since it began.
+        match failing_reads(&self.history)
+            .and_then(|runs| runs.into_iter().max_by_key(|(_, run)| run.first_at))
+        {
+            Some((rendition, run)) => {
+                let what = rendition.map_or("multivariant playlist", RenditionKey::as_str);
+                format!(
+                    "no successful read: {what}: {} reads in a row failed: {}",
+                    run.count, run.last
+                )
+            }
+            None => "no successful read yet".to_owned(),
         }
     }
 
@@ -397,6 +437,45 @@ fn describe(result: &CheckResult) -> String {
         Some(rendition) => format!("{} on {rendition}: {}", result.kind, result.verdict.summary),
         None => format!("{}: {}", result.kind, result.verdict.summary),
     }
+}
+
+/// The failed reads of every playlist the endpoint reads, when the latest read of each failed
+/// after an earlier read succeeded: each rendition's, or the multivariant playlist's while no
+/// rendition is held. A multivariant playlist lists the renditions and says nothing of whether
+/// they play, so while renditions are read, theirs decide. Once a ladder is known, a rendition
+/// it no longer lists is one the agent stopped reading, kept a while with its last read, and
+/// does not count, as for the availability checks. `None` while any of them reads, and before
+/// any read succeeded ("no successful read yet").
+fn failing_reads(history: &EndpointHistory) -> Option<Vec<(Option<&RenditionKey>, &FailureRun)>> {
+    if !history.has_successful_read() {
+        return None;
+    }
+    let ladder = history.ladder();
+    let listed: Vec<_> = history
+        .renditions()
+        .filter(|(key, _)| {
+            ladder
+                .baseline()
+                .is_none_or(|baseline| baseline.contains(*key))
+        })
+        .collect();
+    if listed.is_empty() {
+        return ladder.failures().map(|run| vec![(None, run)]);
+    }
+    listed
+        .into_iter()
+        .map(|(key, rendition)| rendition.failures().map(|run| (Some(key), run)))
+        .collect()
+}
+
+/// Whether the availability checks rate `run` a warning or worse: their own rule
+/// ([`judge_run`]), so the endpoint turns unknown exactly when they would warn of its reads,
+/// with no threshold of its own.
+fn warns(run: &FailureRun, thresholds: &Thresholds) -> bool {
+    matches!(
+        judge_run("", run, thresholds).level,
+        Level::Warn | Level::Fail
+    )
 }
 
 #[cfg(test)]

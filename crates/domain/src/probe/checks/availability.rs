@@ -147,7 +147,11 @@ pub(super) fn baseline(history: &EndpointHistory, healthy: &str) -> Verdict {
     }
 }
 
-fn judge_run(what: &str, run: &FailureRun, thresholds: &Thresholds) -> Verdict {
+pub(in crate::probe) fn judge_run(
+    what: &str,
+    run: &FailureRun,
+    thresholds: &Thresholds,
+) -> Verdict {
     let span = secs(run.span());
     let count = run.count;
     let last = &run.last;
