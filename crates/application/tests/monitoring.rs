@@ -1857,3 +1857,48 @@ async fn copy_full_url_fills_no_named_query_value_when_the_profile_is_gone() {
         Err(AppError::NotFound { entity: "endpoint" })
     ));
 }
+
+#[tokio::test]
+async fn copy_full_url_of_another_tenants_endpoint_is_not_found() {
+    let h = harness();
+    h.channels
+        .create(
+            &operator(),
+            create_channel(
+                "Sports 1",
+                vec![spec(
+                    "primary",
+                    &format!(
+                        "https://cdn.example.com/live/{PATH_TOKEN}/master.m3u8?session=abc123"
+                    ),
+                )],
+            ),
+        )
+        .await
+        .unwrap();
+    let endpoint = h
+        .endpoints
+        .list(&viewer(), &EndpointFilter::default(), first_page())
+        .await
+        .unwrap()
+        .items[0]
+        .id();
+    let service =
+        EndpointUrlService::new(h.store.clone(), h.store.clone(), Arc::new(TestRedaction));
+    let shown = "https://cdn.example.com/live/REDACTED/master.m3u8?session=REDACTED";
+    // It fills for the endpoint's own tenant, so only the tenant stops the stranger.
+    assert!(service.full_url(&viewer(), endpoint, shown).await.is_ok());
+
+    let refused = service
+        .full_url(&actor_in(2000, Role::Admin), endpoint, shown)
+        .await;
+    let said = format!("{refused:?}");
+    assert!(
+        matches!(refused, Err(AppError::NotFound { entity: "endpoint" })),
+        "{said}"
+    );
+    assert!(
+        !said.contains(PATH_TOKEN) && !said.contains("abc123"),
+        "{said}"
+    );
+}

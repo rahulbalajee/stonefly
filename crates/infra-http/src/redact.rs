@@ -173,7 +173,8 @@ impl Redaction {
 
 /// The server reads records by the same rules: it fills a recorded URL back from its endpoint's
 /// URL and accepts the fill only when these rules turn it back into the URL recorded
-/// (`stonefly_application::monitoring::fill_url`), so the two cannot drift apart.
+/// (`stonefly_application::monitoring::fill_url`), so a fill they would show otherwise is
+/// refused.
 impl UrlRedaction for Redaction {
     fn redact(&self, url: &Url) -> String {
         self.url(url).0
@@ -1103,6 +1104,32 @@ mod tests {
         assert_eq!(
             fill(&recorded(endpoint), endpoint, &[]),
             Ok(endpoint.to_owned())
+        );
+    }
+
+    #[test]
+    fn a_query_with_more_parts_than_an_endpoint_url_can_hold_is_refused() {
+        use stonefly_domain::monitoring::PlaybackUrl;
+        let endpoint = "https://cdn.example.com/live/master.m3u8?t=abc123";
+        let url = |parts: usize, part: &str| {
+            format!(
+                "https://cdn.example.com/live/v1.m3u8?{}",
+                vec![part; parts].join("&")
+            )
+        };
+        // No endpoint's URL holds more parts than characters, and up to that many still fill.
+        let most = PlaybackUrl::MAX_LEN;
+        assert!(
+            fill(&url(most, "t=REDACTED"), endpoint, &[]) == Ok(url(most, "t=abc123")),
+            "{most} parts not filled"
+        );
+        let refused = fill(&url(most + 1, "t=REDACTED"), endpoint, &[]).map_err(|r| r.to_string());
+        assert!(
+            refused.as_ref().is_err_and(
+                |reason| reason == "has more query parameters than an endpoint's URL can hold"
+            ),
+            "{:?}",
+            refused.map(|filled| filled.len())
         );
     }
 }

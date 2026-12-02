@@ -31,7 +31,8 @@ impl std::fmt::Debug for EndpointUrlService {
 
 impl EndpointUrlService {
     /// `redaction` is the probe agents' (`Redaction::new()` in the fetcher crate): what a fill
-    /// must redact back to.
+    /// must redact back to. It is every endpoint's today; an endpoint that may keep its query
+    /// values needs its own here (ADR 0016).
     pub fn new(
         endpoints: Arc<dyn EndpointRepository>,
         profiles: Arc<dyn AuthProfileRepository>,

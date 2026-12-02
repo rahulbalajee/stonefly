@@ -9,6 +9,7 @@
 pub mod origin;
 
 mod agents;
+mod alerting;
 mod cipher;
 mod monitoring;
 mod status;
@@ -29,6 +30,7 @@ use stonefly_domain::identity::{Email, Tenant, TenantId, TenantSlug, User, UserI
 use uuid::Uuid;
 
 pub use agents::{InMemoryAgentStore, StoredEndpoint};
+pub use alerting::{FakeNotifier, FixedExpectations, InMemoryAlertingStore};
 pub use cipher::FakeCipher;
 pub use monitoring::InMemoryMonitoringStore;
 pub use status::{FakeStatusFeed, InMemoryStatusStore};
