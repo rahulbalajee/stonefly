@@ -26,7 +26,7 @@ use stonefly_domain::monitoring::{
     AllowedHosts, AuthProfileName, ChannelId, Credential, EndpointId, LabelSelector, Labels,
     StaticCredential,
 };
-use stonefly_domain::probe::{CheckKind, CheckResult, Level, Status, Verdict};
+use stonefly_domain::probe::{CheckKind, CheckResult, Level, Severity, Status, Verdict};
 use stonefly_testkit::{
     FakeCipher, FakeStatusFeed, FixedClock, InMemoryMonitoringStore, InMemoryStatusStore,
     SequentialIds,
@@ -97,6 +97,7 @@ fn endpoint(n: u128, channel: u128, name: &str, status: Status, reason: &str) ->
             kind: CheckKind::LiveEdge,
             verdict: Verdict::new(Level::Ok, "9 s behind the live edge"),
             since: at(-600),
+            severity: CheckKind::LiveEdge.default_severity(),
         }],
         stale_after: Some(at(30)),
         generation: Some(1),
@@ -222,6 +223,70 @@ fn first_page() -> PageRequest {
 }
 
 // --- current status ---------------------------------------------------------------------------
+
+fn result(kind: CheckKind, level: Level, severity: Severity) -> CheckResult {
+    CheckResult {
+        kind,
+        verdict: Verdict::new(level, "evidence"),
+        since: at(-60),
+        severity,
+    }
+}
+
+#[tokio::test]
+async fn the_overview_counts_each_rows_active_advisories_and_nothing_else() {
+    let h = harness();
+    // Channel 10: the primary has two active advisories (one a check judged as an advisory by
+    // an override) beside results that are not advisories; the backup has one.
+    let mut primary = endpoint(20, 10, "primary", Status::Up, "all checks pass");
+    primary.checks = vec![
+        result(CheckKind::PlaylistStalled, Level::Warn, Severity::Down),
+        result(CheckKind::TimestampsAhead, Level::Warn, Severity::Advisory),
+        result(CheckKind::WindowShort, Level::Ok, Severity::Advisory),
+        result(CheckKind::LatencyHigh, Level::Unknown, Severity::Advisory),
+        // Promoted: a warning that degrades, not an advisory.
+        result(CheckKind::CadenceIrregular, Level::Warn, Severity::Degraded),
+        // Demoted: a failure shown as an advisory.
+        result(CheckKind::SegmentSlow, Level::Fail, Severity::Advisory),
+    ];
+    let mut backup = endpoint(21, 10, "backup", Status::Down, "manifest_unreachable: 503");
+    backup.checks = vec![
+        result(CheckKind::ManifestUnreachable, Level::Fail, Severity::Down),
+        result(CheckKind::SpecBreach, Level::Warn, Severity::Advisory),
+    ];
+    h.store.add_endpoint(tenant(HOME), primary);
+    h.store.add_endpoint(tenant(HOME), backup);
+
+    let overview = h
+        .service
+        .overview(&actor(HOME), &OverviewFilter::default(), first_page())
+        .await
+        .unwrap();
+    let counted: Vec<(String, u32, Vec<u32>)> = overview
+        .channels
+        .iter()
+        .map(|channel| {
+            (
+                channel.channel.name.clone(),
+                channel.advisory_count,
+                channel.endpoints.iter().map(|e| e.advisory_count).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        counted,
+        [
+            ("Sports 1".to_owned(), 3, vec![2, 1]),
+            ("Sports 2".to_owned(), 0, vec![0]),
+        ]
+    );
+    // The count changes neither the status nor the reason.
+    assert_eq!(overview.channels[0].channel.status, Status::Down);
+    assert_eq!(
+        overview.channels[0].reason,
+        "backup: manifest_unreachable: 503"
+    );
+}
 
 #[tokio::test]
 async fn the_overview_explains_each_channel_by_its_worst_endpoint_with_fresh_measures_and_strips() {

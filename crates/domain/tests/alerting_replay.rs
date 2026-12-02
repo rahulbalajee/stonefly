@@ -39,8 +39,8 @@ use stonefly_domain::alerting::{
     default_rules,
 };
 use stonefly_domain::probe::{
-    CheckSet, EndpointState, FailureKind, FetchFailure, Observations, ReadOutcome, RenditionRead,
-    Status, Thresholds, channel_status,
+    CheckSet, EndpointState, FailureKind, FetchFailure, Judging, Observations, ReadOutcome,
+    RenditionRead, Status, Thresholds, channel_status,
 };
 use support::sim::{Origin, Pacing, Slow, Spread, agent_reads_through, batches};
 use support::{plus, ts};
@@ -144,7 +144,7 @@ fn replay(session: &Session, model: Loop) -> Replayed {
     for report in &reports {
         let arrives = ingest_at(report);
         tick(arrives, known_to, &mut rules, &mut mint);
-        for change in endpoint.apply(report, &checks, &thresholds) {
+        for change in endpoint.apply(report, &Judging::new(&checks, &thresholds)) {
             statuses.push(change.to);
             let facts = ChannelFacts {
                 status: channel_status([change.to]),

@@ -17,7 +17,7 @@ use stonefly_application::status::{
     TimelineCell, TimelineResolution,
 };
 use stonefly_domain::monitoring::{ChannelId, EndpointId, LabelSelector};
-use stonefly_domain::probe::{CheckResult, Level, Status};
+use stonefly_domain::probe::{CheckResult, Level, Severity, Status};
 use stonefly_domain::{ValidationError, ValidationErrors, Validator};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -30,7 +30,9 @@ use crate::problems::{GetProblems, HistoryProblems, ListProblems};
 use crate::records::{self, FailureDto, LadderReadDto, RenditionReadDto, RequestRecordDto};
 use crate::state::AppState;
 
-/// A judged status. `unknown`: nothing to judge by (no recent reads, or not yet).
+/// A judged status. `down`: viewers cannot watch. `degraded`: viewers can watch, but some are
+/// affected now or soon. `up`: no check that affects viewers finds anything (advisories may
+/// stand). `unknown`: nothing to judge by (no recent reads, or not yet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 #[schema(as = Status)]
@@ -74,7 +76,8 @@ impl From<ChangeSource> for ChangeSourceDto {
     }
 }
 
-/// A check's verdict: `fail` makes the endpoint down, `warn` degraded.
+/// A check's own measurement. What a `warn` or a `fail` does to the endpoint is the check's
+/// `severity`.
 #[derive(Debug, Clone, Copy, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 #[schema(as = CheckLevel)]
@@ -92,6 +95,30 @@ impl From<Level> for LevelDto {
             Level::Unknown => Self::Unknown,
             Level::Warn => Self::Warn,
             Level::Fail => Self::Fail,
+        }
+    }
+}
+
+/// The worst status a check's findings may cause. `down`: a `fail` makes the endpoint down
+/// (viewers cannot watch), a `warn` degraded. `degraded`: a `fail` or a `warn` makes it degraded
+/// (viewers can watch, but some are affected now or soon). `advisory`: worth knowing, harmless
+/// to playback today; a `warn` or a `fail` is an advisory, which never changes the status, its
+/// reason or its version, and never notifies.
+#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = CheckSeverity)]
+pub(crate) enum SeverityDto {
+    Down,
+    Degraded,
+    Advisory,
+}
+
+impl From<Severity> for SeverityDto {
+    fn from(severity: Severity) -> Self {
+        match severity {
+            Severity::Down => Self::Down,
+            Severity::Degraded => Self::Degraded,
+            Severity::Advisory => Self::Advisory,
         }
     }
 }
@@ -148,6 +175,9 @@ pub(crate) struct EndpointOverviewDto {
     /// without reload rounds, or one the rollup has not reached that is older than
     /// `strip_provisional_from`. The first cell starts at the overview's `strip_start`.
     strip: Vec<Option<StatusDto>>,
+    /// Its active advisories: checks of `advisory` severity that warn or fail. They never
+    /// change the status; the stream page lists them.
+    advisory_count: u32,
 }
 
 impl From<EndpointOverview> for EndpointOverviewDto {
@@ -168,6 +198,7 @@ impl From<EndpointOverview> for EndpointOverviewDto {
                 .into_iter()
                 .map(|cell| cell.map(StatusDto::from))
                 .collect(),
+            advisory_count: endpoint.advisory_count,
         }
     }
 }
@@ -189,6 +220,8 @@ pub(crate) struct ChannelOverviewDto {
     version: i64,
     /// The worst endpoint's name and reason, `primary: playlist_stalled: ...`.
     reason: String,
+    /// The active advisories of all its endpoints. They never change the status.
+    advisory_count: u32,
     endpoints: Vec<EndpointOverviewDto>,
 }
 
@@ -203,6 +236,7 @@ impl From<ChannelOverview> for ChannelOverviewDto {
             since: channel.since,
             version: channel.version,
             reason: overview.reason,
+            advisory_count: overview.advisory_count,
             endpoints: overview
                 .endpoints
                 .into_iter()
@@ -270,6 +304,8 @@ pub(crate) struct CheckDto {
     /// `manifest_unreachable`, `playlist_stalled`, `live_edge`, `segment_slow` and so on.
     kind: String,
     level: LevelDto,
+    /// What its `warn` or `fail` does to the endpoint, as it was judged.
+    severity: SeverityDto,
     /// The evidence, in words.
     summary: String,
     /// The rendition it is about, when it is about one.
@@ -284,6 +320,7 @@ impl From<CheckResult> for CheckDto {
         Self {
             kind: check.kind.as_str().to_owned(),
             level: check.verdict.level.into(),
+            severity: check.severity.into(),
             summary: check.verdict.summary,
             rendition: check.verdict.rendition.map(|key| key.as_str().to_owned()),
             since: check.since,

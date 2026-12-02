@@ -149,6 +149,29 @@ export interface paths {
         patch: operations["updateEndpoint"];
         trace?: never;
     };
+    "/api/v1/endpoints/{id}/full-url": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * The full URL of a request in this endpoint's request log: each piece redaction hid is put
+         *     back from the endpoint's own URL, at the same place, at view time. Records keep only the
+         *     redacted URL. A URL of another host, a redacted piece the endpoint's URL does not hold at
+         *     that place, or a query value the auth profile sets (its credential is write-only) is
+         *     refused with 422 on `url`, naming the part by position; nothing is guessed.
+         */
+        post: operations["fillEndpointUrl"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/endpoints/{id}/polls": {
         parameters: {
             query?: never;
@@ -582,6 +605,11 @@ export interface components {
         };
         /** @description A channel in the overview: the worst status of its endpoints. */
         ChannelOverview: {
+            /**
+             * Format: int32
+             * @description The active advisories of all its endpoints. They never change the status.
+             */
+            advisory_count: number;
             endpoints: components["schemas"]["EndpointOverview"][];
             /** Format: uuid */
             id: string;
@@ -642,6 +670,8 @@ export interface components {
             level: components["schemas"]["CheckLevel"];
             /** @description The rendition it is about, when it is about one. */
             rendition?: string | null;
+            /** @description What its `warn` or `fail` does to the endpoint, as it was judged. */
+            severity: components["schemas"]["CheckSeverity"];
             /**
              * Format: date-time
              * @description Since when it has this level, RFC 3339, UTC.
@@ -651,10 +681,20 @@ export interface components {
             summary: string;
         };
         /**
-         * @description A check's verdict: `fail` makes the endpoint down, `warn` degraded.
+         * @description A check's own measurement. What a `warn` or a `fail` does to the endpoint is the check's
+         *     `severity`.
          * @enum {string}
          */
         CheckLevel: "ok" | "unknown" | "warn" | "fail";
+        /**
+         * @description The worst status a check's findings may cause. `down`: a `fail` makes the endpoint down
+         *     (viewers cannot watch), a `warn` degraded. `degraded`: a `fail` or a `warn` makes it degraded
+         *     (viewers can watch, but some are affected now or soon). `advisory`: worth knowing, harmless
+         *     to playback today; a `warn` or a `fail` is an advisory, which never changes the status, its
+         *     reason or its version, and never notifies.
+         * @enum {string}
+         */
+        CheckSeverity: "down" | "degraded" | "advisory";
         CreateAuthProfile: {
             /**
              * @description The hosts the credential may be sent to, 1 to 50: exact host names (`cdn.example.com`)
@@ -833,6 +873,12 @@ export interface components {
         };
         /** @description An endpoint in the overview. */
         EndpointOverview: {
+            /**
+             * Format: int32
+             * @description Its active advisories: checks of `advisory` severity that warn or fail. They never
+             *     change the status; the stream page lists them.
+             */
+            advisory_count: number;
             /** @description A disabled endpoint is not probed; it stays `unknown`. */
             enabled: boolean;
             /** Format: uuid */
@@ -919,6 +965,15 @@ export interface components {
             field: string;
             /** @description The rule it broke, in words an operator can act on. Never echoes a secret. */
             reason: string;
+        };
+        /** @description The URL with every redacted piece put back. */
+        FullUrl: {
+            url: string;
+        };
+        /** @description A URL of an endpoint's request log, as the log shows it. */
+        FullUrlRequest: {
+            /** @description The URL as recorded, with `REDACTED` where redaction hid a piece. */
+            url: string;
         };
         /** @description A read of the ladder (the multivariant playlist). */
         LadderRead: {
@@ -1309,7 +1364,9 @@ export interface components {
             message: string;
         };
         /**
-         * @description A judged status. `unknown`: nothing to judge by (no recent reads, or not yet).
+         * @description A judged status. `down`: viewers cannot watch. `degraded`: viewers can watch, but some are
+         *     affected now or soon. `up`: no check that affects viewers finds anything (advisories may
+         *     stand). `unknown`: nothing to judge by (no recent reads, or not yet).
          * @enum {string}
          */
         Status: "up" | "degraded" | "down" | "unknown";
@@ -2951,6 +3008,96 @@ export interface operations {
                 };
             };
             /** @description One or more inputs break a rule; `errors` lists each field with its reason. For an endpoint this includes a URL whose host its auth profile does not allow (`source.url`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    fillEndpointUrl: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Endpoint id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FullUrlRequest"];
+            };
+        };
+        responses: {
+            /** @description The URL filled back */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FullUrl"];
+                };
+            };
+            /** @description The body is not JSON, or a query parameter does not parse */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller lacks the permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The body is not `application/json` */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The URL cannot be filled exactly from the endpoint's URL (`validation_failed` on `url`, naming the part by position): another host, a redacted piece the endpoint's URL does not hold at that place, or a value the auth profile sets */
             422: {
                 headers: {
                     [name: string]: unknown;

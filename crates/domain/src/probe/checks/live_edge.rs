@@ -8,15 +8,17 @@ use crate::probe::{
     Thresholds, TimelineReset, Verdict,
 };
 
-/// How far the live edge (the end of the newest segment) sits behind the wall clock, and
-/// whether that distance is growing.
+/// Whether the live edge (the end of the newest segment) is falling behind the wall clock.
 ///
 /// A steady lag is latency, not a fault: contribution, encoder and packager together give a
 /// constant 20 to 30 s on healthy streams. The check fails only when the lag is above 3
 /// segment durations and has risen from its floor by more than the playlist's staleness can
-/// explain (the origin receives segments slower than real time); a steady lag above 6 segment
-/// durations warns. Ported from the NOC console's egress rule and `live-stream-health.py`, with
-/// growth measured differently (see [`Growth`] and ADR 0012).
+/// explain (the origin receives segments slower than real time). Ported from the NOC console's
+/// egress rule and `live-stream-health.py`, with growth measured differently (see [`Growth`]
+/// and ADR 0012). The rule's two warnings are checks of their own, advisories by default: a
+/// lag held steady above 6 segment durations is [`super::LatencyHigh`], timestamps ahead of the
+/// clock [`super::TimestampsAhead`]. Splitting them lets a probe profile promote either one
+/// without promoting "falling behind".
 ///
 /// A new timeline is measured afresh: after a sequence restart, and after a timeline break the
 /// playlist signals across which its timestamps jump by more than the growth margin (an encoder
@@ -39,38 +41,93 @@ impl Check for LiveEdge {
 
     fn evaluate(&self, history: &EndpointHistory, thresholds: &Thresholds) -> Verdict {
         per_rendition(history, "no successful read yet", |rendition| {
-            let snapshot = rendition.latest()?;
-            if snapshot.ended {
-                return Some(Verdict::unknown("stream ended"));
-            }
-            let verdict = match rendition.latest_lag()? {
-                LagReading::NoTimestamps => Verdict::unknown(
-                    "no EXT-X-PROGRAM-DATE-TIME, so the live edge cannot be measured",
-                ),
-                LagReading::ClockUntrusted { offset: None } => {
-                    Verdict::unknown("the agent's clock offset is not measured yet")
-                }
-                LagReading::ClockUntrusted {
-                    offset: Some(offset),
-                } => {
-                    let off = secs(*offset);
-                    Verdict::unknown(format!(
-                        "the agent's clock is {off:.1} s off the server's, so the live edge is \
-                         not judged"
-                    ))
-                }
-                LagReading::Measured { at, lag } => judge(
-                    rendition.lag_samples(),
-                    *at,
-                    secs(*lag),
-                    snapshot,
+            Some(match lag_of(rendition)? {
+                Err(unknown) => unknown,
+                Ok(lag) => judge(
+                    &Shape::measure(rendition, &lag, thresholds),
+                    &lag,
                     rendition.timeline_reset(),
-                    standing_still(rendition, snapshot, thresholds),
                     thresholds,
                 ),
-            };
-            Some(verdict)
+            })
         })
+    }
+}
+
+/// A rendition's newest live-edge lag, as the checks that read it measure it.
+pub(super) struct Lag<'a> {
+    pub(super) snapshot: &'a RenditionSnapshot,
+    /// When the read that measured it completed.
+    pub(super) at: Timestamp,
+    /// In seconds: the read's completion minus the end of the newest segment, negative when
+    /// the playlist's timestamps run ahead of the clock.
+    pub(super) lag: f64,
+}
+
+/// The rendition's newest lag, or the unknown verdict that says why there is none: what
+/// `live_edge`, `timestamps_ahead` and `latency_high` all start from, so they agree on when the
+/// lag can be judged. `None` before a read has given a lag reading.
+pub(super) fn lag_of(rendition: &RenditionHistory) -> Option<Result<Lag<'_>, Verdict>> {
+    let snapshot = rendition.latest()?;
+    if snapshot.ended {
+        return Some(Err(Verdict::unknown("stream ended")));
+    }
+    Some(match rendition.latest_lag()? {
+        LagReading::NoTimestamps => Err(Verdict::unknown(
+            "no EXT-X-PROGRAM-DATE-TIME, so the live edge cannot be measured",
+        )),
+        LagReading::ClockUntrusted { offset: None } => Err(Verdict::unknown(
+            "the agent's clock offset is not measured yet",
+        )),
+        LagReading::ClockUntrusted {
+            offset: Some(offset),
+        } => {
+            let off = secs(*offset);
+            Err(Verdict::unknown(format!(
+                "the agent's clock is {off:.1} s off the server's, so the live edge is not \
+                 judged"
+            )))
+        }
+        LagReading::Measured { at, lag } => Ok(Lag {
+            snapshot,
+            at: *at,
+            lag: secs(*lag),
+        }),
+    })
+}
+
+/// What a rendition's lags show around its newest one: the trend over the trend window,
+/// whether the lag grew beyond what staleness explains, and how long the playlist has stood
+/// still past the stall warning. `live_edge` and `latency_high` judge from the same shape, so
+/// "steady" means the same to both.
+pub(super) struct Shape {
+    pub(super) trend: Trend,
+    pub(super) growth: Option<Growth>,
+    pub(super) still: Option<f64>,
+    /// The typical segment duration, in seconds, the lag is measured in.
+    pub(super) segment: f64,
+}
+
+impl Shape {
+    pub(super) fn measure(
+        rendition: &RenditionHistory,
+        lag: &Lag<'_>,
+        thresholds: &Thresholds,
+    ) -> Self {
+        let samples = rendition.lag_samples();
+        let segment = lag.snapshot.segment_seconds();
+        Self {
+            trend: Trend::measure(samples, lag.at, lag.lag, segment, thresholds),
+            growth: Growth::measure(
+                samples,
+                lag.at,
+                segment,
+                lag.snapshot.target_duration,
+                thresholds,
+            ),
+            still: standing_still(rendition, lag.snapshot, thresholds),
+            segment,
+        }
     }
 }
 
@@ -92,24 +149,16 @@ fn standing_still(
 }
 
 fn judge(
-    samples: &VecDeque<LagSample>,
-    now: Timestamp,
-    lag: f64,
-    snapshot: &RenditionSnapshot,
+    shape: &Shape,
+    lag: &Lag<'_>,
     reset: Option<&TimelineReset>,
-    still: Option<f64>,
     thresholds: &Thresholds,
 ) -> Verdict {
-    let segment = snapshot.segment_seconds();
-    let Trend {
-        known,
-        min,
-        max,
-        span,
-    } = Trend::measure(samples, now, lag, segment, thresholds);
-    let growth = Growth::measure(samples, now, segment, snapshot.target_duration, thresholds);
+    let (now, lag) = (lag.at, lag.lag);
+    let segment = shape.segment;
+    let known = shape.trend.known;
     let behind = thresholds.lag_behind_segments * segment;
-    if let Some(Growth { floor, floor_ago }) = growth
+    if let Some(Growth { floor, floor_ago }) = shape.growth
         && lag > behind
         && known
     {
@@ -125,36 +174,19 @@ fn judge(
              or growing (stall){}",
             afresh_since(reset, now, segment, thresholds)
         ))
-    } else if lag > thresholds.lag_steady_warn_segments * segment {
-        Verdict::warn(match still {
-            Some(still) => format!(
-                "live edge {lag:.0} s behind real time and rising: the playlist has listed no \
-                 new segment for {still:.0} s (judged by playlist_stalled)"
-            ),
-            None => format!(
-                "live edge {lag:.0} s behind real time and steady ({min:.0} to {max:.0} s over \
-                 the last {span:.0} s): unusually high latency on the contribution path, not \
-                 seen growing at new segments"
-            ),
-        })
     } else if lag > behind {
-        Verdict::ok(match still {
+        Verdict::ok(match shape.still {
             Some(still) => format!(
                 "live edge {lag:.0} s behind real time while the playlist has listed no new \
                  segment for {still:.0} s (judged by playlist_stalled)"
             ),
             None => format!("live edge {lag:.0} s behind real time, steady: pipeline latency"),
         })
-    } else if lag < -(thresholds.lag_ahead_segments * segment) {
-        let ahead = -lag;
-        Verdict::warn(format!(
-            "playlist timestamps run {ahead:.0} s ahead of the clock: the encoder's timeline is \
-             ahead of real time, which shifts ad cue timing and DVR positions"
-        ))
     } else if lag < 0.0 {
         let ahead = -lag;
         Verdict::ok(format!(
-            "playlist timestamps {ahead:.0} s ahead of the clock, within one segment"
+            "live edge not behind real time: playlist timestamps {ahead:.0} s ahead of the \
+             clock (judged by timestamps_ahead)"
         ))
     } else {
         Verdict::ok(format!(
@@ -212,11 +244,11 @@ fn afresh_since(
 /// steady, and its range. Fewer earlier samples than the minimum, or a span shorter than the
 /// minimum, means nothing can be said yet.
 #[derive(Debug, Clone, Copy)]
-struct Trend {
-    known: bool,
-    min: f64,
-    max: f64,
-    span: f64,
+pub(super) struct Trend {
+    pub(super) known: bool,
+    pub(super) min: f64,
+    pub(super) max: f64,
+    pub(super) span: f64,
 }
 
 impl Trend {
@@ -290,7 +322,7 @@ impl Trend {
 /// playlist that stops advancing produces no such read, which leaves stalls to
 /// `playlist_stalled`.
 #[derive(Debug, Clone, Copy)]
-struct Growth {
+pub(super) struct Growth {
     floor: f64,
     floor_ago: f64,
 }

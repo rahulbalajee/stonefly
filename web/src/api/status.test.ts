@@ -34,6 +34,7 @@ function page(status: ChannelOverview["status"], version: number): StatusOvervie
         status,
         version,
         reason: "primary: x",
+        advisory_count: 0,
         endpoints: [],
       },
     ],

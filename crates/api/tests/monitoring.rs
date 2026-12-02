@@ -23,11 +23,13 @@ use stonefly_api::{
 use stonefly_application::agents::{AgentDirectory, ProbeTestService};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::monitoring::{
-    AuthProfileService, ChannelService, EndpointService, ProbeProfileService, RecordScrubber,
+    AuthProfileService, ChannelService, EndpointService, EndpointUrlService, ProbeProfileService,
+    RecordScrubber,
 };
 use stonefly_application::status::{EventSettings, StatusEvents, StatusService, StatusSettings};
 use stonefly_domain::identity::{Actor, Role, TenantId, UserId};
 use stonefly_domain::monitoring::EndpointId;
+use stonefly_infra_http::Redaction;
 use stonefly_testkit::{
     FakeCipher, FakeStatusFeed, FixedClock, InMemoryAgentStore, InMemoryIdentityStore,
     InMemoryMonitoringStore, InMemoryStatusStore, SequentialIds,
@@ -98,6 +100,11 @@ impl Api {
                 self.store.clone(),
                 self.clock.clone(),
                 self.ids.clone(),
+            )),
+            endpoint_urls: Arc::new(EndpointUrlService::new(
+                self.store.clone(),
+                self.store.clone(),
+                Arc::new(Redaction::new()),
             )),
             auth_profiles: Arc::new(AuthProfileService::new(
                 self.store.clone(),
@@ -1176,6 +1183,185 @@ async fn deleting_a_profile_in_use_is_409() {
     assert!(api.store.audit_entries().len() >= 2);
 }
 
+// --- copy full URL ----------------------------------------------------------------------------
+
+/// A JWT-shaped path token, in pieces so no source line holds one.
+const PATH_TOKEN: &str = concat!(
+    "eyJ",
+    "hbGciOiJIUzI1NiJ9",
+    ".",
+    "eyJ",
+    "zdWIiOiJ4In0",
+    ".",
+    "c2lnbmF0dXJlLXZhbHVl"
+);
+
+/// The id of the one endpoint of a new channel, whose URL holds `PATH_TOKEN` in its path and a
+/// query value, with the auth profile given.
+async fn endpoint_with_tokens(api: &Api, auth_profile_id: Option<&str>) -> String {
+    let mut endpoint = json!({
+        "name": "primary",
+        "source": {
+            "kind": "static",
+            "url": format!("https://cdn.example.com/job1/{PATH_TOKEN}/master.m3u8?t=stale-copy-value"),
+        },
+    });
+    if let Some(id) = auth_profile_id {
+        endpoint["auth_profile_id"] = json!(id);
+    }
+    let (response, body) = api
+        .send(
+            "POST",
+            "/api/v1/channels",
+            Some(json!({ "name": "Sports 1", "endpoints": [endpoint] })),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED, "{body}");
+    let channel = body["id"].as_str().unwrap();
+    let (_, endpoints) = api
+        .send(
+            "GET",
+            &format!("/api/v1/endpoints?channel_id={channel}"),
+            None,
+        )
+        .await;
+    endpoints["items"][0]["id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn copy_full_url_fills_a_request_log_url_from_the_endpoint_url() {
+    let api = Api::new();
+    let id = endpoint_with_tokens(&api, None).await;
+    let path = format!("/api/v1/endpoints/{id}/full-url");
+
+    // A rendition the ladder lists relative to the endpoint's URL, as its record shows it. A
+    // viewer may: it reads the endpoint's URL whole anyway (owner decision 9).
+    let shown = "https://cdn.example.com/job1/REDACTED/720p/index.m3u8";
+    let (response, body, _) = api
+        .call(
+            Role::Viewer,
+            request("POST", &path, Some(json!({ "url": shown }))),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({ "url": format!("https://cdn.example.com/job1/{PATH_TOKEN}/720p/index.m3u8") })
+    );
+
+    // The endpoint's own request, with its query value.
+    let (_, body) = api
+        .send(
+            "POST",
+            &path,
+            Some(json!({ "url": "https://cdn.example.com/job1/REDACTED/master.m3u8?t=REDACTED" })),
+        )
+        .await;
+    assert_eq!(
+        body["url"],
+        format!("https://cdn.example.com/job1/{PATH_TOKEN}/master.m3u8?t=stale-copy-value")
+    );
+}
+
+#[tokio::test]
+async fn copy_full_url_refuses_what_its_endpoint_url_does_not_hold_and_says_where() {
+    let api = Api::new();
+    let (_, profile) = api
+        .send("POST", "/api/v1/auth-profiles", Some(profile_body("Token")))
+        .await;
+    let id = endpoint_with_tokens(&api, profile["id"].as_str()).await;
+    let path = format!("/api/v1/endpoints/{id}/full-url");
+
+    for (shown, reason) in [
+        (
+            "https://edge.example.com/job1/REDACTED/720p/index.m3u8",
+            "is not on the scheme, host and port of the endpoint's URL",
+        ),
+        (
+            "https://cdn.example.com/other/REDACTED/720p/index.m3u8",
+            "has a redacted piece in path segment 2",
+        ),
+        // The auth profile sets `t`: on the wire its value is the credential's, never shown,
+        // whatever old value the endpoint's URL still holds.
+        (
+            "https://cdn.example.com/job1/REDACTED/master.m3u8?t=REDACTED",
+            "has query parameter 1, which the auth profile sets",
+        ),
+    ] {
+        let (response, body, text) = api
+            .call(
+                Role::Viewer,
+                request("POST", &path, Some(json!({ "url": shown }))),
+            )
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}"
+        );
+        assert_eq!(problem_code(&body), "validation_failed");
+        assert_eq!(body["errors"][0]["field"], "url");
+        assert!(
+            body["errors"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with(reason),
+            "{body}"
+        );
+        for secret in [PATH_TOKEN, "stale-copy-value", SECRET] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+
+    let unknown = format!("/api/v1/endpoints/{}/full-url", Uuid::from_u128(7));
+    let (response, body) = api
+        .send(
+            "POST",
+            &unknown,
+            Some(json!({ "url": "https://cdn.example.com/a.m3u8" })),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn another_tenant_cannot_copy_a_full_url_and_gets_404() {
+    let api = Api::new();
+    let id = endpoint_with_tokens(&api, None).await;
+    let path = format!("/api/v1/endpoints/{id}/full-url");
+    let stranger = Actor::new(
+        TenantId::from_uuid(Uuid::from_u128(0xcccc)),
+        UserId::from_uuid(Uuid::from_u128(0xdddd)),
+        Role::Viewer,
+    );
+
+    // Each URL fills for the endpoint's own tenant, so only the tenant stops the stranger.
+    for shown in [
+        "https://cdn.example.com/job1/REDACTED/720p/index.m3u8",
+        "https://cdn.example.com/job1/REDACTED/master.m3u8?t=REDACTED",
+    ] {
+        let (own, _, text) = api
+            .call(
+                Role::Viewer,
+                request("POST", &path, Some(json!({ "url": shown }))),
+            )
+            .await;
+        assert_eq!(own.status(), StatusCode::OK, "{text}");
+
+        let (response, body, text) = api
+            .call_as(
+                stranger.clone(),
+                request("POST", &path, Some(json!({ "url": shown }))),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{text}");
+        assert_eq!(problem_code(&body), "not_found");
+        for secret in [PATH_TOKEN, "stale-copy-value"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+}
+
 // --- probe profiles and the document ----------------------------------------------------------
 
 #[tokio::test]
@@ -1200,6 +1386,7 @@ async fn the_openapi_document_describes_the_new_routes_and_write_only_secrets() 
         ("/api/v1/channels/{id}", &["get", "patch", "delete"][..]),
         ("/api/v1/endpoints", &["get", "post"][..]),
         ("/api/v1/endpoints/{id}", &["get", "patch", "delete"][..]),
+        ("/api/v1/endpoints/{id}/full-url", &["post"][..]),
         ("/api/v1/auth-profiles", &["get", "post"][..]),
         (
             "/api/v1/auth-profiles/{id}",

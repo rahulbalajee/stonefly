@@ -485,6 +485,34 @@ export function applySaved(
   }
 }
 
+/**
+ * When a save comes back: the operator's draft as it is now, on top of what the save recorded
+ * (`saved`), if they changed it while the save was on its way; null when they changed nothing.
+ * `sent` is the draft the save was planned from. Endpoints the save wrote take the id and
+ * version it returned, so the next save updates them rather than creating them again; the rest
+ * is the operator's, and the next plan sends what still differs from `saved.base`.
+ */
+export function streamEditsMadeWhileSaving(
+  saved: SaveState,
+  sent: StreamDraft,
+  current: StreamDraft,
+): SaveState | null {
+  if (JSON.stringify(sent) === JSON.stringify(current)) return null;
+  const recorded = new Map(saved.draft.endpoints.map((endpoint) => [endpoint.key, endpoint]));
+  return {
+    ...saved,
+    draft: {
+      ...current,
+      endpoints: current.endpoints.map((endpoint) => {
+        const written = recorded.get(endpoint.key);
+        return written === undefined
+          ? endpoint
+          : { ...endpoint, id: written.id, version: written.version };
+      }),
+    },
+  };
+}
+
 /** The operator's value where they changed it, the latest value where they did not. */
 function pick<T>(mine: T, original: T, theirs: T, same: (a: T, b: T) => boolean): T {
   return same(mine, original) ? theirs : mine;

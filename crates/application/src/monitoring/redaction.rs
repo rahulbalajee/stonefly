@@ -1,6 +1,8 @@
 //! Scrubbing an endpoint's secret values out of what its agents reported: at ingestion, before
 //! it is stored ([`IngestScrubber`], ADR 0015), and again before a public read returns it
-//! ([`RecordScrubber`]).
+//! ([`RecordScrubber`]). And the way back for one URL at a time: [`fill_url`] puts the pieces
+//! redaction hid in a recorded URL back from the endpoint's own URL, when an operator asks for
+//! it ("Copy full URL"), so records never need to keep them.
 //!
 //! The agent's fetcher redacts and scrubs every record it sends (ADR 0016), so this is the
 //! second line, for an agent that missed one: an older or faulty build, or a field its scrub
@@ -22,11 +24,12 @@ use jiff::{SignedDuration, Timestamp};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use stonefly_domain::identity::TenantId;
-use stonefly_domain::monitoring::{AuthProfileId, Credential, EndpointId};
+use stonefly_domain::monitoring::{AuthProfileId, Credential, EndpointId, PlaybackUrl};
+use url::Url;
 
 use super::ProbeSecrets;
 use crate::AppError;
-use crate::ports::{AuthProfileRepository, Cipher, Clock};
+use crate::ports::{AuthProfileRepository, Cipher, Clock, UrlRedaction};
 
 /// What a secret value is replaced with: the word the agent's own redaction uses.
 pub const REDACTED: &str = "REDACTED";
@@ -213,6 +216,291 @@ fn percent_encoded(value: &str, space_as_plus: bool) -> String {
         }
     }
     out
+}
+
+/// Why a URL of an endpoint's records was not filled back from the endpoint's URL. Each names
+/// the part that stopped it by its position, never by its text: the URL shown may hold a value
+/// redaction missed, and the endpoint's URL holds the secrets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum FillRefused {
+    #[error("is not a URL")]
+    NotAUrl,
+    /// Another scheme, host or port: no piece of it comes from the endpoint's URL.
+    #[error(
+        "is not on the scheme, host and port of the endpoint's URL, so none of its pieces come \
+         from there"
+    )]
+    OtherOrigin,
+    /// The path segment at this position (1 is the first after the host) holds a redacted
+    /// piece the endpoint's URL does not hold at the same place.
+    #[error(
+        "has a redacted piece in path segment {0} that does not line up with the endpoint's URL"
+    )]
+    Path(usize),
+    /// The query parameter at this position (from 1) is one the auth profile's credential
+    /// sets: a credential's values are never shown.
+    #[error(
+        "has query parameter {0}, which the auth profile sets and whose values are never shown"
+    )]
+    Credential(usize),
+    /// The query parameter at this position (from 1) holds a redacted value the endpoint's URL
+    /// carries no one value for.
+    #[error("has a redacted value in query parameter {0} that the endpoint's URL does not carry")]
+    Query(usize),
+    /// More query parameters than an endpoint's URL can hold: it is at most
+    /// [`PlaybackUrl::MAX_LEN`] characters long, so it has no more parts than that.
+    #[error("has more query parameters than an endpoint's URL can hold")]
+    TooManyQueryParts,
+    /// It would fill to more than it and the endpoint's query hold together. A record puts each
+    /// hidden piece of the endpoint's query back once, so only a query that asks for the same
+    /// piece over and over grows past that.
+    #[error("would fill to more than it and the endpoint's query hold together")]
+    TooLong,
+    /// What the pieces make would not redact back to the URL shown: it was changed after it
+    /// was recorded, or a piece only a scrub hid sits in it.
+    #[error("cannot be filled back exactly from the endpoint's URL")]
+    NotExact,
+}
+
+/// `shown`, a URL as an endpoint's records show it, with each piece redaction hid put back from
+/// `endpoint`, the endpoint's own URL, at view time: the records keep only the redacted form
+/// (owner decision 20). `credential_query_names` are the query parameters the endpoint's auth
+/// profile sets, `None` when they are not known.
+///
+/// A piece comes back only from the place in the endpoint's URL that holds it, never from a
+/// guess:
+///
+/// - The scheme, host and port must be the endpoint's: a redirect to an edge has pieces of its
+///   own.
+/// - A path segment holding `REDACTED` takes the endpoint's segment at the same position, when
+///   every segment up to the last one filled is the endpoint's as redacted. A URL relative to
+///   the endpoint's keeps its directory, so a ladder's renditions and their segments are filled
+///   too. The endpoint's last segment, its file name, is replaced in every URL relative to it,
+///   so it comes back only into the endpoint's URL itself, segment for segment.
+/// - A query part holding `REDACTED` takes the endpoint's whole query when the query shown is
+///   that query as redacted, and otherwise the one part of the endpoint's query that redacts the
+///   same way. A part whose name the credential sets is refused: the credential replaces it on
+///   the wire (and an endpoint's URL may still hold an old value), and its values are
+///   write-only. The caller chooses the text, so the work stays linear in it and the answer is
+///   bounded by it: the endpoint's query is indexed once, each part shown is one lookup, a query
+///   of more parts than an endpoint's URL can hold is refused before any is read, and one that
+///   would fill to more than it and the endpoint's query hold together is refused as it grows.
+/// - Last, `redaction`, the agent's own rules, must turn the result back into `shown`, exactly.
+///   A result they would show otherwise is refused: a piece hidden by a scrub (a credential's
+///   value found in a path), text that is not what a record holds, or a change to the rules
+///   this function did not follow. One they show the same way passes, whatever its hidden
+///   places hold.
+///
+/// What no rule can see: a URL that a ladder lists with a token of its own, at a place where the
+/// endpoint's URL holds one that redacts the same way, gets the endpoint's. Only a record of the
+/// hidden values could tell, and keeping none is the point, so the console says where the hidden
+/// pieces of a copy came from.
+pub fn fill_url(
+    shown: &str,
+    endpoint: &Url,
+    credential_query_names: Option<&[String]>,
+    redaction: &dyn UrlRedaction,
+) -> Result<Url, FillRefused> {
+    let recorded = Url::parse(shown).map_err(|_| FillRefused::NotAUrl)?;
+    if recorded.scheme() != endpoint.scheme()
+        || recorded.host_str() != endpoint.host_str()
+        || recorded.port() != endpoint.port()
+    {
+        return Err(FillRefused::OtherOrigin);
+    }
+    if recorded
+        .query()
+        .is_some_and(|query| query_parts(query).nth(PlaybackUrl::MAX_LEN).is_some())
+    {
+        return Err(FillRefused::TooManyQueryParts);
+    }
+    let redacted = Url::parse(&redaction.redact(endpoint)).map_err(|_| FillRefused::NotExact)?;
+    let path = fill_path(recorded.path(), endpoint.path(), redacted.path())?;
+    let query = recorded
+        .query()
+        .map(|query| {
+            fill_query(
+                query,
+                endpoint.query().unwrap_or_default(),
+                redacted.query().unwrap_or_default(),
+                credential_query_names,
+            )
+        })
+        .transpose()?;
+    let mut filled = format!(
+        "{}://{}",
+        recorded.scheme(),
+        recorded.host_str().unwrap_or_default()
+    );
+    if let Some(port) = recorded.port() {
+        filled.push_str(&format!(":{port}"));
+    }
+    filled.push_str(&path);
+    if let Some(query) = query {
+        filled.push('?');
+        filled.push_str(&query);
+    }
+    let filled = Url::parse(&filled).map_err(|_| FillRefused::NotExact)?;
+    if redaction.redact(&filled) != shown {
+        return Err(FillRefused::NotExact);
+    }
+    Ok(filled)
+}
+
+/// The recorded path with its redacted segments taken from the endpoint's path, segment for
+/// segment (see [`fill_url`]). `redacted` is the endpoint's path as records show it, which has
+/// as many segments: redaction keeps every `/`. Were that ever not so, the pieces taken here
+/// would not redact back, and [`fill_url`]'s last check would refuse them.
+fn fill_path(recorded: &str, endpoint: &str, redacted: &str) -> Result<String, FillRefused> {
+    let recorded: Vec<&str> = recorded.split('/').collect();
+    let endpoint: Vec<&str> = endpoint.split('/').collect();
+    let redacted: Vec<&str> = redacted.split('/').collect();
+    let holds_redacted = |segment: &&str| segment.contains(REDACTED);
+    let Some(last) = recorded.iter().rposition(holds_redacted) else {
+        return Ok(recorded.join("/"));
+    };
+    if recorded.get(..=last) != redacted.get(..=last) {
+        // Named by the first redacted segment from where the two part: the leading empty
+        // segment before the first `/` makes the index the segment's position after the host.
+        let parted = recorded
+            .iter()
+            .zip(&redacted)
+            .position(|(shown, theirs)| shown != theirs)
+            .unwrap_or(redacted.len());
+        let named = recorded
+            .iter()
+            .skip(parted)
+            .position(holds_redacted)
+            .map_or(last, |at| parted + at);
+        return Err(FillRefused::Path(named));
+    }
+    if last + 1 == endpoint.len() && recorded.len() != endpoint.len() {
+        return Err(FillRefused::Path(last));
+    }
+    Ok(recorded
+        .iter()
+        .enumerate()
+        .map(|(at, shown)| match endpoint.get(at) {
+            Some(theirs) if holds_redacted(shown) => *theirs,
+            Some(_) | None => *shown,
+        })
+        .collect::<Vec<_>>()
+        .join("/"))
+}
+
+/// The recorded query with its redacted parts taken from the endpoint's query (see
+/// [`fill_url`]). `redacted` is the endpoint's query as records show it, part for part, as
+/// for the path.
+fn fill_query(
+    recorded: &str,
+    endpoint: &str,
+    redacted: &str,
+    credential_query_names: Option<&[String]>,
+) -> Result<String, FillRefused> {
+    let parts: Vec<(&str, &str)> = query_parts(recorded).collect();
+    if !parts.iter().any(|(part, _)| part.contains(REDACTED)) {
+        return Ok(recorded.to_owned());
+    }
+    for (at, (part, _)) in parts.iter().enumerate() {
+        if part.contains(REDACTED) && credential_sets(part, credential_query_names) {
+            return Err(FillRefused::Credential(at + 1));
+        }
+    }
+    if recorded == redacted {
+        return Ok(endpoint.to_owned());
+    }
+    let theirs = query_index(endpoint, redacted);
+    // A record puts each hidden piece of the endpoint's query back once, so a fill never grows
+    // past the query shown and the endpoint's together. Only a query that asks for one long
+    // piece over and over would, answering with many times what it sent: refused as it grows.
+    let bound = recorded.len() + endpoint.len();
+    let mut filled = String::with_capacity(bound);
+    for (at, (part, separator)) in parts.iter().enumerate() {
+        let piece = if part.contains(REDACTED) {
+            theirs
+                .get(part)
+                .copied()
+                .flatten()
+                .ok_or(FillRefused::Query(at + 1))?
+        } else {
+            part
+        };
+        if filled.len() + piece.len() + separator.len() > bound {
+            return Err(FillRefused::TooLong);
+        }
+        filled.push_str(piece);
+        filled.push_str(separator);
+    }
+    Ok(filled)
+}
+
+/// The endpoint's query parts by how records show them (`redacted`, part for part): each to the
+/// part as written, or to `None` when two different parts show alike, since which one a record
+/// holds is then not known.
+fn query_index<'a>(endpoint: &'a str, redacted: &'a str) -> HashMap<&'a str, Option<&'a str>> {
+    let mut index: HashMap<&str, Option<&str>> = HashMap::new();
+    for ((shown, _), (part, _)) in query_parts(redacted).zip(query_parts(endpoint)) {
+        index
+            .entry(shown)
+            .and_modify(|known| {
+                if *known != Some(part) {
+                    *known = None;
+                }
+            })
+            .or_insert(Some(part));
+    }
+    index
+}
+
+/// A query's parts as written, each with the separator after it (empty for the last), cut at
+/// `&` and `;` as the fetcher's redaction cuts a query. The two must cut alike: a different cut
+/// mostly makes fills fail [`fill_url`]'s last check, but it could also take a value from a part
+/// the fetcher's cut would find ambiguous, which that check cannot see.
+fn query_parts(query: &str) -> impl Iterator<Item = (&str, &str)> {
+    const SEPARATORS: [char; 2] = ['&', ';'];
+    query.split_inclusive(SEPARATORS).map(|chunk| {
+        let part = chunk.strip_suffix(SEPARATORS).unwrap_or(chunk);
+        (part, chunk.get(part.len()..).unwrap_or_default())
+    })
+}
+
+/// Whether a query part's value may be one the auth profile's credential sets: its name,
+/// decoded as servers read a query name, is one of the credential's, compared without ASCII
+/// case, so this refuses at least every part the fetcher's setter replaces. With the names not
+/// known, every named part may be. A part without a name is a bare value no credential sets.
+fn credential_sets(part: &str, names: Option<&[String]>) -> bool {
+    let Some((name, _)) = part.split_once('=') else {
+        return false;
+    };
+    let Some(names) = names else {
+        return true;
+    };
+    let name = decoded_query_name(name);
+    names.iter().any(|known| known.eq_ignore_ascii_case(&name))
+}
+
+/// A query name as a server reads it: `+` is a space, and escapes are undone until none is left
+/// (`%2545` is `E`), from the tail as each byte is read, so the work stays linear however deep
+/// they nest.
+fn decoded_query_name(raw: &str) -> String {
+    let mut decoded: Vec<u8> = Vec::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        decoded.push(if byte == b'+' { b' ' } else { byte });
+        while let [.., b'%', high, low] = decoded.as_slice() {
+            let (Some(high), Some(low)) = (hex_value(*high), hex_value(*low)) else {
+                break;
+            };
+            decoded.truncate(decoded.len().saturating_sub(3));
+            decoded.push((high << 4) | low);
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn hex_value(digit: u8) -> Option<u8> {
+    char::from(digit)
+        .to_digit(16)
+        .and_then(|value| u8::try_from(value).ok())
 }
 
 /// Builds the [`Redactor`] of an auth profile for the public reads of agents' records.
@@ -624,5 +912,57 @@ mod tests {
         assert!(Redactor::none().is_empty());
         Redactor::none().scrub(&mut record);
         assert_eq!(record, before);
+    }
+
+    #[test]
+    fn a_query_is_filled_in_one_pass_however_many_parts_it_has() {
+        // Each part redacts to a key of its own, so each recorded part is one endpoint part:
+        // walking the endpoint's query for every recorded part takes PARTS squared steps (ten
+        // billion here, minutes), while an index of it takes PARTS.
+        const PARTS: usize = 100_000;
+        fn query(order: impl Iterator<Item = usize>, value: impl Fn(usize) -> String) -> String {
+            order
+                .map(|at| format!("p{at}={}", value(at)))
+                .collect::<Vec<_>>()
+                .join("&")
+        }
+        let own = |at: usize| format!("v{at}");
+        let hidden = |_: usize| REDACTED.to_owned();
+        let endpoint = query(0..PARTS, own);
+        let redacted = query(0..PARTS, hidden);
+        // Last part first, so the query shown is not the endpoint's whole query as redacted.
+        let recorded = query((0..PARTS).rev(), hidden);
+        let expected = query((0..PARTS).rev(), own);
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let no_names: &[String] = &[];
+            let _ = send.send(fill_query(&recorded, &endpoint, &redacted, Some(no_names)));
+        });
+
+        let filled = receive.recv_timeout(std::time::Duration::from_secs(10));
+        assert!(filled.is_ok(), "filling {PARTS} query parts took over 10 s");
+        assert!(filled.unwrap() == Ok(expected), "not filled part for part");
+    }
+
+    #[test]
+    fn a_query_never_fills_to_more_than_it_and_the_endpoints_query_hold() {
+        // One long endpoint value asked for over and over: each part shown is short, but each
+        // fills to the whole value, so the answer would be hundreds of times what was sent.
+        let token = "t".repeat(3_900);
+        let endpoint = format!("t={token}");
+        let redacted = format!("t={REDACTED}");
+        let no_names: &[String] = &[];
+        let repeated = vec![redacted.as_str(); 4_096].join("&");
+        // Compared by length, so a failure prints a size and not megabytes of filled text.
+        assert_eq!(
+            fill_query(&repeated, &endpoint, &redacted, Some(no_names)).map(|filled| filled.len()),
+            Err(FillRefused::TooLong)
+        );
+        // Asked for once, as a record holds it, the same long value fills.
+        let once = format!("a=1&{redacted}");
+        assert_eq!(
+            fill_query(&once, &endpoint, &redacted, Some(no_names)),
+            Ok(format!("a=1&t={token}"))
+        );
     }
 }

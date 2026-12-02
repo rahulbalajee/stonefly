@@ -29,9 +29,9 @@ use jiff::{SignedDuration, Timestamp};
 use secrecy::SecretString;
 use stonefly_application::ports::Clock;
 use stonefly_domain::probe::{
-    CheckKind, CheckResult, CheckSet, EndpointState, FailureKind, FetchFailure, LadderOutcome,
-    LadderRead, Level, Observations, ReadOutcome, RenditionKey, RenditionRead, SampleOutcome,
-    SegmentSample, Status, Thresholds,
+    CheckKind, CheckResult, CheckSet, EndpointState, FailureKind, FetchFailure, Judging,
+    LadderOutcome, LadderRead, Level, Observations, ReadOutcome, RenditionKey, RenditionRead,
+    SampleOutcome, SegmentSample, Status, Thresholds,
 };
 use stonefly_infra_http::{
     AddressPolicy, CredentialScheme, CredentialSpec, Fetch, FetchRecord, FetchRequest, Fetcher,
@@ -569,7 +569,7 @@ impl Probe {
         let at = self.now();
         let changes = self
             .state
-            .apply(&observations, &self.checks, &self.thresholds);
+            .apply(&observations, &Judging::new(&self.checks, &self.thresholds));
         if self.down.is_none()
             && let Some(change) = changes.iter().find(|change| change.to == Status::Down)
         {

@@ -1,4 +1,4 @@
-import { Plus, Trash2 } from "lucide-react";
+import { Plus, RotateCw, Trash2 } from "lucide-react";
 import type { ReactNode, Ref } from "react";
 import { flushSync } from "react-dom";
 import type { AuthProfile, ProbeProfile } from "@/api/client";
@@ -10,8 +10,10 @@ import {
   newEndpoint,
   type StreamDraft,
 } from "@/lib/stream-draft";
+import { ErrorPanel } from "./error-panel";
 import { ErrorSummary } from "./error-summary";
 import { PairsEditor } from "./pairs-editor";
+import { ReadFailed } from "./read-failed";
 import { Button } from "./ui/button";
 import { controlProps, Field, FieldErrors, fieldId } from "./ui/field";
 import { Checkbox, Input, Select } from "./ui/input";
@@ -56,13 +58,55 @@ interface StreamFormProps {
   cancel: ReactNode;
   /** Shown above the fields, for a version conflict. */
   banner?: ReactNode;
-  /** Undefined while loading; empty when there are none or they cannot be read. */
+  /** Undefined while loading or when never read; empty when there are none to choose. */
   authProfiles: readonly AuthProfile[] | undefined;
+  /**
+   * The read of the auth profiles, when the operator may read them: a failed one is said
+   * above the endpoints with a retry, and a failed re-read keeps the last read's choices.
+   */
+  authProfilesRead?: AuthProfilesRead | undefined;
   probeProfiles: readonly ProbeProfile[] | undefined;
   /** The probe profile a new endpoint starts with. */
   defaultProbeProfileId: string;
   /** Shown at the foot of each endpoint's group: the Test button and its result. */
   endpointFooter?: (endpoint: EndpointDraft, position: number) => ReactNode;
+}
+
+/** What the form needs of the auth profiles' query. */
+export interface AuthProfilesRead {
+  isError: boolean;
+  data: readonly AuthProfile[] | undefined;
+  error: unknown;
+  dataUpdatedAt: number;
+  refetch: () => unknown;
+}
+
+/** A failed read of the auth profiles, said once above the endpoints, with a retry. */
+function AuthProfilesUnread({ read }: { read: AuthProfilesRead }) {
+  if (!read.isError) return null;
+  if (read.data === undefined) {
+    return (
+      <ErrorPanel
+        title="Could not load the auth profiles"
+        error={read.error}
+        onRetry={() => void read.refetch()}
+      />
+    );
+  }
+  return (
+    <div className="flex flex-col items-start gap-2">
+      <ReadFailed
+        subject="The auth profiles"
+        shown="The choices are"
+        error={read.error}
+        readAt={read.dataUpdatedAt}
+      />
+      <Button size="sm" onClick={() => void read.refetch()}>
+        <RotateCw aria-hidden="true" />
+        Read the auth profiles again
+      </Button>
+    </div>
+  );
 }
 
 /**
@@ -80,10 +124,12 @@ export function StreamForm({
   cancel,
   banner,
   authProfiles,
+  authProfilesRead,
   probeProfiles,
   defaultProbeProfileId,
   endpointFooter,
 }: StreamFormProps) {
+  const profilesUnread = authProfilesRead?.isError === true && authProfilesRead.data === undefined;
   const setEndpoint = (next: EndpointDraft) =>
     onChange({
       ...draft,
@@ -164,6 +210,7 @@ export function StreamForm({
         <div id={fieldId("endpoints")} tabIndex={-1}>
           <FieldErrors id={fieldId("endpoints")} errors={errorsFor(errors, "endpoints")} />
         </div>
+        {authProfilesRead !== undefined && <AuthProfilesUnread read={authProfilesRead} />}
         {draft.endpoints.map((endpoint, index) => (
           <EndpointFieldset
             key={endpoint.key}
@@ -173,6 +220,7 @@ export function StreamForm({
             onChange={setEndpoint}
             onRemove={draft.endpoints.length > 1 ? () => removeEndpoint(endpoint.key) : undefined}
             authProfiles={authProfiles}
+            profilesUnread={profilesUnread}
             probeProfiles={probeProfiles}
             footer={endpointFooter?.(endpoint, index + 1)}
           />
@@ -203,6 +251,8 @@ interface EndpointFieldsetProps {
   /** Undefined when this is the only endpoint, which cannot be removed. */
   onRemove: (() => void) | undefined;
   authProfiles: readonly AuthProfile[] | undefined;
+  /** The auth profiles could not be read at all, so a chosen one cannot be named. */
+  profilesUnread: boolean;
   probeProfiles: readonly ProbeProfile[] | undefined;
   /** At the foot of the group; it lives as long as the group, keyed by `endpoint.key`. */
   footer: ReactNode;
@@ -216,6 +266,7 @@ function EndpointFieldset({
   onChange,
   onRemove,
   authProfiles,
+  profilesUnread,
   probeProfiles,
   footer,
 }: EndpointFieldsetProps) {
@@ -309,7 +360,11 @@ function EndpointFieldset({
               ))}
               {endpoint.authProfileId !== "" && selectedProfile === undefined && (
                 <option value={endpoint.authProfileId}>
-                  {authProfiles === undefined ? "Loading" : "A profile you cannot see"}
+                  {authProfiles !== undefined
+                    ? "A profile you cannot see"
+                    : profilesUnread
+                      ? "Not loaded"
+                      : "Loading"}
                 </option>
               )}
             </Select>

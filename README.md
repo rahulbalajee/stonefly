@@ -131,6 +131,7 @@ one kind):
 | gap | `{"kind":"gap"}` | segments missing |
 | irregular_cadence | `{"kind":"irregular_cadence","spread":"1200ms"}` | cadence irregular |
 | malformed_playlist | `{"kind":"malformed_playlist","defect":"truncated"}` | manifest invalid |
+| inflated_target | `{"kind":"inflated_target","target_duration":12}` | target duration inflated, window short (advisories) |
 
 `crates/testkit/src/origin/faults.rs` documents each field; the origin answers 422 with the
 reason for a fault it cannot apply. Faults live in the origin's memory, so a restart of its

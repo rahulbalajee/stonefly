@@ -1686,6 +1686,119 @@
         }
       }
     },
+    "/api/v1/endpoints/{id}/full-url": {
+      "post": {
+        "tags": [
+          "endpoints"
+        ],
+        "summary": "The full URL of a request in this endpoint's request log: each piece redaction hid is put\nback from the endpoint's own URL, at the same place, at view time. Records keep only the\nredacted URL. A URL of another host, a redacted piece the endpoint's URL does not hold at\nthat place, or a query value the auth profile sets (its credential is write-only) is\nrefused with 422 on `url`, naming the part by position; nothing is guessed.",
+        "operationId": "fillEndpointUrl",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Endpoint id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FullUrlRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The URL filled back",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FullUrl"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON, or a query parameter does not parse",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource in the caller's tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The body is not `application/json`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The URL cannot be filled exactly from the endpoint's URL (`validation_failed` on `url`, naming the part by position): another host, a redacted piece the endpoint's URL does not hold at that place, or a value the auth profile sets",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unavailable (`unavailable`), or, for auth profiles, the server has no secrets key (`secrets_unavailable`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/endpoints/{id}/polls": {
       "get": {
         "tags": [
@@ -3215,9 +3328,16 @@
           "status",
           "version",
           "reason",
+          "advisory_count",
           "endpoints"
         ],
         "properties": {
+          "advisory_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The active advisories of all its endpoints. They never change the status.",
+            "minimum": 0
+          },
           "endpoints": {
             "type": "array",
             "items": {
@@ -3346,6 +3466,7 @@
         "required": [
           "kind",
           "level",
+          "severity",
           "summary",
           "since"
         ],
@@ -3364,6 +3485,10 @@
             ],
             "description": "The rendition it is about, when it is about one."
           },
+          "severity": {
+            "$ref": "#/components/schemas/CheckSeverity",
+            "description": "What its `warn` or `fail` does to the endpoint, as it was judged."
+          },
           "since": {
             "type": "string",
             "format": "date-time",
@@ -3377,12 +3502,21 @@
       },
       "CheckLevel": {
         "type": "string",
-        "description": "A check's verdict: `fail` makes the endpoint down, `warn` degraded.",
+        "description": "A check's own measurement. What a `warn` or a `fail` does to the endpoint is the check's\n`severity`.",
         "enum": [
           "ok",
           "unknown",
           "warn",
           "fail"
+        ]
+      },
+      "CheckSeverity": {
+        "type": "string",
+        "description": "The worst status a check's findings may cause. `down`: a `fail` makes the endpoint down\n(viewers cannot watch), a `warn` degraded. `degraded`: a `fail` or a `warn` makes it degraded\n(viewers can watch, but some are affected now or soon). `advisory`: worth knowing, harmless\nto playback today; a `warn` or a `fail` is an advisory, which never changes the status, its\nreason or its version, and never notifies.",
+        "enum": [
+          "down",
+          "degraded",
+          "advisory"
         ]
       },
       "CreateAuthProfile": {
@@ -3809,9 +3943,16 @@
           "status",
           "reason",
           "version",
-          "strip"
+          "strip",
+          "advisory_count"
         ],
         "properties": {
+          "advisory_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Its active advisories: checks of `advisory` severity that warn or fail. They never\nchange the status; the stream page lists them.",
+            "minimum": 0
+          },
           "enabled": {
             "type": "boolean",
             "description": "A disabled endpoint is not probed; it stays `unknown`."
@@ -4012,6 +4153,32 @@
             "description": "The rule it broke, in words an operator can act on. Never echoes a secret."
           }
         }
+      },
+      "FullUrl": {
+        "type": "object",
+        "description": "The URL with every redacted piece put back.",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "FullUrlRequest": {
+        "type": "object",
+        "description": "A URL of an endpoint's request log, as the log shows it.",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "The URL as recorded, with `REDACTED` where redaction hid a piece."
+          }
+        },
+        "additionalProperties": false
       },
       "LadderRead": {
         "type": "object",
@@ -5081,7 +5248,7 @@
       },
       "Status": {
         "type": "string",
-        "description": "A judged status. `unknown`: nothing to judge by (no recent reads, or not yet).",
+        "description": "A judged status. `down`: viewers cannot watch. `degraded`: viewers can watch, but some are\naffected now or soon. `up`: no check that affects viewers finds anything (advisories may\nstand). `unknown`: nothing to judge by (no recent reads, or not yet).",
         "enum": [
           "up",
           "degraded",

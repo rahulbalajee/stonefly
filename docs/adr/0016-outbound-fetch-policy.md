@@ -200,6 +200,47 @@ shape (`/a1b2c3d4/`), or one in the host name. An endpoint whose CDN works that 
 its token from a credential scheme at request time, so the stored URL holds none; if that is
 not possible, it needs a redaction rule of its own, decided when such a stream appears.
 
+**The way back (Copy full URL).** Records keep only redacted URLs (owner decision 20), so an
+operator who needs one whole asks the server: `POST /api/v1/endpoints/{id}/full-url` with the
+URL as the request log shows it. The server puts each hidden piece back from the endpoint's own
+stored URL, at view time, and only from the place that holds it
+(`stonefly_application::monitoring::fill_url`, beside the server's record scrubber):
+
+- the URL must be on the endpoint's scheme, host and port; a redirect to an edge has pieces of
+  its own, so it is refused;
+- a path segment holding `REDACTED` takes the endpoint's segment at the same position, when
+  every segment up to the last one filled is the endpoint's as redacted. A URL relative to the
+  endpoint's keeps its directory, so renditions and segments under it are filled; the
+  endpoint's own file name comes back only into the endpoint's URL itself;
+- a query part takes the endpoint's whole query when the query shown is it as redacted, or else
+  the one part of it that redacts the same way. A part whose name the auth profile's credential
+  sets is refused: the credential replaces it on the wire, and its values are write-only. Names
+  come from the profile's clear summary; the sealed values are never opened. The caller chooses
+  the text, so the work stays linear in it and the answer is bounded by it: the endpoint's query
+  is indexed once, each part shown is one lookup, a query of more parts than an endpoint's URL
+  can hold (`PlaybackUrl::MAX_LEN`) is refused before any is read, and a fill that would grow
+  past the query shown and the endpoint's query together (only a query asking for one long piece
+  over and over does) is refused as it grows;
+- last, these redaction rules, through the application's `UrlRedaction` port, must turn the
+  result back into the URL shown, exactly. That proves the copy is a URL its record could show,
+  not that it is the URL that was requested. A fill the rules would show otherwise is refused,
+  whatever caused it: a drift between the fill and the rules, an edited record, or a piece only
+  a scrub hid (a credential's value found in a path). The redaction tests check the way back for
+  every case they hold. A fill the rules show the same way passes, so a token swapped for
+  another of the same shape is not detected.
+
+Every refusal is a 422 on `url` that names the part by position, never by its text. What no rule
+can see is a URL a ladder lists with a token of its own where the endpoint's URL holds one that
+redacts alike: it gets the endpoint's. The console knows a copy went through the server, because
+the URL it sent held `REDACTED`, so after such a copy it says that the hidden pieces came from
+the endpoint's URL and that a token of the request's own would not be in it. The route reveals
+nothing `channels:read` does not already show (the endpoint's URL whole, decision 9), so that is
+its permission until Phase 3 gives reveals their own (`endpoint_urls:reveal`) and an audit entry
+each. Copy full URL assumes the default redaction, every query value hidden (the server wires
+`Redaction::new()`, and `keep_query_values` is used only in tests today), so when an endpoint can
+opt in to keeping query values the fill must take that endpoint's redaction, or every fill of
+its URLs is refused as not exact.
+
 **Rendition keys.** A rendition is named by its key wherever it appears: in the agent's reads,
 samples and ladder lists, in `probe_polls`, `segment_samples` and the endpoint's stored memory,
 in check reasons, and in what the API returns. The key is not a URL and never goes through

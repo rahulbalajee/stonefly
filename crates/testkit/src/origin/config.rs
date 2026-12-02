@@ -34,7 +34,7 @@ const BUILTIN: &str = include_str!("builtin.json");
 /// The probe's fetcher refuses segments above 50 MiB, so a larger one tests nothing.
 const MAX_SEGMENT_BYTES: u64 = 50 * 1024 * 1024;
 const MIN_SEGMENT_DURATION: SignedDuration = SignedDuration::from_millis(500);
-const MAX_SEGMENT_DURATION: SignedDuration = SignedDuration::from_secs(60);
+pub(crate) const MAX_SEGMENT_DURATION: SignedDuration = SignedDuration::from_secs(60);
 const MAX_WINDOW: u32 = 1_000;
 const MAX_NAME_LENGTH: usize = 64;
 

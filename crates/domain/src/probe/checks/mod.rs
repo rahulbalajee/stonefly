@@ -3,10 +3,14 @@
 mod availability;
 mod cadence;
 mod ended;
+mod latency;
 mod live_edge;
 mod rate;
 mod segments;
+mod spec;
 mod stall;
+mod timestamps;
+mod window;
 
 use std::collections::BTreeSet;
 
@@ -15,10 +19,14 @@ use jiff::SignedDuration;
 pub use availability::{ManifestInvalid, ManifestUnreachable, RenditionMissing};
 pub use cadence::CadenceIrregular;
 pub use ended::StreamEnded;
+pub use latency::LatencyHigh;
 pub use live_edge::LiveEdge;
 pub use rate::ProductionRate;
 pub use segments::{SegmentMissing, SegmentSlow};
+pub use spec::{SegmentExceedsTarget, SpecBreach};
 pub use stall::PlaylistStalled;
+pub use timestamps::TimestampsAhead;
+pub use window::{TargetDurationInflated, WindowShort};
 
 use super::{Check, CheckKind, EndpointHistory, RenditionHistory, RenditionKey, Verdict};
 use crate::ValidationError;
@@ -43,7 +51,8 @@ impl CheckSet {
         Ok(Self { checks })
     }
 
-    /// The ten transport checks: they need no keys and work on every stream, encrypted or not.
+    /// The transport checks, in reason order: they need no keys and work on every stream,
+    /// encrypted or not.
     pub fn transport() -> Self {
         Self {
             checks: vec![
@@ -57,6 +66,12 @@ impl CheckSet {
                 Box::new(SegmentSlow),
                 Box::new(RenditionMissing),
                 Box::new(CadenceIrregular),
+                Box::new(TimestampsAhead),
+                Box::new(LatencyHigh),
+                Box::new(WindowShort),
+                Box::new(TargetDurationInflated),
+                Box::new(SegmentExceedsTarget),
+                Box::new(SpecBreach),
             ],
         }
     }

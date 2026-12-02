@@ -113,6 +113,12 @@ the ones that guard its secrets and every outbound request, `stonefly-infra-cryp
 crate is measured on its own, so one crate's coverage cannot make up for another's. Coverage is
 a floor, not a goal: test behaviour, not getters.
 
+Run `cargo llvm-cov clean --workspace` before a coverage run and again after it. Before:
+instrumented artifacts left from an earlier run make a crate read far below its real coverage
+(the tell is `warning: N functions have mismatched data`; one run read 79% where a clean one
+read 95.7%). After: the instrumented build and its profiles sit under `target/` beside the
+normal build and take several gigabytes.
+
 ## Customer data
 
 Real stream URLs and customer names live in the database of an environment, never in this
