@@ -14,6 +14,7 @@ use stonefly_api::{
 use stonefly_application::agents::{
     AgentDirectory, AgentService, AgentSettings, AgentTokenService, ProbeTestService,
 };
+use stonefly_application::alerting::{AlertRuleService, MuteService, ScheduleService};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::ingest::{IngestService, IngestWindow};
 use stonefly_application::monitoring::{
@@ -26,9 +27,10 @@ use stonefly_application::system::{SystemClock, UuidV7Generator};
 use stonefly_infra_crypto::RandomTokenMinter;
 use stonefly_infra_http::Redaction;
 use stonefly_infra_postgres::{
-    FeedPools, PgAgentRepository, PgAgentTokenRepository, PgAuthProfileRepository,
-    PgChannelRepository, PgEndpointRepository, PgIngestStore, PgPool, PgProbeProfileRepository,
-    PgProbeTestRepository, PgStatusFeed, PgStatusStore, PgTenantRepository, PgUserRepository,
+    FeedPools, PgAgentRepository, PgAgentTokenRepository, PgAlertRuleRepository,
+    PgAuthProfileRepository, PgChannelRepository, PgEndpointRepository, PgIngestStore,
+    PgMuteRepository, PgPool, PgProbeProfileRepository, PgProbeTestRepository,
+    PgScheduleRepository, PgStatusFeed, PgStatusStore, PgTenantRepository, PgUserRepository,
     PostgresCheck, connect_feed_lazy, connect_lazy,
 };
 use tokio::net::TcpListener;
@@ -307,6 +309,21 @@ fn state(
             Arc::new(PgAgentRepository::new(pool.clone())),
             clock.clone(),
             liveness_timeout,
+        )),
+        alert_rules: Arc::new(AlertRuleService::new(
+            Arc::new(PgAlertRuleRepository::new(pool.clone())),
+            clock.clone(),
+            ids.clone(),
+        )),
+        mutes: Arc::new(MuteService::new(
+            Arc::new(PgMuteRepository::new(pool.clone())),
+            clock.clone(),
+            ids.clone(),
+        )),
+        schedules: Arc::new(ScheduleService::new(
+            Arc::new(PgScheduleRepository::new(pool.clone())),
+            clock.clone(),
+            ids.clone(),
         )),
         probe_tests: Arc::new(ProbeTestService::new(
             Arc::new(PgProbeTestRepository::new(pool.clone())),

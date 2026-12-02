@@ -151,6 +151,7 @@ async fn seed_channel(
         tenant_id: tenant(tenant_n),
         name: ChannelName::parse(name).unwrap(),
         labels,
+        schedule_id: None,
         now: now(),
     });
     let endpoints: Vec<_> = endpoints

@@ -1,0 +1,25 @@
+---
+source: crates/api/tests/alerting.rs
+expression: created
+---
+{
+  "condition": {
+    "kind": "status",
+    "statuses": [
+      "degraded",
+      "down"
+    ]
+  },
+  "created_at": "2027-01-15T08:00:00Z",
+  "enabled": true,
+  "id": "00000000-0000-0000-0000-000000000001",
+  "name": "Premium down",
+  "open_after_seconds": 30,
+  "resolve_after_seconds": 90,
+  "selector": {
+    "tier": "premium"
+  },
+  "severity": "critical",
+  "updated_at": "2027-01-15T08:00:00Z",
+  "version": 1
+}

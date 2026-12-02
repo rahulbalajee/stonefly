@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select version from alert_rules\n              where tenant_id = $1 and id = $2 and deleted_at is null\n              for update",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alert_rules",
+            "name": "version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f4af909512d264aa4c473ad20a1ee5b7416431a99aa689bcb94289e839ec11e9"
+}

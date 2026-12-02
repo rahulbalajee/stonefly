@@ -14,6 +14,7 @@ use stonefly_application::ports::{
     EndpointUpdate, MemoryReset, MemoryResetCause, Page, PageRequest, ProbeProfileRepository,
     ProbeRestart, Reference, RepoError, SealedSecret, StoredSecret, WriteOutcome,
 };
+use stonefly_domain::alerting::ScheduleId;
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{
     AuthProfile, AuthProfileId, Channel, ChannelId, Endpoint, EndpointId, LabelSelector,
@@ -50,6 +51,9 @@ struct State {
     restarted: Vec<EndpointId>,
     /// The endpoints a test says have a stored probe memory (`mark_measured`).
     measured: BTreeSet<Uuid>,
+    /// The live schedules a channel may follow, as (tenant, schedule) ids: schedules live in
+    /// the alerting store, which this one cannot see (`add_schedule`).
+    schedules: BTreeSet<(Uuid, Uuid)>,
 }
 
 /// See the module documentation. `set_available(false)` makes every call fail as an outage
@@ -89,6 +93,13 @@ impl InMemoryMonitoringStore {
     /// it as the database does (cause `ConfigChanged`, this build's format).
     pub fn mark_measured(&self, endpoint: EndpointId) {
         lock(&self.state).measured.insert(endpoint.as_uuid());
+    }
+
+    /// Declares a live schedule of `tenant` that channels may follow.
+    pub fn add_schedule(&self, tenant: TenantId, schedule: ScheduleId) {
+        lock(&self.state)
+            .schedules
+            .insert((tenant.as_uuid(), schedule.as_uuid()));
     }
 
     fn ensure_available(&self) -> Result<(), RepoError> {
@@ -138,6 +149,14 @@ impl State {
             .get(&id)
             .filter(|row| !row.deleted && row.value.tenant_id() == tenant)
             .map(|row| &row.value)
+    }
+
+    /// `MissingReference(Schedule)` when the channel follows a schedule its tenant has not.
+    fn schedule_refusal(&self, channel: &Channel) -> Option<WriteOutcome> {
+        let schedule = channel.schedule_id()?;
+        let known = (channel.tenant_id().as_uuid(), schedule.as_uuid());
+        (!self.schedules.contains(&known))
+            .then_some(WriteOutcome::MissingReference(Reference::Schedule))
     }
 
     fn live_profile(&self, tenant: TenantId, id: Uuid) -> Option<&ProfileRow> {
@@ -234,6 +253,9 @@ impl ChannelRepository for InMemoryMonitoringStore {
         }) {
             return Ok(WriteOutcome::NameTaken);
         }
+        if let Some(refusal) = state.schedule_refusal(channel) {
+            return Ok(refusal);
+        }
         state.channels.insert(
             channel.id().as_uuid(),
             Row {
@@ -292,6 +314,9 @@ impl ChannelRepository for InMemoryMonitoringStore {
                 && same_name(row.value.name().as_str(), channel.name().as_str())
         }) {
             return Ok(WriteOutcome::NameTaken);
+        }
+        if let Some(refusal) = state.schedule_refusal(channel) {
+            return Ok(refusal);
         }
         state.channels.insert(
             channel.id().as_uuid(),

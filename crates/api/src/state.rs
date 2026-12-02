@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use stonefly_application::agents::{AgentDirectory, ProbeTestService};
+use stonefly_application::alerting::{AlertRuleService, MuteService, ScheduleService};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::monitoring::{
     AuthProfileService, ChannelService, EndpointService, EndpointUrlService, ProbeProfileService,
@@ -26,6 +27,9 @@ pub struct AppState {
     pub events: EventHub,
     pub agents: Arc<AgentDirectory>,
     pub probe_tests: Arc<ProbeTestService>,
+    pub alert_rules: Arc<AlertRuleService>,
+    pub mutes: Arc<MuteService>,
+    pub schedules: Arc<ScheduleService>,
 }
 
 impl std::fmt::Debug for AppState {

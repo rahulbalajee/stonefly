@@ -5,15 +5,19 @@ use stonefly_application::audit::AuditEntry;
 use stonefly_application::ports::{
     ChannelRepository, EndpointAudit, Page, PageRequest, RepoError, WriteOutcome,
 };
+use stonefly_domain::alerting::ScheduleId;
 use stonefly_domain::identity::TenantId;
-use stonefly_domain::monitoring::{Channel, ChannelId, ChannelName, Endpoint, LabelSelector};
+use stonefly_domain::monitoring::{
+    Channel, ChannelId, ChannelName, Endpoint, LabelSelector, StoredChannel,
+};
 use uuid::Uuid;
 
 use crate::audit;
 use crate::endpoints::{EndpointRow, insert_endpoint};
 use crate::error::map_sqlx;
 use crate::rows::{
-    fetch_limit, labels_from_json, labels_to_json, page, refusal, selector_to_json, violates,
+    fetch_limit, labels_from_json, labels_to_json, page, refusal, schedule_refusal,
+    selector_to_json, violates,
 };
 
 const LIVE_NAME: &str = "channels_live_name";
@@ -34,6 +38,7 @@ struct ChannelRow {
     tenant_id: Uuid,
     name: String,
     labels: serde_json::Value,
+    schedule_id: Option<Uuid>,
     created_at: Timestamp,
     updated_at: Timestamp,
     version: i64,
@@ -43,15 +48,16 @@ impl TryFrom<ChannelRow> for Channel {
     type Error = RepoError;
 
     fn try_from(row: ChannelRow) -> Result<Self, Self::Error> {
-        Ok(Channel::restore(
-            ChannelId::from_uuid(row.id),
-            TenantId::from_uuid(row.tenant_id),
-            ChannelName::restore(row.name),
-            labels_from_json(row.labels)?,
-            row.created_at.to_jiff(),
-            row.updated_at.to_jiff(),
-            row.version,
-        ))
+        Ok(Channel::restore(StoredChannel {
+            id: ChannelId::from_uuid(row.id),
+            tenant_id: TenantId::from_uuid(row.tenant_id),
+            name: ChannelName::restore(row.name),
+            labels: labels_from_json(row.labels)?,
+            schedule_id: row.schedule_id.map(ScheduleId::from_uuid),
+            created_at: row.created_at.to_jiff(),
+            updated_at: row.updated_at.to_jiff(),
+            version: row.version,
+        }))
     }
 }
 
@@ -60,7 +66,7 @@ impl ChannelRepository for PgChannelRepository {
     async fn get(&self, tenant: TenantId, id: ChannelId) -> Result<Option<Channel>, RepoError> {
         sqlx::query_as!(
             ChannelRow,
-            "select id, tenant_id, name, labels,
+            "select id, tenant_id, name, labels, schedule_id,
                     created_at as \"created_at: Timestamp\",
                     updated_at as \"updated_at: Timestamp\", version
                from channels
@@ -83,7 +89,7 @@ impl ChannelRepository for PgChannelRepository {
     ) -> Result<Page<Channel>, RepoError> {
         let rows = sqlx::query_as!(
             ChannelRow,
-            "select id, tenant_id, name, labels,
+            "select id, tenant_id, name, labels, schedule_id,
                     created_at as \"created_at: Timestamp\",
                     updated_at as \"updated_at: Timestamp\", version
                from channels
@@ -114,14 +120,18 @@ impl ChannelRepository for PgChannelRepository {
         audit: &[AuditEntry],
     ) -> Result<WriteOutcome, RepoError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        if let Some(refusal) = schedule_refusal(&mut tx, channel).await? {
+            return Ok(refusal);
+        }
         let inserted = sqlx::query!(
             "insert into channels
-                (id, tenant_id, name, labels, created_at, updated_at, version)
-             values ($1, $2, $3, $4, $5, $6, $7)",
+                (id, tenant_id, name, labels, schedule_id, created_at, updated_at, version)
+             values ($1, $2, $3, $4, $5, $6, $7, $8)",
             channel.id().as_uuid(),
             channel.tenant_id().as_uuid(),
             channel.name().as_str(),
             labels_to_json(channel.labels()),
+            channel.schedule_id().map(|id| id.as_uuid()),
             channel.created_at().to_sqlx() as _,
             channel.updated_at().to_sqlx() as _,
             channel.version(),
@@ -181,16 +191,20 @@ impl ChannelRepository for PgChannelRepository {
             }
             Some(_) => {}
         }
+        if let Some(refusal) = schedule_refusal(&mut tx, channel).await? {
+            return Ok(refusal);
+        }
         // Scoped by tenant again, after the lock that already was: a later change to the lock
         // query alone can then never let a write cross tenants.
         let updated = sqlx::query!(
             "update channels
-                set name = $3, labels = $4, updated_at = $5, version = $6
+                set name = $3, labels = $4, schedule_id = $5, updated_at = $6, version = $7
               where tenant_id = $1 and id = $2",
             channel.tenant_id().as_uuid(),
             channel.id().as_uuid(),
             channel.name().as_str(),
             labels_to_json(channel.labels()),
+            channel.schedule_id().map(|id| id.as_uuid()),
             channel.updated_at().to_sqlx() as _,
             channel.version(),
         )

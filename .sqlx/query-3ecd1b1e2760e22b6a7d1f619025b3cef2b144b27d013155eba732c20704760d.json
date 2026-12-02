@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update schedules\n                set deleted_at = $3, updated_at = $3, version = version + 1\n              where tenant_id = $1 and id = $2 and deleted_at is null",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3ecd1b1e2760e22b6a7d1f619025b3cef2b144b27d013155eba732c20704760d"
+}

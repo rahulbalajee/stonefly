@@ -5,13 +5,15 @@
 
 use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretString};
+use stonefly_domain::alerting::ScheduleId;
 use stonefly_domain::identity::{Permission, Role, TenantId};
 use stonefly_domain::monitoring::{
     AllowedHosts, AuthProfile, AuthProfileChanges, AuthProfileId, AuthProfileName, Channel,
     ChannelChanges, ChannelId, ChannelName, Credential, CredentialKind, CredentialSummary,
     Endpoint, EndpointChanges, EndpointId, EndpointName, EndpointSource, LabelSelector, Labels,
     NamedProbeProfile, NewAuthProfile, NewChannel, NewEndpoint, PlaybackUrl, ProbeProfileId,
-    SourceKind, StaticCredential, StoredAuthProfile, StoredEndpoint, StreamFormat, UrlDifferences,
+    SourceKind, StaticCredential, StoredAuthProfile, StoredChannel, StoredEndpoint, StreamFormat,
+    UrlDifferences,
 };
 use stonefly_domain::probe::{ProbeProfile, ProfileKind};
 use uuid::Uuid;
@@ -764,6 +766,7 @@ fn channel() -> Channel {
         tenant_id: tenant(),
         name: ChannelName::parse("Sports 1").unwrap(),
         labels: Labels::parse(pairs(&[("tier", "premium")])).unwrap(),
+        schedule_id: None,
         now: t(0),
     })
 }
@@ -777,7 +780,8 @@ fn a_channel_change_bumps_the_version_and_a_no_op_does_not() {
     let unchanged = original.apply(
         ChannelChanges {
             name: Some(ChannelName::parse("Sports 1").unwrap()),
-            labels: None,
+            schedule_id: Some(None),
+            ..ChannelChanges::default()
         },
         t(5),
     );
@@ -788,6 +792,7 @@ fn a_channel_change_bumps_the_version_and_a_no_op_does_not() {
             ChannelChanges {
                 name: Some(ChannelName::parse("Sports One").unwrap()),
                 labels: Some(Labels::default()),
+                schedule_id: None,
             },
             t(5),
         )
@@ -800,16 +805,75 @@ fn a_channel_change_bumps_the_version_and_a_no_op_does_not() {
     assert_eq!(renamed.id(), original.id());
     assert_eq!(renamed.tenant_id(), tenant());
 
-    let restored = Channel::restore(
-        renamed.id(),
-        renamed.tenant_id(),
-        renamed.name().clone(),
-        renamed.labels().clone(),
-        renamed.created_at(),
-        renamed.updated_at(),
-        renamed.version(),
-    );
+    let restored = Channel::restore(StoredChannel {
+        id: renamed.id(),
+        tenant_id: renamed.tenant_id(),
+        name: renamed.name().clone(),
+        labels: renamed.labels().clone(),
+        schedule_id: renamed.schedule_id(),
+        created_at: renamed.created_at(),
+        updated_at: renamed.updated_at(),
+        version: renamed.version(),
+    });
     assert_eq!(restored, renamed);
+}
+
+#[test]
+fn a_channel_follows_a_schedule_until_it_is_taken_away() {
+    let schedule = ScheduleId::from_uuid(Uuid::from_u128(30));
+    let original = channel();
+    assert_eq!(original.schedule_id(), None);
+    let scheduled = original
+        .apply(
+            ChannelChanges {
+                schedule_id: Some(Some(schedule)),
+                ..ChannelChanges::default()
+            },
+            t(5),
+        )
+        .unwrap();
+    assert_eq!(scheduled.schedule_id(), Some(schedule));
+    assert_eq!(scheduled.version(), 2);
+    let same = ChannelChanges {
+        schedule_id: Some(Some(schedule)),
+        ..ChannelChanges::default()
+    };
+    assert_eq!(
+        scheduled.apply(same, t(6)),
+        None,
+        "the same schedule is no change"
+    );
+    let left_alone = scheduled
+        .apply(
+            ChannelChanges {
+                name: Some(ChannelName::parse("Sports One").unwrap()),
+                ..ChannelChanges::default()
+            },
+            t(6),
+        )
+        .unwrap();
+    assert_eq!(left_alone.schedule_id(), Some(schedule));
+    let unscheduled = left_alone
+        .apply(
+            ChannelChanges {
+                schedule_id: Some(None),
+                ..ChannelChanges::default()
+            },
+            t(7),
+        )
+        .unwrap();
+    assert_eq!(unscheduled.schedule_id(), None);
+    assert_eq!(unscheduled.version(), 4);
+}
+
+#[test]
+fn a_selector_from_labels_matches_what_they_name_and_restores_as_stored() {
+    let selector = LabelSelector::from(Labels::parse(pairs(&[("tier", "premium")])).unwrap());
+    assert_eq!(selector, LabelSelector::parse("tier=premium").unwrap());
+    assert!(channel().labels().matches(&selector));
+    let restored = LabelSelector::restore(vec![("tier".to_owned(), "premium".to_owned())]);
+    assert_eq!(restored, selector);
+    assert!(LabelSelector::from(Labels::default()).is_empty());
 }
 
 fn endpoint() -> Endpoint {
@@ -1110,4 +1174,33 @@ fn monitoring_configuration_permissions_follow_the_roles() {
         ]
     );
     assert_eq!(Role::Admin.permissions(), Permission::ALL.to_vec());
+}
+
+#[test]
+fn alerting_and_schedule_permissions_follow_the_roles() {
+    let reads = [Permission::AlertingRead, Permission::SchedulesRead];
+    let writes = [Permission::AlertingWrite, Permission::SchedulesWrite];
+    for permission in reads {
+        for role in [Role::Viewer, Role::Operator, Role::Admin] {
+            assert!(role.grants(permission), "{role} {permission}");
+        }
+    }
+    for permission in writes {
+        assert!(!Role::Viewer.grants(permission), "{permission}");
+        assert!(Role::Operator.grants(permission), "{permission}");
+        assert!(Role::Admin.grants(permission), "{permission}");
+    }
+    let names: Vec<_> = reads.iter().chain(&writes).map(|p| p.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "alerting:read",
+            "schedules:read",
+            "alerting:write",
+            "schedules:write"
+        ]
+    );
+    for permission in reads.iter().chain(&writes) {
+        assert!(Permission::ALL.contains(permission), "{permission}");
+    }
 }

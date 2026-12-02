@@ -25,7 +25,7 @@ mod source;
 
 pub use allowed_hosts::{AllowedHosts, HostPattern};
 pub use auth_profile::{AuthProfile, AuthProfileChanges, NewAuthProfile, StoredAuthProfile};
-pub use channel::{Channel, ChannelChanges, NewChannel};
+pub use channel::{Channel, ChannelChanges, NewChannel, StoredChannel};
 pub use credential::{
     Credential, CredentialKind, CredentialSummary, MAX_NAME_LEN, NameError, RESERVED_HEADERS,
     StaticCredential, check_cookie_name, check_header_name, check_query_name,

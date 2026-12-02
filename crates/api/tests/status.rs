@@ -22,6 +22,7 @@ use stonefly_api::{
     AppState, AuthError, Authenticator, EventHub, EventStreamSettings, HttpLimits, router,
 };
 use stonefly_application::agents::{AgentDirectory, ProbeTestService};
+use stonefly_application::alerting::{AlertRuleService, MuteService, ScheduleService};
 use stonefly_application::audit::{AuditActor, AuditEntry};
 use stonefly_application::identity::IdentityService;
 use stonefly_application::monitoring::{
@@ -47,8 +48,8 @@ use stonefly_domain::probe::{
 use stonefly_infra_http::Redaction;
 use stonefly_protocol as protocol;
 use stonefly_testkit::{
-    FakeCipher, FakeStatusFeed, FixedClock, InMemoryAgentStore, InMemoryIdentityStore,
-    InMemoryMonitoringStore, InMemoryStatusStore, SequentialIds,
+    FakeCipher, FakeStatusFeed, FixedClock, InMemoryAgentStore, InMemoryAlertingStore,
+    InMemoryIdentityStore, InMemoryMonitoringStore, InMemoryStatusStore, SequentialIds,
 };
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -173,6 +174,21 @@ impl Api {
                 self.agents.clone(),
                 self.clock.clone(),
                 SignedDuration::from_secs(15),
+            )),
+            alert_rules: Arc::new(AlertRuleService::new(
+                Arc::new(InMemoryAlertingStore::default()),
+                self.clock.clone(),
+                self.ids.clone(),
+            )),
+            mutes: Arc::new(MuteService::new(
+                Arc::new(InMemoryAlertingStore::default()),
+                self.clock.clone(),
+                self.ids.clone(),
+            )),
+            schedules: Arc::new(ScheduleService::new(
+                Arc::new(InMemoryAlertingStore::default()),
+                self.clock.clone(),
+                self.ids.clone(),
             )),
             probe_tests: Arc::new(ProbeTestService::new(
                 self.agents.clone(),

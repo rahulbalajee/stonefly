@@ -8,12 +8,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
-use stonefly_application::ports::{Page, Reference, RepoError, WriteOutcome};
+use stonefly_application::ports::{AlertingWriteOutcome, Page, Reference, RepoError, WriteOutcome};
 use stonefly_domain::ValidationError;
 use stonefly_domain::identity::TenantId;
 use stonefly_domain::monitoring::{
-    AllowedHosts, CredentialKind, CredentialSummary, Endpoint, EndpointSource, LabelSelector,
-    Labels, PlaybackUrl, SourceKind,
+    AllowedHosts, Channel, CredentialKind, CredentialSummary, Endpoint, EndpointSource,
+    LabelSelector, Labels, PlaybackUrl, SourceKind,
 };
 use uuid::Uuid;
 
@@ -46,20 +46,30 @@ pub(crate) fn selector_to_json(selector: &LabelSelector) -> Value {
 }
 
 pub(crate) fn labels_from_json(value: Value) -> Result<Labels, RepoError> {
+    string_pairs(value, "labels").map(Labels::restore)
+}
+
+/// A stored selector: the jsonb object `selector_to_json` wrote.
+pub(crate) fn selector_from_json(value: Value) -> Result<LabelSelector, RepoError> {
+    string_pairs(value, "selector").map(LabelSelector::restore)
+}
+
+/// The entries of a jsonb object of strings, by structure only.
+fn string_pairs(value: Value, field: &'static str) -> Result<Vec<(String, String)>, RepoError> {
     let Value::Object(map) = value else {
-        return Err(corrupt(ValidationError::new("labels", "is not an object")));
+        return Err(corrupt(ValidationError::new(field, "is not an object")));
     };
     let mut pairs = Vec::with_capacity(map.len());
     for (key, value) in map {
         let Value::String(value) = value else {
             return Err(corrupt(ValidationError::new(
-                "labels",
+                field,
                 "a value is not a string",
             )));
         };
         pairs.push((key, value));
     }
-    Ok(Labels::restore(pairs))
+    Ok(pairs)
 }
 
 pub(crate) fn source_to_columns(source: &EndpointSource) -> (&'static str, Value) {
@@ -127,6 +137,21 @@ pub(crate) fn summary_from_columns(
                 bearer_token_set: s.bearer_token_set,
             })
         }
+    }
+}
+
+/// What a guarded alerting write must answer instead of writing, given the version its lock
+/// found (`None`: no live row in the tenant).
+pub(crate) fn alerting_version_check(
+    current: Option<i64>,
+    expected: i64,
+) -> Option<AlertingWriteOutcome> {
+    match current {
+        None => Some(AlertingWriteOutcome::NotFound),
+        Some(current) if current != expected => {
+            Some(AlertingWriteOutcome::VersionConflict { current })
+        }
+        Some(_) => None,
     }
 }
 
@@ -209,6 +234,32 @@ pub(crate) async fn refusal(
         )));
     }
     Ok(None)
+}
+
+/// `MissingReference(Schedule)` when `channel` follows a schedule that is not a live one of
+/// its tenant. The schedule found stays locked `FOR KEY SHARE` until the transaction ends: a
+/// delete of it (`FOR UPDATE`) waits for this write and then counts the channel, while an edit
+/// of its windows (`FOR NO KEY UPDATE`) neither waits for a channel write nor holds one up.
+pub(crate) async fn schedule_refusal(
+    conn: &mut PgConnection,
+    channel: &Channel,
+) -> Result<Option<WriteOutcome>, RepoError> {
+    let Some(schedule) = channel.schedule_id() else {
+        return Ok(None);
+    };
+    let found = sqlx::query_scalar!(
+        "select id from schedules
+          where tenant_id = $1 and id = $2 and deleted_at is null
+          for key share",
+        channel.tenant_id().as_uuid(),
+        schedule.as_uuid(),
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(found
+        .is_none()
+        .then_some(WriteOutcome::MissingReference(Reference::Schedule)))
 }
 
 async fn probe_profile_visible(

@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update alert_rules\n                set name = $3, selector = $4, condition_kind = $5, condition_config = $6,\n                    severity = $7, open_after_seconds = $8, resolve_after_seconds = $9,\n                    enabled = $10, updated_at = $11, version = $12\n              where tenant_id = $1 and id = $2 and deleted_at is null",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Jsonb",
+        "Text",
+        "Jsonb",
+        "Text",
+        "Int4",
+        "Int4",
+        "Bool",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "10994c229adcac2fe921c749273442ca7f8d78a4ccab881124623658d74de13a"
+}

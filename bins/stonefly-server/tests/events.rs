@@ -27,6 +27,7 @@ use stonefly_api::{
     AppState, AuthError, Authenticator, EventHub, EventStreamSettings, HttpLimits, router,
 };
 use stonefly_application::agents::{AgentDirectory, ProbeTestService};
+use stonefly_application::alerting::{AlertRuleService, MuteService, ScheduleService};
 use stonefly_application::audit::{AuditActor, AuditEntry};
 use stonefly_application::engine::{RendezvousPlanner, RetentionPlan};
 use stonefly_application::identity::IdentityService;
@@ -55,9 +56,10 @@ use stonefly_domain::probe::{
 };
 use stonefly_infra_http::Redaction;
 use stonefly_infra_postgres::{
-    PgAgentRepository, PgAgentTokenRepository, PgAuthProfileRepository, PgChannelRepository,
-    PgEndpointRepository, PgEngineStore, PgIngestStore, PgProbeProfileRepository,
-    PgProbeTestRepository, PgStatusFeed, PgStatusStore, PgTenantRepository, PgUserRepository,
+    PgAgentRepository, PgAgentTokenRepository, PgAlertRuleRepository, PgAuthProfileRepository,
+    PgChannelRepository, PgEndpointRepository, PgEngineStore, PgIngestStore, PgMuteRepository,
+    PgProbeProfileRepository, PgProbeTestRepository, PgScheduleRepository, PgStatusFeed,
+    PgStatusStore, PgTenantRepository, PgUserRepository,
 };
 use stonefly_testkit::FakeCipher;
 use tower::ServiceExt;
@@ -122,6 +124,7 @@ async fn seed(pool: &PgPool) {
         tenant_id: tenant(),
         name: ChannelName::parse("Sports 1").unwrap(),
         labels: Labels::default(),
+        schedule_id: None,
         now,
     });
     let endpoint = Endpoint::new(NewEndpoint {
@@ -365,6 +368,21 @@ fn server(pool: &PgPool) -> Server {
             Arc::new(PgAgentRepository::new(pool.clone())),
             clock.clone(),
             SignedDuration::from_secs(15),
+        )),
+        alert_rules: Arc::new(AlertRuleService::new(
+            Arc::new(PgAlertRuleRepository::new(pool.clone())),
+            clock.clone(),
+            ids.clone(),
+        )),
+        mutes: Arc::new(MuteService::new(
+            Arc::new(PgMuteRepository::new(pool.clone())),
+            clock.clone(),
+            ids.clone(),
+        )),
+        schedules: Arc::new(ScheduleService::new(
+            Arc::new(PgScheduleRepository::new(pool.clone())),
+            clock.clone(),
+            ids.clone(),
         )),
         probe_tests: Arc::new(ProbeTestService::new(
             Arc::new(PgProbeTestRepository::new(pool.clone())),

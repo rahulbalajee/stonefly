@@ -144,6 +144,7 @@ async fn seed_channel(pool: &PgPool, count: u128) -> Vec<Endpoint> {
         tenant_id: tenant(HOME),
         name: ChannelName::parse("Sports 1").unwrap(),
         labels: Labels::default(),
+        schedule_id: None,
         now: now(),
     });
     let endpoints: Vec<_> = (0..count).map(|i| endpoint(ENDPOINT + i, None)).collect();
@@ -4160,6 +4161,7 @@ async fn seed_their_side(pool: &PgPool) {
                 tenant_id: tenant(OTHER),
                 name: ChannelName::parse("Their channel").unwrap(),
                 labels: Labels::default(),
+                schedule_id: None,
                 now: now(),
             }),
             &[endpoint],

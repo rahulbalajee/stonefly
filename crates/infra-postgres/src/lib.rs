@@ -6,6 +6,7 @@
 //! a query or migration changes.
 
 mod agents;
+mod alert_rules;
 mod audit;
 mod auth_profiles;
 mod channel_changes;
@@ -15,28 +16,33 @@ mod engine;
 mod error;
 mod feed;
 mod ingest;
+mod mutes;
 mod pool;
 mod probe_profiles;
 mod probe_tests;
 mod rows;
+mod schedules;
 mod state;
 mod status;
 mod tenants;
 mod users;
 
 pub use agents::{PgAgentRepository, PgAgentTokenRepository};
+pub use alert_rules::PgAlertRuleRepository;
 pub use auth_profiles::PgAuthProfileRepository;
 pub use channels::PgChannelRepository;
 pub use endpoints::PgEndpointRepository;
 pub use engine::{MAX_PASS_ADVANCE, PARTITION_LOCK_TIMEOUT, PgEngineStore};
 pub use feed::{FeedPools, PgStatusFeed};
 pub use ingest::PgIngestStore;
+pub use mutes::PgMuteRepository;
 pub use pool::{
     DbConfig, POOL_IDLE_CHECK_AFTER, PostgresCheck, connect_feed_lazy, connect_lazy, feed_pools,
     needs_check, statement_timeout_millis,
 };
 pub use probe_profiles::PgProbeProfileRepository;
 pub use probe_tests::PgProbeTestRepository;
+pub use schedules::PgScheduleRepository;
 pub use sqlx::PgPool;
 pub use sqlx::migrate::MigrateError;
 pub use state::{STATUS_CHANNEL, STATUS_TRANSACTION_TIMEOUT};

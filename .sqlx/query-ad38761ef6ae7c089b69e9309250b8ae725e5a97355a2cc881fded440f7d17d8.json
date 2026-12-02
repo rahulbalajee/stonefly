@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update mutes\n                set selector = $3, starts_at = $4, ends_at = $5, reason = $6, updated_at = $7,\n                    version = $8\n              where tenant_id = $1 and id = $2 and deleted_at is null",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Jsonb",
+        "Timestamptz",
+        "Timestamptz",
+        "Text",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ad38761ef6ae7c089b69e9309250b8ae725e5a97355a2cc881fded440f7d17d8"
+}

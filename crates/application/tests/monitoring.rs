@@ -94,6 +94,7 @@ fn create_channel(name: &str, endpoints: Vec<EndpointSpec>) -> CreateChannel {
     CreateChannel {
         name: ChannelName::parse(name).unwrap(),
         labels: labels(&[("customer", "Example Sports"), ("tier", "premium")]),
+        schedule_id: None,
         endpoints,
     }
 }
@@ -298,6 +299,7 @@ async fn another_tenant_can_neither_change_nor_delete_anything() {
                     changes: ChannelChanges {
                         name: Some(ChannelName::parse("Taken over").unwrap()),
                         labels: None,
+                        schedule_id: None,
                     },
                 },
             )
@@ -491,6 +493,7 @@ async fn updating_with_a_stale_version_is_a_version_conflict() {
         changes: ChannelChanges {
             name: Some(ChannelName::parse(name).unwrap()),
             labels: None,
+            schedule_id: None,
         },
     };
     h.clock.advance(SignedDuration::from_secs(5));
@@ -545,6 +548,7 @@ async fn an_update_that_changes_nothing_writes_nothing() {
                 changes: ChannelChanges {
                     name: Some(ChannelName::parse("Sports 1").unwrap()),
                     labels: Some(channel.labels().clone()),
+                    schedule_id: None,
                 },
             },
         )
@@ -679,6 +683,7 @@ async fn lists_filter_by_labels_and_page_by_cursor() {
                 CreateChannel {
                     name: ChannelName::parse(name).unwrap(),
                     labels: labels(&[("tier", tier)]),
+                    schedule_id: None,
                     endpoints: Vec::new(),
                 },
             )
