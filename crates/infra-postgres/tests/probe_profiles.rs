@@ -899,27 +899,7 @@ async fn a_profile_delete_waits_for_an_endpoint_write_in_flight_and_then_refuses
         .await
         .unwrap();
 
-    // An endpoint write in flight, as the repository makes it: the profile held FOR KEY
-    // SHARE, the endpoint inserted, not yet committed.
-    let mut writing = pool.begin().await.unwrap();
-    sqlx::query("select id from probe_profiles where id = $1 for key share")
-        .bind(profile.id().as_uuid())
-        .execute(&mut *writing)
-        .await
-        .unwrap();
-    sqlx::query(
-        "insert into endpoints (id, tenant_id, channel_id, name, format, source_kind,
-            source_config, probe_profile_id, enabled, created_at, updated_at, version)
-         values ($1, $2, $3, 'primary', 'hls', 'static',
-            '{\"url\": \"https://cdn.example.com/live.m3u8\"}', $4, true, now(), now(), 1)",
-    )
-    .bind(Uuid::from_u128(20))
-    .bind(tenant(HOME).as_uuid())
-    .bind(Uuid::from_u128(HOME_CHANNEL))
-    .bind(profile.id().as_uuid())
-    .execute(&mut *writing)
-    .await
-    .unwrap();
+    let writing = endpoint_write_in_flight(&pool, profile.id()).await;
     let deleting = PgProbeProfileRepository::new(pool.clone());
     let id = profile.id();
     let delete = tokio::spawn(async move {
@@ -938,4 +918,119 @@ async fn a_profile_delete_waits_for_an_endpoint_write_in_flight_and_then_refuses
         delete.await.unwrap().unwrap(),
         WriteOutcome::InUse { endpoints: 1 }
     );
+}
+
+/// Long enough for a write that is not waiting on a lock, even on a loaded machine; a write
+/// that is waiting stays blocked until the other transaction ends, so it never finishes in it.
+const UNBLOCKED: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// An endpoint write in flight on `profile`, as the repository makes it: the profile held FOR
+/// KEY SHARE and the endpoint inserted, not yet committed.
+async fn endpoint_write_in_flight(
+    pool: &PgPool,
+    profile: ProbeProfileId,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut writing = pool.begin().await.unwrap();
+    sqlx::query("select id from probe_profiles where id = $1 for key share")
+        .bind(profile.as_uuid())
+        .execute(&mut *writing)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into endpoints (id, tenant_id, channel_id, name, format, source_kind,
+            source_config, probe_profile_id, enabled, created_at, updated_at, version)
+         values ($1, $2, $3, 'primary', 'hls', 'static',
+            '{\"url\": \"https://cdn.example.com/live.m3u8\"}', $4, true, now(), now(), 1)",
+    )
+    .bind(Uuid::from_u128(20))
+    .bind(tenant(HOME).as_uuid())
+    .bind(Uuid::from_u128(HOME_CHANNEL))
+    .bind(profile.as_uuid())
+    .execute(&mut *writing)
+    .await
+    .unwrap();
+    writing
+}
+
+/// A change of judgement never waits for an endpoint write: the write holds the profile FOR
+/// KEY SHARE, which the update's FOR NO KEY UPDATE does not conflict with. Locked FOR UPDATE,
+/// as a delete is, the update would wait for the write to commit.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_severity_update_does_not_wait_for_an_endpoint_write_in_flight(pool: PgPool) {
+    seed(&pool).await;
+    let profiles = PgProbeProfileRepository::new(pool.clone());
+    let profile = owned(30, HOME, "Wall clock", &[]);
+    profiles
+        .insert(&profile, now(), &audit(100, tenant(HOME), "a"))
+        .await
+        .unwrap();
+    let writing = endpoint_write_in_flight(&pool, profile.id()).await;
+    let demoted = profile
+        .apply(ProbeProfileChanges {
+            check_severities: Some(severities(&[(
+                CheckKind::ManifestUnreachable,
+                Severity::Advisory,
+            )])),
+            ..ProbeProfileChanges::default()
+        })
+        .unwrap();
+
+    let updated = tokio::time::timeout(
+        UNBLOCKED,
+        profiles.update(&demoted, 1, &audit(101, tenant(HOME), "u")),
+    )
+    .await
+    .expect("the severity update waited for the endpoint write");
+
+    assert_eq!(updated.unwrap(), WriteOutcome::Written);
+    writing.commit().await.unwrap();
+    let read = profiles
+        .get(tenant(HOME), profile.id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.check_severities(), demoted.check_severities());
+}
+
+/// The other order: an endpoint write naming the profile never waits for a change of its
+/// judgement in flight (FOR NO KEY UPDATE, as the repository takes it). A write that locked
+/// the profile FOR SHARE or stronger would wait for it to commit.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_endpoint_write_does_not_wait_for_a_severity_update_in_flight(pool: PgPool) {
+    seed(&pool).await;
+    let profiles = PgProbeProfileRepository::new(pool.clone());
+    let profile = owned(30, HOME, "Wall clock", &[]);
+    profiles
+        .insert(&profile, now(), &audit(100, tenant(HOME), "a"))
+        .await
+        .unwrap();
+    let mut updating = pool.begin().await.unwrap();
+    sqlx::query("select version from probe_profiles where id = $1 for no key update")
+        .bind(profile.id().as_uuid())
+        .execute(&mut *updating)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update probe_profiles
+            set check_severities = '{\"manifest_unreachable\": \"advisory\"}', version = 2
+          where id = $1",
+    )
+    .bind(profile.id().as_uuid())
+    .execute(&mut *updating)
+    .await
+    .unwrap();
+    let endpoints = PgEndpointRepository::new(pool.clone());
+
+    let written = tokio::time::timeout(
+        UNBLOCKED,
+        endpoints.insert(
+            &endpoint(20, HOME, profile.id()),
+            &audit(101, tenant(HOME), "e"),
+        ),
+    )
+    .await
+    .expect("the endpoint write waited for the severity update");
+
+    assert_eq!(written.unwrap(), WriteOutcome::Written);
+    updating.commit().await.unwrap();
 }
