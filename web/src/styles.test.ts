@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { cwd } from "node:process";
 import { describe, expect, it } from "vitest";
@@ -132,6 +132,11 @@ describe.each([
     expect(contrastOf(drawn, linearRgb(input))).toBeGreaterThanOrEqual(4.5);
   });
 
+  it("defines its own overlay, the page dimmed behind a dialog", () => {
+    const block = css.match(new RegExp(`${selector}\\s*\\{([^}]*)\\}`))?.[1] ?? "";
+    expect(block).toMatch(/--overlay:\s*oklch\([^)]*\/\s*[\d.]+\)/);
+  });
+
   it("unknown is neutral: a grey, never a hue that reads as a verdict", () => {
     const unknown = theme["status-unknown"];
     expect(unknown).toBeDefined();
@@ -150,5 +155,26 @@ describe("the type scale", () => {
     for (const size of sizes) {
       expect(size?.trim()).toMatch(/^[\d.]+(rem)?$/);
     }
+  });
+});
+
+/** A colour utility on Tailwind's own palette (black and white included), which no theme sets. */
+const PALETTE_CLASS =
+  /\b(?:bg|text|border(?:-[trblxyse])?|ring|outline|fill|stroke|from|via|to|shadow|decoration|accent|caret|divide|placeholder)-(?:black|white|slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)\b/g;
+
+describe("colours in components", () => {
+  it("come from the theme's tokens, never Tailwind's palette", () => {
+    // A palette colour looks the same in both themes and escapes every pairing above.
+    const source = join(cwd(), "src");
+    const components = readdirSync(source, { recursive: true, encoding: "utf8" }).filter(
+      (file) => file.endsWith(".tsx") && !file.includes(".test."),
+    );
+    expect(components.length).toBeGreaterThan(10);
+    const found = components.flatMap((file) =>
+      [...readFileSync(join(source, file), "utf8").matchAll(PALETTE_CLASS)].map(
+        ([utility]) => `${file}: ${utility}`,
+      ),
+    );
+    expect(found).toEqual([]);
   });
 });

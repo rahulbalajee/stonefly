@@ -45,6 +45,8 @@
   /* Elevation: cards sit just off the page; menus and dialogs float well above it. */
   --elevation-card: 0 1px 2px oklch(0.2 0.03 265 / 0.06), 0 1px 3px oklch(0.2 0.03 265 / 0.08);
   --elevation-popover: 0 0.75rem 2rem oklch(0.2 0.03 265 / 0.18);
+  /* The page dimmed behind a modal dialog: it carries no meaning, so it has no pairing. */
+  --overlay: oklch(0 0 0 / 0.45);
 }
 
 .dark {
@@ -74,6 +76,7 @@
 
   --elevation-card: 0 1px 2px oklch(0 0 0 / 0.45);
   --elevation-popover: 0 0.75rem 2rem oklch(0 0 0 / 0.55);
+  --overlay: oklch(0 0 0 / 0.45);
 }
 
 @theme inline {
@@ -103,6 +106,7 @@
   --color-tint-down: var(--tint-down);
   --color-tint-unknown: var(--tint-unknown);
   --color-advisory: var(--advisory);
+  --color-overlay: var(--overlay);
 
   /*
    * Type scale, all in rem so the text-size control (16, 18 or 20 px at the root) scales every

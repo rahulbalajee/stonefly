@@ -29,7 +29,11 @@ theme is a change to that file alone. Colours are OKLCH, light in `:root` and da
 - text: `foreground`, `muted`; action: `accent`, `accent-foreground`, `accent-soft`, `focus`,
   `danger`;
 - status: `status-up`, `status-degraded`, `status-down`, `status-unknown`, each with a `tint-*`
-  for the badge or callout that carries it; and `advisory`.
+  for the badge or callout that carries it; and `advisory`;
+- `overlay`, the page dimmed behind a modal dialog (black at 45 % in both themes today). It
+  carries no meaning, so it has no contrast pairing; it is a token so a theme can change it and
+  no component draws a raw palette colour (`styles.test.ts` fails on any Tailwind palette
+  colour in a component).
 
 The type scale is in rem so the text-size control scales all of it: xs 0.75, label 0.8125, sm
 0.875, base 1, heading 1.0625, lg 1.125, xl 1.25, title 1.75, figure 2. Nothing a reader needs
