@@ -169,6 +169,34 @@ pub(crate) fn severities_from_json(value: &Value) -> Result<CheckSeverities, Rep
     Ok(CheckSeverities::new(overrides))
 }
 
+/// What an update writes to `check_severities` over the `stored` object: nothing when `next`
+/// is what the stored object reads as, so a new name or description leaves the column as
+/// written; otherwise `next`'s overrides with every stored entry of a kind this build does not
+/// know kept as written, so a newer build's overrides survive an edit by this one, and this
+/// build's survive a rollback's. An entry of a kind this build knows is the caller's to
+/// replace, unreadable value or not: the caller sent every override it wants.
+pub(crate) fn severities_written(
+    stored: &Value,
+    next: &CheckSeverities,
+) -> Result<Option<Value>, RepoError> {
+    if severities_from_json(stored)? == *next {
+        return Ok(None);
+    }
+    let mut written: Map<String, Value> = stored
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(kind, _)| CheckKind::parse(kind).is_none())
+        .map(|(kind, value)| (kind.clone(), value.clone()))
+        .collect();
+    written.extend(
+        next.overrides()
+            .iter()
+            .map(|(kind, severity)| (kind.as_str().to_owned(), Value::from(severity.as_str()))),
+    );
+    Ok(Some(Value::Object(written)))
+}
+
 /// `limit + 1` rows were asked for; the extra one only says another page follows.
 pub(crate) fn page<T>(mut rows: Vec<(Uuid, T)>, limit: u32) -> Page<T> {
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);

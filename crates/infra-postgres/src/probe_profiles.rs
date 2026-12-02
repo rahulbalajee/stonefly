@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::audit;
 use crate::error::{corrupt, map_sqlx};
-use crate::rows::{severities_from_json, severities_to_json, violates};
+use crate::rows::{severities_from_json, severities_to_json, severities_written, violates};
 
 const LIVE_NAME: &str = "probe_profiles_live_name";
 
@@ -167,8 +167,8 @@ impl ProbeProfileRepository for PgProbeProfileRepository {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         // NO KEY UPDATE: endpoint writes that name the profile hold it FOR KEY SHARE, and a
         // change of judgement need not wait for them, nor they for it. Only a delete must.
-        let current = sqlx::query_scalar!(
-            "select version from probe_profiles
+        let current = sqlx::query!(
+            "select version, check_severities from probe_profiles
               where tenant_id = $1 and id = $2 and deleted_at is null
               for no key update",
             tenant.as_uuid(),
@@ -177,24 +177,32 @@ impl ProbeProfileRepository for PgProbeProfileRepository {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        if let Some(outcome) = version_check(current, expected_version) {
+        if let Some(outcome) =
+            version_check(current.as_ref().map(|row| row.version), expected_version)
+        {
             return Ok(outcome);
         }
+        let severities = current
+            .map(|row| severities_written(&row.check_severities, profile.check_severities()))
+            .transpose()?
+            .flatten();
         if builtin_name(&mut tx, profile.name()).await? {
             return Ok(WriteOutcome::NameTaken);
         }
         // Scoped by tenant again, after the lock that already was. The kind is not written:
         // it is fixed (the table refuses a change), so nothing an agent fetches changes, and
-        // no assignment or stored measurement is touched.
+        // no assignment or stored measurement is touched. The severities are written only when
+        // they change, and then keep what this build cannot read (`severities_written`).
         let updated = sqlx::query!(
             "update probe_profiles
-                set name = $3, description = $4, check_severities = $5, version = $6
+                set name = $3, description = $4,
+                    check_severities = coalesce($5, check_severities), version = $6
               where tenant_id = $1 and id = $2 and deleted_at is null",
             tenant.as_uuid(),
             profile.id().as_uuid(),
             profile.name().as_str(),
             profile.description().as_str(),
-            severities_to_json(profile.check_severities()),
+            severities,
             profile.version(),
         )
         .execute(&mut *tx)

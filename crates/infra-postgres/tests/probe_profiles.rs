@@ -673,6 +673,100 @@ async fn stored_values_of_another_shape_are_skipped_never_a_hard_error(pool: PgP
     assert_eq!(mine[0].check_severities(), &expected);
 }
 
+/// What a newer build (or a damaged entry) left in a profile's severities, beside one entry
+/// this build reads: a kind it does not know, a severity it does not know and a value of
+/// another shape.
+async fn profile_with_entries_this_build_cannot_read(pool: &PgPool) -> NamedProbeProfile {
+    insert_profile_raw(pool, 30, HOME, "Written later")
+        .await
+        .unwrap();
+    sqlx::query("update probe_profiles set check_severities = $2 where id = $1")
+        .bind(Uuid::from_u128(30))
+        .bind(stored_later())
+        .execute(pool)
+        .await
+        .unwrap();
+    PgProbeProfileRepository::new(pool.clone())
+        .get(tenant(HOME), ProbeProfileId::from_uuid(Uuid::from_u128(30)))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn stored_later() -> serde_json::Value {
+    json!({
+        "timestamps_ahead": "degraded",
+        "black_frame": "down",
+        "latency_high": "critical",
+        "segment_slow": 3,
+    })
+}
+
+async fn stored_severities(pool: &PgPool, id: ProbeProfileId) -> serde_json::Value {
+    sqlx::query_scalar("select check_severities from probe_profiles where id = $1")
+        .bind(id.as_uuid())
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A rename or a new description leaves the stored severities as written: an update that does
+/// not change them never writes the column, so nothing this build cannot read is lost.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_update_that_keeps_the_severities_leaves_them_as_stored(pool: PgPool) {
+    seed(&pool).await;
+    let repo = PgProbeProfileRepository::new(pool.clone());
+    let profile = profile_with_entries_this_build_cannot_read(&pool).await;
+    let next = profile
+        .apply(ProbeProfileChanges {
+            name: Some(ProbeProfileName::parse("Renamed").unwrap()),
+            description: Some(ProbeProfileDescription::parse("Now described").unwrap()),
+            // Restated as read: no change of severities.
+            check_severities: Some(profile.check_severities().clone()),
+        })
+        .unwrap();
+
+    let outcome = repo
+        .update(&next, 1, &audit(100, tenant(HOME), "probe_profile.updated"))
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, WriteOutcome::Written);
+    assert_eq!(stored_severities(&pool, profile.id()).await, stored_later());
+    let read = repo.get(tenant(HOME), profile.id()).await.unwrap().unwrap();
+    assert_eq!(read.name().as_str(), "Renamed");
+    assert_eq!(read.version(), 2);
+}
+
+/// New severities replace every override of a kind this build knows and keep, as written, the
+/// stored entries of kinds it does not know: a newer build's overrides survive an edit by this
+/// one, as this build's survive a rollback's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn new_severities_keep_the_stored_entries_of_kinds_this_build_does_not_know(pool: PgPool) {
+    seed(&pool).await;
+    let repo = PgProbeProfileRepository::new(pool.clone());
+    let profile = profile_with_entries_this_build_cannot_read(&pool).await;
+    let next = profile
+        .apply(ProbeProfileChanges {
+            check_severities: Some(severities(&[(CheckKind::SegmentSlow, Severity::Advisory)])),
+            ..ProbeProfileChanges::default()
+        })
+        .unwrap();
+
+    let outcome = repo
+        .update(&next, 1, &audit(100, tenant(HOME), "probe_profile.updated"))
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, WriteOutcome::Written);
+    assert_eq!(
+        stored_severities(&pool, profile.id()).await,
+        json!({ "black_frame": "down", "segment_slow": "advisory" })
+    );
+    let read = repo.get(tenant(HOME), profile.id()).await.unwrap().unwrap();
+    assert_eq!(read.check_severities(), next.check_severities());
+}
+
 // --- endpoints that use a tenant's profile -----------------------------------------------------
 
 /// An endpoint of the tenant's channel on `probe_profile`, as the services build one.

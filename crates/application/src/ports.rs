@@ -412,10 +412,13 @@ pub trait ProbeProfileRepository: Send + Sync {
     ) -> Result<WriteOutcome, RepoError>;
 
     /// Stores `profile`'s name, description and check severities, whose version the caller
-    /// already advanced, if the stored version is still `expected_version`. Never its kind,
-    /// which is fixed, so the update changes how its endpoints are judged and nothing else: no
-    /// assignment's generation moves and no endpoint's measurements are set aside. Their next
-    /// report is judged by the new severities.
+    /// already advanced, if the stored version is still `expected_version`. The severities are
+    /// written only when they differ from what the stored ones read as, and then keep every
+    /// stored entry of a kind this build does not know, so a rename never rewrites them and a
+    /// newer build's overrides survive. Never its kind, which is fixed, so the update changes
+    /// how its endpoints are judged and nothing else: no assignment's generation moves and no
+    /// endpoint's measurements are set aside. Their next report is judged by the new
+    /// severities.
     async fn update(
         &self,
         profile: &NamedProbeProfile,
